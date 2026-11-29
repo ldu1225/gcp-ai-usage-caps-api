@@ -546,6 +546,8 @@ class DeliveryConcurrencyAndStoreErrorTests(unittest.TestCase):
 
         class FakeGcsHttp:
             def request(self, method, url, **kwargs):
+                if method == "GET" and "/o/" not in url:
+                    return {"name": "bkt"}, {}  # bucket exists (GcsBackend checks it once on the first missing object)
                 if method == "GET":
                     raise GcpError("not_found", status=404)
                 calls["post"] += 1

@@ -256,7 +256,8 @@ class GoogleOidcVerifier:
         return email
 
 
-_RUNTIME_SA = {"value": None, "checked": False}
+_RUNTIME_SA = {"value": None, "checked": False, "failed_at": 0.0}
+RUNTIME_SA_RETRY_SECONDS = 60.0
 _RUNTIME_SA_LOCK = threading.Lock()
 
 
@@ -268,8 +269,9 @@ def runtime_service_account(environ=None) -> str | None:
     with _RUNTIME_SA_LOCK:
         if _RUNTIME_SA["checked"]:
             return _RUNTIME_SA["value"]
-        _RUNTIME_SA["checked"] = True
         if not env.get("K_SERVICE"):
+            return None
+        if _RUNTIME_SA["failed_at"] and time.monotonic() - _RUNTIME_SA["failed_at"] < RUNTIME_SA_RETRY_SECONDS:
             return None
         try:
             import urllib.request
@@ -280,8 +282,12 @@ def runtime_service_account(environ=None) -> str | None:
             with urllib.request.urlopen(req, timeout=2) as resp:  # nosec B310
                 val = resp.read(320).decode("utf-8").strip().lower()
             _RUNTIME_SA["value"] = val if "@" in val else None
-        except Exception:
+        except Exception:  # pylint: disable=broad-except
             _RUNTIME_SA["value"] = None
+        if _RUNTIME_SA["value"]:
+            _RUNTIME_SA["checked"] = True
+        else:
+            _RUNTIME_SA["failed_at"] = time.monotonic()  # a metadata hiccup must not stick for the instance's life
         return _RUNTIME_SA["value"]
 
 

@@ -537,15 +537,14 @@ def build_price_table(ctx, currency: str | None = None) -> PriceTable:
         if left and right:
             aliases[mc.normalize_model_id(left)] = mc.normalize_model_id(right)
     table.aliases = aliases
-    ovr_factor = 1.0 if cap_currency == "USD" else (usd_rate or None)
-    if ovr_factor:
-        for item in p_cfg.get("model_overrides") or []:
-            if not isinstance(item, dict) or not item.get("model"):
-                continue
-            mkey = mc.normalize_model_id(item["model"])
-            entry = {d: float(item[d]) * ovr_factor for d in DIRECTIONS if to_float(item.get(d)) is not None}
-            if mkey and entry:
-                table.prices[mkey] = dict(entry, source="override")
+    # model_overrides are contract prices in the cap currency (docs/cost-methodology.md): never FX-scale them.
+    for item in p_cfg.get("model_overrides") or []:
+        if not isinstance(item, dict) or not item.get("model"):
+            continue
+        mkey = mc.normalize_model_id(item["model"])
+        entry = {d: float(item[d]) for d in DIRECTIONS if to_float(item.get(d)) is not None}
+        if mkey and entry:
+            table.prices[mkey] = dict(entry, source="override")
     return table
 
 

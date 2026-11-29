@@ -133,6 +133,26 @@ class GcsBackend:
         self.bucket = bucket
         self.prefix = (prefix or "gcp-ai-usage-caps-api").strip("/")
         self.quota_project_fn = quota_project_fn
+        self._bucket_ok = False
+
+    def _check_bucket(self):
+        """A 404 for an object is normal on day one; a 404 for the bucket is a configuration error."""
+        from .gcp import GcpError
+        if self._bucket_ok:
+            return
+        try:
+            self.gcp.request("GET", "https://storage.googleapis.com/storage/v1/b/%s" %
+                             urllib.parse.quote(self.bucket, safe=""), quota_project=self.quota_project_fn(),
+                             params={"fields": "name"})
+        except GcpError as err:
+            if err.kind == "not_found":
+                raise StoreError("GCS state bucket gs://%s does not exist (check SETTINGS_BUCKET)" % self.bucket)
+            if err.kind == "denied":
+                # objects.get may be granted without buckets.get (bucket-level objectAdmin): not an error.
+                self._bucket_ok = True
+                return
+            raise StoreError("GCS state bucket gs://%s is unreadable (%s)" % (self.bucket, err.kind))
+        self._bucket_ok = True
 
     @property
     def location(self) -> str:
@@ -157,6 +177,7 @@ class GcsBackend:
             )
         except GcpError as err:
             if err.kind == "not_found":
+                self._check_bucket()
                 return {}, 0
             raise StoreError("GCS object unreadable (%s)" % err.kind)
         gen = int(headers.get("x-goog-generation") or 0)

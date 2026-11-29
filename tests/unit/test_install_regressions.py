@@ -91,5 +91,56 @@ class TokenClientBlankHubTest(unittest.TestCase):
         client.close()
 
 
+
+class GcsStateBucketTest(unittest.TestCase):
+    """A missing object is day-one state; a missing bucket is a configuration error (not 'empty state')."""
+
+    def _backend(self, bucket_exists: bool):
+        from usage_caps_api.store import GcsBackend
+
+        class Http:
+            def request(self, method, url, **kwargs):
+                if "/o/" in url:
+                    raise gcp_mod.GcpError("not_found", status=404)
+                if bucket_exists:
+                    return {"name": "b"}, {}
+                raise gcp_mod.GcpError("not_found", status=404)
+        return GcsBackend(Http(), "b", "p", lambda: "proj")
+
+    def test_missing_object_is_empty_state(self):
+        self.assertEqual(self._backend(True).load("api_keys"), ({}, 0))
+
+    def test_missing_bucket_is_an_error(self):
+        from usage_caps_api.store import StoreError
+        with self.assertRaises(StoreError) as ctx:
+            self._backend(False).load("api_keys")
+        self.assertIn("does not exist", str(ctx.exception))
+
+
+class RuntimeServiceAccountRetryTest(unittest.TestCase):
+    def test_failed_lookup_is_retried(self):
+        from usage_caps_api import auth
+        saved = dict(auth._RUNTIME_SA)  # pylint: disable=protected-access
+        try:
+            auth._RUNTIME_SA.update({"value": None, "checked": False, "failed_at": 0.0})  # pylint: disable=protected-access
+            env = {"K_SERVICE": "svc"}
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("metadata timeout")):
+                self.assertIsNone(auth.runtime_service_account(env))
+            self.assertFalse(auth._RUNTIME_SA["checked"])  # pylint: disable=protected-access
+            auth._RUNTIME_SA["failed_at"] = 1.0  # pylint: disable=protected-access  (long ago -> retry now)
+
+            class Resp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            with mock.patch("urllib.request.urlopen", return_value=Resp(b"rt@p.iam.gserviceaccount.com")):
+                self.assertEqual(auth.runtime_service_account(env), "rt@p.iam.gserviceaccount.com")
+        finally:
+            auth._RUNTIME_SA.clear()  # pylint: disable=protected-access
+            auth._RUNTIME_SA.update(saved)  # pylint: disable=protected-access
+
+
 if __name__ == "__main__":
     unittest.main()
