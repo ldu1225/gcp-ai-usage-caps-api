@@ -794,7 +794,7 @@ class ReadinessEngineTests(unittest.TestCase):
         c = one(report, "iam.deployer.permissions", SPOKE)
         self.assertEqual(c["status"], "warn")
         self.assertEqual(sorted(c["data"]["missing_optional"]), sorted(optional))
-        self.assertIn("roles/aiplatform.admin", c["data"]["missing_roles"])
+        self.assertIn("roles/aiplatform.user", c["data"]["missing_roles"])
         self.assertIn("roles/iam.roleAdmin", c["data"]["missing_roles"])
         self.assertNotEqual(report["overall"], "blocked")
         self.assertEqual(one(report, "iam.deployer.permissions", HUB)["status"], "pass")

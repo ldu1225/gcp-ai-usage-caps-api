@@ -111,6 +111,37 @@ class DeployerPermissionTest(unittest.TestCase):
         self.assertEqual(readiness_iam.deployer_member(run), "user:YOUR_ACCOUNT")
 
 
+class DeployerOrgPermissionTest(unittest.TestCase):
+    def _run(self, **env):
+        run = _Run(env=dict({"CAPS_API_GRANT_ORG_ROLES": "1",
+                             "CAPS_API_DEPLOYER_MEMBER": "serviceAccount:inst@adm.iam.gserviceaccount.com"}, **env),
+                   org="123456789012")
+        run.ws = {"scope_type": "projects"}
+        return run
+
+    def test_missing_org_set_iam_policy_blocks_with_exact_command(self):
+        run = self._run()
+        perms = {"resourcemanager.organizations.getIamPolicy", "resourcemanager.organizations.setIamPolicy"}
+        with mock.patch.object(readiness_iam, "test_permissions", return_value=(set(), perms)):
+            (item,) = readiness_iam.deployer_org_permission_check(run)
+        self.assertEqual(item["status"], "fail")
+        self.assertTrue(item["blocking"])
+        self.assertFalse(item["auto_fixable"])
+        self.assertEqual(item["project"], "organizations/123456789012")
+        self.assertIn("gcloud organizations add-iam-policy-binding 123456789012 "
+                      "--member=serviceAccount:inst@adm.iam.gserviceaccount.com "
+                      "--role=roles/resourcemanager.organizationAdmin", item["remediation"]["commands"][0])
+
+    def test_granted_or_not_requested(self):
+        run = self._run()
+        perms = {"resourcemanager.organizations.getIamPolicy", "resourcemanager.organizations.setIamPolicy"}
+        with mock.patch.object(readiness_iam, "test_permissions", return_value=(perms, perms)):
+            (item,) = readiness_iam.deployer_org_permission_check(run)
+        self.assertEqual(item["status"], "pass")
+        run.env = {}
+        self.assertEqual(readiness_iam.deployer_org_permission_check(run), [])
+
+
 class NoOrganizationTest(unittest.TestCase):
     def test_org_only_roles_are_explained_not_bound_to_a_placeholder(self):
         run = _Run(org="", ancestry=[{"type": "project", "id": "p"}])

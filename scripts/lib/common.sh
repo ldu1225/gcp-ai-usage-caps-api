@@ -378,7 +378,7 @@ run_preflight() {
         warn "preflight reported blockers; continuing because --skip-preflight-blockers was given"
         return 0
       fi
-      die "preflight found blockers that the installer cannot fix (see [FAIL] above). Nothing was created.
+      die "preflight found blockers that the installer cannot fix (see [FAIL] above). Nothing was created or changed.
   Fix them (the remediation script above lists the commands) and re-run, or add --skip-preflight-blockers.
   [안내] 사전 점검에서 설치를 막는 항목이 발견되어 아무 리소스도 만들지 않았습니다. 위 [FAIL] 항목을 조치한 뒤 다시 실행하세요." ;;
     *) warn "preflight could not run (exit ${rc}); continuing with runtime fallbacks" ;;
@@ -920,7 +920,7 @@ enable_vertex_inference_logging() {
       elif grep -Eq 'VPC Service Controls|SECURITY_POLICY_VIOLATED' "$out" 2>/dev/null; then
         warn "${project}: blocked by VPC Service Controls (aiplatform.googleapis.com); add an ingress rule for this caller, then: ${manual}"
       elif [[ "$code" == "403" ]]; then
-        warn "${project}: permission denied (needs aiplatform.endpoints.setPublisherModelConfig, e.g. roles/aiplatform.admin); run: ${manual}"
+        warn "${project}: permission denied (needs aiplatform.endpoints.setPublisherModelConfig, e.g. roles/aiplatform.user); run: ${manual}"
       else
         warn "${project}: could not enable Gemini Platform inference logging (HTTP ${code}); run: ${manual}"
       fi ;;

@@ -92,8 +92,9 @@ DEPLOYER_MANAGED = (
 # (prepare.sh) and creating the gcpAiCapsVertexLoggingReader custom role (deploy.sh). Missing ones only warn: the
 # installer skips those steps and prints the commands.
 DEPLOYER_OPTIONAL = (
-    ("aiplatform.endpoints.setPublisherModelConfig", "roles/aiplatform.admin"),
-    ("aiplatform.endpoints.fetchPublisherModelConfig", "roles/aiplatform.admin"),
+    # Verified live: Gemini Platform User is enough for set/fetchPublisherModelConfig (least privilege).
+    ("aiplatform.endpoints.setPublisherModelConfig", "roles/aiplatform.user"),
+    ("aiplatform.endpoints.fetchPublisherModelConfig", "roles/aiplatform.user"),
     ("iam.roles.create", "roles/iam.roleAdmin"),
 )
 SCOPE_PERMISSIONS = ("iam.denypolicies.get", "iam.denypolicies.create", "iam.denypolicies.update",
