@@ -78,6 +78,7 @@ HUB_OPTIONAL="cloudbuild.googleapis.com cloudscheduler.googleapis.com cloudbilli
 [[ "$REALTIME" == "1" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} pubsub.googleapis.com"
 [[ "$SPEND_CAPS" == "true" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} billingbudgets.googleapis.com"
 enable_apis "$HUB" "$HUB_REQUIRED" "$HUB_OPTIONAL"
+use_hub_quota_project
 ensure_cmek
 
 log "2/9 Service accounts & hub roles"

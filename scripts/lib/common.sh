@@ -876,6 +876,37 @@ ensure_vertex_reader_org_role() {
 }
 
 # ---------------------------------------------------------------------------
+# Service-account installers
+# ---------------------------------------------------------------------------
+# caller_service_account -> prints the service account gcloud acts as (impersonated, or service-account credentials);
+# empty for user accounts.
+caller_service_account() {
+  local sa="${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
+  [[ -n "$sa" ]] || sa="$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)"
+  [[ "$sa" == "(unset)" ]] && sa=""
+  sa="${sa##*,}"
+  if [[ -z "$sa" ]]; then
+    sa="${CLOUDSDK_CORE_ACCOUNT:-}"
+    [[ -n "$sa" ]] || sa="$(gcloud config get-value account 2>/dev/null || true)"
+    [[ "$sa" == *.gserviceaccount.com ]] || sa=""
+  fi
+  printf '%s' "$sa"
+}
+
+# use_hub_quota_project: with service-account credentials Google bills and quota-checks client-project APIs (Cloud
+# Build, Pub/Sub, Cloud Scheduler, ...) against the service account's OWN project, so an installer service account
+# that lives in a separate admin project fails with "SERVICE_DISABLED ... in project <admin project>". Once the hub
+# APIs are enabled, route quota to the hub (needs serviceusage.services.use there, part of Service Usage Admin).
+use_hub_quota_project() {
+  [[ -n "${CLOUDSDK_BILLING_QUOTA_PROJECT:-}" || "${DRY_RUN:-0}" == "1" ]] && return 0
+  local sa
+  sa="$(caller_service_account)"
+  [[ -n "$sa" ]] || return 0
+  export CLOUDSDK_BILLING_QUOTA_PROJECT="$HUB"
+  info "installer identity is service account ${sa}: API quota is billed to the hub ${HUB}"
+}
+
+# ---------------------------------------------------------------------------
 # Container build (Cloud Build with a dedicated least-privilege service account)
 # ---------------------------------------------------------------------------
 # New projects no longer give Cloud Build's default service account (the Compute Engine default SA) Editor, and many
@@ -932,11 +963,8 @@ serviceAccount: "projects/${HUB}/serviceAccounts/${build_sa}"
 options:
   logging: CLOUD_LOGGING_ONLY
 YAML
-  # --billing-project: with service-account credentials (e.g. an installer service account impersonated from another
-  # admin project) Cloud Build bills/quota-checks the CALLER's project, which fails with SERVICE_DISABLED when
-  # cloudbuild.googleapis.com is off there. The hub has the API enabled (step 1).
   local -a flags=(--config="$config" --gcs-source-staging-dir="gs://${build_bucket}/source" --project="$HUB"
-                  --billing-project="$HUB" --region="$REGION" --quiet)
+                  --region="$REGION" --quiet)
   [[ -n "$WORKER_POOL" ]] && flags+=(--worker-pool="$WORKER_POOL")
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     run gcloud builds submit "$ROOT_DIR" "${flags[@]}"
