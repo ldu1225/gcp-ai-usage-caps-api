@@ -6,8 +6,9 @@
         [--format text|json|markdown|env] [--lang ko|en] [--categories apis,orgpolicy,...] \
         [--strict|--no-strict] [--install-mode] [--output FILE] [--env-file FILE] [--config FILE]
 
-Credentials: Application Default Credentials through google-auth when installed and working, otherwise a static
-access token (GCP_ACCESS_TOKEN or `gcloud auth print-access-token`).
+Credentials: the gcloud identity the installer uses (GCP_ACCESS_TOKEN or `gcloud auth print-access-token`, which honours
+CLOUDSDK_CORE_ACCOUNT and service-account impersonation); Application Default Credentials through google-auth only when
+no gcloud token is available (--client adc forces ADC).
 
 Exit codes: 0 ready (or warnings with --no-strict), 1 warnings only, 2 blocked, 3 the check could not run
 (no credentials / invalid arguments). With --install-mode, failures that prepare.sh / deploy.sh fix automatically
@@ -163,7 +164,19 @@ def installer_account() -> str:
 
 
 def make_gcp(mode: str, quota_project: str):
-    """(client, label). ADC via google-auth when importable and working, else the static-token client."""
+    """(client, label).
+
+    auto (default): the SAME identity the installer uses, i.e. the gcloud identity (`gcloud auth print-access-token`
+    honours CLOUDSDK_CORE_ACCOUNT, CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT and `auth/impersonate_service_account`),
+    or GCP_ACCESS_TOKEN; Application Default Credentials (google-auth) only when no gcloud token is available. ADC is
+    often a different principal (or stale) and would make the preflight check the wrong permissions.
+    adc: google-auth ADC only. token: static token / gcloud only.
+    """
+    if mode == "auto":
+        from .tokengcp import StaticTokenGcp
+        client = StaticTokenGcp(max_workers=16)
+        if client.credentials_ok():
+            return client, "token"
     if mode in ("auto", "adc"):
         # In auto mode a missing/expired ADC is expected (e.g. a laptop with only `gcloud auth login`): probe quietly
         # instead of logging "credential refresh failed: RefreshError" and fall back to the gcloud access token.
@@ -187,6 +200,36 @@ def make_gcp(mode: str, quota_project: str):
     return StaticTokenGcp(max_workers=16), "token"
 
 
+def gcloud_identity_member(environ=None, gcloud_bin: str | None = None) -> str:
+    """IAM member of the gcloud identity the installer runs as ('' when unknown): the impersonated service account
+    (CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT or auth/impersonate_service_account, last of a delegation chain), else
+    the active account (CLOUDSDK_CORE_ACCOUNT or core/account)."""
+    import shutil
+    import subprocess
+    env = os.environ if environ is None else environ
+    if env.get("GCP_ACCESS_TOKEN") or env.get("CLOUDSDK_AUTH_ACCESS_TOKEN"):
+        return ""
+    gcloud = gcloud_bin if gcloud_bin is not None else (shutil.which("gcloud") or "")
+
+    def value(env_key: str, prop: str) -> str:
+        val = str(env.get(env_key) or "").strip()
+        if val or not gcloud:
+            return val
+        try:
+            res = subprocess.run([gcloud, "config", "get-value", prop], capture_output=True, text=True, timeout=30,
+                                 stdin=subprocess.DEVNULL, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        out = (res.stdout or "").strip().splitlines()
+        return out[-1].strip() if res.returncode == 0 and out and out[-1].strip() != "(unset)" else ""
+
+    email = value("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", "auth/impersonate_service_account").split(",")[-1]
+    email = email.strip() or value("CLOUDSDK_CORE_ACCOUNT", "core/account")
+    if not re.match(r"^[^\s@]+@[^\s@]+$", email or ""):
+        return ""
+    return ("serviceAccount:" if email.endswith(".gserviceaccount.com") else "user:") + email
+
+
 # ---------------------------------------------------------------------------
 # Formatting
 # ---------------------------------------------------------------------------
@@ -195,7 +238,8 @@ def _title(c: dict, lang: str) -> str:
     return c.get("title_ko") if lang == "ko" else c.get("title_en")
 
 
-def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose: bool = False) -> str:
+def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose: bool = False,
+                install_mode: bool = False) -> str:
     ko = lang == "ko"
     out = []
     hub = report.get("hub") or {}
@@ -236,8 +280,30 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         out.append("")
         out.append("-- %s --" % ("조치 스크립트 (검토 후 실행)" if ko else "Remediation script (review before running)"))
         out.append(report["remediation_script"].rstrip())
+    blockers = blocking_items(report, install_mode=install_mode)
+    if blockers:
+        out.append("")
+        out.append("-" * 78)
+        out.append("%s (%d):" % ("설치를 막는 항목 - 직접 조치 필요" if ko else "Blocking - action required by you",
+                                 len(blockers)))
+        for pid, c in blockers:
+            out.append("  [FAIL] %s @%s  (%s)" % (_title(c, lang), pid, c["id"]))
+            for cmd in ((c.get("remediation") or {}).get("commands") or [])[:4]:
+                out.append("         $ %s" % cmd.splitlines()[0])
     out.append("")
     return "\n".join(out)
+
+
+def blocking_items(report: dict, *, install_mode: bool = False) -> list:
+    """[(project, check)] of failed blocking checks (only the ones the installer cannot fix with install_mode)."""
+    items = []
+    for proj in report.get("projects") or []:
+        for c in proj.get("checks") or []:
+            items.append((proj["project_id"], c))
+    for c in report.get("cross_project") or []:
+        items.append((c.get("project") or "", c))
+    return [(pid, c) for pid, c in items if c.get("status") == "fail" and c.get("blocking", True)
+            and not (install_mode and c.get("auto_fixable"))]
 
 
 def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool = False) -> list[str]:
@@ -373,6 +439,13 @@ def main(argv=None) -> int:
     account = installer_account()
     if account:
         os.environ["CAPS_INSTALLER_ACCOUNT"] = account
+    if label == "token" and not os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
+        member = gcloud_identity_member()
+        if member:
+            os.environ["CAPS_API_DEPLOYER_MEMBER"] = member
+    if args.format == "text" and os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
+        sys.stdout.write("%s: %s\n" % ("점검 계정(설치 실행 계정)" if args.lang == "ko" else
+                                        "Checking as (installer identity)", os.environ["CAPS_API_DEPLOYER_MEMBER"]))
     ctx = Ctx(PreflightApp(cfg, gcp), cfg, None)
     try:
         report = run_readiness(ctx, categories=categories)
@@ -388,7 +461,8 @@ def main(argv=None) -> int:
     elif args.format == "env":
         text = "\n".join(env_lines(report)) + "\n"
     else:
-        text = format_text(report, args.lang, script=not args.no_script, verbose=args.verbose)
+        text = format_text(report, args.lang, script=not args.no_script, verbose=args.verbose,
+                           install_mode=args.install_mode)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)

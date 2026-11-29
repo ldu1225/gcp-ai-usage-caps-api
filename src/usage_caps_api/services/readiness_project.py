@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 
 from ..gcp import GcpError
@@ -153,15 +154,42 @@ def _billing_check(run, pid: str) -> dict:
         return check("project.billing", "project", "pass", *title,
                      "Billing is enabled%s." % ((" (account %s)" % account) if account else " (account masked)"),
                      data={"billing_account": account})
+    commands, accounts_note = _billing_link_commands(run, pid)
     if run.is_hub(pid):
         return check("project.billing", "project", "fail", *title,
-                     "Billing is not enabled on the hub project %s: Cloud Run, Artifact Registry, Secret Manager and "
-                     "BigQuery cannot be used. Link a billing account (Billing > Link a billing account)." % pid,
-                     impact=["deployment"], commands=["gcloud billing projects link %s --billing-account=ACCOUNT_ID" % pid])
+                     "Billing is not enabled on the hub project %s (no billing account linked, or it was unlinked or "
+                     "closed): Cloud Run, Artifact Registry, Secret Manager and BigQuery cannot be used and nothing "
+                     "is created. Link a billing account and re-run the same command%s." % (pid, accounts_note),
+                     impact=["deployment"], commands=commands,
+                     data={"billing_accounts": [c.rsplit("=", 1)[-1] for c in commands if "--billing-account=" in c]})
     return check("project.billing", "project", "warn", *title,
                  "Billing is not enabled on managed project %s: AI usage there is unlikely and BigQuery datasets "
-                 "cannot be created." % pid, impact=["usage"],
-                 commands=["gcloud billing projects link %s --billing-account=ACCOUNT_ID" % pid])
+                 "cannot be created%s." % (pid, accounts_note), impact=["usage"], commands=commands)
+
+
+def _billing_link_commands(run, pid: str):
+    """(commands, note): `gcloud billing projects link` with the real ids of the OPEN billing accounts the caller can
+    see (cloudbilling billingAccounts.list), so the command can be pasted as is; ACCOUNT_ID when none is visible."""
+    # No server-side filter: billingAccounts.list rejects "open=true" with INVALID_ARGUMENT; `open` is checked below.
+    payload, err = run.try_call("GET", "%s/billingAccounts" % BILLING_V1, params={"pageSize": 50}, project_hint=pid)
+    ids = []
+    if err is None:
+        for acct in (payload or {}).get("billingAccounts") or []:
+            if not isinstance(acct, dict) or acct.get("open") is False:
+                continue
+            aid = str(acct.get("name") or "").rsplit("/", 1)[-1]
+            if re.match(r"^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", aid):
+                ids.append(aid)
+    if len(ids) == 1:
+        return (["gcloud billing projects link %s --billing-account=%s" % (pid, ids[0])],
+                " (open billing account visible to you: %s)" % ids[0])
+    if ids:
+        return (["gcloud billing projects link %s --billing-account=%s" % (pid, a) for a in ids[:3]]
+                + ["gcloud billing accounts list --filter=open=true"],
+                " (pick one of your open billing accounts: %s)" % ", ".join(ids[:5]))
+    return (["gcloud billing accounts list --filter=open=true",
+             "gcloud billing projects link %s --billing-account=ACCOUNT_ID" % pid],
+            " (no open billing account is visible to you: ask a Billing Account User/Administrator for one)")
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ Missing permissions map to least-privilege predefined roles and copy-paste gclou
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 
 from .. import config
@@ -264,13 +265,41 @@ def _grant_commands(run, pid: str, member: str, roles: list[str]) -> list[str]:
     cmds = []
     for role in roles:
         if role in ORG_ONLY_ROLES:
-            cmds.append(cmd_bind_org(run.org_of(pid) or "ORGANIZATION_ID", member, role))
+            org = run.org_of(pid)
+            if org or not _known_no_org(run, pid):
+                cmds.append(cmd_bind_org(org or "ORGANIZATION_ID", member, role))
+            else:
+                cmds.append("# %s cannot be granted to %s: project %s has no organization (Google allows this role "
+                            "only on an organization). %s" % (role, member, pid, NO_ORG_HINT))
         elif role.endswith("/roles/" + VERTEX_LOGGING_READER_ID):
             cmds.append(cmd_create_vertex_reader(pid))
             cmds.append(cmd_bind_project(pid, member, role))
         else:
             cmds.append(cmd_bind_project(pid, member, role))
     return list(dict.fromkeys(cmds))
+
+
+NO_ORG_HINT = ("Without an organization IAM Deny enforcement and org-policy model governance are unavailable; "
+               "install with --enforcement-backend notify_only (the installer selects it automatically).")
+
+
+def _known_no_org(run, pid: str) -> bool:
+    """True when the ancestry of pid was read and has no organization (not merely unreadable)."""
+    try:
+        anc = run.ancestry(pid)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    return anc is not None and not any(a.get("type") == "organization" for a in anc)
+
+
+DEPLOYER_MEMBER_RE = re.compile(r"^(user|serviceAccount):[^\s@]+@[^\s@]+$")
+
+
+def deployer_member(run) -> str:
+    """IAM member of the identity running the installer (CAPS_API_DEPLOYER_MEMBER, set by the preflight CLI from the
+    gcloud account / impersonated service account); user:YOUR_ACCOUNT when unknown."""
+    member = str((run.env or {}).get("CAPS_API_DEPLOYER_MEMBER") or "").strip()
+    return member if DEPLOYER_MEMBER_RE.match(member) else "user:YOUR_ACCOUNT"
 
 
 def _verdict(run, pid: str, cid: str, title: tuple, who: str, member: str, needed: list[tuple], granted: set,
@@ -377,32 +406,37 @@ def deployer_permission_check(run, pid: str) -> dict | None:
             CRM_V1, urllib.parse.quote(pid, safe="")), asked, hint=pid)
     except GcpError as err:
         return skipped(cid, "iam", *title, err, what="projects.testIamPermissions on %s" % pid)
+    member = deployer_member(run)
+    who = member.split(":", 1)[1] if member != "user:YOUR_ACCOUNT" else "The caller"
     missing = [(p, r) for p, r in table if p in valid and p not in granted]
     missing_opt = [(p, r) for p, r in DEPLOYER_OPTIONAL if p in valid and p not in granted]
     if not missing and not missing_opt:
-        return check(cid, "iam", "pass", *title, "The caller can run the installer on %s." % pid)
+        return check(cid, "iam", "pass", *title, "%s can run the installer on %s." % (who, pid),
+                     data={"identity": member})
     if not missing:
         roles = list(dict.fromkeys(r for _, r in missing_opt))
         return check(cid, "iam", "warn", *title,
-                     "The caller lacks optional permissions on %s: %s. The installer cannot enable Gemini Platform inference "
+                     "%s lacks optional permissions on %s: %s. The installer cannot enable Gemini Platform inference "
                      "request metadata logging and/or create the %s custom role there (it warns and continues). "
-                     "Grant: %s." % (pid, ", ".join(p for p, _ in missing_opt), VERTEX_LOGGING_READER_ID,
-                                      ", ".join(roles)),
+                     "Grant: %s." % (who, pid, ", ".join(p for p, _ in missing_opt), VERTEX_LOGGING_READER_ID,
+                                     ", ".join(roles)),
                      impact=["vertex_inference_logging"],
-                     commands=[cmd_bind_project(pid, "user:YOUR_ACCOUNT", r) for r in roles],
-                     data={"missing": [], "missing_optional": [p for p, _ in missing_opt], "missing_roles": roles,
-                           "self_grant": "resourcemanager.projects.setIamPolicy" in granted})
+                     commands=[cmd_bind_project(pid, member, r) for r in roles],
+                     data={"identity": member, "missing": [], "missing_optional": [p for p, _ in missing_opt],
+                           "missing_roles": roles, "self_grant": "resourcemanager.projects.setIamPolicy" in granted})
     roles = list(dict.fromkeys(r for _, r in missing + missing_opt))
     can_self_grant = "resourcemanager.projects.setIamPolicy" in granted
-    detail = "The caller lacks on %s: %s. %s" % (
-        pid, ", ".join(p for p, _ in missing + missing_opt),
-        "It holds Project IAM Admin, so it can grant itself: %s." % ", ".join(roles) if can_self_grant else
-        "Ask a project owner for roles/owner (or roles/editor + roles/resourcemanager.projectIamAdmin), or: %s."
-        % ", ".join(roles))
-    return check(cid, "iam", "warn" if can_self_grant else "fail", *title, detail, impact=["deployment"],
-                 commands=[cmd_bind_project(pid, "user:YOUR_ACCOUNT", r) for r in roles],
-                 data={"missing": [p for p, _ in missing], "missing_optional": [p for p, _ in missing_opt],
-                       "missing_roles": roles, "self_grant": can_self_grant})
+    # The installer never grants roles to its own identity: missing required permissions always stop the install
+    # before anything is created (blocking, not auto-fixable), with the exact grant commands.
+    detail = "%s lacks on %s: %s. The installer would fail; grant %s: %s (or roles/owner)." % (
+        who, pid, ", ".join(p for p, _ in missing + missing_opt),
+        "these roles (it holds Project IAM Admin, so it can grant them to itself)" if can_self_grant else
+        "these roles (ask a project owner)", ", ".join(roles))
+    return check(cid, "iam", "fail", *title, detail, impact=["deployment"],
+                 commands=[cmd_bind_project(pid, member, r) for r in roles], blocking=True, auto_fixable=False,
+                 data={"identity": member, "missing": [p for p, _ in missing],
+                       "missing_optional": [p for p, _ in missing_opt], "missing_roles": roles,
+                       "self_grant": can_self_grant})
 
 
 def scope_permission_checks(run) -> list[dict]:
