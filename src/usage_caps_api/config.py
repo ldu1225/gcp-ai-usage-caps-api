@@ -113,6 +113,8 @@ DEFAULTS = {
         "metered_surfaces": list(VALID_SERVICES),
         "audit_log_name": "gcp-ai-usage-caps-audit",
         "max_log_entries": 20000,
+        # Fresh reads (caps / enforcement): BigQuery sink rows older than this, Cloud Logging for the newest window.
+        "bq_settle_seconds": 900,
         "enforcement_mode": "manual",
         "enforcement_backend": "iam_deny",
         "deny_policy_id": "gcp-ai-caps-managed",
@@ -421,6 +423,8 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     caps = out["caps"]
     if get("USAGE_SOURCE") in ("auto", "bigquery", "logging"):
         caps["usage_source"] = get("USAGE_SOURCE")
+    if get("BQ_SETTLE_SECONDS") and get("BQ_SETTLE_SECONDS").isdigit():
+        caps["bq_settle_seconds"] = min(86400, int(get("BQ_SETTLE_SECONDS")))
     if get("ENFORCEMENT_MODE") in ENFORCEMENT_MODES:
         caps["enforcement_mode"] = get("ENFORCEMENT_MODE")
     if get("ENFORCEMENT_BACKEND") in ENFORCEMENT_BACKENDS:

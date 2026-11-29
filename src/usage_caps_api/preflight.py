@@ -371,7 +371,7 @@ def env_lines(report: dict) -> list[str]:
         "PREFLIGHT_MANAGED_PROJECTS": ",".join(p["project_id"] for p in report.get("projects") or []
                                                if p.get("role") == "managed"),
     }
-    adopt_ds, adopt_sinks = "", []
+    adopt_ds, adopt_sinks, sink_missing = "", [], []
     vertex = {"on": [], "off": [], "unknown": [], "na": []}
     for proj in report.get("projects") or []:
         for c in proj.get("checks") or []:
@@ -382,6 +382,13 @@ def env_lines(report: dict) -> list[str]:
                 for a in data.get("adopt") or []:
                     if str(a.get("scope", "")).startswith("projects/"):
                         adopt_sinks.append("%s:%s" % (proj["project_id"], a.get("sink")))
+                # Existing customer sinks into the SAME dataset: with --reuse-sinks only the logs they do not cover
+                # are routed by our sink ("proj@log1+log2"; empty list = nothing to add).
+                if data.get("foreign_same_destination"):
+                    for name in data["foreign_same_destination"]:
+                        adopt_sinks.append("%s:%s" % (proj["project_id"], name))
+                    sink_missing.append("%s@%s" % (proj["project_id"],
+                                                   "+".join(data.get("missing_logs_without_ours") or [])))
             if c["id"] == "logging.vertex_inference_logging":
                 # Disabled -> prepare.sh enables it; unreadable (skip) -> prepare.sh tries and tolerates errors.
                 if data.get("applicable") is False:
@@ -394,6 +401,7 @@ def env_lines(report: dict) -> list[str]:
                     vertex["unknown"].append(proj["project_id"])
     values["PREFLIGHT_ADOPT_DATASET"] = adopt_ds
     values["PREFLIGHT_ADOPT_SINKS"] = ",".join(dict.fromkeys(adopt_sinks))
+    values["PREFLIGHT_SINK_MISSING_LOGS"] = ",".join(dict.fromkeys(sink_missing))
     values["PREFLIGHT_VERTEX_LOGGING_DISABLED"] = ",".join(dict.fromkeys(vertex["off"]))
     values["PREFLIGHT_VERTEX_LOGGING_ENABLED"] = ",".join(dict.fromkeys(vertex["on"]))
     values["PREFLIGHT_VERTEX_LOGGING_UNKNOWN"] = ",".join(dict.fromkeys(vertex["unknown"]))

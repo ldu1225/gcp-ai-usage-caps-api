@@ -13,6 +13,7 @@ recommend reusing it with the exact config values / install flags instead of cre
 
 from __future__ import annotations
 
+import re
 import time
 import urllib.parse
 
@@ -400,8 +401,19 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
                 adopt.append({"sink": s.get("name"), "scope": s["_scope"], "kind": k, "destination": dest,
                               "config": {"workspace.audit_project": proj, "workspace.audit_dataset": ds}})
     missing, missing_logs = _missing_logs(log_cover)
+    # Customer sinks that already route AI logs into the expected dataset (typical with --reuse-dataset): adopting
+    # them means our sink must only route the logs they do NOT cover, otherwise every entry lands twice in the
+    # dataset (e.g. the customer's date-sharded table + our partitioned table).
+    ours = sink_name(run)
+    foreign_same = [s for lst in bq_cover.values() for s in lst
+                    if str(s.get("destination") or "").rstrip("/") == expected and s.get("name") != ours
+                    and str(s.get("_scope", "")).startswith("projects/")]
+    foreign_names = list(dict.fromkeys(str(s.get("name")) for s in foreign_same))
+    foreign_cover = {lid: [s for s in lst if s.get("name") != ours] for lid, lst in log_cover.items()}
+    _, missing_without_ours = _missing_logs({k: v for k, v in foreign_cover.items() if v})
     data = {"covered": {k: [s.get("name") for s in v] for k, v in bq_cover.items()}, "missing": missing,
-            "missing_logs": missing_logs, "adopt": adopt, "expected_destination": expected}
+            "missing_logs": missing_logs, "adopt": adopt, "expected_destination": expected,
+            "foreign_same_destination": foreign_names, "missing_logs_without_ours": missing_without_ours}
     if sink_name(run) in own_names:
         fix_cmd = "gcloud logging sinks update %s %s --project=%s --log-filter=%s" % (
             sink_name(run), expected, pid, q(AI_LOG_FILTER))
@@ -470,6 +482,17 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
     return out
 
 
+def dataset_writer_grant_cmd(writer: str, project: str, dataset: str, location: str | None = None) -> str:
+    """Copy-paste command granting a sink writer identity BigQuery Data Editor on ONE dataset.
+
+    Uses the BigQuery DCL `GRANT ... ON SCHEMA` (stored as a dataset ACL entry). `bq add-iam-policy-binding` is not
+    used: on datasets it fails with "This feature requires allowlisting" in many projects.
+    """
+    loc = " --location=%s" % location if location and re.match(r"^[A-Za-z0-9-]{2,40}$", str(location)) else ""
+    return ("bq query --project_id=%s%s --nouse_legacy_sql 'GRANT `roles/bigquery.dataEditor` ON SCHEMA `%s.%s` "
+            "TO \"%s\"'" % (project, loc, project, dataset, writer))
+
+
 def _writer_access(run, pid: str, bq_sinks: list[dict], ps_sinks: list[dict]) -> list[dict]:
     title = ("싱크 작성자 권한", "Sink writer identity access")
     seen, problems, checked, unreadable = set(), [], 0, 0
@@ -502,8 +525,7 @@ def _writer_access(run, pid: str, bq_sinks: list[dict], ps_sinks: list[dict]) ->
                              [m.lower() for m in b.get("members") or []] for b in (pol or {}).get("bindings") or [])
             if not ok:
                 problems.append("%s -> %s:%s" % (s.get("name"), proj, target))
-                cmds.append("bq add-iam-policy-binding --member=%s --role=roles/bigquery.dataEditor %s:%s"
-                            % (writer, proj, target))
+                cmds.append(dataset_writer_grant_cmd(writer, proj, target, (meta or {}).get("location")))
         else:
             pol, err = run.try_call("GET", "%s/projects/%s/topics/%s:getIamPolicy" % (
                 PUBSUB_V1, urllib.parse.quote(proj, safe=""), urllib.parse.quote(target, safe="")), project_hint=proj)

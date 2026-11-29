@@ -599,6 +599,13 @@ ensure_dataset() {  # ensure_dataset PROJECT DATASET LOCATION
     || die "could not create dataset ${project}:${dataset} in ${location} (location policy? use --dataset-location or --reuse-dataset)"
 }
 
+# dataset_writer_cmd MEMBER PROJECT DATASET -> portable copy-paste grant (BigQuery DCL; stored as a dataset ACL entry).
+# 'bq add-iam-policy-binding' is avoided: on datasets it fails with "This feature requires allowlisting" in many projects.
+dataset_writer_cmd() {
+  printf "bq query --project_id=%s --nouse_legacy_sql 'GRANT \`roles/bigquery.dataEditor\` ON SCHEMA \`%s.%s\` TO \"%s\"'" \
+    "$2" "$2" "$3" "$1"
+}
+
 # Dataset-level WRITER (BigQuery Data Editor) for one principal; project IAM is not touched.
 grant_dataset_writer() {  # grant_dataset_writer PROJECT DATASET MEMBER
   local project="$1" dataset="$2" member="$3" file rc=0
@@ -609,7 +616,7 @@ grant_dataset_writer() {  # grant_dataset_writer PROJECT DATASET MEMBER
   file="$(mktemp)"
   if ! bq --headless --project_id="$project" show --format=prettyjson "${project}:${dataset}" >"$file" 2>/dev/null; then
     rm -f "$file"
-    warn "cannot read ${project}:${dataset} to grant ${member}; run: bq add-iam-policy-binding --member=${member} --role=roles/bigquery.dataEditor ${project}:${dataset}"
+    warn "cannot read ${project}:${dataset} to grant ${member}; run: $(dataset_writer_cmd "$member" "$project" "$dataset")"
     return 0
   fi
   python3 - "$file" "$member" <<'PYACL' || rc=$?
@@ -627,7 +634,7 @@ json.dump(dataset, open(path, "w", encoding="utf-8"))
 PYACL
   if [[ $rc -eq 0 ]]; then
     _retry_iam_grant bq --headless --project_id="$project" update --source "$file" "${project}:${dataset}" \
-      || warn "could not grant ${member} WRITER on ${project}:${dataset}; run: bq add-iam-policy-binding --member=${member} --role=roles/bigquery.dataEditor ${project}:${dataset}"
+      || warn "could not grant ${member} WRITER on ${project}:${dataset}; run: $(dataset_writer_cmd "$member" "$project" "$dataset")"
   fi
   rm -f "$file"
   return 0
@@ -637,18 +644,80 @@ sink_writer() {  # sink_writer SINK_SCOPE_FLAG... -> prints writerIdentity
   gcloud logging sinks describe "$@" --format='value(writerIdentity)' 2>/dev/null || true
 }
 
+# _sink_missing_logs SRC: prints the "+"-separated log ids that adopted same-dataset sinks of SRC do NOT route
+# (from PREFLIGHT_SINK_MISSING_LOGS "proj@log1+log2,..."); returns 1 when SRC has no such sink.
+_sink_missing_logs() {
+  local src="$1" item
+  local IFS=','
+  for item in ${PREFLIGHT_SINK_MISSING_LOGS:-}; do
+    if [[ "${item%%@*}" == "$src" ]]; then
+      printf '%s' "${item#*@}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# _filter_for_logs "log1+log2" -> Log Router filter routing exactly those AI log ids.
+_filter_for_logs() {
+  local out="" lid part
+  local IFS='+'
+  for lid in $1; do
+    case "$lid" in ""|*[!A-Za-z0-9_.%/-]*) continue ;; esac  # (no [[ =~ ]]: bash 3.2 escapes IFS chars in regexes)
+    if [[ "$lid" == "cloudaudit.googleapis.com/data_access" ]]; then
+      part="(log_id(\"${lid}\") AND protoPayload.serviceName=\"aiplatform.googleapis.com\")"
+    else
+      part="log_id(\"${lid}\")"
+    fi
+    out="${out:+${out} OR }${part}"
+  done
+  printf '%s' "$out"
+}
+
+# _grant_adopted_sink_writers SRC DEST_PROJECT DATASET: adopted sinks of SRC that write into the reused dataset need
+# WRITER there, otherwise their logs are dropped silently.
+_grant_adopted_sink_writers() {
+  local src="$1" dproject="$2" dataset="$3" item name writer dest
+  local -a items=()
+  IFS=',' read -r -a items <<<"${PREFLIGHT_ADOPT_SINKS:-}"
+  for item in ${items[@]+"${items[@]}"}; do
+    [[ "${item%%:*}" == "$src" ]] || continue
+    name="${item#*:}"
+    [[ "$DRY_RUN" == "1" ]] && { grant_dataset_writer "$dproject" "$dataset" "serviceAccount:<writer-of-${name}@${src}>"; continue; }
+    dest="$(gcloud logging sinks describe "$name" --project="$src" --format='value(destination)' 2>/dev/null || true)"
+    [[ "${dest%/}" == "bigquery.googleapis.com/projects/${dproject}/datasets/${dataset}" ]] || continue
+    writer="$(sink_writer "$name" --project="$src")"
+    [[ -n "$writer" ]] && grant_dataset_writer "$dproject" "$dataset" "$writer"
+  done
+  return 0
+}
+
 # ensure_bq_sink SOURCE_PROJECT DEST_PROJECT DATASET
 ensure_bq_sink() {
-  local src="$1" dproject="$2" dataset="$3" dest writer
+  local src="$1" dproject="$2" dataset="$3" dest writer filter="$AI_LOG_FILTER" missing=""
   dest="bigquery.googleapis.com/projects/${dproject}/datasets/${dataset}"
-  if [[ "$REUSE_SINKS" == "1" && ",${PREFLIGHT_ADOPT_SINKS:-}," == *",${src}:"* ]]; then
-    info "${src}: adopting existing AI log sink(s) detected by preflight (${PREFLIGHT_ADOPT_SINKS}); not creating ${AI_SINK}"
-    return 0
+  if [[ "$REUSE_SINKS" == "1" ]]; then
+    if missing="$(_sink_missing_logs "$src")"; then
+      _grant_adopted_sink_writers "$src" "$dproject" "$dataset"
+      if [[ -z "$missing" ]]; then
+        info "${src}: existing sink(s) already route every AI log into ${dproject}:${dataset}; adopted, ${AI_SINK} not created"
+        if probe gcloud logging sinks describe "$AI_SINK" --project="$src"; then
+          run gcloud logging sinks delete "$AI_SINK" --project="$src" --quiet
+          info "${src}: removed our duplicate ${AI_SINK} (same dataset, same logs)"
+        fi
+        return 0
+      fi
+      filter="$(_filter_for_logs "$missing")"
+      info "${src}: adopting existing sink(s) into ${dproject}:${dataset}; ${AI_SINK} routes only the logs they miss: ${missing//+/, }"
+    elif [[ ",${PREFLIGHT_ADOPT_SINKS:-}," == *",${src}:"* ]]; then
+      info "${src}: adopting existing AI log sink(s) detected by preflight (${PREFLIGHT_ADOPT_SINKS}); not creating ${AI_SINK}"
+      return 0
+    fi
   fi
   if probe gcloud logging sinks describe "$AI_SINK" --project="$src"; then
-    run gcloud logging sinks update "$AI_SINK" "$dest" --project="$src" --log-filter="$AI_LOG_FILTER" --quiet
+    run gcloud logging sinks update "$AI_SINK" "$dest" --project="$src" --log-filter="$filter" --quiet
   else
-    run gcloud logging sinks create "$AI_SINK" "$dest" --project="$src" --log-filter="$AI_LOG_FILTER" \
+    run gcloud logging sinks create "$AI_SINK" "$dest" --project="$src" --log-filter="$filter" \
       --use-partitioned-tables --quiet
   fi
   if [[ "${DRY_RUN:-0}" == "1" ]]; then

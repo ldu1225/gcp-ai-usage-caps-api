@@ -400,6 +400,26 @@ def _add_daily_ts(usage: UsageResult, person: str, ts, rng, tz, requests: int, t
 # Antigravity usage: BigQuery sink + Cloud Logging gap/tail fallback
 # ---------------------------------------------------------------------------
 
+DEFAULT_BQ_SETTLE_SECONDS = 900
+
+
+def bq_settle_cutoff(ctx, start: dt.datetime, end: dt.datetime, now: dt.datetime | None = None) -> dt.datetime:
+    """Settled horizon for fresh reads: BigQuery is used for log timestamps < cutoff, Cloud Logging for >= cutoff.
+
+    Log Router streams entries into BigQuery with a delay and NOT in timestamp order, so a tail that starts after the
+    newest BigQuery row misses older entries that have not been streamed yet (observed live: 3 calls -> 1 -> 2 -> 3
+    while the sink table filled). Splitting on a fixed horizon (both sides filter on the log `timestamp`) is exact.
+    """
+    try:
+        settle = int((ctx.config.get("caps") or {}).get("bq_settle_seconds", DEFAULT_BQ_SETTLE_SECONDS))
+    except (TypeError, ValueError):
+        settle = DEFAULT_BQ_SETTLE_SECONDS
+    settle = max(0, min(settle, 86400))
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = (now - dt.timedelta(seconds=settle)).replace(second=0, microsecond=0)
+    return max(start, min(end, cutoff))
+
+
 def _sources_of(src) -> list:
     if src is None:
         return []
@@ -641,23 +661,20 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
     src = ctx.audit_source(AGY_SINK, optional=True) if mode in ("auto", "bigquery") else None
     if src is not None:
         try:
-            usage = _bq_antigravity(ctx, src, start, end, email=email, rng=rng)
+            # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once.
+            bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto") else end
+            usage = _bq_antigravity(ctx, src, start, bq_end, email=email, rng=rng)
             ctx.add_source(src.label)
             if mode == "auto":
                 # Cloud Logging for (a) managed projects that have no per-project sink table yet (always) and
-                # (b) the fresh=True tail of entries not yet flushed to BigQuery.
+                # (b) the fresh=True window after the settled horizon (entries not yet streamed to BigQuery).
                 covered = set(ctx.projects) if ctx.central_audit_project else {s.project for s in _sources_of(src)}
                 tail_ranges = {}
                 for p in ctx.projects:
                     if p not in covered:
                         tail_ranges[p] = (start, end)
-                        continue
-                    if not fresh:
-                        continue
-                    last = usage.project_last.get(p)
-                    lo = (last + dt.timedelta(microseconds=1)) if (last and last >= start) else start
-                    if lo < end:
-                        tail_ranges[p] = (lo, end)
+                    elif bq_end < end:
+                        tail_ranges[p] = (bq_end, end)
                 if tail_ranges:
                     try:
                         extra = _logging_antigravity(ctx, start, end, email=email, rng=rng, ranges=tail_ranges)
@@ -1238,8 +1255,6 @@ def _vertex_audit_only(ctx, audit_rows: list[dict], *, email: str | None, rng) -
     return usage
 
 
-# Fresh reads re-read this much recent history from Cloud Logging over the BigQuery sink rows (out-of-order flush).
-TAIL_OVERLAP = dt.timedelta(minutes=10)
 
 
 def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
@@ -1250,14 +1265,16 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
     truncated = False
     src = None
     bq_ok = False
+    # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once.
+    bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto") else end
     if mode in ("auto", "bigquery"):
         src = ctx.audit_source(VERTEX_INFERENCE_SINK, optional=True)
         dsrc = ctx.audit_source(AUDIT_DATA_ACCESS, optional=True)
         tasks = {}
         if src is not None:
-            tasks["inf"] = lambda: _bq_vertex_inference(ctx, src, start, end)
+            tasks["inf"] = lambda: _bq_vertex_inference(ctx, src, start, bq_end)
         if dsrc is not None:
-            tasks["aud"] = lambda: _bq_vertex_audit(ctx, dsrc, start, end)
+            tasks["aud"] = lambda: _bq_vertex_audit(ctx, dsrc, start, bq_end)
         res = ctx.run(tasks) if tasks else {}
         if "inf" in res:
             if res["inf"][0]:
@@ -1286,53 +1303,24 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 inf_rows = None
     elif bq_ok and inf_rows and mode == "auto":
         # Merge Cloud Logging for (a) projects whose per-project BQ table doesn't exist yet (e.g. newly onboarded)
-        # and (b) fresh=True tail entries not yet flushed by the BigQuery streaming sink.
+        # and (b) the fresh=True window after the settled horizon (entries not yet streamed to BigQuery; the
+        # BigQuery queries above stop at the same horizon, so nothing is counted twice).
         audit_proj = ctx.central_audit_project
         bq_covered = set(ctx.projects) if audit_proj else {s.project for s in _sources_of(src)}
-        last_by_proj: dict[str, dt.datetime] = {}
-        for r in inf_rows:
-            rp = r.get("project")
-            rt = r.get("log_ts") or r.get("ts")
-            if isinstance(rp, str) and isinstance(rt, dt.datetime):
-                if rp not in last_by_proj or rt > last_by_proj[rp]:
-                    last_by_proj[rp] = rt
         tail_ranges: dict[str, tuple[dt.datetime, dt.datetime]] = {}
-        overlap_lo: dict[str, dt.datetime] = {}
         for p in ctx.projects:
             if p not in bq_covered:
                 tail_ranges[p] = (start, end)
-            elif fresh:
-                last = last_by_proj.get(p)
-                if last and last >= start:
-                    # The BigQuery streaming sink does not flush entries in timestamp order: entries older than the
-                    # newest flushed row can still be missing (live: an over-cap identity was not suspended by the
-                    # Enforcer Job for ~5 minutes). Re-read the last TAIL_OVERLAP from Cloud Logging and replace the
-                    # BigQuery rows of those minutes instead of tailing strictly after the newest row.
-                    lo = max(start, (_minute(last - TAIL_OVERLAP) or start))
-                    overlap_lo[p] = lo
-                else:
-                    lo = start
-                if lo < end:
-                    tail_ranges[p] = (lo, end)
+            elif bq_end < end:
+                tail_ranges[p] = (bq_end, end)
         if tail_ranges:
             try:
-                ok_projects: set = set()
-                tail_inf, tail_aud, tail_trunc = _logging_vertex(
-                    ctx, start, end, need_audit=(audit_rows is None), ranges=tail_ranges, ok_out=ok_projects,
-                )
-                replaced = {p for p in overlap_lo if p in ok_projects}
-                if replaced:
-                    inf_rows[:] = [r for r in inf_rows if not (r.get("project") in replaced and
-                                                              isinstance(r.get("minute"), dt.datetime) and
-                                                              r["minute"] >= overlap_lo[r["project"]])]
-                tail_inf = [i for i in tail_inf if i.get("project") not in overlap_lo or (
-                    i.get("project") in replaced and isinstance(i.get("minute"), dt.datetime)
-                    and i["minute"] >= overlap_lo[i["project"]])]
+                tail_inf, tail_aud, tail_trunc = _logging_vertex(ctx, start, end, need_audit=True, ranges=tail_ranges)
                 if tail_inf:
                     inf_rows.extend(tail_inf)
                     ctx.add_source("api:logging.entries")
-                if audit_rows is None and tail_aud:
-                    audit_rows = tail_aud
+                if tail_aud:
+                    audit_rows = (audit_rows or []) + tail_aud
                 truncated = truncated or tail_trunc
             except GcpError:
                 pass
