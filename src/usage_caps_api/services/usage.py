@@ -1076,7 +1076,7 @@ def parse_audit_entry(entry: dict) -> dict | None:
 
 def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
                     need_audit: bool = True,
-                    ranges: dict | None = None) -> tuple[list[dict], list[dict], bool]:
+                    ranges: dict | None = None, ok_out: set | None = None) -> tuple[list[dict], list[dict], bool]:
     log_id = (ctx.config.get("caps") or {}).get("vertex_inference_log") or DEFAULT_VERTEX_LOG
     if not config.LOG_NAME_RE.match(log_id):
         raise GcpError("invalid", message="invalid vertex_inference_log")
@@ -1103,6 +1103,8 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
         if ok:
             any_ok = True
             entries, trunc = val
+            if ok_out is not None and not trunc:
+                ok_out.add(p)
             truncated = truncated or trunc
             for e in entries:
                 item = parse_vertex_entry(e, header_label=label, long_ctx=long_ctx)
@@ -1236,6 +1238,10 @@ def _vertex_audit_only(ctx, audit_rows: list[dict], *, email: str | None, rng) -
     return usage
 
 
+# Fresh reads re-read this much recent history from Cloud Logging over the BigQuery sink rows (out-of-order flush).
+TAIL_OVERLAP = dt.timedelta(minutes=10)
+
+
 def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                       fresh: bool = False) -> tuple[list[dict] | None, list[dict] | None, bool]:
     """Fetches raw Gemini Platform inference request rows and Data Access audit rows (I/O only)."""
@@ -1291,19 +1297,37 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 if rp not in last_by_proj or rt > last_by_proj[rp]:
                     last_by_proj[rp] = rt
         tail_ranges: dict[str, tuple[dt.datetime, dt.datetime]] = {}
+        overlap_lo: dict[str, dt.datetime] = {}
         for p in ctx.projects:
             if p not in bq_covered:
                 tail_ranges[p] = (start, end)
             elif fresh:
                 last = last_by_proj.get(p)
-                lo = (last + dt.timedelta(microseconds=1)) if (last and last >= start) else start
+                if last and last >= start:
+                    # The BigQuery streaming sink does not flush entries in timestamp order: entries older than the
+                    # newest flushed row can still be missing (live: an over-cap identity was not suspended by the
+                    # Enforcer Job for ~5 minutes). Re-read the last TAIL_OVERLAP from Cloud Logging and replace the
+                    # BigQuery rows of those minutes instead of tailing strictly after the newest row.
+                    lo = max(start, (_minute(last - TAIL_OVERLAP) or start))
+                    overlap_lo[p] = lo
+                else:
+                    lo = start
                 if lo < end:
                     tail_ranges[p] = (lo, end)
         if tail_ranges:
             try:
+                ok_projects: set = set()
                 tail_inf, tail_aud, tail_trunc = _logging_vertex(
-                    ctx, start, end, need_audit=(audit_rows is None), ranges=tail_ranges,
+                    ctx, start, end, need_audit=(audit_rows is None), ranges=tail_ranges, ok_out=ok_projects,
                 )
+                replaced = {p for p in overlap_lo if p in ok_projects}
+                if replaced:
+                    inf_rows[:] = [r for r in inf_rows if not (r.get("project") in replaced and
+                                                              isinstance(r.get("minute"), dt.datetime) and
+                                                              r["minute"] >= overlap_lo[r["project"]])]
+                tail_inf = [i for i in tail_inf if i.get("project") not in overlap_lo or (
+                    i.get("project") in replaced and isinstance(i.get("minute"), dt.datetime)
+                    and i["minute"] >= overlap_lo[i["project"]])]
                 if tail_inf:
                     inf_rows.extend(tail_inf)
                     ctx.add_source("api:logging.entries")
