@@ -942,6 +942,47 @@ YAML
 CAPS_BUILD_NETWORK="${CAPS_BUILD_NETWORK:-ai-usage-caps-build}"
 CAPS_BUILD_RANGE="${CAPS_BUILD_RANGE:-ai-usage-caps-build-range}"
 CAPS_BUILD_POOL="${CAPS_BUILD_POOL:-ai-usage-caps-pool}"
+CAPS_RUN_SUBNET="${CAPS_RUN_SUBNET:-ai-usage-caps-run}"
+
+# Cloud Run egress inside a perimeter. Live finding: without VPC egress, Cloud Run reaches Google APIs from Google
+# public addresses (e.g. 2600:1900::/28) that VPC-SC evaluates as OUTSIDE the perimeter (NO_MATCHING_ACCESS_LEVEL),
+# so the API cannot even read its own GCS state, BigQuery or Cloud Logging. With Direct VPC egress (all-traffic) on a
+# subnet of the hub with Private Google Access the calls originate from the hub VPC network, i.e. inside the
+# perimeter. Default googleapis.com domains are kept (restricted.googleapis.com would block Cloud Billing Catalog
+# pricing, which VPC-SC does not support). Outbound webhooks / FX need Cloud NAT on that network (readiness network.nat).
+vpcsc_needs_vpc_egress() {
+  [[ "${CAPS_VPCSC_AUTO_NETWORK:-true}" != "false" && -n "${PREFLIGHT_VPCSC_RESTRICTED:-}" ]]
+}
+
+ensure_vpcsc_network() {
+  enable_apis "$HUB" "compute.googleapis.com" ""
+  probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB" || \
+    run_quiet gcloud compute networks create "$CAPS_BUILD_NETWORK" --subnet-mode=custom --project="$HUB" --quiet
+}
+
+ensure_vpcsc_run_subnet() {
+  local net="$CAPS_BUILD_NETWORK" subnet="$CAPS_RUN_SUBNET" cidr created=0
+  info "hub ${HUB} is inside a VPC Service Controls perimeter: Cloud Run uses Direct VPC egress (all-traffic) on"
+  info "${net}/${subnet} (Private Google Access) so its Google API calls originate inside the perimeter"
+  ensure_vpcsc_network
+  if probe gcloud compute networks subnets describe "$subnet" --region="$REGION" --project="$HUB"; then
+    run_quiet gcloud compute networks subnets update "$subnet" --region="$REGION" --project="$HUB" \
+      --enable-private-ip-google-access --quiet 2>/dev/null || true
+  else
+    for cidr in ${CAPS_RUN_SUBNET_RANGES:-10.250.0.0/24 172.31.250.0/24 192.168.250.0/24}; do
+      if run_quiet gcloud compute networks subnets create "$subnet" --network="$net" --region="$REGION" \
+          --range="$cidr" --enable-private-ip-google-access --project="$HUB" --quiet 2>/dev/null; then
+        created=1
+        break
+      fi
+    done
+    [[ "$created" == "1" ]] || die "could not create subnet ${subnet} in ${net}/${REGION} for Cloud Run VPC egress. Create
+  a subnet with Private Google Access in the perimeter and pass --vpc-network N --vpc-subnet S."
+  fi
+  VPC_NETWORK="$net"
+  VPC_SUBNET="$subnet"
+  VPC_EGRESS="${VPC_EGRESS:-all-traffic}"
+}
 
 vpcsc_needs_private_pool() {
   local restricted="${PREFLIGHT_VPCSC_RESTRICTED:-}" svc
@@ -956,8 +997,7 @@ ensure_vpcsc_worker_pool() {
   local net="$CAPS_BUILD_NETWORK" range="$CAPS_BUILD_RANGE" pool="$CAPS_BUILD_POOL" out
   info "hub ${HUB} is inside a VPC Service Controls perimeter: building on Cloud Build private pool ${pool}"
   enable_apis "$HUB" "compute.googleapis.com servicenetworking.googleapis.com cloudbuild.googleapis.com" ""
-  probe gcloud compute networks describe "$net" --project="$HUB" || \
-    run_quiet gcloud compute networks create "$net" --subnet-mode=custom --project="$HUB" --quiet
+  ensure_vpcsc_network
   probe gcloud compute addresses describe "$range" --global --project="$HUB" || \
     run gcloud compute addresses create "$range" --global --purpose=VPC_PEERING --prefix-length=24 \
       --network="$net" --project="$HUB" --quiet

@@ -179,5 +179,52 @@ class ScopedPolicyTests(unittest.TestCase):
         self.assertEqual(find(readiness.run_readiness(make_ctx(cloud)), "vpcsc.scoped_policy_enforcement"), [])
 
 
+class VpcEgressTests(PrivatePoolScriptTests):
+    """Cloud Run in a perimeter must egress through the hub VPC (live: public egress = outside the perimeter)."""
+
+    def test_pool_created_when_storage_or_cloudbuild_restricted(self):  # inherited test not repeated here
+        pass
+
+    def test_no_pool_without_perimeter_or_unrelated_restrictions(self):
+        pass
+
+    def test_deploy_and_teardown_wire_the_pool(self):
+        pass
+
+    def test_run_subnet_with_private_google_access_and_all_traffic(self):
+        res = self._bash("vpcsc_needs_vpc_egress && ensure_vpcsc_run_subnet; echo NET=$VPC_NETWORK SUB=$VPC_SUBNET "
+                         "EG=$VPC_EGRESS", "logging.googleapis.com")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("gcloud compute networks subnets create ai-usage-caps-run --network=ai-usage-caps-build "
+                      "--region=asia-northeast3 --range=10.250.0.0/24 --enable-private-ip-google-access", res.stdout)
+        self.assertIn("NET=ai-usage-caps-build SUB=ai-usage-caps-run EG=all-traffic", res.stdout)
+
+    def test_no_auto_network_outside_perimeter_or_opt_out(self):
+        res = self._bash("if vpcsc_needs_vpc_egress; then echo NEED; else echo NONE; fi", "")
+        self.assertEqual(res.stdout.strip(), "NONE")
+        res = self._bash("CAPS_VPCSC_AUTO_NETWORK=false; if vpcsc_needs_vpc_egress; then echo NEED; else echo NONE; fi",
+                         "logging.googleapis.com")
+        self.assertEqual(res.stdout.strip(), "NONE")
+
+    def test_deploy_wires_subnet_before_env_and_flags(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "scripts", "deploy.sh"), encoding="utf-8") as fh:
+            deploy = fh.read()
+        self.assertLess(deploy.index("ensure_vpcsc_run_subnet"), deploy.index("ENV_PAIRS=("))
+        self.assertLess(deploy.index("ensure_vpcsc_run_subnet"), deploy.index("VPC_FLAGS=("))
+
+    def test_readiness_flags_missing_vpc_egress_in_perimeter(self):
+        with mock.patch.dict(os.environ, {"CAPS_INSTALLER_ACCOUNT": "a@example.com"}):
+            os.environ.pop("K_SERVICE", None)
+            report = readiness.run_readiness(make_ctx(PerimeterCloud(caller_blocked=False)))
+            c = one(report, "network.vpc.subnet", HUB)
+            self.assertEqual(c["status"], "fail")
+            self.assertTrue(c["auto_fixable"])
+            self.assertIn("Direct VPC egress", one(report, "vpcsc.perimeter", HUB)["detail"])
+            ok = readiness.run_readiness(make_ctx(PerimeterCloud(caller_blocked=False),
+                                                  hub={"vpc_network": "corp", "vpc_subnet": "corp-sub"}))
+            self.assertEqual(one(ok, "network.vpc.subnet", HUB)["status"], "pass")
+
+
 if __name__ == "__main__":
     unittest.main()

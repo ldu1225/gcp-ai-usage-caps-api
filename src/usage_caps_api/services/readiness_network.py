@@ -161,7 +161,9 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
                   % (pid, summ["title"], summ["policy"], ", ".join(s.split(".")[0] for s in overlap) or "none"))
         if overlap and run.is_hub(pid):
             detail += (" Callers outside the perimeter (portals, the installer's workstation) need an ingress rule or "
-                       "access level; Cloud Run in the perimeter reaches restricted services normally.")
+                       "access level. Cloud Run counts as inside the perimeter only through VPC egress: the installer "
+                       "deploys it with Direct VPC egress (all-traffic) on a Private Google Access subnet (auto-created "
+                       "unless --vpc-network/--vpc-subnet are given).")
             run.adapt("vpcsc_restricted", overlap)
         out.append(check(cid, "vpcsc", status, *title, detail, impact=["usage", "deployment"] if overlap else [],
                          data={"perimeter": summ, "restricted_used": overlap}, docs_url=DOCS["vpcsc"]))
@@ -461,6 +463,16 @@ def network_checks(run) -> list[dict]:
     required = bool(run.adaptations.get("vpc_egress_required"))
     title = ("Cloud Run VPC 서브넷", "Cloud Run VPC subnet")
     if not (run.vpc_network and run.vpc_subnet):
+        hub_per = run.fact(run.hub, "perimeter")
+        if hub_per and _restricted(hub_per["status"]):
+            out.append(check("network.vpc.subnet", "network", "fail", *title,
+                             "The hub is inside VPC-SC perimeter '%s' but Cloud Run has no VPC egress: its Google API "
+                             "calls then come from Google public addresses that the perimeter treats as outside "
+                             "(state bucket, BigQuery and Cloud Logging reads are refused). deploy.sh creates subnet "
+                             "ai-usage-caps-run (Private Google Access) and deploys with --vpc-egress=all-traffic; or "
+                             "pass --vpc-network/--vpc-subnet." % hub_per["title"],
+                             impact=["usage", "caps_enforcement"], auto_fixable=True, docs_url=DOCS["run_egress"]))
+            return out
         if required:
             out.append(check("network.vpc.subnet", "network", "fail", *title,
                              "Organization policy requires VPC egress but hub.vpc_network/vpc_subnet are not "
@@ -551,7 +563,9 @@ def _dns_check(run, host: str) -> dict | None:
             if net in nets:
                 return check("network.private_dns", "network", "pass", *title,
                              "Private zone %s maps googleapis.com for network %s." % (zone.get("name"), net))
-    return check("network.private_dns", "network", "warn", *title,
-                 "The hub is inside a VPC-SC perimeter; route *.googleapis.com to restricted.googleapis.com "
-                 "(199.36.153.4/30) with a private Cloud DNS zone on %s so VPC egress stays inside the perimeter." % net,
-                 impact=["usage"], docs_url="https://cloud.google.com/vpc-service-controls/docs/set-up-private-connectivity")
+    return check("network.private_dns", "network", "info", *title,
+                 "The hub is inside a VPC-SC perimeter and %s has no private googleapis.com zone. Private Google "
+                 "Access with the default domains works (the installer's choice); a restricted.googleapis.com zone "
+                 "(199.36.153.4/30) is stricter but blocks services VPC-SC does not support, such as the Cloud "
+                 "Billing Catalog used for pricing sync." % net,
+                 docs_url="https://cloud.google.com/vpc-service-controls/docs/set-up-private-connectivity")

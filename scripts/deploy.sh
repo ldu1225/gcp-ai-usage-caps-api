@@ -18,6 +18,7 @@
 #   Binary Authorization           -> --binary-authorization=<policy>
 #   cloudbuild.allowedWorkerPools  -> --worker-pool or local Docker build
 #   VPC-SC perimeter (storage/AR/cloudbuild restricted) -> auto-created Cloud Build private pool (unless --worker-pool/--image)
+#   VPC-SC perimeter (any used service restricted)       -> auto subnet + Direct VPC egress all-traffic (unless --vpc-network)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -168,6 +169,10 @@ fi
 _retry_iam_grant gcloud secrets add-iam-policy-binding "$BOOT_SECRET" --project="$HUB" \
   --member="$API_MEMBER" --role="roles/secretmanager.secretAccessor" \
   || die "could not grant ${API_MEMBER} roles/secretmanager.secretAccessor on ${BOOT_SECRET}"
+
+if [[ -z "$VPC_NETWORK" ]] && vpcsc_needs_vpc_egress; then
+  ensure_vpcsc_run_subnet
+fi
 
 log "6/9 Container image (${IMAGE})"
 if [[ -n "$PREBUILT_IMAGE" ]]; then

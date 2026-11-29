@@ -64,6 +64,14 @@ if probe gcloud builds worker-pools describe "$CAPS_BUILD_POOL" --region="$REGIO
   del gcloud builds worker-pools delete "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB"
 fi
 if probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB"; then
+  # The Cloud Run service/job are deleted above; their Direct VPC egress addresses are released asynchronously.
+  for attempt in 1 2 3 4 5 6; do
+    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" || break
+    del gcloud compute networks subnets delete "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB"
+    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" || break
+    [[ "$DRY_RUN" == "1" ]] && break
+    sleep 30
+  done
   del gcloud services vpc-peerings delete --service=servicenetworking.googleapis.com --network="$CAPS_BUILD_NETWORK" \
     --project="$HUB"
   del gcloud compute addresses delete "$CAPS_BUILD_RANGE" --global --project="$HUB"
