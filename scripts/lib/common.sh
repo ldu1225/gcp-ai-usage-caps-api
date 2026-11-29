@@ -1005,7 +1005,8 @@ ensure_cmek() {
   local -a ds_projects=()
   enable_apis "$HUB" "cloudkms.googleapis.com storage.googleapis.com bigquery.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com" "pubsub.googleapis.com"
   if [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run and BigQuery service agents"
+    echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run, Cloud Scheduler and BigQuery service agents"
+    echo "[dry-run] gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
     return 0
   fi
   if [[ "$KMS_KEY" == "auto" ]]; then
@@ -1035,6 +1036,29 @@ ensure_cmek() {
                 "serviceAccount:service-${num}@serverless-robot-prod.iam.gserviceaccount.com"; do
     _grant_key "$REGION_KMS_KEY" "$member"
   done
+  # Cloud Scheduler (gcp.restrictNonCmekServices may list cloudscheduler.googleapis.com): a per-location CMEK config
+  # makes every job in the hub region CMEK-protected. Without it job creation is refused by the policy.
+  if gcloud services enable cloudscheduler.googleapis.com --project="$HUB" --quiet >/dev/null 2>&1; then
+    _ensure_service_identity "$num" cloudscheduler.googleapis.com
+    _grant_key "$REGION_KMS_KEY" "serviceAccount:service-${num}@gcp-sa-cloudscheduler.iam.gserviceaccount.com"
+    local sched_try sched_ok=0
+    # The key grant of a just-created service agent can take a minute: retry.
+    for sched_try in 1 2 3 4 5; do
+      if gcloud scheduler cmek-config update --location="$REGION" --kms-key-name="$REGION_KMS_KEY" --project="$HUB" \
+          --quiet >/dev/null 2>&1; then
+        sched_ok=1
+        break
+      fi
+      sleep $((sched_try * 10))
+    done
+    if [[ "$sched_ok" == "1" ]]; then
+      info "Cloud Scheduler CMEK config (${REGION}) -> ${REGION_KMS_KEY}"
+    else
+      warn "could not set the Cloud Scheduler CMEK config in ${REGION}; if cloudscheduler.googleapis.com requires CMEK run: gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
+    fi
+  else
+    warn "cloudscheduler.googleapis.com could not be enabled; Scheduler CMEK config skipped"
+  fi
   if [[ "$DATASET_MODE" == "central" ]]; then
     ds_projects=("$AUDIT_PROJECT")
   else

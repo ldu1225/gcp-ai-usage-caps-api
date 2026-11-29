@@ -94,7 +94,16 @@ class CmekPreflightTests(_Env):
         c = one(report, "orgpolicy.gcp.restrictNonCmekServices", HUB)
         self.assertEqual(c["status"], "warn")
         self.assertIn(AUTO_KEY, c["detail"])
+        self.assertIn("Cloud Scheduler", c["detail"])
         self.assertNotEqual(report["overall"], "blocked")
+
+    def test_cloudscheduler_in_the_cmek_policy_is_reported(self):
+        cloud = FakeCloud()
+        cloud.org_policies[(HUB, "gcp.restrictNonCmekServices")] = {
+            "spec": {"rules": [{"values": {"deniedValues": ["cloudscheduler.googleapis.com"]}}]}}
+        c = one(readiness.run_readiness(make_ctx(cloud)), "orgpolicy.gcp.restrictNonCmekServices", HUB)
+        self.assertEqual(c["status"], "fail")
+        self.assertEqual(c["data"]["services"], ["cloudscheduler.googleapis.com"])
 
 
 
@@ -110,6 +119,8 @@ class CmekScriptTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("--default_kms_key=%s" % AUTO_KEY, res.stdout)
             self.assertIn("CMEK: Cloud KMS key(s)", res.stdout)
+            self.assertIn("gcloud scheduler cmek-config update --location=asia-northeast3 --kms-key-name=%s" % AUTO_KEY,
+                          res.stdout)
 
     def test_prepare_dry_run_multi_region_dataset_gets_its_own_auto_key(self):
         with tempfile.TemporaryDirectory() as tmp:

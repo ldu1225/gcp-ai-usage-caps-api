@@ -27,9 +27,11 @@ LIST_MANAGED = ("gcp.resourceLocations", "iam.allowedPolicyMemberDomains", "gcp.
                 "gcp.restrictServiceUsage", "serviceuser.services", "vertexai.allowedModels")
 MANAGED_MANAGED = ("iam.managed.allowedPolicyMembers",)
 
+# cloudbuild.googleapis.com is not a valid value of gcp.restrictNonCmekServices (the Organization Policy API rejects it:
+# INVALID_GOOGLE_MANAGED_CONSTRAINT); Cloud Build is therefore never blocked by this constraint.
 CMEK_SERVICES_HUB = {"storage.googleapis.com", "bigquery.googleapis.com", "secretmanager.googleapis.com",
                      "artifactregistry.googleapis.com", "run.googleapis.com", "logging.googleapis.com",
-                     "cloudbuild.googleapis.com", "pubsub.googleapis.com"}
+                     "pubsub.googleapis.com", "cloudscheduler.googleapis.com"}
 CMEK_SERVICES_DATASET = {"bigquery.googleapis.com"}
 
 # Resource types this product creates or modifies (custom constraints that target them may block install/operation).
@@ -361,8 +363,9 @@ def _cmek(run, pid, pol) -> list[dict]:
                 "projects/%s/locations/%s/keyRings/ai-usage-caps/cryptoKeys/ai-usage-caps-cmek" % (run.hub, run.region))
             return [check(cid, "orgpolicy", "warn", *title,
                           "CMEK is required for %s; the installer encrypts the BigQuery dataset, GCS buckets, Secret "
-                          "Manager secret, Artifact Registry repository, Pub/Sub topic and Cloud Run service/job with "
-                          "%s (--kms-key%s) and grants the service agents roles/cloudkms.cryptoKeyEncrypterDecrypter."
+                          "Manager secret, Artifact Registry repository, Pub/Sub topic, Cloud Run service/job and the "
+                          "Cloud Scheduler location config with %s (--kms-key%s) and grants the service agents "
+                          "roles/cloudkms.cryptoKeyEncrypterDecrypter."
                           % (", ".join(need), key, " auto: created if missing" if run.kms_key == "auto" else ""),
                           impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need, "kms_key": key})]
         return [check(cid, "orgpolicy", "fail", *title,
