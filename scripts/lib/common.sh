@@ -1024,7 +1024,9 @@ ensure_cmek() {
   for svc in secretmanager.googleapis.com artifactregistry.googleapis.com pubsub.googleapis.com run.googleapis.com; do
     _ensure_service_identity "$num" "$svc"
   done
-  gcs_sa="$(gcloud storage service-agent --project="$HUB" 2>/dev/null || true)"
+  # The command prints the email surrounded by blank lines/indentation (it also creates the agent on first use).
+  gcs_sa="$(gcloud storage service-agent --project="$HUB" 2>/dev/null \
+    | grep -Eo '[a-z0-9.-]+@gs-project-accounts\.iam\.gserviceaccount\.com' | head -n 1 || true)"
   [[ -n "$gcs_sa" ]] || gcs_sa="service-${num}@gs-project-accounts.iam.gserviceaccount.com"
   for member in "serviceAccount:${gcs_sa}" \
                 "serviceAccount:service-${num}@gcp-sa-secretmanager.iam.gserviceaccount.com" \
