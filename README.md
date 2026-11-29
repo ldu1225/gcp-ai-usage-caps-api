@@ -412,7 +412,8 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 
 - **빈 프로젝트**: API가 하나도 켜져 있지 않아도 됩니다. 설치 스크립트가 필요한 API를 켜고, 이미지 빌드는 전용 최소 권한 서비스 계정(`ai-usage-caps-build`)과 허브 리전 버킷으로 실행합니다. Compute Engine 기본 서비스 계정이나 `iam.automaticIamGrantsForDefaultServiceAccounts` 정책과 무관하게 동작합니다.
 - **기존 프로젝트**: 같은 명령을 다시 실행해도 안전합니다(멱등). 기존 데이터셋·싱크·서비스 계정은 재사용하고, 관리자 키는 바꾸지 않습니다.
-- **리소스 위치 제한**(`gcp.resourceLocations`): 시크릿·버킷·빌드를 모두 `--region`(기본 `asia-northeast3`) 안에 만듭니다.
+- **리소스 위치 제한**(`gcp.resourceLocations`): 시크릿·버킷·빌드를 모두 `--region`(기본 `asia-northeast3`) 안에, 데이터셋은 `--dataset-location`(기본 `--region`, 예: `--region us-central1 --dataset-location US`)에 만듭니다. 사전 점검이 두 위치 모두 정책과 대조합니다.
+- **조직 정책 강화 환경**: DRS(`--no-invoker-iam-check` 자동), `cloudbuild.allowedWorkerPools`(`--worker-pool` 또는 `--image`), `run.allowedVPCEgress`(`--vpc-network/--vpc-subnet --vpc-egress all-traffic`, Webhook에는 Cloud NAT), `run.allowedIngress`(VPC 내부 또는 외부 ALB에서 호출), **CMEK 강제**(`gcp.restrictNonCmekServices` → `--kms-key auto`)를 지원합니다. 자세한 내용: [docs/multi-project-deployment.md §6.1](docs/multi-project-deployment.md#61-조직-정책이-강화된-프로젝트-hardened-enterprise).
 - **필요 권한**: 허브 프로젝트 Owner(또는 서비스 사용·IAM·Cloud Run·Secret Manager·Storage·Logging 관리자). 조직 역할은 `--grant-org-roles` 또는 출력된 명령을 조직 관리자에게 전달하세요.
 - **서비스 계정도 캡 대상으로**: 기본값은 사람(사용자) 계정만 캡 대상입니다. 서비스 계정 호출에도 한도·차단을 걸려면 `SERVICE_ACCOUNT_SUBJECTS=true`로 설치하세요.
 - 설치가 중간에 멈추면 원인을 고친 뒤 **같은 명령을 다시 실행**하면 이어서 완료됩니다.
