@@ -696,9 +696,21 @@ flowchart LR
 3. 경계 관리자가 적용 → `POST /v1/admin/readiness/run {"categories":["vpcsc"]}`로 재확인합니다.
 
 > [!TIP]
-> 기존 규칙이 제품 SA 또는 `ANY_IDENTITY`/`ANY_SERVICE_ACCOUNT`를 이미 언급하면 `warn`(범위 확인 필요)입니다.
-> 서비스/메서드 범위가 위 목록을 포함하는지, Log Router writer identity가 허브 ingress에 포함됐는지 확인하세요.
-> 허브가 경계 안이고 Direct VPC egress를 쓰면 `network.private_dns`(restricted.googleapis.com)도 함께 확인하세요.
+> 점검은 기존 규칙이 **실제로 경로를 덮는지** 평가합니다(ID 또는 `identityType`, 대상 프로젝트 또는 `*`, 필요한 모든
+> 서비스 또는 `*`, ingress의 `sources`가 `accessLevel: "*"` 또는 원본 프로젝트). 모두 덮이면 `pass`, 아니면 빠진 규칙만
+> YAML로 출력하는 `fail`입니다(예: 관리 프로젝트가 경계 밖이면 `hub_egress` + `hub_ingress_sink_writer`).
+> 관리 프로젝트만 경계 안이고 허브가 밖이면 `managed_egress_sink_writer`(싱크 writer의 egress)도 생성됩니다.
+
+### 7.1 허브를 경계 안에 설치할 때 (실환경 검증 결과, v1.4.2)
+
+| 항목 | 증상 (실측) | 제품 동작 |
+|---|---|---|
+| 설치 PC가 경계 밖 (`vpcsc.caller_access`) | 설치 PC의 serviceusage/logging/bigquery/storage 호출이 `SECURITY_POLICY_VIOLATED` | 사전 점검이 제한 서비스를 실제로 호출해 확인하고, 거부되면 **아무것도 만들지 않고 중단**합니다. 조치: (A) 이 PC 공인 IP의 액세스 수준(`caps_installer`)을 만들어 경계에 연결, 또는 (B) 설치 계정의 ingress 규칙. 몇 분 뒤 같은 명령을 다시 실행하면 이어서 완료됩니다. |
+| Cloud Build 기본 풀 | 기본 풀 워커는 경계 밖이라 소스 버킷/Artifact Registry 접근 불가 | `--worker-pool`/`--image`가 없으면 허브에 VPC `ai-usage-caps-build` + Service Networking 피어링 + 비공개 풀 `ai-usage-caps-pool`을 자동 생성해 빌드합니다(퍼블릭 egress 유지: python 베이스 이미지, PyPI). |
+| Cloud Run egress | VPC egress가 없으면 Cloud Run의 Google API 호출이 Google 공인 IP(2600:1900::/28)에서 나가 **경계 밖**으로 판정(`NO_MATCHING_ACCESS_LEVEL`): 자체 GCS 상태, BigQuery, Cloud Logging 읽기 거부 | `--vpc-network/--vpc-subnet`이 없으면 서브넷 `ai-usage-caps-run`(Private Google Access)을 만들고 서비스와 Enforcer Job을 `--vpc-egress=all-traffic`으로 배포합니다(`CAPS_VPCSC_AUTO_NETWORK=false`로 끔). 기본 googleapis.com 도메인 유지(restricted.googleapis.com은 VPC-SC 미지원인 Cloud Billing Catalog 가격 동기화를 막음). 외부 웹훅/FX에는 Cloud NAT 필요(`network.nat`). |
+| 조직/폴더 수준 호출 (`vpcsc.hub_org_egress`) | `organizations/*/customConstraints`, `folders|organizations/*/sinks` 읽기 거부 | 런타임·집행 SA → orgpolicy/logging/cloudresourcemanager/iam, `resources: "*"` egress 규칙 YAML을 출력합니다. 조직/폴더 대상 거부만 관측되면 `vpcsc.denials`는 `warn`(프로젝트 수준 동작은 정상). |
+| 범위 지정(scoped) 액세스 정책 (`vpcsc.scoped_policy_enforcement`) | 폴더 범위 정책의 경계가 17분 이상 적용되지 않다가, 빈 조직 수준 액세스 정책을 만든 지 약 1분 만에 적용됨 | 조직 수준 정책이 없으면 `warn` + 생성 명령. |
+| 런타임 장애 시 안전성 (G3) | 관리 프로젝트의 egress 규칙을 잠시 제거하면 해당 프로젝트 Cloud Logging 읽기 거부 | `/v1/usage/*`의 `telemetry.degraded_sources`와 `warnings`에 표시, G3 `warn` → 사용량 기반 해제(restore)를 보류하므로 한도를 올려도 정지된 사용자가 풀리지 않습니다. 규칙 복구 후 다음 주기에 정상 해제. |
 
 ---
 

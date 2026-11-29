@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] - VPC Service Controls (live-verified)
+*VPC 서비스 제어 경계 안팎 설치 실환경 검증 (허브+스포크 같은 경계, 허브만 경계 안, 경계 밖 설치 PC)*
+*Install inside / across VPC-SC perimeters verified live (hub + spoke in one perimeter, hub inside & spoke outside, installer outside)*
+
+- **설치 PC가 경계 밖이면 설치가 중간에 실패**: 새 사전 점검 `vpcsc.caller_access`가 제한 서비스를 실제 호출해 확인하고, 거부되면 아무것도 만들지 않고 중단하며 액세스 수준(이 PC 공인 IP) 또는 ingress 규칙 명령을 그대로 출력합니다. *New `vpcsc.caller_access` blocks before anything is created and prints the exact access level / ingress rule.*
+- **경계 안 허브에서 이미지 빌드 실패**: Cloud Build 기본 풀은 경계 밖입니다. 비공개 풀(VPC, Service Networking 피어링 포함)을 자동 생성해 빌드합니다. *Auto Cloud Build private pool for perimeter hubs.*
+- **경계 안 Cloud Run이 자기 GCS 상태·BigQuery·Logging도 못 읽던 문제**: VPC egress 없이 나가는 호출은 경계 밖으로 판정됩니다. 서브넷(Private Google Access)을 자동 생성해 `--vpc-egress=all-traffic`으로 배포합니다. *Auto Direct VPC egress (all-traffic, PGA subnet) for Cloud Run in a perimeter.*
+- **조직/폴더 수준 호출 거부로 readiness가 blocked**: `vpcsc.hub_org_egress`가 `resources: "*"` egress 규칙을 출력하고, 조직/폴더 대상 거부만 있으면 `warn`. *Org/folder egress rule guidance; such denials are warnings.*
+- **`vpcsc.cross_project`가 무관한 규칙만 있어도 통과(warn)하던 문제**: 규칙이 실제 경로(ID, 대상, 서비스, 출처)를 덮는지 평가하고 빠진 규칙만 YAML로 출력합니다(싱크 writer ingress 포함). *Real rule coverage evaluation.*
+- **범위 지정 액세스 정책의 경계가 적용되지 않던 환경 감지** (`vpcsc.scoped_policy_enforcement`). *Warns when a scoped-policy perimeter exists without an organization-level policy.*
+- **실시간 집행 지연(약 5분)**: BigQuery 스트리밍 싱크의 순서 없는 반영 때문에 fresh 읽기가 최근 항목을 놓쳤습니다. 최근 10분은 Cloud Logging으로 다시 읽어 대체합니다. *Fresh Gemini Platform reads re-read the last 10 minutes from Cloud Logging.*
+- 새 프로젝트의 첫 Cloud Scheduler 작업 일시 오류(`Failed to perform tenant project creation`) 재시도.
+- 실환경 E2E: 배포형 API의 비동기 Enforcer Job 대기, 운영자 권한으로 추론 요청 로그 활성화.
+
 ## [1.4.1] - 2026-11-28
 *어떤 고객 환경에서도 한 줄 설치 · 깡통 프로젝트 실설치 검증 · 런타임 안전성 수정*
 *One-command install in any customer environment, verified live on brand-new projects; runtime safety fixes*
