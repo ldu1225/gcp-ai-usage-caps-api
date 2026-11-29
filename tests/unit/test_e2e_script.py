@@ -89,6 +89,25 @@ class E2EScriptHarnessTests(unittest.TestCase):
         self.assertEqual(self.srv.request("GET", "/v1/groups", token=ADMIN)[1]["data"], [])
         self.assertFalse(self._denied())
 
+    def test_a6_polls_until_the_async_enforcer_job_wrote_the_deny_entry(self):
+        mod = _load_script()
+        args = argparse.Namespace(api_url=self.srv.base_url, admin_key=ADMIN, project="test-ai-project",
+                                  location="global", test_sa=SA, model="gemini-test-pro", cap=3, log_wait=5,
+                                  propagation_wait=60, poll_seconds=0, skip_group=False, quick=False,
+                                  stop_on_fail=False, report=os.devnull)
+        run = mod.Run(args)
+        snaps = iter([{"status": "over_cap", "blocked_services": []}, {"status": "over_cap"},
+                      {"status": "suspended", "blocked_services": ["gemini_platform"]}])
+        with mock.patch.object(mod.Run, "user_cap", lambda _self: next(snaps)), \
+                mock.patch.object(mod.time, "sleep", lambda _s: None):
+            ok, _, snap = run.wait_denied(60)
+        self.assertTrue(ok)
+        self.assertEqual(snap["status"], "suspended")
+        with mock.patch.object(mod.Run, "user_cap", lambda _self: {"status": "over_cap"}), \
+                mock.patch.object(mod.time, "sleep", lambda _s: None):
+            ok, _, snap = run.wait_denied(0)
+        self.assertFalse(ok)
+
     def test_b4_accepts_an_identity_already_denied_by_the_realtime_path(self):
         mod = _load_script()
         self.assertTrue(mod.member_enforced({"result": "job_started"}, {"status": "blocked"}, SA))

@@ -131,6 +131,18 @@ class Run:
         st, body = self.api("GET", "/v1/caps/users/%s?fresh=true" % self.q(self.a.test_sa))
         return body if st == 200 else {}
 
+    def wait_denied(self, timeout: int) -> tuple[bool, float, dict]:
+        """Polls the cap snapshot until the IAM Deny entry is visible. With result=job_started the Enforcer Job
+        writes it asynchronously (seen live: up to ~1 minute after the on-demand run)."""
+        t0 = time.time()
+        snap = self.user_cap()
+        while not (snap.get("status") in ("suspended", "blocked") and snap.get("blocked_services")):
+            if time.time() - t0 >= timeout:
+                return False, round(time.time() - t0, 1), snap
+            time.sleep(max(self.a.poll_seconds, 5))
+            snap = self.user_cap()
+        return True, round(time.time() - t0, 1), snap
+
     def wait_usage(self, minimum: int) -> tuple[bool, float, int]:
         t0 = time.time()
         seen = 0
@@ -297,9 +309,9 @@ def phase_user_cap(r: Run):
            "result=%s gates=%s" % (run.get("result"), [(g["id"], g["status"]) for g in run.get("gates") or []]))
     # Between the Enforcer writing the IAM Deny entry and persisting the suspension record the snapshot reports
     # "blocked" (deny present, no suspension yet); both prove the deny entry exists.
-    r.step("A6 IAM Deny entry present",
-           snap.get("status") in ("suspended", "blocked") and bool(snap.get("blocked_services")),
-           "status=%s blocked_services=%s" % (snap.get("status"), snap.get("blocked_services")))
+    ok, secs, snap = r.wait_denied(r.a.propagation_wait)
+    r.step("A6 IAM Deny entry present", ok,
+           "status=%s blocked_services=%s after %.0fs" % (snap.get("status"), snap.get("blocked_services"), secs))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")
     r.step("A7 model call denied (HTTP 403)", ok, "after %.0fs (last HTTP %d)" % (secs, last), deny_propagation_s=secs)
     r.api("DELETE", "/v1/caps/users/%s" % sa)   # avoid re-suspension by the 5-minute scheduler
