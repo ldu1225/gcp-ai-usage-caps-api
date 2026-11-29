@@ -897,12 +897,14 @@ enable_vertex_inference_logging() {
     return 0
   fi
   local try
-  for try in 1 2 3 4; do
+  for try in 1 2 3 4 5 6; do
     code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
       -H "x-goog-user-project: ${project}" -H "Content-Type: application/json" "$set_url" -d "$VERTEX_LOGGING_BODY" 2>/dev/null || echo 000)"
-    # Just enabled by this installer: the API needs a minute to propagate.
-    if [[ "$code" == "403" && "$project" == "${HUB:-}" && $try -lt 4 ]] \
-       && grep -Eq 'SERVICE_DISABLED|has not been used|it is disabled' "$out" 2>/dev/null; then
+    # Just enabled by this installer (always the case for the hub): for a minute or two the API answers 403 either
+    # SERVICE_DISABLED or a plain PERMISSION_DENIED for setPublisherModelConfig even for an Owner (seen live on a new
+    # hub project). Retry the hub on any 403, other projects only on the service-disabled wording.
+    if [[ "$code" == "403" && $try -lt 6 ]] && { [[ "$project" == "${HUB:-}" ]] \
+       || grep -Eq 'SERVICE_DISABLED|has not been used|it is disabled' "$out" 2>/dev/null; }; then
       sleep 20
       continue
     fi

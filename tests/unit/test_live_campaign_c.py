@@ -369,5 +369,48 @@ class SpendCapInstallRoleTests(unittest.TestCase):
         self.assertIn("gcpAiCapsSpendCapConfigurer", res["remediation"])
 
 
+class HubInferenceLoggingRetryTests(unittest.TestCase):
+    """Live (new hub, aiplatform just enabled): setPublisherModelConfig answered a plain 403 PERMISSION_DENIED to the
+    Owner; the installer gave up after one try and left Gemini Platform token logging off."""
+
+    def _run(self, project, codes):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "n")
+            seq = os.path.join(tmp, "codes")
+            with open(seq, "w") as fh:
+                fh.write("\n".join(codes) + "\n")
+            curl = os.path.join(tmp, "curl")
+            with open(curl, "w") as fh:
+                fh.write("""#!/bin/bash
+out=""; for a in "$@"; do [[ "$prev" == "-o" ]] && out="$a"; prev="$a"; done
+if [[ " $* " == *fetchPublisherModelConfig* ]]; then echo '{}' > "$out"; printf 404; exit 0; fi
+n=$(cat %s 2>/dev/null || echo 0); n=$((n+1)); echo $n > %s
+code=$(sed -n "${n}p" %s); echo '{"error":{"status":"PERMISSION_DENIED","message":"Permission denied"}}' > "$out"
+printf "%%s" "${code:-200}"
+""" % (state, state, seq))
+            os.chmod(curl, 0o755)
+            gcloud = os.path.join(tmp, "gcloud")
+            with open(gcloud, "w") as fh:
+                fh.write("#!/bin/bash\necho tok\n")
+            os.chmod(gcloud, 0o755)
+            script = ("source scripts/lib/common.sh; sleep() { :; }; HUB=hub-proj; DRY_RUN=0; "
+                      "VERTEX_LOGGING_ENDPOINT=https://aiplatform.googleapis.com/v1beta1; "
+                      "enable_vertex_inference_logging %s; cat %s" % (project, state))
+            res = subprocess.run(["/bin/bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=tmp + ":" + os.environ["PATH"]))
+            return res.stdout + res.stderr, res.stdout.strip().splitlines()[-1]
+
+    def test_hub_retries_plain_403_until_enabled(self):
+        out, calls = self._run("hub-proj", ["403", "403", "200"])
+        self.assertIn("inference request metadata logging ENABLED", out)
+        self.assertEqual(calls, "3")
+
+    def test_spoke_plain_403_is_not_retried(self):
+        out, calls = self._run("spoke-a", ["403", "200"])
+        self.assertIn("permission denied", out)
+        self.assertEqual(calls, "1")
+
+
 if __name__ == "__main__":
     unittest.main()
