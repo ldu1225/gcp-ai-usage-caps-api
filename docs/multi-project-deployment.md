@@ -279,7 +279,7 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `cloudbuild.allowedWorkerPools` | `--worker-pool` 또는 `--image`. 둘 다 없고 Docker도 없으면 **아무것도 만들기 전에** 중단하고 명령 안내 |
 | `run.allowedVPCEgress=all-traffic` | `--vpc-network N --vpc-subnet S --vpc-egress all-traffic`. 서브넷에 Private Google Access 필요(Google API 호출). **외부 Webhook 전송에는 Cloud NAT 필요**: `gcloud compute routers create caps-nat-router --network=N --region=R` + `gcloud compute routers nats create caps-nat --router=caps-nat-router --region=R --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges` |
 | `run.allowedIngress=internal\|internal-and-cloud-load-balancing` | 해당 값으로 배포. 인터넷에서 호출하면 HTTP 404. 허브 프로젝트 VPC 내부의 VM/GKE/Cloud Run(외부 IP 없는 VM은 서브넷 Private Google Access 필요)에서 호출하거나, `internal-and-cloud-load-balancing`이면 외부 Application Load Balancer + 서버리스 NEG를 앞에 둡니다. Pub/Sub 푸시·Cloud Scheduler·Enforcer Job은 그대로 동작 |
-| `gcp.restrictNonCmekServices` | `--kms-key auto` (또는 기존 키). 미지정 시 사전 점검이 `fail`로 중단 |
+| `gcp.restrictNonCmekServices` | `--kms-key auto` (또는 기존 키). 미지정 시 사전 점검이 `fail`로 중단. `cloudscheduler.googleapis.com`이 포함되면 Cloud Scheduler 위치별 CMEK 설정(`gcloud scheduler cmek-config update`)도 자동 적용. `cloudbuild.googleapis.com`은 이 제약의 유효한 값이 아니므로(Org Policy API가 거부) Cloud Build는 영향 없음 |
 
 ## 7. 설치 경로 B — `prepare.sh` + `deploy.sh`
 
