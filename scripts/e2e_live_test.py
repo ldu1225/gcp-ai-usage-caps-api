@@ -306,6 +306,11 @@ def phase_user_cap(r: Run):
     r.step("A9 model call allowed again", ok, "after %.0fs (last HTTP %d)" % (secs, last), restore_propagation_s=secs)
 
 
+def member_enforced(run: dict, snap: dict, sa: str) -> bool:
+    """The on-demand run planned a suspension, or the identity is already denied (suspended or blocked)."""
+    return sa in ((run.get("plan") or {}).get("suspend") or []) or snap.get("status") in ("suspended", "blocked")
+
+
 def phase_group(r: Run):
     sa = r.a.test_sa
     gid = "e2e-%s" % dt.datetime.now(dt.timezone.utc).strftime("%m%d%H%M%S")
@@ -320,8 +325,10 @@ def phase_group(r: Run):
            "pooled_requests=%s utilization=%s%%" % ((gc.get("usage") or {}).get("requests"), gc.get("utilization_pct")))
     run = r.enforce()
     snap = r.user_cap()
-    r.step("B4 enforce suspends the member", sa in ((run.get("plan") or {}).get("suspend") or [])
-           or snap.get("status") == "suspended", "result=%s" % run.get("result"))
+    # Like A4/A5: the real-time Pub/Sub path or the 5-minute scheduler may have denied the member already (status
+    # blocked) while this on-demand run only reports job_started.
+    r.step("B4 enforce suspends the member", member_enforced(run, snap, sa),
+           "result=%s status=%s" % (run.get("result"), snap.get("status")))
     r.step("B5 reason is the group pool", "group:%s" % gid in (snap.get("over_cap_reasons") or []),
            "reasons=%s status=%s" % (snap.get("over_cap_reasons"), snap.get("status")))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")

@@ -89,6 +89,13 @@ class E2EScriptHarnessTests(unittest.TestCase):
         self.assertEqual(self.srv.request("GET", "/v1/groups", token=ADMIN)[1]["data"], [])
         self.assertFalse(self._denied())
 
+    def test_b4_accepts_an_identity_already_denied_by_the_realtime_path(self):
+        mod = _load_script()
+        self.assertTrue(mod.member_enforced({"result": "job_started"}, {"status": "blocked"}, SA))
+        self.assertTrue(mod.member_enforced({"result": "job_started"}, {"status": "suspended"}, SA))
+        self.assertTrue(mod.member_enforced({"plan": {"suspend": [SA]}}, {"status": "over_cap"}, SA))
+        self.assertFalse(mod.member_enforced({"result": "job_started"}, {"status": "over_cap"}, SA))
+
 
 if __name__ == "__main__":
     unittest.main()
