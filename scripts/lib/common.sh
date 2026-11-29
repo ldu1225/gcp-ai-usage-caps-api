@@ -437,6 +437,30 @@ _retry_iam_grant() {
 }
 
 # wait_for_sa EMAIL PROJECT: a just-created service account can take up to ~60 s to become visible to IAM.
+# retry_transient CMD... : runs CMD up to 4 times (15s/30s/45s back-off) and prints the last error. For calls that
+# fail transiently right after an API was enabled, e.g. the first Cloud Scheduler job of a project fails with
+# "ABORTED: Failed to perform tenant project creation" while the next one succeeds.
+retry_transient() {
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    run_quiet "$@"
+    return $?
+  fi
+  local attempt=1 err
+  err="$(mktemp "${TMPDIR:-/tmp}/caps-retry.XXXXXX")"
+  while :; do
+    if "$@" >/dev/null 2>"$err"; then
+      rm -f "$err"
+      return 0
+    fi
+    [[ $attempt -ge 4 ]] && break
+    sleep $((attempt * 15))
+    attempt=$((attempt + 1))
+  done
+  tail -n 3 "$err" >&2
+  rm -f "$err"
+  return 1
+}
+
 wait_for_sa() {
   [[ "${DRY_RUN:-0}" == "1" ]] && return 0
   local i
@@ -933,7 +957,7 @@ ensure_vpcsc_worker_pool() {
   info "hub ${HUB} is inside a VPC Service Controls perimeter: building on Cloud Build private pool ${pool}"
   enable_apis "$HUB" "compute.googleapis.com servicenetworking.googleapis.com cloudbuild.googleapis.com" ""
   probe gcloud compute networks describe "$net" --project="$HUB" || \
-    run gcloud compute networks create "$net" --subnet-mode=custom --project="$HUB" --quiet
+    run_quiet gcloud compute networks create "$net" --subnet-mode=custom --project="$HUB" --quiet
   probe gcloud compute addresses describe "$range" --global --project="$HUB" || \
     run gcloud compute addresses create "$range" --global --purpose=VPC_PEERING --prefix-length=24 \
       --network="$net" --project="$HUB" --quiet

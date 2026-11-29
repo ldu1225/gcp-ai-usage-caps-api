@@ -276,12 +276,12 @@ if probe gcloud scheduler jobs describe "$SCHED_JOB" --location="$REGION" --proj
   SCHED_VERB="update"
   SCHED_HEADERS=(--update-headers="Content-Type=application/json")
 fi
-run_quiet gcloud scheduler jobs "$SCHED_VERB" http "$SCHED_JOB" \
+retry_transient gcloud scheduler jobs "$SCHED_VERB" http "$SCHED_JOB" \
   --project="$HUB" --location="$REGION" \
   --schedule="*/5 * * * *" --uri="https://run.googleapis.com/v2/${ENFORCER_JOB_REF}:run" \
   --http-method=POST --message-body="{}" "${SCHED_HEADERS[@]}" \
   --oauth-service-account-email="$API_SA" \
-  || warn "Cloud Scheduler job not ${SCHED_VERB}d (API disabled?); enforcement still runs in real time and on demand"
+  || warn "Cloud Scheduler job not ${SCHED_VERB}d (see the error above); enforcement still runs in real time and on demand. Re-run the installer to retry."
 # POST /v1/internal/pricing/sync with a Google OIDC token of the runtime SA (audience = PUBLIC_BASE_URL + path):
 # refreshes Cloud Billing Catalog token prices and FX rates once a day.
 PRICING_JOB="${SERVICE_NAME}-pricing-sync"
@@ -292,7 +292,7 @@ if probe gcloud scheduler jobs describe "$PRICING_JOB" --location="$REGION" --pr
   PRICING_VERB="update"
   PRICING_HEADERS=(--update-headers="Content-Type=application/json")
 fi
-run_quiet gcloud scheduler jobs "$PRICING_VERB" http "$PRICING_JOB" \
+retry_transient gcloud scheduler jobs "$PRICING_VERB" http "$PRICING_JOB" \
   --project="$HUB" --location="$REGION" \
   --schedule="$PRICING_SYNC_SCHEDULE" --time-zone="$PRICING_SYNC_TIME_ZONE" --uri="$PRICING_URI" \
   --http-method=POST --message-body="{}" "${PRICING_HEADERS[@]}" \
