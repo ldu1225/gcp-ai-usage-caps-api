@@ -251,6 +251,8 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `--no-realtime` | Pub/Sub 파이프라인 없이 5분 스케줄러만 |
 | `--vpc-network N --vpc-subnet S [--vpc-egress all-traffic\|private-ranges-only]` | Direct VPC egress |
 | `--worker-pool projects/P/locations/R/workerPools/W` / `--image IMAGE` | Cloud Build 전용 풀 / 사전 빌드 이미지 |
+| `--kms-key auto\|projects/P/locations/L/keyRings/R/cryptoKeys/K` | CMEK(`gcp.restrictNonCmekServices`): 데이터세트·GCS 버킷·시크릿·Artifact Registry·Pub/Sub 토픽·Cloud Run 서비스/잡을 이 키로 암호화. `auto`는 허브 리전(과 다른 경우 `--dataset-location`)에 키 링 `ai-usage-caps`/키 `ai-usage-caps-cmek`(90일 순환)를 만들고 서비스 에이전트에 권한 부여 |
+| `--dataset-kms-key KEY` | 데이터세트 위치가 키 위치와 다를 때(예: 멀티 리전 `US`) 데이터세트 전용 키 |
 | `--quota-contact-email EMAIL` | 쿼터 증설 요청 연락처 |
 | `--model-violation-action ACT` | 기본 `block_service` |
 | `--no-vertex-inference-logging` | (prepare/install) Gemini Platform 추론 요청 로그 활성화 생략 (`ENABLE_VERTEX_INFERENCE_LOGGING=false`). 생략하면 Gemini Platform 토큰·비용·캡을 측정할 수 없음 |
@@ -265,6 +267,19 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `--dry-run` | 명령만 출력 |
 
 추가 환경변수: `ENABLE_VERTEX_INFERENCE_LOGGING`(기본 `true`), `VERTEX_LOGGING_ENDPOINT`(기본 `https://aiplatform.googleapis.com/v1beta1`), `PRICING_SYNC_SCHEDULE`/`PRICING_SYNC_TIME_ZONE`(일일 단가 동기화 스케줄), `MODEL_PUBLISHERS`, `LONG_CONTEXT_THRESHOLD_TOKENS`, `PROVISIONED_THROUGHPUT_COST`. **Billing Export 관련 플래그·변수(`BILLING_PROJECT_ID`/`BILLING_DATASET_ID`/`BILLING_TABLE_ID`)는 없습니다.**
+
+### 6.1 조직 정책이 강화된 프로젝트 (hardened enterprise)
+
+설치기는 사전 점검 결과로 아래 정책에 자동 대응합니다(라이브 검증: 정책을 프로젝트 수준으로 적용한 허브에서 설치 + E2E 차단/해제).
+
+| 조직 정책 | 설치기 동작 / 필요한 옵션 |
+|---|---|
+| `gcp.resourceLocations` | 버킷·시크릿·Artifact Registry·Cloud Build(리전 빌드)·Cloud Run을 `--region`에, 데이터세트를 `--dataset-location`(기본 `--region`)에 생성. 사전 점검이 두 위치를 모두 정책과 대조 |
+| `iam.allowedPolicyMemberDomains` (DRS) | `allUsers` 대신 `--no-invoker-iam-check`. API는 여전히 API 키 / Google OIDC 필수 |
+| `cloudbuild.allowedWorkerPools` | `--worker-pool` 또는 `--image`. 둘 다 없고 Docker도 없으면 **아무것도 만들기 전에** 중단하고 명령 안내 |
+| `run.allowedVPCEgress=all-traffic` | `--vpc-network N --vpc-subnet S --vpc-egress all-traffic`. 서브넷에 Private Google Access 필요(Google API 호출). **외부 Webhook 전송에는 Cloud NAT 필요**: `gcloud compute routers create caps-nat-router --network=N --region=R` + `gcloud compute routers nats create caps-nat --router=caps-nat-router --region=R --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges` |
+| `run.allowedIngress=internal\|internal-and-cloud-load-balancing` | 해당 값으로 배포. 인터넷에서 호출하면 HTTP 404. 허브 프로젝트 VPC 내부의 VM/GKE/Cloud Run(외부 IP 없는 VM은 서브넷 Private Google Access 필요)에서 호출하거나, `internal-and-cloud-load-balancing`이면 외부 Application Load Balancer + 서버리스 NEG를 앞에 둡니다. Pub/Sub 푸시·Cloud Scheduler·Enforcer Job은 그대로 동작 |
+| `gcp.restrictNonCmekServices` | `--kms-key auto` (또는 기존 키). 미지정 시 사전 점검이 `fail`로 중단 |
 
 ## 7. 설치 경로 B — `prepare.sh` + `deploy.sh`
 

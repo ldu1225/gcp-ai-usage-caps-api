@@ -351,12 +351,12 @@ curl -s -H "Authorization: Bearer $KEY" "$API/v1/projects/team-a/capabilities" \
 | `orgpolicy.run.allowedIngress` | H | Cloud Run 인그레스 허용값 | `pass`(all 허용) / `warn`(내부 값 사용) / `fail`(사용 가능한 값 없음) / `skip` | 예 | `ingress=internal-and-cloud-load-balancing` 또는 `internal`로 자동 배포. 외부 포털은 외부 ALB 또는 VPC 내부에서 호출 | `fail`: 허브 프로젝트 예외 요청 |
 | `orgpolicy.run.allowedVPCEgress` | H | 모든 egress를 VPC로 강제(`private-ranges-only` 외 값만 허용) | `pass` / `warn`(VPC 지정됨 → `--vpc-egress=all-traffic`) / `fail`(VPC 미지정) / `skip` | 예 | `vpc_egress_required=true`. 서브넷 Private Google Access, 외부 웹훅용 Cloud NAT 필요 | `--vpc-network N --vpc-subnet S` |
 | `orgpolicy.run.allowedBinaryAuthorizationPolicies` | H | Binary Authorization 정책 강제 | `pass` / `warn` / `skip` | — | `binary_authorization=<정책>` → `--binary-authorization=<정책>`로 자동 배포 | 이미지가 정책에 통과하지 않으면 증명(attestation)/예외 요청 |
-| `orgpolicy.cloudbuild.allowedWorkerPools` | H | 기본 Cloud Build 풀 허용 여부 | `pass` / `warn` / `skip` | — | `docker_build=true` → 로컬 Docker 빌드 | `--worker-pool projects/P/locations/R/workerPools/POOL` 또는 `--image IMAGE` |
+| `orgpolicy.cloudbuild.allowedWorkerPools` | H | 기본 Cloud Build 풀 허용 여부 | `pass` / `warn` / `skip` | — | `docker_build=true` → 로컬 Docker 빌드. `--worker-pool`/`--image`/Docker가 모두 없으면 설치기가 **리소스를 만들기 전에** 중단하고 선택지를 안내 | `--worker-pool projects/P/locations/R/workerPools/POOL` 또는 `--image IMAGE` |
 | `orgpolicy.storage.publicAccessPrevention` | H | 강제 시에만 출력 | `info` | — | 제품이 준수(비공개·균일 버킷) | 없음 |
 | `orgpolicy.storage.uniformBucketLevelAccess` | H | 강제 시에만 출력 | `info` | — | 준수 | 없음 |
 | `orgpolicy.iam.disableServiceAccountKeyCreation` | H | 강제 시에만 출력 | `info` | — | 준수(SA 키 미사용) | 없음 |
 | `orgpolicy.iam.automaticIamGrantsForDefaultServiceAccounts` | H | 강제 시에만 출력 | `info` | — | 준수(전용 SA + 명시적 최소 권한) | 없음 |
-| `orgpolicy.gcp.restrictNonCmekServices` | H, M | CMEK 강제 대상 서비스 중 제품이 만드는 서비스(허브: storage, bigquery, secretmanager, artifactregistry, run, logging, cloudbuild, pubsub / 프로젝트별 모드 관리 프로젝트: bigquery) | `pass` / `info`(대상 아님) / `fail` / `skip` | 예 | `cmek_required=[...]`. **설치기는 CMEK를 프로비저닝하지 않음** | 프로젝트 예외 요청, 또는 CMEK 리소스를 미리 만들고 채택(`--reuse-dataset`) |
+| `orgpolicy.gcp.restrictNonCmekServices` | H, M | CMEK 강제 대상 서비스 중 제품이 만드는 서비스(허브: storage, bigquery, secretmanager, artifactregistry, run, logging, cloudbuild, pubsub / 프로젝트별 모드 관리 프로젝트: bigquery) | `pass` / `info`(대상 아님) / `warn`(`--kms-key` 지정) / `fail`(`--kms-key` 없음) / `skip` | 예 | `cmek_required=[...]`. `--kms-key auto`(허브 리전에 키 링 `ai-usage-caps`/키 `ai-usage-caps-cmek` 생성) 또는 `--kms-key projects/P/locations/L/keyRings/R/cryptoKeys/K`로 데이터세트·버킷·시크릿·Artifact Registry·Pub/Sub·Cloud Run을 CMEK로 생성하고 서비스 에이전트에 `roles/cloudkms.cryptoKeyEncrypterDecrypter` 부여 | `--kms-key auto` 로 재실행(필요 권한: `roles/cloudkms.admin`) |
 | `orgpolicy.gcp.restrictServiceUsage` | H, M | 제품이 쓰는 API가 거부되는지 | `pass` / `warn`(optional/surface API만 거부) / `fail`(required 거부) / `skip` | 예 | deployment | 조직 관리자에게 허용 요청 |
 | `orgpolicy.serviceuser.services` | H, M | 레거시 서비스 제한 (위와 동일 규칙) | 위와 동일 | 예 | deployment | 위와 동일 |
 | `orgpolicy.vertexai.allowedModels` | H, M | 모델 거버넌스 제약의 현재 유효값·상속 | `info` / `skip` | — | `data`: `effective`, `project_policy`, `inherit_from_parent`, `set_at_ancestor`. 상위 정책이 있으면 `inheritFromParent=true`일 때 병합(상위 deny 우선), false면 대체 | [model-governance.md](model-governance.md) 참고 |
@@ -585,7 +585,7 @@ less fix.sh   # 반드시 검토 후 실행
 | VPC egress 강제 (`orgpolicy.run.allowedVPCEgress`) | `vpc_egress_required` | `PREFLIGHT_VPC_EGRESS_REQUIRED=1` | `--network/--subnet --vpc-egress=all-traffic` 필수 (없으면 중단) | `vpc_network`, `vpc_subnet`, `vpc_egress` |
 | Binary Authorization (`orgpolicy.run.allowedBinaryAuthorizationPolicies`) | `binary_authorization` | `PREFLIGHT_BINAUTHZ` | 서비스·Job 모두 `--binary-authorization=<정책>` | `binary_authorization_policy` |
 | Cloud Build 기본 풀 금지 (`orgpolicy.cloudbuild.allowedWorkerPools`) | `docker_build` | `PREFLIGHT_DOCKER_BUILD=1` | 로컬 `docker build/push` (Docker 없으면 `--worker-pool`/`--image` 요구) | `container_image`로 미리 빌드한 이미지 지정 |
-| CMEK 강제 (`orgpolicy.gcp.restrictNonCmekServices`) | `cmek_required` | (없음) | **자동 대응 없음** — `fail`로 차단 | CMEK 리소스 사전 생성 후 `reuse_dataset` |
+| CMEK 강제 (`orgpolicy.gcp.restrictNonCmekServices`) | `cmek_required` | (없음) | `--kms-key auto\|KEY` 지정 시 모든 리소스를 CMEK로 생성(`--dataset-kms-key`로 데이터세트 키 별도 지정 가능), 미지정 시 `fail`로 차단 | CMEK 리소스 사전 생성 후 `reuse_dataset` |
 | VPC-SC 제한 (`vpcsc.perimeter`, 허브) | `vpcsc_restricted` | `PREFLIGHT_VPCSC_RESTRICTED` | 정보 전달용 | — |
 
 > [!NOTE]

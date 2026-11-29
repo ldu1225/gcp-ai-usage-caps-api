@@ -295,7 +295,10 @@ def phase_user_cap(r: Run):
     r.step("A5 enforce suspends the identity", r.a.test_sa in ((run.get("plan") or {}).get("suspend") or [])
            or snap.get("status") == "suspended",
            "result=%s gates=%s" % (run.get("result"), [(g["id"], g["status"]) for g in run.get("gates") or []]))
-    r.step("A6 IAM Deny entry present", snap.get("status") == "suspended" and bool(snap.get("blocked_services")),
+    # Between the Enforcer writing the IAM Deny entry and persisting the suspension record the snapshot reports
+    # "blocked" (deny present, no suspension yet); both prove the deny entry exists.
+    r.step("A6 IAM Deny entry present",
+           snap.get("status") in ("suspended", "blocked") and bool(snap.get("blocked_services")),
            "status=%s blocked_services=%s" % (snap.get("status"), snap.get("blocked_services")))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")
     r.step("A7 model call denied (HTTP 403)", ok, "after %.0fs (last HTTP %d)" % (secs, last), deny_propagation_s=secs)
