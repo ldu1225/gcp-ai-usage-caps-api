@@ -3,7 +3,8 @@
 Manages Cloud Billing spend cap budgets for workspace projects targeting Gemini Platform
 (`services/C7E2-9256-1C43`). Includes all safety guards from `ai-control-plane`:
 - Workspace project allowlist (never pauses projects outside workspace scope)
-- USD billing account guard (no stale FX conversion)
+- Currency guard: the cap amount must be in the billing account currency (`monthly_usd` for USD accounts, or
+  `amount` + `currency`); no FX conversion is ever applied
 - 60-char display name check (`GCP AI Cap: <project_id>`)
 - Strict ownership verification (`_not_owned`: exact project number + Gemini Platform service + spendCap present)
 - Explicit administrator lift (`AWAITING_NEXT_PERIOD`) for ENFORCED caps.
@@ -72,9 +73,21 @@ def display_name(project: str) -> str:
     return DISPLAY_PREFIX + project
 
 
+# ISO 4217 currencies without minor units: Cloud Billing amounts are whole units.
+ZERO_DECIMAL_CURRENCIES = frozenset(("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI",
+                                     "VND", "VUV", "XAF", "XOF", "XPF"))
+
+
 def _money(amount: float, currency: str) -> dict:
+    if currency in ZERO_DECIMAL_CURRENCIES:
+        return {"currencyCode": currency, "units": str(int(decimal.Decimal(str(amount)).to_integral_value(
+            rounding=decimal.ROUND_HALF_UP))), "nanos": 0}
     cents = chargeback.to_cents(amount) or 0
     return {"currencyCode": currency, "units": str(cents // 100), "nanos": (cents % 100) * 10000000}
+
+
+def _same_amount(a, b, currency: str) -> bool:
+    return _money(float(a or 0), currency) == _money(float(b or 0), currency)
 
 
 def _amount_of(budget: dict) -> tuple[float | None, str | None]:
@@ -300,7 +313,17 @@ def create_body(project: str, number: str, service: str, amount: float, currency
     }
 
 
-def _apply_one(ctx, project: str, amount: float, *, dry_run: bool = False) -> dict:
+def _mismatch(project: str, found: str | None, wanted: str, amount: float, op: str | None = None) -> dict:
+    out = {"project": project, "status": "currency_mismatch",
+           "message": ("The Cloud Billing account bills in %s; the cap was given in %s. Send the amount in the billing "
+                       "currency, e.g. {\"amount\": %s, \"currency\": \"%s\"} (no FX conversion is applied)."
+                       % (found or "unknown", wanted, amount, found or "XXX"))}
+    if op:
+        out["op"] = op
+    return out
+
+
+def _apply_one(ctx, project: str, amount: float, currency: str = "USD", *, dry_run: bool = False) -> dict:
     if project not in set(ctx.all_projects):
         return {"project": project, "status": "outside_workspace",
                 "message": "Project is outside the configured workspace scope."}
@@ -315,16 +338,15 @@ def _apply_one(ctx, project: str, amount: float, *, dry_run: bool = False) -> di
         return {"project": project, "status": "failed", "message": live["error"]}
     existing = live["items"].get(project)
     cur = (existing.get("currency") if existing else None) or live.get("currency")
-    if cur not in (None, "USD"):
-        return {"project": project, "status": "currency_mismatch",
-                "message": "Spend caps require a USD billing account (found %s)." % cur}
+    if cur not in (None, currency):
+        return _mismatch(project, cur, currency, amount)
     if existing is not None and existing.get("output_state") == ENFORCED:
         return {"project": project, "status": "enforced",
                 "message": "Google is actively enforcing this cap. Call POST /v1/caps/projects/%s/lift first." % project,
                 "budget": existing.get("budget")}
-    if existing is not None and chargeback.to_cents(existing.get("amount")) == chargeback.to_cents(amount):
+    if existing is not None and _same_amount(existing.get("amount"), amount, currency):
         return {"project": project, "status": "unchanged", "budget": existing.get("budget"),
-                "message": "Cloud Billing spend cap already matches USD %.2f." % amount}
+                "message": "Cloud Billing spend cap already matches %s %s." % (currency, amount)}
     op = "create" if existing is None else "update"
     if dry_run:
         return {"project": project, "op": op, "status": "dry_run", "amount": amount,
@@ -334,16 +356,15 @@ def _apply_one(ctx, project: str, amount: float, *, dry_run: bool = False) -> di
     try:
         if op == "create":
             acct_cur = cur or account_currency(ctx, acct)
-            if acct_cur != "USD":
-                return {"project": project, "op": "create", "status": "currency_mismatch",
-                        "message": "Billing account currency is %s (USD required)." % (acct_cur or "unknown")}
+            if acct_cur != currency:
+                return _mismatch(project, acct_cur, currency, amount, op="create")
             svc = service_name(ctx)
             num = project_number(ctx, project)
             if not svc or not num:
                 return {"project": project, "op": "create", "status": "failed",
                         "message": "Could not resolve Gemini Platform service ID or project number."}
             created = ctx.rest("POST", "%s/billingAccounts/%s/budgets" % (BUDGETS_V1, acct),
-                               json_body=create_body(project, num, svc, amount, "USD")) or {}
+                               json_body=create_body(project, num, svc, amount, currency)) or {}
             _invalidate_live_caps(ctx)
             return {"project": project, "op": "create", "status": "created", "amount": amount,
                     "budget": created.get("name")}
@@ -351,9 +372,9 @@ def _apply_one(ctx, project: str, amount: float, *, dry_run: bool = False) -> di
         if problem:
             return {"project": project, "op": "update", "status": "not_owned", "message": problem}
         mask = ["amount.specifiedAmount"]
-        body: dict = {"amount": {"specifiedAmount": _money(amount, "USD")}}
-        prev_c = chargeback.to_cents(existing.get("amount"))
-        if prev_c is not None and (chargeback.to_cents(amount) or 0) > prev_c:
+        body: dict = {"amount": {"specifiedAmount": _money(amount, currency)}}
+        prev = existing.get("amount")
+        if prev is not None and float(amount) > float(prev):
             mask.append("spendCap.inputState")
             body["spendCap"] = {"inputState": CONFIGURED}
         ctx.rest("PATCH", "%s/%s" % (BUDGETS_V1, existing["budget"]),
@@ -405,14 +426,30 @@ def list_project_caps(ctx) -> dict:
 
 
 def put_project_cap(ctx) -> dict:
-    """PUT /v1/caps/projects/{project_id} {monthly_usd, action?: hard_cap|notify, apply?: bool, dryRun?: bool}"""
+    """PUT /v1/caps/projects/{project_id} {monthly_usd | amount+currency, action?, apply?, dryRun?}
+
+    `monthly_usd` is a USD amount (USD billing accounts). For billing accounts in another currency send
+    `amount` + `currency` (ISO 4217, must equal the billing account currency; no FX conversion)."""
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if not config.valid_project(project):
         raise ApiError("bad_request", "Path parameter 'project_id' must be a valid GCP project ID.")
+    if project not in set(ctx.all_projects):
+        # Never persist a cap the hub may not apply (safety guard: spend caps only for workspace projects).
+        raise ApiError("unprocessable", "Project '%s' is outside the configured workspace scope; nothing was saved."
+                       % project)
     body = ctx.body or {}
-    raw_amt = body.get("monthly_usd")
+    raw_cur = body.get("currency")
+    if raw_cur is None:
+        currency, field_name = "USD", "monthly_usd"
+        raw_amt = body.get("monthly_usd", body.get("amount"))
+    else:
+        currency = str(raw_cur).strip().upper() if isinstance(raw_cur, str) else ""
+        if not CURRENCY_RE.fullmatch(currency):
+            raise ApiError("bad_request", "Field 'currency' must be an ISO 4217 code such as USD or KRW.")
+        field_name = "amount"
+        raw_amt = body.get("amount", body.get("monthly_usd") if currency == "USD" else None)
     if isinstance(raw_amt, bool) or not isinstance(raw_amt, (int, float)) or not (0 <= raw_amt <= MAX_AMOUNT):
-        raise ApiError("bad_request", "Field 'monthly_usd' must be a number between 0 and 1e9.")
+        raise ApiError("bad_request", "Field '%s' must be a number between 0 and 1e9." % field_name)
     amount = float(raw_amt)
     action = str(body.get("action") or "hard_cap").strip().lower()
     if action not in ("hard_cap", "notify"):
@@ -424,7 +461,9 @@ def put_project_cap(ctx) -> dict:
 
     record = {
         "project_id": project,
-        "monthly_usd": amount,
+        "monthly_usd": amount if currency == "USD" else None,
+        "amount": amount,
+        "currency": currency,
         "action": action,
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
@@ -439,11 +478,12 @@ def put_project_cap(ctx) -> dict:
 
     apply_result = None
     if action == "hard_cap" and do_apply:
-        apply_result = _apply_one(ctx, project, amount, dry_run=dry_run)
+        apply_result = _apply_one(ctx, project, amount, currency, dry_run=dry_run)
 
     if not dry_run:
         audit.write_audit(ctx, "caps.project.updated", target=project,
-                          details={"monthly_usd": amount, "action": action, "apply_result": apply_result})
+                          details={"amount": amount, "currency": currency, "action": action,
+                                   "apply_result": apply_result})
     return {
         "object": "project_cap",
         "project_id": project,

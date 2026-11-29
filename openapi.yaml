@@ -1014,8 +1014,11 @@ paths:
   /v1/caps/projects/{project_id}:
     put:
       tags: [Project Spend Caps]
-      summary: Configure and optionally apply a monthly USD project spend cap
-      description: Requires scope `caps:write`. Uses Cloud Billing Budget API v1 spendCap for Gemini Platform.
+      summary: Configure and optionally apply a monthly project spend cap
+      description: >-
+        Requires scope `caps:write`. Uses Cloud Billing Budget API v1 spendCap for Gemini Platform. Send `monthly_usd`
+        for USD billing accounts, or `amount` + `currency` (must equal the billing account currency, e.g. KRW; no FX
+        conversion). Projects outside the workspace scope are refused with 422 and nothing is saved.
       parameters:
         - name: project_id
           in: path
@@ -1027,15 +1030,18 @@ paths:
           application/json:
             schema:
               type: object
-              required: [monthly_usd]
               properties:
-                monthly_usd: { type: number, minimum: 0 }
+                monthly_usd: { type: number, minimum: 0, description: "USD amount (USD billing accounts)" }
+                amount: { type: number, minimum: 0, description: "Amount in `currency`" }
+                currency: { type: string, pattern: "^[A-Z]{3}$", description: "Billing account currency (ISO 4217)" }
                 action: { type: string, enum: [hard_cap, notify], default: hard_cap }
                 apply: { type: boolean, default: true }
                 dryRun: { type: boolean, default: false }
       responses:
         "200":
           description: Project spend cap saved and applied/planned
+        "422":
+          description: Project outside the workspace scope (nothing saved)
 
   /v1/caps/projects/{project_id}/lift:
     post:

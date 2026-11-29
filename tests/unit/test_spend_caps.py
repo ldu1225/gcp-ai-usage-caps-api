@@ -25,12 +25,13 @@ class ProjectSpendCapsTests(unittest.TestCase):
             self.assertEqual(body["apply_result"]["status"], "created")
             self.assertEqual(len(fake_gcp.budgets), 1)
 
-            # 2) Project outside workspace is refused (outside_workspace)
+            # 2) Project outside workspace is refused (422) and NOTHING is persisted
             st, body, _ = srv.request("PUT", "/v1/caps/projects/other-team-project",
                                       body={"monthly_usd": 100.0, "action": "hard_cap", "apply": True},
                                       token=token)
-            self.assertEqual(st, 200)
-            self.assertEqual(body["apply_result"]["status"], "outside_workspace")
+            self.assertEqual(st, 422)
+            self.assertIn("outside the configured workspace", body["error"]["message"])
+            self.assertEqual(len(fake_gcp.budgets), 1)
 
             # 3) Update amount ($800/mo)
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
@@ -58,8 +59,7 @@ class ProjectSpendCapsTests(unittest.TestCase):
             self.assertEqual(st, 200)
             by_pid = {r["project_id"]: r for r in listed["data"]}
             self.assertEqual(by_pid["test-ai-project"]["cloud_billing_spend_cap"]["state"], "AWAITING_NEXT_PERIOD")
-            self.assertFalse(by_pid["other-team-project"]["in_workspace"])
-            self.assertIsNone(by_pid["other-team-project"]["cloud_billing_spend_cap"])
+            self.assertNotIn("other-team-project", by_pid)  # the refused PUT stored no configuration
 
 
 if __name__ == "__main__":

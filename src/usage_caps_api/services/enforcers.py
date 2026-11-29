@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import random
 import re
 import time
 import urllib.parse
@@ -60,9 +61,21 @@ RETRY_KINDS = frozenset(("conflict", "precondition"))
 TRANSIENT_KINDS = frozenset(("unavailable", "timeout", "network"))
 READ_RETRIES = 2
 READ_RETRY_SECONDS = 1
-QUOTA_WAIT_SECONDS = (20, 40)
-HTTP_QUOTA_WAIT_SECONDS = (15,)
+# 429 RESOURCE_EXHAUSTED on IAM v2 policy reads (per-project read quota): exponential backoff with jitter.
+QUOTA_WAIT_SECONDS = (5, 10, 20, 40)          # Enforcer Job (no client waiting)
+HTTP_QUOTA_WAIT_SECONDS = (1, 2, 4, 8, 15)    # API requests (~30 s worst case)
+QUOTA_JITTER = 0.5
 DENY_CACHE_TTL = 45.0
+# While the IAM read quota is under pressure (a 429 within DENY_QUOTA_COOLDOWN seconds), fresh=True reads younger than
+# DENY_FRESH_FLOOR are served from the cache: status polling (?fresh=true every few seconds across every attachment
+# point) must not burn the quota that POST /v1/caps/enforce (gate G1) needs. Without quota pressure fresh=True stays a
+# live read. Writes drop the cache entry, so a read after a write is always live.
+DENY_FRESH_FLOOR = 10.0
+DENY_QUOTA_COOLDOWN = 60.0
+_QUOTA_PRESSURE = {"at": 0.0}
+# Last successfully read policy, used only when a read stays rate limited after every retry (planning is still safe:
+# writes carry the etag and a stale etag fails with a conflict that triggers a live re-read).
+DENY_LAST_GOOD_TTL = 300.0
 MISSING_PRINCIPAL_RE = re.compile(r"principal specified by member \((principal://[^)\s]+)\) was not found")
 MAX_MISSING_PRINCIPALS = 25
 SCOPE_COLLECTIONS = {"folder": "folders", "organization": "organizations"}
@@ -208,23 +221,38 @@ class DenyPolicyClient:
     def _ckey(self, ap: str, pid: str):
         return ("deny_policy", ap, pid)
 
+    def _lkey(self, ap: str, pid: str):
+        return ("deny_policy_last_good", ap, pid)
+
     def _cache_put(self, ap: str, pid: str, value):
         cache, ttl = self._cache()
         if cache is not None and ttl > 0:
-            cache.set(self._ckey(ap, pid), copy.deepcopy(value), ttl)
+            entry = {"v": copy.deepcopy(value), "t": time.monotonic()}
+            cache.set(self._ckey(ap, pid), entry, ttl)
+            cache.set(self._lkey(ap, pid), copy.deepcopy(entry), max(ttl, DENY_LAST_GOOD_TTL))
 
     def _cache_drop(self, ap: str, pid: str):
         cache, _ = self._cache()
         if cache is not None:
             cache.delete(self._ckey(ap, pid))
+            cache.delete(self._lkey(ap, pid))
+
+    @staticmethod
+    def _entry(cache, key):
+        hit, entry = cache.get(key)
+        if hit and isinstance(entry, dict) and "v" in entry and "t" in entry:
+            return entry
+        return None
 
     def get(self, ap: str, pid: str, *, fresh: bool = False) -> dict | None:
         cache, ttl = self._cache()
         ckey = self._ckey(ap, pid)
-        if not fresh and cache is not None and ttl > 0:
-            hit, cached = cache.get(ckey)
-            if hit:
-                return copy.deepcopy(cached)
+        if cache is not None and ttl > 0:
+            entry = self._entry(cache, ckey)
+            now = time.monotonic()
+            pressure = now - _QUOTA_PRESSURE["at"] < DENY_QUOTA_COOLDOWN
+            if entry is not None and (not fresh or (pressure and now - entry["t"] < DENY_FRESH_FLOOR)):
+                return copy.deepcopy(entry["v"])
         url = _policy_url(ap, pid)
         quota_tries = transient_tries = 0
         while True:
@@ -234,10 +262,18 @@ class DenyPolicyClient:
                 if err.kind == "not_found":
                     self._cache_put(ap, pid, None)
                     return None
+                if err.status == 429:
+                    _QUOTA_PRESSURE["at"] = time.monotonic()
                 if err.status == 429 and quota_tries < len(self.quota_waits):
-                    self.sleep(self.quota_waits[quota_tries])
+                    self.sleep(self.quota_waits[quota_tries] + random.uniform(0, QUOTA_JITTER))
                     quota_tries += 1
                     continue
+                if err.status == 429 and cache is not None:
+                    last = self._entry(cache, self._lkey(ap, pid))
+                    if last is not None:
+                        LOG.warning("deny policy read still rate limited after %d retries; using the last good read "
+                                    "(%.0fs old)", quota_tries, time.monotonic() - last["t"])
+                        return copy.deepcopy(last["v"])
                 if err.kind in TRANSIENT_KINDS and transient_tries < READ_RETRIES:
                     transient_tries += 1
                     self.sleep(READ_RETRY_SECONDS * transient_tries)

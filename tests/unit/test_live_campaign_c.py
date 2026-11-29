@@ -195,5 +195,129 @@ class E2EHarnessJobStartedTests(unittest.TestCase):
         self.assertEqual(run.wait_suspended({"result": "success"})["status"], "over_cap")  # in-process: no wait
 
 
+class SpendCapCurrencyAndScopeTests(unittest.TestCase):
+    """Non-USD billing accounts (live: KRW personal account) and the outside-workspace guard."""
+
+    def _app(self, currency="KRW"):
+        from tests.unit.support import build_test_app, make_test_config
+        cfg = make_test_config(workspace={"billing": {"account_id": "012345-6789AB-CDEF01"}},
+                               caps={"spend_caps_enabled": True})
+        app, fake = build_test_app(cfg=cfg)
+        fake.rest_handlers.append((lambda m, u, p, b: "cloudbilling.googleapis.com/v1/billingAccounts/" in u,
+                                   {"currencyCode": currency}))
+        return app, fake
+
+    def test_krw_cap_created_in_billing_currency_and_usd_refused_with_hint(self):
+        from tests.unit.support import LiveTestServer
+        app, fake = self._app("KRW")
+        tok = "gcpai_boot_secret_1234567890"
+        with LiveTestServer(app) as srv:
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project", body={"monthly_usd": 1}, token=tok)
+            self.assertEqual(st, 200)
+            self.assertEqual(body["apply_result"]["status"], "currency_mismatch")
+            self.assertIn('"currency": "KRW"', body["apply_result"]["message"])
+            self.assertEqual(fake.budgets, [])
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
+                                      body={"amount": 100.4, "currency": "krw"}, token=tok)
+            self.assertEqual(st, 200, body)
+            self.assertEqual(body["apply_result"]["status"], "created")
+            self.assertEqual(body["configured"]["currency"], "KRW")
+            self.assertIsNone(body["configured"]["monthly_usd"])
+            spec = fake.budgets[0]["amount"]["specifiedAmount"]
+            self.assertEqual(spec, {"currencyCode": "KRW", "units": "100", "nanos": 0})
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
+                                      body={"amount": 100, "currency": "KRW"}, token=tok)
+            self.assertEqual(body["apply_result"]["status"], "unchanged")
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
+                                      body={"amount": 5000, "currency": "KRW"}, token=tok)
+            self.assertEqual(body["apply_result"]["status"], "updated")
+            self.assertEqual(fake.budgets[0]["amount"]["specifiedAmount"]["units"], "5000")
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
+                                      body={"amount": 5, "currency": "dollars"}, token=tok)
+            self.assertEqual(st, 400)
+
+    def test_usd_accounts_keep_monthly_usd(self):
+        from tests.unit.support import LiveTestServer
+        app, fake = self._app("USD")
+        with LiveTestServer(app) as srv:
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project", body={"monthly_usd": 12.5},
+                                      token="gcpai_boot_secret_1234567890")
+            self.assertEqual(body["apply_result"]["status"], "created")
+            self.assertEqual(fake.budgets[0]["amount"]["specifiedAmount"],
+                             {"currencyCode": "USD", "units": "12", "nanos": 500000000})
+
+    def test_outside_workspace_is_422_and_not_persisted(self):
+        from tests.unit.support import LiveTestServer
+        app, fake = self._app("USD")
+        with LiveTestServer(app) as srv:
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/someone-elses-project", body={"monthly_usd": 1},
+                                      token="gcpai_boot_secret_1234567890")
+            self.assertEqual(st, 422)
+            doc, _ = app.store.load("project_caps")
+            self.assertNotIn("someone-elses-project", doc.get("projects") or {})
+            self.assertEqual(fake.budgets, [])
+
+
+class DenyReadQuotaTests(unittest.TestCase):
+    """IAM v2 deny-policy reads hitting 429 RESOURCE_EXHAUSTED (live: G1 aborted POST /v1/caps/enforce)."""
+
+    AP = "cloudresourcemanager.googleapis.com/projects/proj-a1"
+    PID = "gcp-ai-caps-managed"
+
+    def setUp(self):
+        from usage_caps_api.services import enforcers
+        self.enf = enforcers
+        enforcers._QUOTA_PRESSURE["at"] = 0.0
+        self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=0.0))
+
+    def _client(self, responses, waits=(1, 2, 4)):
+        from usage_caps_api.cache import TTLCache
+        from usage_caps_api.gcp import GcpError
+        calls, slept = [], []
+
+        class App:
+            cache = TTLCache()
+
+        class Ctx:
+            app = App()
+            config = {}
+
+            def rest(self, method, url, **kw):
+                calls.append(url)
+                r = responses.pop(0)
+                if r == 429:
+                    raise GcpError("rate_limited", status=429, message="Quota exceeded")
+                return r
+
+        client = self.enf.DenyPolicyClient(Ctx(), sleep=slept.append, quota_waits=waits)
+        return client, calls, slept
+
+    def test_backoff_then_success(self):
+        client, calls, slept = self._client([429, 429, {"etag": "e1", "rules": []}])
+        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e1")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(slept), 2)
+        self.assertTrue(slept[0] < slept[1])  # exponential (+ jitter)
+
+    def test_exhausted_quota_falls_back_to_last_good_read(self):
+        client, calls, slept = self._client([{"etag": "e1", "rules": []}, 429, 429, 429, 429], waits=(1, 2, 4))
+        self.assertEqual(client.get(self.AP, self.PID)["etag"], "e1")
+        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e1")  # 4 x 429 -> last good
+
+    def test_exhausted_quota_without_last_good_still_raises(self):
+        from usage_caps_api.gcp import GcpError
+        client, _, _ = self._client([429, 429], waits=(1,))
+        with self.assertRaises(GcpError):
+            client.get(self.AP, self.PID, fresh=True)
+
+    def test_fresh_is_live_normally_but_floored_under_quota_pressure(self):
+        client, calls, _ = self._client([{"etag": "e1"}, {"etag": "e2"}, {"etag": "e3"}])
+        client.get(self.AP, self.PID, fresh=True)
+        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # no pressure: live read
+        self.enf._QUOTA_PRESSURE["at"] = __import__("time").monotonic()
+        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # pressure: <10 s old cache
+        self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
