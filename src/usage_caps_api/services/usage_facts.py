@@ -271,6 +271,10 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
                     if not fresh:
                         continue
                     lo = max(start, last[p]) if p in last else start
+                    # The BigQuery sink flushes out of order: never trust BigQuery after the settled horizon either
+                    # (same rule as usage.bq_settle_cutoff); atoms are hour-floored, so cut at the horizon's hour.
+                    settled = usage.bq_settle_cutoff(ctx, start, end).replace(minute=0, second=0, microsecond=0)
+                    lo = max(start, min(lo, settled))
                     if lo < end:
                         tail[p] = (lo, end)
                 if tail:

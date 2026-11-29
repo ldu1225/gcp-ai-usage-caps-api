@@ -189,7 +189,8 @@ class E2EHarnessJobStartedTests(unittest.TestCase):
         states3 = iter(["over_cap", "blocked"])
         run.user_cap = lambda: {"status": next(states3)}
         with mock.patch.object(mod.time, "sleep", lambda s: None):
-            self.assertEqual(run.wait_suspended({"result": "job_started"})["status"], "blocked")
+            self.assertEqual(run.wait_suspended({"result": "job_started"}, want=("suspended", "blocked"))["status"],
+                             "blocked")
         states2 = iter(["over_cap"])
         run.user_cap = lambda: {"status": next(states2)}
         self.assertEqual(run.wait_suspended({"result": "success"})["status"], "over_cap")  # in-process: no wait
