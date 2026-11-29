@@ -312,11 +312,37 @@ def handle_usage_event(ctx) -> dict:
                                           "limit": g_lim, "period_start": win["start_iso"], "trigger": "usage_event"})
         over_any = over_any or bool(g_over)
 
+    # 4) Project-level monthly AI cap (billing-free log_iam_deny mode)
+    from . import spend_caps as spend_caps_svc
+    proj_over = False
+    event_project = (item.get("project") or "").strip().lower()
+    if event_project and not spend_caps_svc.billing_budget_mode(ctx.config):
+        pdoc, _ = ctx.store.load(spend_caps_svc.PROJECT_CAPS_DOC)
+        pcfg = (pdoc.get("projects") or {}).get(event_project)
+        if isinstance(pcfg, dict) and (pcfg.get("action") or "hard_cap") == "hard_cap":
+            period, _, _ = spend_caps_svc.current_period(ctx, policy, now=now)
+            if pcfg.get("lifted_period") != period:
+                p_amt, p_cur = spend_caps_svc._cap_amount_currency(pcfg)
+                if p_amt is not None:
+                    u_res = internal.get("usage")
+                    counters = spend_caps_svc._project_counters(u_res) if u_res is not None else {}
+                    base_spend = spend_caps_svc._project_spend_in_currency(ctx, policy, counters, p_cur).get(event_project, 0.0)
+                    proj_unseen = _aggregate_items([it for it in unseen_items if it.get("project") == event_project])
+                    alt_p = pricing if p_cur == (pricing.currency or "USD").upper() else pricing_svc.resolve_pricing(
+                        ctx, dict(policy, currency=p_cur))
+                    ev_cost = float(pricing_svc.estimate_cost(proj_unseen, alt_p)[0] or 0.0)
+                    if base_spend + ev_cost >= p_amt:
+                        proj_over = True
+                        over_any = True
+
     if not over_any:
         return _ack("under_cap")
-    if (policy.get("enforcement_mode") or "manual") != "auto":
+    if (policy.get("enforcement_mode") or "manual") != "auto" and not proj_over:
         return _ack("over_cap_manual_mode")
     if (policy.get("enforcement_backend") or "iam_deny") == "notify_only":
+        if proj_over:
+            spend_caps_svc.enforce_project_caps(ctx, trigger="usage_event", use_job_if_configured=False,
+                                                projects_filter=[event_project])
         return _ack("over_cap_notify_only")
 
     with TRACKER.run_lock:
@@ -324,5 +350,8 @@ def handle_usage_event(ctx) -> dict:
             raise ApiError("unavailable", "Enforcement throttle active; retry shortly.", status=503)
         TRACKER.last_trigger = now
         res = caps_svc.enforce_cycle(ctx, trigger="usage_event", dry_run=False, use_job_if_configured=True)
+        if proj_over and res.get("result") != "job_started":
+            spend_caps_svc.enforce_project_caps(ctx, trigger="usage_event", use_job_if_configured=True,
+                                                projects_filter=[event_project])
         TRACKER.drop_snapshot()
         return _ack("enforcement_triggered", enforcement_result=res.get("result"))

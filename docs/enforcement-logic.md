@@ -172,7 +172,7 @@ sequenceDiagram
 
 ## 8. 프로젝트 하드캡
 
-Cloud Billing Budget API v1의 `spendCap`(ENFORCED/CONFIGURED)으로 **프로젝트 전체 AI 지출을 강제 중단**합니다(`PUT /v1/caps/projects/{id}`, `POST .../lift`). 해제 후 트래픽 재개까지 최대 약 1시간. (사용자 단위 캡과 별개이며, Billing Export를 사용하지 않습니다.)
+기본 모드(`log_iam_deny`, **Cloud Billing 권한 불필요**)는 프로젝트 전체의 로그 토큰 × 공개 SKU 비용(귀속·미귀속 포함)이 월간 상한에 도달하면 전용 IAM Deny v2 정책 `gcp-ai-caps-project-cap`(`principalSet://goog/public:all`, 컨트롤플레인 SA·보호 관리자·명시 예외 제외)으로 프로젝트 AI 호출을 약 30~60초 내에 HTTP 403 차단합니다(`PUT/DELETE /v1/caps/projects/{id}`, `POST .../lift` 당월 해제 `AWAITING_NEXT_PERIOD`). 선택적으로 `--spend-caps --billing-account`를 켜면 Cloud Billing Budget API v1의 `spendCap`(ENFORCED/CONFIGURED, 해제 후 재개 최대 약 1시간) 연동 모드(`cloud_billing`)도 사용할 수 있습니다. (어느 모드든 Billing Export를 사용하지 않습니다.)
 
 금액은 결제 계정 통화로 지정합니다: USD 계정은 `{"monthly_usd": 100}`, 그 외 통화(예: KRW)는
 `{"amount": 150000, "currency": "KRW"}`(결제 계정 통화와 같아야 하며 환율 변환은 하지 않음, 다르면 `currency_mismatch`).

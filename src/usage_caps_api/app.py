@@ -163,6 +163,7 @@ ROUTER.route("GET", "/v1/users/{email}/groups", scope=("usage:read", "caps:read"
 
 ROUTER.route("GET", "/v1/caps/projects", scope="caps:read", rate="general")(spend_caps.list_project_caps)
 ROUTER.route("PUT", "/v1/caps/projects/{project_id}", scope="caps:write", rate="write")(spend_caps.put_project_cap)
+ROUTER.route("DELETE", "/v1/caps/projects/{project_id}", scope="caps:write", rate="write")(spend_caps.delete_project_cap)
 ROUTER.route("POST", "/v1/caps/projects/{project_id}/lift", scope="caps:write", rate="write")(spend_caps.lift_project_cap)
 
 ROUTER.route("GET", "/v1/audit-logs", scope=("caps:read", "admin"), rate="general")(audit.list_audit_logs)

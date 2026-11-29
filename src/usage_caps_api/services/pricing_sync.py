@@ -189,9 +189,12 @@ def sync_pricing(ctx) -> dict:
         for key, entry in (prev.get("models") or {}).items():
             models_out.setdefault(key, entry)
 
-    # Fetch FX for configured and active-policy non-USD currencies
+    # Fetch FX for configured, active-policy, and project-cap non-USD currencies
     currencies: list[str] = []
-    for raw_cur in ((ctx.config.get("pricing") or {}).get("currency"), caps_svc.effective_policy(ctx).get("currency")):
+    pdoc, _ = ctx.store.load("project_caps")
+    proj_curs = [(v or {}).get("currency") for v in (pdoc.get("projects") or {}).values() if isinstance(v, dict)]
+    for raw_cur in ((ctx.config.get("pricing") or {}).get("currency"),
+                    caps_svc.effective_policy(ctx).get("currency"), *proj_curs):
         c = str(raw_cur or "USD").strip().upper()
         if c and c != "USD" and c not in currencies:
             currencies.append(c)

@@ -137,6 +137,8 @@ locals {
     "roles/logging.privateLogViewer",
     "roles/logging.logWriter",
     "roles/serviceusage.serviceUsageConsumer",
+    "roles/cloudquotas.viewer",
+    "roles/monitoring.viewer",
   ]
 
   api_managed_roles = concat([
@@ -153,6 +155,8 @@ locals {
     "roles/browser",
     "roles/logging.viewer",
     "roles/logging.privateLogViewer",
+    "roles/cloudquotas.viewer",
+    "roles/monitoring.viewer",
   ], local.central ? [] : ["roles/bigquery.dataViewer"])
 
   # Organization-only roles: Deny Admin (enforcer), Deny Reviewer + Organization Policy Administrator (API, model

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.4.2" src="https://img.shields.io/badge/API-1.4.2-1A73E8">
+  <img alt="API 1.4.3" src="https://img.shields.io/badge/API-1.4.3-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -512,7 +512,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.2, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.3, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
@@ -548,6 +548,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 그룹 | GET | `/v1/users/{email}/groups` | `usage:read` 또는 `caps:read` |
 | 프로젝트 캡 | GET | `/v1/caps/projects` | `caps:read` |
 | 프로젝트 캡 | PUT | `/v1/caps/projects/{project_id}` | `caps:write` |
+| 프로젝트 캡 | DELETE | `/v1/caps/projects/{project_id}` | `caps:write` |
 | 프로젝트 캡 | POST | `/v1/caps/projects/{project_id}/lift` | `caps:write` |
 | 모델 | GET | `/v1/models` | `models:read` |
 | 모델 | POST | `/v1/models/sync` | `models:write` |

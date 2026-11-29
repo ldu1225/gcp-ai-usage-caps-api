@@ -696,3 +696,183 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
         "violations": [],
         "missing": missing,
     }
+
+
+# ---------------------------------------------------------------------------
+# Project-level cap IAM Deny v2 policy (gcp-ai-caps-project-cap)
+# ---------------------------------------------------------------------------
+
+PROJECT_CAP_POLICY_ID = "gcp-ai-caps-project-cap"
+PROJECT_CAP_DISPLAY_NAME = "GCP AI Usage Caps API (project cap)"
+PUBLIC_ALL_PRINCIPAL = "principalSet://goog/public:all"
+_PROJECT_CAP_DENY_KEYS = frozenset(("deniedPrincipals", "deniedPermissions", "exceptionPrincipals"))
+
+
+@dataclass(frozen=True)
+class ProjectCapPolicyState:
+    attachment: str
+    exists: bool = False
+    services: frozenset = field(default_factory=frozenset)
+    exceptions: frozenset = field(default_factory=frozenset)
+    etag: str | None = None
+    error: str | None = None
+    foreign: bool = False
+
+
+def _valid_exception_uri(value) -> bool:
+    return isinstance(value, str) and identity.principal_uri(value) == value
+
+
+def _project_cap_state_of(ap: str, policy: dict) -> ProjectCapPolicyState:
+    etag = policy.get("etag") if isinstance(policy.get("etag"), str) else None
+    rules = policy.get("rules") or []
+    foreign = not isinstance(rules, list) or not (1 <= len(rules) <= len(SERVICE_ORDER))
+    svcs: set[str] = set()
+    excs: set[str] = set()
+    for rule in (rules if isinstance(rules, list) else ()):
+        deny = rule.get("denyRule") if isinstance(rule, dict) else None
+        if not isinstance(deny, dict) or any(v for k, v in rule.items() if k not in _RULE_KEYS):
+            foreign = True
+            continue
+        if any(k not in _PROJECT_CAP_DENY_KEYS and v for k, v in deny.items()):
+            foreign = True
+            continue
+        r_denied = deny.get("deniedPrincipals")
+        r_perms = deny.get("deniedPermissions")
+        r_exc = deny.get("exceptionPrincipals") or []
+        if (not isinstance(r_denied, list) or r_denied != [PUBLIC_ALL_PRINCIPAL]
+                or not isinstance(r_perms, list) or not r_perms
+                or not all(isinstance(p, str) and p in KNOWN_PERMISSIONS for p in r_perms)
+                or not isinstance(r_exc, list) or not all(_valid_exception_uri(p) for p in r_exc)):
+            foreign = True
+            continue
+        svcs.update(PERMISSION_TO_SERVICE[p] for p in r_perms if p in PERMISSION_TO_SERVICE)
+        excs.update(r_exc)
+    return ProjectCapPolicyState(
+        ap, exists=True, services=frozenset(svcs), exceptions=frozenset(excs), etag=etag, foreign=foreign,
+    )
+
+
+def _read_project_cap_one(client: DenyPolicyClient, ap: str, *, fresh: bool = False) -> ProjectCapPolicyState:
+    try:
+        pol = client.get(ap, PROJECT_CAP_POLICY_ID, fresh=fresh)
+    except (GcpError, ValueError) as err:
+        return ProjectCapPolicyState(ap, error=_error_kind(err))
+    return ProjectCapPolicyState(ap) if pol is None else _project_cap_state_of(ap, pol)
+
+
+def read_project_cap_state(ctx, projects, *, client: DenyPolicyClient | None = None,
+                           fresh: bool = False) -> dict[str, ProjectCapPolicyState]:
+    """Reads `gcp-ai-caps-project-cap` state for each valid project ID in parallel."""
+    client = client or DenyPolicyClient(ctx)
+    targets = []
+    for pid in dict.fromkeys(projects or ()):
+        ap = project_attachment(pid)
+        if ap:
+            targets.append((pid, ap))
+    if not targets:
+        return {}
+    tasks = {pid: (lambda ap=ap: _read_project_cap_one(client, ap, fresh=fresh)) for pid, ap in targets}
+    results = ctx.run(tasks)
+    out: dict[str, ProjectCapPolicyState] = {}
+    for pid, ap in targets:
+        ok, val = results.get(pid, (False, None))
+        out[pid] = val if (ok and isinstance(val, ProjectCapPolicyState)) else ProjectCapPolicyState(ap, error="internal_error")
+    if any(st.error is None for st in out.values()):
+        ctx.add_source(SOURCE)
+    return out
+
+
+def build_project_cap_policy(services, exceptions=(), etag: str | None = None) -> dict:
+    """Builds the dedicated project-cap IAM Deny v2 policy denying PUBLIC_ALL except protected/exempt principals."""
+    clean_svcs = [s for s in SERVICE_ORDER if s in (services or ())]
+    clean_exc = sorted({p for p in (exceptions or ()) if _valid_exception_uri(p)})
+    deny_rule: dict = {
+        "deniedPrincipals": [PUBLIC_ALL_PRINCIPAL],
+        "deniedPermissions": [SERVICE_PERMISSIONS[s] for s in clean_svcs],
+    }
+    if clean_exc:
+        deny_rule["exceptionPrincipals"] = clean_exc
+    pol: dict = {
+        "displayName": PROJECT_CAP_DISPLAY_NAME,
+        "rules": [{
+            "description": "Project monthly AI cap enforced (managed by gcp-ai-usage-caps-api)",
+            "denyRule": deny_rule,
+        }],
+    }
+    if etag:
+        pol["etag"] = etag
+    return pol
+
+
+def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bool = False,
+                      client: DenyPolicyClient | None = None) -> dict:
+    """Creates, updates, or deletes `gcp-ai-caps-project-cap` on ONE managed project."""
+    pid = (project or "").strip().lower()
+    ap = project_attachment(pid)
+    if not ap or pid not in set(ctx.all_projects or ()):
+        return {"project": pid, "attachment": ap, "op": "none", "status": "failed", "error": "outside_workspace"}
+    want_svcs = frozenset(s for s in (services or ()) if s in SERVICE_PERMISSIONS)
+    want_exc = frozenset(p for p in (exceptions or ()) if _valid_exception_uri(p))
+    client = client or DenyPolicyClient(ctx)
+    st = _read_project_cap_one(client, ap, fresh=True)
+
+    def _plan_op(cur: ProjectCapPolicyState, svcs: frozenset[str], exc: frozenset[str]) -> str:
+        if cur.error or cur.foreign:
+            return "none"
+        if not svcs:
+            return "delete" if cur.exists else "none"
+        if not cur.exists:
+            return "create"
+        return "update" if (cur.services != svcs or cur.exceptions != exc) else "none"
+
+    op = _plan_op(st, want_svcs, want_exc)
+    base = {"project": pid, "attachment": ap, "policy_id": PROJECT_CAP_POLICY_ID,
+            "services": sorted(want_svcs), "exceptions": sorted(want_exc), "op": op}
+    if st.error or st.foreign:
+        return dict(base, status="failed", error=st.error or "foreign_policy")
+    if op == "none":
+        return dict(base, status="unchanged" if st.exists else "skipped", error=None)
+    if dry_run:
+        return dict(base, status="dry_run", error=None)
+
+    dropped_exc: list[str] = []
+    attempt = 1
+    while True:
+        op = _plan_op(st, want_svcs, want_exc)
+        base["op"] = op
+        base["exceptions"] = sorted(want_exc)
+        if st.error or st.foreign:
+            return dict(base, status="failed", error=st.error or "foreign_policy")
+        if op == "none":
+            return dict(base, status="unchanged" if st.exists else "skipped", error=None)
+        if op != "create" and not st.etag:
+            return dict(base, status="failed", error="missing_etag")
+        try:
+            if op == "create":
+                res = client.create(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc))
+            elif op == "update":
+                res = client.update(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc, etag=st.etag))
+            else:
+                res = client.delete(ap, PROJECT_CAP_POLICY_ID, etag=st.etag)
+        except GcpError as err:
+            kind, message = err.kind, err.message
+            LOG.warning("project cap deny %s failed project=%s kind=%s message=%s", op, pid, kind, log_safe(message))
+        else:
+            if res["error"] is None:
+                out = dict(base, status="applied" if res["done"] else "pending", error=None)
+                if dropped_exc:
+                    out["missing_exceptions"] = sorted(dropped_exc)
+                return out
+            kind, message = _op_error_kind(res["error"]), res["error"].get("message")
+        m = MISSING_PRINCIPAL_RE.search(message or "") if (kind == "invalid" and op in ("create", "update")) else None
+        gone = m.group(1) if (m and m.group(1) in want_exc) else None
+        if gone is not None and len(dropped_exc) < MAX_MISSING_PRINCIPALS:
+            dropped_exc.append(gone)
+            want_exc = want_exc - {gone}
+        elif attempt == 2 or not (kind in RETRY_KINDS or (kind == "not_found" and op != "create")):
+            return dict(base, status="failed", error=kind)
+        else:
+            attempt += 1
+            st = _read_project_cap_one(client, ap, fresh=True)
+

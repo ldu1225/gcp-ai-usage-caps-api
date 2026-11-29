@@ -155,6 +155,21 @@ def deny_principal(value) -> str | None:
     return GOOGLE_SUBJECT_PREFIX + found.key if found.kind == GOOGLE_USER else _workforce_uri(found)
 
 
+def principal_uri(value) -> str | None:
+    """Formats ANY valid user, workforce principal, or service account (including protected control-plane SAs
+    regardless of SERVICE_ACCOUNT_SUBJECTS) into its IAM Deny v2 principal URI (used for exceptionPrincipals)."""
+    found = parse(value)
+    if found is None:
+        return None
+    if found.kind == SERVICE_ACCOUNT:
+        return SA_PRINCIPAL_PREFIX + found.key
+    if found.kind == GOOGLE_USER:
+        return GOOGLE_SUBJECT_PREFIX + found.key
+    if found.kind == WORKFORCE:
+        return _workforce_uri(found)
+    return None
+
+
 def uid_for(email: str) -> str:
     return hashlib.sha256(((email or "").strip().lower() + UID_SALT).encode("utf-8")).hexdigest()[:16]
 

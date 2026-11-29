@@ -65,9 +65,9 @@ ENFORCER_MEMBER="serviceAccount:${ENFORCER_SA}"
 # Least-privilege role sets.
 # Viewer roles let GET /v1/admin/readiness check the subnet/router, Pub/Sub, Scheduler and Cloud Run it depends on.
 API_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
-ENFORCER_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer"
+ENFORCER_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/cloudquotas.viewer roles/monitoring.viewer"
 API_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/serviceusage.serviceUsageConsumer"
-ENFORCER_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer"
+ENFORCER_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/cloudquotas.viewer roles/monitoring.viewer"
 if [[ "$DATASET_MODE" == "per_project" ]]; then
   API_MANAGED_ROLES="${API_MANAGED_ROLES} roles/bigquery.dataViewer"
   ENFORCER_MANAGED_ROLES="${ENFORCER_MANAGED_ROLES} roles/bigquery.dataViewer"

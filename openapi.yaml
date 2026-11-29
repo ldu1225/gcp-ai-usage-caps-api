@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.2
+  version: 1.4.3
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -986,12 +986,16 @@ paths:
   /v1/caps/projects:
     get:
       tags: [Project Spend Caps]
-      summary: List project-level spend cap configs and Cloud Billing Spend Cap states
-      description: Requires scope `caps:read`.
+      summary: List project-level monthly AI cap configs and live enforcement states
+      description: >-
+        Requires scope `caps:read`. Runs 100% without Cloud Billing permissions by default (`enforcement_mode:
+        log_iam_deny`, using log-token SKU cost + IAM Deny v2 policy `gcp-ai-caps-project-cap`). When optional Cloud
+        Billing Budgets sync is explicitly enabled (`SPEND_CAPS_ENABLED=true` + `BILLING_ACCOUNT_ID`), also includes
+        `cloud_billing_spend_cap` states.
       parameters:
         - name: fresh
           in: query
-          schema: { type: boolean, default: false, description: "Bypass cached Cloud Billing budget state and read live" }
+          schema: { type: boolean, default: false, description: "Bypass cached state and read live" }
       responses:
         "200":
           description: Project spend cap status list
@@ -1001,11 +1005,14 @@ paths:
                 type: object
                 properties:
                   object: { type: string, enum: [list] }
+                  enforcement_mode: { type: string, enum: [log_iam_deny, cloud_billing] }
+                  billing_required: { type: boolean }
                   spend_caps_enabled: { type: boolean }
                   billing_account_configured: { type: boolean }
                   billing_currency: { type: ["string", "null"] }
                   sync_error: { type: ["string", "null"] }
                   billing_sync: { $ref: "#/components/schemas/BillingSync" }
+                  period: { type: string, example: "2026-11" }
                   data:
                     type: array
                     items: { $ref: "#/components/schemas/ProjectSpendCapRow" }
@@ -1014,11 +1021,13 @@ paths:
   /v1/caps/projects/{project_id}:
     put:
       tags: [Project Spend Caps]
-      summary: Configure and optionally apply a monthly project spend cap
+      summary: Configure and apply a monthly project AI cap (billing-free by default)
       description: >-
-        Requires scope `caps:write`. Uses Cloud Billing Budget API v1 spendCap for Gemini Platform. Send `monthly_usd`
-        for USD billing accounts, or `amount` + `currency` (must equal the billing account currency, e.g. KRW; no FX
-        conversion). Projects outside the workspace scope are refused with 422 and nothing is saved.
+        Requires scope `caps:write`. By default (`log_iam_deny`), requires zero Cloud Billing permissions: compares the
+        project's log-derived monthly AI cost (tokens x public Catalog SKU prices) against the cap in any ISO 4217
+        currency (`monthly_usd` or `amount` + `currency`) and enforces via IAM Deny v2 (`gcp-ai-caps-project-cap`).
+        When optional Cloud Billing Budgets mode is enabled (`SPEND_CAPS_ENABLED=true` + `BILLING_ACCOUNT_ID`), manages
+        the Cloud Billing spendCap budget instead. Projects outside the workspace scope return 422 and save nothing.
       parameters:
         - name: project_id
           in: path
@@ -1031,10 +1040,19 @@ paths:
             schema:
               type: object
               properties:
-                monthly_usd: { type: number, minimum: 0, description: "USD amount (USD billing accounts)" }
-                amount: { type: number, minimum: 0, description: "Amount in `currency`" }
-                currency: { type: string, pattern: "^[A-Z]{3}$", description: "Billing account currency (ISO 4217)" }
+                monthly_usd: { type: number, minimum: 0, description: "Monthly cap in USD" }
+                amount: { type: number, minimum: 0, description: "Monthly cap amount in `currency`" }
+                currency: { type: string, pattern: "^[A-Z]{3}$", description: "Cap currency (ISO 4217, e.g. USD or KRW)" }
                 action: { type: string, enum: [hard_cap, notify], default: hard_cap }
+                services:
+                  type: array
+                  items: { type: string, enum: [gemini_platform, antigravity, gemini_enterprise] }
+                  description: "AI surfaces blocked on breach in log_iam_deny mode (default: all 3)"
+                exceptions:
+                  type: array
+                  items: { type: string }
+                  description: "Extra principals exempted from `gcp-ai-caps-project-cap` (control-plane SAs are always exempt)"
+                reset_lift: { type: boolean, default: false, description: "Clear an active current-month lift" }
                 apply: { type: boolean, default: true }
                 dryRun: { type: boolean, default: false }
       responses:
@@ -1042,12 +1060,10 @@ paths:
           description: Project spend cap saved and applied/planned
         "422":
           description: Project outside the workspace scope (nothing saved)
-
-  /v1/caps/projects/{project_id}/lift:
-    post:
+    delete:
       tags: [Project Spend Caps]
-      summary: Lift an ENFORCED Google Cloud project spend cap for the remainder of the month
-      description: Requires scope `caps:write`. Sets `spendCap.inputState = AWAITING_NEXT_PERIOD`.
+      summary: Remove a configured project monthly AI cap and delete its IAM Deny policy if active
+      description: Requires scope `caps:write`.
       parameters:
         - name: project_id
           in: path
@@ -1055,7 +1071,26 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Spend cap lift status
+          description: Project cap removed
+        "404":
+          description: No project cap configured for this project
+
+  /v1/caps/projects/{project_id}/lift:
+    post:
+      tags: [Project Spend Caps]
+      summary: Lift an ENFORCED project AI cap for the remainder of the month
+      description: >-
+        Requires scope `caps:write`. In default `log_iam_deny` mode (no billing permissions required), marks the cap
+        `AWAITING_NEXT_PERIOD` and deletes `gcp-ai-caps-project-cap` so access resumes within ~30-60 seconds. In
+        optional `cloud_billing` mode, sets `spendCap.inputState = AWAITING_NEXT_PERIOD`.
+      parameters:
+        - name: project_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Project cap lift status
 
   /v1/audit-logs:
     get:
@@ -2220,7 +2255,8 @@ components:
     BillingSync:
       type: object
       properties:
-        status: { type: string, enum: [ok, disabled, not_configured, permission_required, error] }
+        status: { type: string, enum: [ok, not_required, disabled, not_configured, permission_required, error] }
+        mode: { type: string, enum: [log_iam_deny, cloud_billing] }
         message: { type: ["string", "null"] }
         billing_account: { type: ["string", "null"] }
         required_role: { type: ["string", "null"], example: roles/billing.costsManager }
@@ -2232,6 +2268,25 @@ components:
         project_id: { type: string }
         in_workspace: { type: boolean }
         configured: { type: ["object", "null"] }
+        iam_deny_cap:
+          type: ["object", "null"]
+          description: "Billing-free log-token SKU cost + IAM Deny v2 (`gcp-ai-caps-project-cap`) enforcement status"
+          properties:
+            policy_id: { type: string, example: gcp-ai-caps-project-cap }
+            period: { type: string, example: "2026-11" }
+            state: { type: ["string", "null"], enum: [CONFIGURED, ENFORCED, AWAITING_NEXT_PERIOD, null] }
+            enforcement_backend: { type: string, enum: [iam_deny, notify_only] }
+            enforcement_status: { type: string, enum: [none, propagating, enforced, notify_only] }
+            services: { type: array, items: { type: string } }
+            amount: { type: ["number", "null"] }
+            currency: { type: ["string", "null"] }
+            current_spend: { type: number }
+            current_spend_usd: { type: number }
+            utilization_pct: { type: ["number", "null"] }
+            lifted_period: { type: ["string", "null"] }
+            enforced_at: { type: ["string", "null"], format: date-time }
+            policy_exists: { type: boolean }
+            policy_error: { type: ["string", "null"] }
         cloud_billing_spend_cap:
           type: ["object", "null"]
           properties:

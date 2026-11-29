@@ -27,7 +27,8 @@ def _step(name: str, fn) -> dict:
         out = fn()
         if isinstance(out, dict):
             keep = {k: v for k, v in out.items() if k in ("evaluated", "blocked", "deferred", "checked", "changed",
-                                                          "notified", "applied", "skipped", "telemetry_ok", "dry_run")}
+                                                          "notified", "applied", "skipped", "telemetry_ok", "dry_run",
+                                                          "failed", "result", "period")}
             if "violations" in out:
                 keep["violations"] = len(out["violations"])
             return dict(keep, ok=True)
@@ -38,15 +39,20 @@ def _step(name: str, fn) -> dict:
 
 
 def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
-    from . import groups, model_access, quotas, user_model_rules
+    from . import groups, model_access, quotas, spend_caps, user_model_rules
     out = {"model_rules": _step("model_rules", lambda: user_model_rules.evaluate_all(ctx, dry_run=dry_run,
                                                                                      trigger=trigger))}
+    if not spend_caps.billing_budget_mode(ctx.config):
+        out["project_caps"] = _step("project_caps", lambda: spend_caps.enforce_project_caps(
+            ctx, dry_run=dry_run, trigger=trigger, use_job_if_configured=False,
+        ))
     if dry_run:
         return out
     out["group_sync"] = _step("group_sync", lambda: groups.sync_all(ctx))
     out["quota_requests"] = _step("quota_requests", lambda: quotas.refresh_pending(ctx))
     out["rate_limit_thresholds"] = _step("rate_limit_thresholds", lambda: quotas.check_thresholds(ctx))
-    out["project_caps"] = _step("project_caps", lambda: notify_enforced_project_caps(ctx))
+    if spend_caps.billing_budget_mode(ctx.config):
+        out["project_caps"] = _step("project_caps", lambda: notify_enforced_project_caps(ctx))
     out["model_lifecycle"] = _step("model_lifecycle", lambda: notify_model_lifecycle(ctx))
     doc, _ = ctx.store.load(STATE_DOC)
     last = parse_rfc3339(doc.get("last_reconcile")) if doc.get("last_reconcile") else None

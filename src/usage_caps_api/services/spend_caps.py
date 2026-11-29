@@ -1,27 +1,35 @@
-"""Project-level Google Cloud Spend Caps via Cloud Billing Budget API v1.
+"""Project-level monthly AI Spend Caps — 100% billing-free by default (log tokens x official SKU prices + IAM Deny v2),
+with optional Cloud Billing Budget API v1 hard-cap sync when explicitly enabled (`SPEND_CAPS_ENABLED=true` +
+`BILLING_ACCOUNT_ID`).
 
-Manages Cloud Billing spend cap budgets for workspace projects targeting Gemini Platform
-(`services/C7E2-9256-1C43`). Includes all safety guards from `ai-control-plane`:
-- Workspace project allowlist (never pauses projects outside workspace scope)
-- Currency guard: the cap amount must be in the billing account currency (`monthly_usd` for USD accounts, or
-  `amount` + `currency`); no FX conversion is ever applied
-- 60-char display name check (`GCP AI Cap: <project_id>`)
-- Strict ownership verification (`_not_owned`: exact project number + Gemini Platform service + spendCap present)
-- Explicit administrator lift (`AWAITING_NEXT_PERIOD`) for ENFORCED caps.
+Default mode (`log_iam_deny` — zero Cloud Billing permissions required):
+- Measures each workspace project's month-to-date AI cost across ALL callers (attributed users, service accounts,
+  and unattributed calls) from logs x public Cloud Billing Catalog SKU list prices in any ISO 4217 currency.
+- Enforces breached `hard_cap` projects via a dedicated IAM Deny v2 policy (`gcp-ai-caps-project-cap`) on
+  `projects/{project}` denying `principalSet://goog/public:all` while exempting control-plane SAs, protected admins,
+  and optional per-project `exceptions`.
+- Supports `POST /v1/caps/projects/{project_id}/lift` (sets `AWAITING_NEXT_PERIOD`, deletes `gcp-ai-caps-project-cap`),
+  `DELETE /v1/caps/projects/{project_id}`, automatic next-month reset, G3 fail-closed telemetry guard, `notify_only`
+  mode (e.g. no-org projects), and Enforcer Job 2-SA separation.
+
+Optional Cloud Billing mode (`cloud_billing`, when `SPEND_CAPS_ENABLED=true` and `BILLING_ACCOUNT_ID` is set):
+- Manages Cloud Billing spend cap budgets targeting Gemini Platform (`services/C7E2-9256-1C43`) with workspace
+  allowlist, currency guard, 60-char display name check, ownership verification, and explicit lift.
 """
 
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import decimal
 import logging
 import re
 import urllib.parse
 
-from .. import config
+from .. import auth, config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
-from . import audit, chargeback, webhooks
+from . import audit, chargeback, enforcers, pricing as pricing_svc, usage as usage_svc, webhooks
 
 LOG = logging.getLogger("usage_caps_api.spend_caps")
 
@@ -40,6 +48,7 @@ ENFORCED = "ENFORCED"
 AWAITING_NEXT_PERIOD = "AWAITING_NEXT_PERIOD"
 STATES = ("STATE_UNSPECIFIED", CONFIGURED, ENFORCED, AWAITING_NEXT_PERIOD)
 MAX_AMOUNT = 1e9
+MAX_EXCEPTIONS = 100
 LOOKUP_TTL = 24 * 3600
 LIVE_CAPS_TTL = 60
 
@@ -59,6 +68,11 @@ def account_id(cfg: dict) -> str:
     raw = (((cfg or {}).get("workspace") or {}).get("billing") or {}).get("account_id") or ""
     val = raw.strip().upper() if isinstance(raw, str) else ""
     return val if config.ACCOUNT_RE.match(val) else ""
+
+
+def billing_budget_mode(cfg: dict) -> bool:
+    """True only when the customer explicitly opted into optional Cloud Billing Budgets sync."""
+    return enabled(cfg) and bool(account_id(cfg))
 
 
 def _gate(cfg: dict) -> str | None:
@@ -182,6 +196,424 @@ def _invalidate_live_caps(ctx) -> None:
             cache.delete(("spend_caps", "live", acct))
 
 
+# ---------------------------------------------------------------------------
+# Billing-free Log-Token SKU Cost + IAM Deny v2 Project Caps (default engine)
+# ---------------------------------------------------------------------------
+
+def current_period(ctx, policy: dict | None = None, now: dt.datetime | None = None) -> tuple[str, dt.datetime, dt.datetime]:
+    """Current monthly settlement period (YYYY-MM, start_utc, end_utc) in the policy timezone."""
+    pol = policy or {}
+    tz = str(pol.get("timezone") or ctx.tz_name or "UTC")
+    day = int(pol.get("reset_day_of_month") or 1)
+    at = str(pol.get("reset_time") or "00:00")
+    win = timeutil.period_window("monthly", "calendar", now=now, tz=tz, day=day, at=at)
+    period_key = win["start"].astimezone(timeutil.get_zone(tz)).strftime("%Y-%m")
+    return period_key, win["start"], win["end"]
+
+
+def _validate_cap_services(raw) -> list[str]:
+    if raw is None:
+        return list(config.VALID_SERVICES)
+    if not isinstance(raw, list):
+        raise ApiError("bad_request", "Field 'services' must be a list of service names.")
+    out = []
+    for item in raw:
+        s = config.normalize_service(item)
+        if s not in config.VALID_SERVICES:
+            raise ApiError("bad_request", "Invalid service '%s'. Valid services: %s."
+                           % (s, ", ".join(config.VALID_SERVICES)))
+        if s not in out:
+            out.append(s)
+    if not out:
+        raise ApiError("bad_request", "Field 'services' must contain at least one service.")
+    return out
+
+
+def _validate_cap_exceptions(raw) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_EXCEPTIONS:
+        raise ApiError("bad_request", "Field 'exceptions' must be a list of up to %d principals." % MAX_EXCEPTIONS)
+    out = []
+    for item in raw:
+        uri = identity.principal_uri(item)
+        if not uri:
+            raise ApiError("bad_request", "Invalid principal '%s' in 'exceptions'." % str(item)[:100])
+        if uri not in out:
+            out.append(uri)
+    return out
+
+
+def _protected_exceptions(ctx, policy: dict, extra=()) -> frozenset[str]:
+    """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, protected admins, explicit exceptions)."""
+    hub = ctx.config.get("hub") or {}
+    candidates = [
+        hub.get("runtime_service_account"),
+        auth.runtime_service_account(),
+        hub.get("enforcer_service_account"),
+        *(policy.get("protected_admins") or ()),
+        *(policy.get("breakglass_admins") or ()),
+        *(extra or ()),
+    ]
+    out = set()
+    for item in candidates:
+        uri = identity.principal_uri(item)
+        if uri:
+            out.add(uri)
+    return frozenset(out)
+
+
+def _cap_amount_currency(cfg_item: dict | None) -> tuple[float | None, str]:
+    if not isinstance(cfg_item, dict):
+        return None, "USD"
+    cur = str(cfg_item.get("currency") or "USD").strip().upper()
+    if not CURRENCY_RE.fullmatch(cur):
+        cur = "USD"
+    amt = cfg_item.get("amount")
+    if amt is None:
+        amt = cfg_item.get("monthly_usd")
+    try:
+        return (float(amt) if amt is not None else None), cur
+    except (TypeError, ValueError):
+        return None, cur
+
+
+def _project_counters(usage_res: usage_svc.UsageResult) -> dict[str, dict]:
+    """Combines attributed `users[*].by_project[pid]` and `unattributed[pid]` into per-project model counters."""
+    by_proj: dict[str, dict] = {}
+
+    def _merge(pid: str, src: dict) -> None:
+        if not pid or not isinstance(src, dict):
+            return
+        dst = by_proj.setdefault(pid, {"requests": 0, "total_tokens": 0, "by_model": {}})
+        dst["requests"] += int(src.get("requests") or 0)
+        dst["total_tokens"] += int(src.get("total_tokens") or 0)
+        for model_key, mrec in (src.get("by_model") or {}).items():
+            if not isinstance(mrec, dict):
+                continue
+            mdst = dst["by_model"].setdefault(model_key, {})
+            for k, v in mrec.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    mdst[k] = mdst.get(k, 0) + v
+
+    for rec in (usage_res.users or {}).values():
+        for pid, prec in (rec.get("by_project") or {}).items():
+            _merge(pid, prec)
+    for pid, unrec in (usage_res.unattributed or {}).items():
+        _merge(pid, unrec)
+    return by_proj
+
+
+def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], currency: str) -> dict[str, float]:
+    cur = (currency or "USD").upper()
+    pol_cur = str(policy.get("currency") or (ctx.config.get("pricing") or {}).get("currency") or "USD").upper()
+    if cur == pol_cur:
+        pricing = pricing_svc.resolve_pricing(ctx, policy)
+        return {pid: round(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0), 6) for pid, rec in counters.items()}
+
+    def _usd_to(code: str) -> float | None:
+        if code == "USD":
+            return 1.0
+        pdoc, _ = ctx.store.load("pricing")
+        item = ((pdoc.get("fx") or {}).get("rates") or {}).get(code) or {}
+        r_doc = item.get("rate")
+        if isinstance(r_doc, (int, float)) and r_doc > 0:
+            return float(r_doc)
+        tbl = pricing_svc.resolve_pricing(ctx, dict(policy, currency=code, pricing_source="auto")).table
+        rate = ((tbl.fx or {}) if tbl else {}).get("rate")
+        return float(rate) if isinstance(rate, (int, float)) and rate > 0 else None
+
+    r_from, r_to = _usd_to(pol_cur), _usd_to(cur)
+    if r_from and r_to:
+        pol_pricing = pricing_svc.resolve_pricing(ctx, policy)
+        factor = r_to / r_from
+        return {pid: round(float(pricing_svc.estimate_cost(rec, pol_pricing)[0] or 0.0) * factor, 6)
+                for pid, rec in counters.items()}
+    pricing = pricing_svc.resolve_pricing(ctx, dict(policy, currency=cur))
+    return {pid: round(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0), 6) for pid, rec in counters.items()}
+
+
+def _telemetry_degraded_for(usage_res: usage_svc.UsageResult, project: str) -> bool:
+    if not usage_res.ok:
+        return True
+    degraded = getattr(usage_res, "degraded", ()) or ()
+    return any(project in str(src) or str(src) in ("bigquery", "logging") for src in degraded)
+
+
+def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_map: dict[str, dict[str, float]],
+                         live_st: enforcers.ProjectCapPolicyState | None, backend: str) -> dict:
+    amount, cur = _cap_amount_currency(cfg_item)
+    spend = (spend_map.get(cur) or {}).get(pid, 0.0)
+    spend_usd = (spend_map.get("USD") or {}).get(pid, spend if cur == "USD" else 0.0)
+    util = round((spend / amount) * 100.0, 2) if (amount is not None and amount > 0) else (100.0 if (amount == 0 and cfg_item) else None)
+    live_enforced = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign and live_st.services)
+    lifted_period = cfg_item.get("lifted_period") if isinstance(cfg_item, dict) else None
+    enforced_period = cfg_item.get("enforced_period") if isinstance(cfg_item, dict) else None
+    pending_action = cfg_item.get("pending_action") if isinstance(cfg_item, dict) else None
+    action = (cfg_item.get("action") or "hard_cap") if isinstance(cfg_item, dict) else None
+    services = list(cfg_item.get("services") or config.VALID_SERVICES) if isinstance(cfg_item, dict) else []
+
+    if cfg_item is None and not live_enforced:
+        state = None
+        enf_status = "none"
+    elif action == "notify":
+        state = CONFIGURED
+        enf_status = "notify_only" if (amount is not None and spend >= amount) else "none"
+    elif lifted_period == period:
+        state = AWAITING_NEXT_PERIOD
+        enf_status = "propagating" if live_enforced else "none"
+    elif live_enforced:
+        state = ENFORCED
+        enf_status = "enforced"
+    elif enforced_period == period or (amount is not None and spend >= amount):
+        state = ENFORCED
+        enf_status = "notify_only" if backend == "notify_only" else ("propagating" if pending_action == "enforce" else "none")
+    else:
+        state = CONFIGURED
+        enf_status = "propagating" if pending_action == "release" and live_enforced else "none"
+
+    return {
+        "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
+        "period": period,
+        "state": state,
+        "enforcement_backend": backend,
+        "enforcement_status": enf_status,
+        "services": sorted(live_st.services) if live_enforced else services,
+        "amount": amount,
+        "currency": cur if cfg_item else "USD",
+        "current_spend": spend,
+        "current_spend_usd": spend_usd,
+        "utilization_pct": util,
+        "lifted_period": lifted_period if lifted_period == period else None,
+        "enforced_at": cfg_item.get("enforced_at") if (isinstance(cfg_item, dict) and enforced_period == period) else None,
+        "policy_exists": live_enforced,
+        "policy_error": (live_st.error or ("foreign_policy" if live_st.foreign else None)) if live_st else None,
+    }
+
+
+def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", now: dt.datetime | None = None,
+                         usage_res: usage_svc.UsageResult | None = None,
+                         deny_client: enforcers.DenyPolicyClient | None = None,
+                         use_job_if_configured: bool = False, projects_filter=None) -> dict:
+    """Evaluates billing-free log-based project caps and enforces/releases `gcp-ai-caps-project-cap` via IAM Deny v2."""
+    from . import caps as caps_svc
+    policy = caps_svc.effective_policy(ctx)
+    backend = policy.get("enforcement_backend") or "iam_deny"
+    period, start_utc, end_utc = current_period(ctx, policy, now=now)
+    ctx.store.clear_cache()
+    doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
+    stored = dict(doc.get("projects") or {})
+    managed = set(ctx.all_projects or ())
+
+    if projects_filter is not None:
+        targets = [p for p in dict.fromkeys(projects_filter) if p in managed]
+    else:
+        targets = sorted(p for p in stored if p in managed)
+        if doc.get("active_deny_projects"):
+            for p in doc.get("active_deny_projects") or ():
+                if p in managed and p not in targets:
+                    targets.append(p)
+            targets = sorted(targets)
+
+    if not targets:
+        return {"mode": "dry_run" if dry_run else "apply", "backend": backend, "period": period,
+                "evaluated": 0, "applied": 0, "failed": 0, "result": "noop", "items": []}
+
+    if usage_res is None:
+        usage_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
+    counters = _project_counters(usage_res)
+    currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in targets if stored.get(p)}
+    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
+
+    live_states = (enforcers.read_project_cap_state(ctx, targets, client=deny_client, fresh=True)
+                   if backend != "notify_only" else {})
+
+    plans = []
+    needs_iam_write = False
+    for pid in targets:
+        cfg_item = stored.get(pid)
+        amount, cur = _cap_amount_currency(cfg_item)
+        spend = (spend_map.get(cur) or {}).get(pid, 0.0)
+        live_st = live_states.get(pid)
+        live_exists = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign)
+        lifted = bool(cfg_item and cfg_item.get("lifted_period") == period)
+        prev_enforced = bool(cfg_item and cfg_item.get("enforced_period") == period)
+        action = (cfg_item.get("action") or "hard_cap") if cfg_item else None
+        want_svcs = frozenset(cfg_item.get("services") or config.VALID_SERVICES) if cfg_item else frozenset()
+        exceptions = _protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or ())
+        degraded = _telemetry_degraded_for(usage_res, pid)
+
+        if cfg_item is None:
+            desired_state, desired_svcs = None, frozenset()
+        elif action == "notify":
+            desired_state = CONFIGURED
+            desired_svcs = frozenset()
+        elif lifted:
+            desired_state = AWAITING_NEXT_PERIOD
+            desired_svcs = frozenset()
+        elif amount is not None and spend >= amount:
+            desired_state = ENFORCED
+            desired_svcs = want_svcs
+        elif (prev_enforced or live_exists) and degraded:
+            # G3 fail-closed: hold existing project-cap enforcement while telemetry is degraded.
+            desired_state = ENFORCED
+            desired_svcs = want_svcs or (live_st.services if live_st else frozenset(config.VALID_SERVICES))
+        else:
+            desired_state = CONFIGURED
+            desired_svcs = frozenset()
+
+        if desired_svcs:
+            iam_op = "none" if (live_exists and live_st.services == desired_svcs and live_st.exceptions == exceptions) else (
+                "update" if live_exists else "create"
+            )
+        else:
+            iam_op = "delete" if live_exists else "none"
+        if iam_op != "none":
+            needs_iam_write = True
+        plans.append({
+            "project": pid, "cfg": cfg_item, "amount": amount, "currency": cur, "spend": spend,
+            "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
+            "iam_op": iam_op, "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs and (amount is None or spend < amount)),
+        })
+
+    if dry_run:
+        items = [{"project": p["project"], "state": p["state"], "op": p["iam_op"], "status": "dry_run",
+                  "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
+                  "services": sorted(p["services"])} for p in plans]
+        return {"mode": "dry_run", "backend": backend, "period": period, "evaluated": len(plans),
+                "applied": 0, "failed": 0, "result": "dry_run", "items": items}
+
+    # Notify-only mode (e.g. project without an organization): record breaches and fire webhooks, never touch IAM.
+    if backend == "notify_only":
+        items = []
+        now_str = now_iso()
+
+        def save_notify(d):
+            projs = dict(d.get("projects") or {})
+            for p in plans:
+                rec = projs.get(p["project"])
+                if not isinstance(rec, dict):
+                    continue
+                if p["state"] == ENFORCED:
+                    rec = dict(rec, enforced_period=period, enforced_at=rec.get("enforced_at") or now_str)
+                    rec.pop("pending_action", None)
+                else:
+                    rec = dict(rec)
+                    rec.pop("enforced_period", None)
+                    rec.pop("pending_action", None)
+                projs[p["project"]] = rec
+            d["projects"] = projs
+            return d
+
+        ctx.store.mutate(PROJECT_CAPS_DOC, save_notify)
+        for p in plans:
+            if p["state"] == ENFORCED:
+                webhooks.notify_once(ctx, "project_cap|%s|%s" % (p["project"], period), "project_cap.enforced", {
+                    "project_id": p["project"], "mode": "log_iam_deny", "enforcement_status": "notify_only",
+                    "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
+                    "services": sorted(p["services"]), "period": period,
+                })
+            items.append({"project": p["project"], "state": p["state"], "op": "none", "status": "notify_only",
+                          "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
+                          "services": sorted(p["services"])})
+        return {"mode": "apply", "backend": backend, "period": period, "evaluated": len(plans),
+                "applied": 0, "failed": 0, "result": "notify_only", "items": items}
+
+    # Delegate IAM Deny writes to the privileged Cloud Run Enforcer Job when invoked from the API service.
+    if needs_iam_write and use_job_if_configured and deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
+        now_str = now_iso()
+
+        def mark_pending(d):
+            projs = dict(d.get("projects") or {})
+            active = set(d.get("active_deny_projects") or ())
+            for p in plans:
+                if p["iam_op"] in ("create", "update"):
+                    active.add(p["project"])
+                rec = projs.get(p["project"])
+                if isinstance(rec, dict):
+                    rec = dict(rec)
+                    if p["iam_op"] in ("create", "update"):
+                        rec["enforced_period"] = period
+                        rec["enforced_at"] = rec.get("enforced_at") or now_str
+                        rec["pending_action"] = "enforce"
+                    elif p["iam_op"] == "delete":
+                        rec.pop("enforced_period", None)
+                        rec["pending_action"] = "release"
+                    projs[p["project"]] = rec
+            d["projects"] = projs
+            d["active_deny_projects"] = sorted(active)
+            return d
+
+        ctx.store.mutate(PROJECT_CAPS_DOC, mark_pending)
+        job_res = caps_svc._trigger_enforcer_job(ctx)
+        if job_res:
+            items = [{"project": p["project"], "state": p["state"], "op": p["iam_op"],
+                      "status": "job_started" if p["iam_op"] != "none" else "unchanged",
+                      "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
+                      "services": sorted(p["services"])} for p in plans]
+            return {"mode": "apply", "backend": backend, "period": period, "evaluated": len(plans),
+                    "applied": sum(1 for p in plans if p["iam_op"] != "none"), "failed": 0,
+                    "result": "job_started", "job": job_res, "items": items}
+
+    # Direct IAM Deny v2 apply (inside Enforcer Job or local/test inline execution)
+    items = []
+    applied_cnt = failed_cnt = 0
+    now_str = now_iso()
+    enforced_now, cleared_now = set(), set()
+    for p in plans:
+        res = enforcers.apply_project_cap(ctx, p["project"], p["services"], p["exceptions"],
+                                          dry_run=False, client=deny_client)
+        st = res.get("status")
+        if st in ("applied", "pending"):
+            applied_cnt += 1
+        elif st == "failed":
+            failed_cnt += 1
+        if st != "failed":
+            if p["services"]:
+                enforced_now.add(p["project"])
+            else:
+                cleared_now.add(p["project"])
+        if p["state"] == ENFORCED and st in ("applied", "pending", "unchanged"):
+            webhooks.notify_once(ctx, "project_cap|%s|%s" % (p["project"], period), "project_cap.enforced", {
+                "project_id": p["project"], "mode": "log_iam_deny", "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
+                "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
+                "services": sorted(p["services"]), "period": period,
+            })
+        items.append(dict(res, state=p["state"], amount=p["amount"], currency=p["currency"], current_spend=p["spend"]))
+
+    def persist(d):
+        projs = dict(d.get("projects") or {})
+        active = set(d.get("active_deny_projects") or ())
+        for pid in enforced_now:
+            active.add(pid)
+            if isinstance(projs.get(pid), dict):
+                rec = dict(projs[pid], enforced_period=period, enforced_at=projs[pid].get("enforced_at") or now_str)
+                rec.pop("pending_action", None)
+                projs[pid] = rec
+        for pid in cleared_now:
+            active.discard(pid)
+            if isinstance(projs.get(pid), dict):
+                rec = dict(projs[pid])
+                rec.pop("enforced_period", None)
+                rec.pop("pending_action", None)
+                projs[pid] = rec
+        d["projects"] = projs
+        d["active_deny_projects"] = sorted(active)
+        return d
+
+    ctx.store.mutate(PROJECT_CAPS_DOC, persist)
+    return {
+        "mode": "apply", "backend": backend, "period": period, "evaluated": len(plans),
+        "applied": applied_cnt, "failed": failed_cnt,
+        "result": "failed" if failed_cnt else ("applied" if applied_cnt else "noop"),
+        "items": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional Cloud Billing Budgets sync (only when SPEND_CAPS_ENABLED=true + BILLING_ACCOUNT_ID)
+# ---------------------------------------------------------------------------
+
 def read_live_caps(ctx, *, fresh: bool = False) -> dict:
     out: dict = {"ok": False, "error": None, "error_kind": None, "items": {}, "currency": None}
     reason = _gate(ctx.config)
@@ -241,26 +673,20 @@ def read_live_caps(ctx, *, fresh: bool = False) -> dict:
 
 
 def _billing_sync_view(ctx, live: dict) -> dict:
-    acct = account_id(ctx.config) or None
-    if not enabled(ctx.config):
+    if not billing_budget_mode(ctx.config):
         return {
-            "status": "disabled",
-            "message": live.get("error") or _gate(ctx.config),
-            "billing_account": acct,
-            "required_role": None,
-            "remediation": None,
-        }
-    if not acct:
-        return {
-            "status": "not_configured",
-            "message": live.get("error") or _gate(ctx.config),
+            "status": "not_required",
+            "mode": "log_iam_deny",
+            "message": "Project caps run on log-token SKU cost + IAM Deny v2 (no Cloud Billing permissions required).",
             "billing_account": None,
             "required_role": None,
             "remediation": None,
         }
+    acct = account_id(ctx.config) or None
     if live.get("ok"):
         return {
             "status": "ok",
+            "mode": "cloud_billing",
             "message": None,
             "billing_account": acct,
             "required_role": None,
@@ -270,17 +696,19 @@ def _billing_sync_view(ctx, live: dict) -> dict:
         sa = ((ctx.config.get("hub") or {}).get("runtime_service_account") or "").strip() or "RUNTIME_SERVICE_ACCOUNT"
         return {
             "status": "permission_required",
+            "mode": "cloud_billing",
             "message": live.get("error"),
             "billing_account": acct,
             "required_role": "roles/billing.costsManager",
             "remediation": (
                 "Grant roles/billing.costsManager on billing account %s to serviceAccount:%s "
-                "(requires Billing Account Admin), or set SPEND_CAPS_ENABLED=false if Cloud Billing hard spend caps "
-                "are not used." % (acct, sa)
+                "(requires Billing Account Admin), or set SPEND_CAPS_ENABLED=false to use billing-free "
+                "log-token + IAM Deny v2 project caps." % (acct, sa)
             ),
         }
     return {
         "status": "error",
+        "mode": "cloud_billing",
         "message": live.get("error"),
         "billing_account": acct,
         "required_role": None,
@@ -396,24 +824,47 @@ def _apply_one(ctx, project: str, amount: float, currency: str = "USD", *, dry_r
 
 
 # ---------------------------------------------------------------------------
-# Public REST handlers: GET/PUT /v1/caps/projects* & POST .../lift
+# Public REST handlers: GET/PUT/DELETE /v1/caps/projects* & POST .../lift
 # ---------------------------------------------------------------------------
 
 def list_project_caps(ctx) -> dict:
     """GET /v1/caps/projects"""
+    from . import caps as caps_svc
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
+    if fresh:
+        ctx.store.clear_cache()
     doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
     stored = dict(doc.get("projects") or {})
-    live = read_live_caps(ctx, fresh=fresh)
+    use_billing = billing_budget_mode(ctx.config)
+    live = read_live_caps(ctx, fresh=fresh) if use_billing else {"ok": False, "error": None, "error_kind": None,
+                                                                 "items": {}, "currency": None}
+    policy = caps_svc.effective_policy(ctx)
+    backend = policy.get("enforcement_backend") or "iam_deny"
+    period, start_utc, end_utc = current_period(ctx, policy)
     projects = sorted(set(ctx.all_projects) | set(stored.keys()) | set((live.get("items") or {}).keys()))
+
+    # Compute billing-free log-based spend + live `gcp-ai-caps-project-cap` state for workspace projects.
+    ws_projects = [p for p in projects if p in set(ctx.all_projects)]
+    usage_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=fresh)
+    counters = _project_counters(usage_res)
+    currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in ws_projects if stored.get(p)}
+    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
+    iam_targets = [p for p in ws_projects if p in stored or p in set(doc.get("active_deny_projects") or ())]
+    live_iam = (enforcers.read_project_cap_state(ctx, iam_targets, fresh=fresh)
+                if (iam_targets and backend != "notify_only") else {})
+
     rows = []
     for pid in projects:
         cfg_item = stored.get(pid)
         live_item = (live.get("items") or {}).get(pid)
+        iam_view = (_format_iam_deny_cap(pid, cfg_item, period=period, spend_map=spend_map,
+                                         live_st=live_iam.get(pid), backend=backend)
+                    if pid in set(ctx.all_projects) else None)
         rows.append({
             "project_id": pid,
             "in_workspace": pid in set(ctx.all_projects),
             "configured": cfg_item,
+            "iam_deny_cap": iam_view,
             "cloud_billing_spend_cap": {
                 "budget": live_item["budget"],
                 "amount": live_item["amount"],
@@ -423,21 +874,25 @@ def list_project_caps(ctx) -> dict:
         })
     return {
         "object": "list",
+        "enforcement_mode": "cloud_billing" if use_billing else "log_iam_deny",
+        "billing_required": use_billing,
         "spend_caps_enabled": enabled(ctx.config),
         "billing_account_configured": bool(account_id(ctx.config)),
-        "billing_currency": live.get("currency"),
-        "sync_error": live.get("error"),
+        "billing_currency": live.get("currency") if use_billing else None,
+        "sync_error": live.get("error") if use_billing else None,
         "billing_sync": _billing_sync_view(ctx, live),
+        "period": period,
         "data": rows,
         "total": len(rows),
     }
 
 
 def put_project_cap(ctx) -> dict:
-    """PUT /v1/caps/projects/{project_id} {monthly_usd | amount+currency, action?, apply?, dryRun?}
+    """PUT /v1/caps/projects/{project_id} {monthly_usd | amount+currency, action?, services?, exceptions?, apply?, dryRun?}
 
-    `monthly_usd` is a USD amount (USD billing accounts). For billing accounts in another currency send
-    `amount` + `currency` (ISO 4217, must equal the billing account currency; no FX conversion)."""
+    Works 100% without Cloud Billing permissions by default (log-token SKU cost + IAM Deny v2 `gcp-ai-caps-project-cap`).
+    When optional Cloud Billing Budgets sync is explicitly configured (`SPEND_CAPS_ENABLED=true` + `BILLING_ACCOUNT_ID`),
+    applies the Cloud Billing Budget hard cap instead."""
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if not config.valid_project(project):
         raise ApiError("bad_request", "Path parameter 'project_id' must be a valid GCP project ID.")
@@ -462,8 +917,11 @@ def put_project_cap(ctx) -> dict:
     action = str(body.get("action") or "hard_cap").strip().lower()
     if action not in ("hard_cap", "notify"):
         raise ApiError("bad_request", "Field 'action' must be 'hard_cap' or 'notify'.")
+    services = _validate_cap_services(body.get("services"))
+    exceptions = _validate_cap_exceptions(body.get("exceptions"))
     do_apply = body.get("apply", True)
     dry_run = body.get("dryRun", body.get("dry_run", False))
+    reset_lift = bool(body.get("reset_lift", False))
     if not isinstance(do_apply, bool) or not isinstance(dry_run, bool):
         raise ApiError("bad_request", "Fields 'apply' and 'dryRun' must be booleans.")
 
@@ -473,74 +931,222 @@ def put_project_cap(ctx) -> dict:
         "amount": amount,
         "currency": currency,
         "action": action,
+        "services": services,
+        "exceptions": exceptions,
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
     }
     if not dry_run:
         def save(doc):
             projs = dict(doc.get("projects") or {})
-            projs[project] = record
+            prev = projs.get(project) if isinstance(projs.get(project), dict) else {}
+            merged = dict(record)
+            if prev.get("lifted_period") and not reset_lift:
+                merged["lifted_period"] = prev["lifted_period"]
+            if prev.get("enforced_period"):
+                merged["enforced_period"] = prev["enforced_period"]
+                merged["enforced_at"] = prev.get("enforced_at")
+            projs[project] = merged
             doc["projects"] = projs
-            return record
-        ctx.store.mutate(PROJECT_CAPS_DOC, save)
+            return merged
+        record = ctx.store.mutate(PROJECT_CAPS_DOC, save)
 
+    use_billing = billing_budget_mode(ctx.config)
     apply_result = None
-    if action == "hard_cap" and do_apply:
-        apply_result = _apply_one(ctx, project, amount, currency, dry_run=dry_run)
+    if use_billing:
+        if action == "hard_cap" and do_apply:
+            apply_result = _apply_one(ctx, project, amount, currency, dry_run=dry_run)
+    elif do_apply:
+        if dry_run:
+            # Evaluate dry-run with the candidate record in memory without mutating GCS.
+            from . import caps as caps_svc
+            pol = caps_svc.effective_policy(ctx)
+            period, start_utc, end_utc = current_period(ctx, pol)
+            u_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
+            spend = _project_spend_in_currency(ctx, pol, _project_counters(u_res), currency).get(project, 0.0)
+            will_enforce = action == "hard_cap" and spend >= amount
+            apply_result = {
+                "project": project, "mode": "log_iam_deny", "status": "dry_run",
+                "op": "create" if will_enforce else "none",
+                "state": ENFORCED if will_enforce else CONFIGURED,
+                "amount": amount, "currency": currency, "current_spend": spend,
+                "services": services if will_enforce else [],
+                "period": period,
+            }
+        else:
+            enf = enforce_project_caps(ctx, dry_run=False, trigger="put_project_cap",
+                                       use_job_if_configured=True, projects_filter=[project])
+            item = (enf.get("items") or [{}])[0]
+            st = item.get("status")
+            if st in ("applied", "pending"):
+                res_status = "enforced" if item.get("state") == ENFORCED else "configured"
+            elif st in ("job_started", "notify_only", "failed"):
+                res_status = st
+            else:
+                res_status = "enforced" if item.get("state") == ENFORCED else "configured"
+            apply_result = {
+                "project": project,
+                "mode": "log_iam_deny",
+                "status": res_status,
+                "op": item.get("op"),
+                "state": item.get("state"),
+                "amount": amount,
+                "currency": currency,
+                "current_spend": item.get("current_spend"),
+                "services": item.get("services"),
+                "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
+                "period": enf.get("period"),
+                "job": enf.get("job"),
+                "error": item.get("error"),
+            }
 
     if not dry_run:
         audit.write_audit(ctx, "caps.project.updated", target=project,
                           details={"amount": amount, "currency": currency, "action": action,
+                                   "mode": "cloud_billing" if use_billing else "log_iam_deny",
                                    "apply_result": apply_result})
     return {
         "object": "project_cap",
         "project_id": project,
+        "enforcement_mode": "cloud_billing" if use_billing else "log_iam_deny",
         "dry_run": dry_run,
         "configured": record,
         "apply_result": apply_result,
     }
 
 
-def lift_project_cap(ctx) -> dict:
-    """POST /v1/caps/projects/{project_id}/lift: lifts an ENFORCED Google Cloud spend cap."""
+def delete_project_cap(ctx) -> dict:
+    """DELETE /v1/caps/projects/{project_id}: removes a project cap and deletes `gcp-ai-caps-project-cap` if present."""
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if not config.valid_project(project):
         raise ApiError("bad_request", "Path parameter 'project_id' must be a valid GCP project ID.")
-    reason = _gate(ctx.config)
-    if reason:
-        raise ApiError("not_configured", reason)
-    live = read_live_caps(ctx, fresh=True)
-    if not live["ok"]:
-        raise ApiError("upstream_error", live["error"] or "Failed to read Cloud Billing budgets.")
-    item = live["items"].get(project)
-    if item is None:
-        raise ApiError("not_found", "No managed spend cap found for project '%s'." % project)
-    if item.get("output_state") != ENFORCED:
+    doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
+    if project not in (doc.get("projects") or {}):
+        raise ApiError("not_found", "No project cap configured for project '%s'." % project)
+
+    def remove(d):
+        projs = dict(d.get("projects") or {})
+        projs.pop(project, None)
+        d["projects"] = projs
+        return d
+
+    ctx.store.mutate(PROJECT_CAPS_DOC, remove)
+    enf = (enforce_project_caps(ctx, dry_run=False, trigger="delete_project_cap",
+                                use_job_if_configured=True, projects_filter=[project])
+           if project in set(ctx.all_projects) else {"result": "noop", "items": []})
+    audit.write_audit(ctx, "caps.project.deleted", target=project, details={"enforcement": enf})
+    return {
+        "object": "project_cap_deleted",
+        "project_id": project,
+        "deleted": True,
+        "enforcement": enf,
+    }
+
+
+def lift_project_cap(ctx) -> dict:
+    """POST /v1/caps/projects/{project_id}/lift: lifts an ENFORCED project cap until the next billing period.
+
+    Works 100% without Cloud Billing permissions in default `log_iam_deny` mode (deletes `gcp-ai-caps-project-cap`
+    and sets `AWAITING_NEXT_PERIOD`), or lifts a Cloud Billing Budget spend cap when `cloud_billing` mode is enabled."""
+    project = (ctx.path_params.get("project_id") or "").strip().lower()
+    if not config.valid_project(project):
+        raise ApiError("bad_request", "Path parameter 'project_id' must be a valid GCP project ID.")
+
+    if billing_budget_mode(ctx.config):
+        live = read_live_caps(ctx, fresh=True)
+        if not live["ok"]:
+            raise ApiError("upstream_error", live["error"] or "Failed to read Cloud Billing budgets.")
+        item = live["items"].get(project)
+        if item is None:
+            raise ApiError("not_found", "No managed spend cap found for project '%s'." % project)
+        if item.get("output_state") != ENFORCED:
+            return {
+                "object": "project_cap_lift",
+                "project_id": project,
+                "status": "not_enforced",
+                "current_state": item.get("output_state"),
+                "budget": item.get("budget"),
+                "message": "Project spend cap is not currently ENFORCED.",
+            }
+        try:
+            problem = _not_owned(ctx, project, item)
+            if problem:
+                return {"object": "project_cap_lift", "project_id": project, "status": "not_owned", "message": problem}
+            ctx.rest("PATCH", "%s/%s" % (BUDGETS_V1, item["budget"]),
+                     params={"updateMask": "spendCap.inputState"},
+                     json_body={"spendCap": {"inputState": AWAITING_NEXT_PERIOD}})
+        except GcpError as err:
+            raise ApiError("upstream_error", "Failed to lift spend cap (%s)." % err.kind)
+
+        _invalidate_live_caps(ctx)
+        audit.write_audit(ctx, "caps.project.lifted", target=project, details={"budget": item["budget"]})
+        webhooks.dispatch_event(ctx, "project_cap.lifted", {"project_id": project, "budget": item["budget"], "actor": ctx.caller.id})
         return {
             "object": "project_cap_lift",
             "project_id": project,
-            "status": "not_enforced",
-            "current_state": item.get("output_state"),
-            "budget": item.get("budget"),
-            "message": "Project spend cap is not currently ENFORCED.",
+            "status": "lifted",
+            "budget": item["budget"],
+            "message": "Spend cap lifted until next month. Google Cloud resumes Gemini Platform usage within ~1 hour.",
         }
-    try:
-        problem = _not_owned(ctx, project, item)
-        if problem:
-            return {"object": "project_cap_lift", "project_id": project, "status": "not_owned", "message": problem}
-        ctx.rest("PATCH", "%s/%s" % (BUDGETS_V1, item["budget"]),
-                 params={"updateMask": "spendCap.inputState"},
-                 json_body={"spendCap": {"inputState": AWAITING_NEXT_PERIOD}})
-    except GcpError as err:
-        raise ApiError("upstream_error", "Failed to lift spend cap (%s)." % err.kind)
 
-    _invalidate_live_caps(ctx)
-    audit.write_audit(ctx, "caps.project.lifted", target=project, details={"budget": item["budget"]})
-    webhooks.dispatch_event(ctx, "project_cap.lifted", {"project_id": project, "budget": item["budget"], "actor": ctx.caller.id})
+    # Default billing-free `log_iam_deny` lift
+    from . import caps as caps_svc
+    policy = caps_svc.effective_policy(ctx)
+    backend = policy.get("enforcement_backend") or "iam_deny"
+    period, start_utc, end_utc = current_period(ctx, policy)
+    ctx.store.clear_cache()
+    doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
+    cfg_item = (doc.get("projects") or {}).get(project)
+    if not isinstance(cfg_item, dict):
+        raise ApiError("not_found", "No project cap configured for project '%s'." % project)
+    live_iam = (enforcers.read_project_cap_state(ctx, [project], fresh=True).get(project)
+                if (project in set(ctx.all_projects) and backend != "notify_only") else None)
+    live_exists = bool(live_iam and live_iam.exists and not live_iam.error and not live_iam.foreign)
+    amount, cur = _cap_amount_currency(cfg_item)
+    u_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
+    spend = _project_spend_in_currency(ctx, policy, _project_counters(u_res), cur).get(project, 0.0)
+    is_enforced = live_exists or cfg_item.get("enforced_period") == period or (
+        cfg_item.get("action", "hard_cap") == "hard_cap" and cfg_item.get("lifted_period") != period
+        and amount is not None and spend >= amount
+    )
+    if not is_enforced:
+        cur_state = AWAITING_NEXT_PERIOD if cfg_item.get("lifted_period") == period else CONFIGURED
+        return {
+            "object": "project_cap_lift",
+            "project_id": project,
+            "mode": "log_iam_deny",
+            "status": "not_enforced",
+            "current_state": cur_state,
+            "period": period,
+            "message": "Project AI cap is not currently ENFORCED.",
+        }
+
+    def mark_lifted(d):
+        projs = dict(d.get("projects") or {})
+        rec = dict(projs.get(project) or cfg_item)
+        rec["lifted_period"] = period
+        rec["lifted_at"] = now_iso()
+        rec["lifted_by"] = ctx.caller.id
+        rec.pop("enforced_period", None)
+        projs[project] = rec
+        d["projects"] = projs
+        return d
+
+    ctx.store.mutate(PROJECT_CAPS_DOC, mark_lifted)
+    enf = enforce_project_caps(ctx, dry_run=False, trigger="lift_project_cap", usage_res=u_res,
+                               use_job_if_configured=True, projects_filter=[project])
+    audit.write_audit(ctx, "caps.project.lifted", target=project,
+                      details={"mode": "log_iam_deny", "period": period, "enforcement": enf})
+    webhooks.dispatch_event(ctx, "project_cap.lifted", {
+        "project_id": project, "mode": "log_iam_deny", "period": period, "actor": ctx.caller.id,
+    })
     return {
         "object": "project_cap_lift",
         "project_id": project,
+        "mode": "log_iam_deny",
         "status": "lifted",
-        "budget": item["budget"],
-        "message": "Spend cap lifted until next month. Google Cloud resumes Gemini Platform usage within ~1 hour.",
+        "state": AWAITING_NEXT_PERIOD,
+        "period": period,
+        "enforcement": enf,
+        "message": "Project AI cap lifted until next period. IAM Deny policy removed (access resumes within ~30-60s).",
     }

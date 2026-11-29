@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.4.2" src="https://img.shields.io/badge/API-1.4.2-1A73E8">
+  <img alt="API 1.4.3" src="https://img.shields.io/badge/API-1.4.3-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -520,7 +520,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.4.2, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.4.3, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
@@ -556,6 +556,7 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.4
 | Groups | GET | `/v1/users/{email}/groups` | `usage:read` or `caps:read` |
 | Project caps | GET | `/v1/caps/projects` | `caps:read` |
 | Project caps | PUT | `/v1/caps/projects/{project_id}` | `caps:write` |
+| Project caps | DELETE | `/v1/caps/projects/{project_id}` | `caps:write` |
 | Project caps | POST | `/v1/caps/projects/{project_id}/lift` | `caps:write` |
 | Models | GET | `/v1/models` | `models:read` |
 | Models | POST | `/v1/models/sync` | `models:write` |

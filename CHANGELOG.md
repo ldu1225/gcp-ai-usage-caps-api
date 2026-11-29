@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.3] - 2026-11-29
+*100% 빌링 권한 무의존 완성: 프로젝트 월간 하드캡(`/v1/caps/projects*`) 기본 엔진을 로그 토큰 × 공식 SKU + IAM Deny v2로 전환*
+*100% billing-permission-free across every endpoint: project monthly hard caps (`/v1/caps/projects*`) now run on log-token SKU cost + IAM Deny v2 by default*
+
+- **프로젝트 월간 AI 하드캡, Cloud Billing 계정 권한 없이 100% 동작 (기본값 `log_iam_deny`)**:
+  - 기존에는 `/v1/caps/projects`가 Cloud Billing Budgets API(`roles/billing.costsManager`)에만 의존해 빌링 접근 권한이 없는 고객사(MSP/리셀러 포함)에서 프로젝트 월간 캡을 적용할 수 없었습니다.
+  - 이제 기본 모드(`log_iam_deny`)가 프로젝트 전체의 로그 토큰 × 공개 Cloud Billing Catalog 공식 SKU 비용(귀속·미귀속 호출 합산, USD/KRW 등 모든 ISO 4217 통화 지원)을 계산하고, 한도 초과 시 전용 IAM Deny v2 정책 `gcp-ai-caps-project-cap`(`principalSet://goog/public:all`, 컨트롤플레인 SA·보호 관리자·명시 예외 제외)으로 프로젝트의 모든 AI 호출(Gemini Platform·Antigravity·Gemini Enterprise 선택 가능)을 즉시 HTTP 403 차단합니다.
+  - `POST /v1/caps/projects/{project_id}/lift`(당월 해제 `AWAITING_NEXT_PERIOD`, 약 30~60초 내 200 복구) · `DELETE /v1/caps/projects/{project_id}`(캡 삭제 및 정책 제거) · 익월 자동 리셋 · G3 부분 장애 시 해제 보류 · 조직 없는 프로젝트 `notify_only` · 실시간 Pub/Sub 트리거 및 Enforcer Job 2-SA 분리를 모두 지원합니다.
+  - 선택적으로 Cloud Billing Budgets 연동을 원하는 고객만 `--spend-caps --billing-account`를 켜면 기존 `cloud_billing` 모드도 그대로 사용할 수 있습니다.
+- **자체 감사 및 실환경 로그 보강 (Self-audit hardening)**:
+  - 일일 가격 동기화(`POST /v1/internal/pricing/sync`)가 전역 정책 통화 외에 `project_caps.json`에 설정된 비-USD 통화(예: KRW)의 공식 환율도 자동 동기화하며, 전역 정책과 프로젝트 캡의 통화가 다를 때 계약 단가(`model_overrides`/`model_prices`)를 공식 환율로 정확히 환산합니다.
+  - `GET /v1/caps/projects`가 캡이 설정되었거나 활성 차단 정책이 있는 프로젝트만 IAM Deny 상태를 조회하도록 최적화했습니다.
+  - 집행 서비스 계정(`ai-usage-caps-enforcer`)에 읽기 전용 `roles/cloudquotas.viewer`와 `roles/monitoring.viewer`를 부여해(`scripts/deploy.sh`, `terraform/main.tf`) 5분 주기 Enforcer Job의 보류 쿼터 상태 갱신과 시간별 레이트리밋 임계치 웹훅 점검 시 403 오류를 제거했습니다.
+
 ## [1.4.2] - 2026-11-29
 *엔터프라이즈 조직 정책 · CMEK · VPC-SC · 기존 환경 수용 · 비-USD 예산 캡 · 최소 권한 설치 · Cloud Shell · 조직 없는 프로젝트 전 시나리오 실환경 검증*
 *Full enterprise matrix verified live on GCP: org policies, CMEK, VPC-SC, existing sinks/datasets, non-USD spend caps, least-privilege installer, Cloud Shell, no-org projects*
