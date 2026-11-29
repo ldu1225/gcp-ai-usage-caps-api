@@ -37,6 +37,11 @@ CALLER_PROBES = (
     ("storage.googleapis.com", "https://storage.googleapis.com/storage/v1/b?project={p}&maxResults=1"),
 )
 INSTALLER_LEVEL = "caps_installer"
+# Organization / folder level reads and writes of the runtime (org policy model governance, folder/org scope
+# discovery, aggregated sinks, scope-level deny policies). Their target is outside every perimeter, so a hub inside a
+# perimeter that restricts these services needs an egress rule (resources "*") for its service accounts.
+ORG_EGRESS_SERVICES = ("orgpolicy.googleapis.com", "logging.googleapis.com", "cloudresourcemanager.googleapis.com",
+                       "iam.googleapis.com")
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +332,60 @@ def egress_yaml(identities, services, target_number: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def org_egress_yaml(identities, services) -> str:
+    lines = ["- egressFrom:", "    identities:"] + ["    - %s" % i for i in identities] + ["  egressTo:"]
+    lines += _yaml_ops(services)
+    lines += ["    resources:", "    - \"*\""]
+    return "\n".join(lines) + "\n"
+
+
+def _egress_to_any(rules, sas) -> bool:
+    """True when some egress rule lets every product SA (or any identity) reach resources '*'."""
+    for rule in rules or []:
+        frm = (rule or {}).get("egressFrom") or {}
+        to = (rule or {}).get("egressTo") or {}
+        ids = {str(i).lower() for i in frm.get("identities") or []}
+        any_id = str(frm.get("identityType") or "") in ANY_IDENTITY_TYPES
+        if "*" in [str(r) for r in to.get("resources") or []] and (any_id or all(s.lower() in ids for s in sas)):
+            return True
+    return False
+
+
+def org_egress_commands(run, per: dict, services) -> list[str]:
+    sas = ["serviceAccount:%s" % run.runtime_sa, "serviceAccount:%s" % run.enforcer_sa]
+    pname = per["name"].rsplit("/", 1)[-1]
+    fname = "vpcsc-egress-hub-org-%s.yaml" % run.hub
+    return ["cat > %s <<'YAML'\n%sYAML" % (fname, org_egress_yaml(sas, services)),
+            "# Merge with the perimeter's existing egress rules first (--set-egress-policies REPLACES them):\n"
+            "# gcloud access-context-manager perimeters update %s --policy=%s --set-egress-policies=%s"
+            % (pname, per["policy"], fname)]
+
+
+def hub_org_egress_check(run) -> dict | None:
+    """vpcsc.hub_org_egress: hub perimeter vs organization/folder-level calls of the runtime and enforcer."""
+    per = run.fact(run.hub, "perimeter")
+    if not per:
+        return None
+    services = [s for s in ORG_EGRESS_SERVICES if s in _restricted(per["status"])]
+    if not services:
+        return None
+    title = ("허브 경계의 조직/폴더 수준 호출", "Hub perimeter egress to organization/folder level")
+    sas = ["serviceAccount:%s" % run.runtime_sa, "serviceAccount:%s" % run.enforcer_sa]
+    if _egress_to_any(per["status"].get("egressPolicies"), sas):
+        return check("vpcsc.hub_org_egress", "vpcsc", "pass", *title,
+                     "Perimeter '%s' has an egress rule to '*' for the runtime and enforcer service accounts."
+                     % per["title"])
+    return check("vpcsc.hub_org_egress", "vpcsc", "warn", *title,
+                 "The hub is inside perimeter '%s', which restricts %s. Organization- and folder-level resources "
+                 "(organization policies for model governance, folder/organization scope discovery and sinks, "
+                 "scope-level deny policies, custom constraints) are outside every perimeter, so these calls of the "
+                 "runtime/enforcer are refused (live: NO_MATCHING_ACCESS_LEVEL on organizations/*/customConstraints "
+                 "and folders/*/sinks) until the egress rule below is added. Project-level caps, usage and "
+                 "enforcement inside the perimeter are unaffected." % (per["title"], ", ".join(services)),
+                 impact=["model_governance", "scope"], commands=org_egress_commands(run, per, services),
+                 data={"services": services}, docs_url=DOCS["vpcsc"])
+
+
 def cross_project_check(run, managed: str) -> dict | None:
     """vpcsc.cross_project for one managed project (None when there is nothing to say)."""
     title = ("허브-관리 프로젝트 간 VPC-SC 경로", "Hub <-> managed project VPC-SC path")
@@ -427,6 +486,18 @@ def denials_check(run) -> dict | None:
         return None
     items = run.vpcsc_denials[:20]
     caller_only = getattr(run, "identity_mode", "caller") != "caller"
+    org_level = all(("/organizations/" in d["what"] or "/folders/" in d["what"]) for d in items)
+    hub_per = run.fact(run.hub, "perimeter")
+    if org_level and hub_per:
+        services = sorted({d["service"] for d in items if d["service"]} & set(ORG_EGRESS_SERVICES)) or \
+            list(ORG_EGRESS_SERVICES)
+        return check("vpcsc.denials", "vpcsc", "warn", "VPC-SC 차단 관측", "VPC-SC denials observed",
+                     "Only organization/folder-level reads were refused by VPC Service Controls (%s): the hub "
+                     "perimeter '%s' needs an egress rule to '*' for the product service accounts (see "
+                     "vpcsc.hub_org_egress). Project-level operation is unaffected."
+                     % ("; ".join("%s %s" % (d["service"], d["what"]) for d in items), hub_per["title"]),
+                     impact=["model_governance", "scope"], commands=org_egress_commands(run, hub_per, services),
+                     data={"denials": items}, docs_url=DOCS["vpcsc"])
     return check("vpcsc.denials", "vpcsc", "warn" if caller_only else "fail", "VPC-SC 차단 관측",
                  "VPC-SC denials observed",
                  "Requests were refused by VPC Service Controls during the readiness run: %s. The identity running "

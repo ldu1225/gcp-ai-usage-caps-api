@@ -222,6 +222,7 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
     if run.wants("vpcsc"):
         for pid in run.projects[1:]:
             out += _guard(run, net_mod.cross_project_check, pid)
+        out += _guard(run, net_mod.hub_org_egress_check)
         out += _guard(run, net_mod.denials_check)
     if run.wants("bigquery"):
         out += _guard(run, data_mod.location_consistency_check)

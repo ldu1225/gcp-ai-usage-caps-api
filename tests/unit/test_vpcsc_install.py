@@ -226,5 +226,55 @@ class VpcEgressTests(PrivatePoolScriptTests):
             self.assertEqual(one(ok, "network.vpc.subnet", HUB)["status"], "pass")
 
 
+class HubOrgEgressTests(unittest.TestCase):
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"CAPS_INSTALLER_ACCOUNT": "admin@example.com"}, clear=False)
+        self._env.start()
+        os.environ.pop("K_SERVICE", None)
+
+    def tearDown(self):
+        self._env.stop()
+
+    def _cloud(self, egress=None):
+        cloud = PerimeterCloud(caller_blocked=False)
+        cloud.perimeters[0]["status"]["restrictedServices"] += ["orgpolicy.googleapis.com", "iam.googleapis.com"]
+        if egress is not None:
+            cloud.perimeters[0]["status"]["egressPolicies"] = egress
+        return cloud
+
+    def test_hub_perimeter_without_org_egress_warns_with_yaml(self):
+        report = readiness.run_readiness(make_ctx(self._cloud()))
+        c = one(report, "vpcsc.hub_org_egress")
+        self.assertEqual(c["status"], "warn")
+        cmds = "\n".join(c["remediation"]["commands"])
+        self.assertIn("egressFrom", cmds)
+        self.assertIn('- "*"', cmds)
+        self.assertIn("serviceName: orgpolicy.googleapis.com", cmds)
+        self.assertIn("--set-egress-policies=vpcsc-egress-hub-org-%s.yaml" % HUB, cmds)
+
+    def test_existing_egress_rule_passes(self):
+        from tests.unit.test_readiness import ENFORCER, RUNTIME
+        rule = [{"egressFrom": {"identities": ["serviceAccount:%s" % RUNTIME, "serviceAccount:%s" % ENFORCER]},
+                 "egressTo": {"resources": ["*"], "operations": [{"serviceName": "orgpolicy.googleapis.com"}]}}]
+        report = readiness.run_readiness(make_ctx(self._cloud(rule)))
+        self.assertEqual(one(report, "vpcsc.hub_org_egress")["status"], "pass")
+
+    def test_org_level_only_denials_are_a_warning_not_a_blocker(self):
+        from usage_caps_api.services import readiness_network as net
+        from usage_caps_api.services.readiness_core import Run
+        ctx = make_ctx(self._cloud())
+        run = Run(ctx, [HUB, SPOKE], {"vpcsc"})
+        run.identity_mode = "caller"
+        run.set_fact(HUB, "perimeter", {"name": "accessPolicies/77/servicePerimeters/caps_perim", "title": "caps",
+                                        "policy": "77", "status": {"restrictedServices": ["orgpolicy.googleapis.com"]}})
+        run.note_vpcsc("", "orgpolicy.googleapis.com", "/v2/organizations/1/customConstraints")
+        run.note_vpcsc("", "logging.googleapis.com", "/v2/folders/2/sinks")
+        c = net.denials_check(run)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("egressFrom", "\n".join(c["remediation"]["commands"]))
+        run.note_vpcsc(HUB, "storage.googleapis.com", "/storage/v1/b/x/o/y")
+        self.assertEqual(net.denials_check(run)["status"], "fail")
+
+
 if __name__ == "__main__":
     unittest.main()
