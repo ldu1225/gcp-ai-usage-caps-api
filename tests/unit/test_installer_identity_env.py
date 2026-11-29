@@ -236,6 +236,39 @@ class FreshCapsStatusTest(unittest.TestCase):
             self.assertEqual(ctx.store.clear_cache.call_count, expected)
 
 
+class LiveDenyWithoutSuspensionRecordTest(unittest.TestCase):
+    """IAM Deny live for an over-cap person before (or without) the suspension record -> status suspended."""
+
+    def test_over_cap_deny_without_record_is_suspended(self):
+        from tests.unit import test_groups
+
+        class _Case(test_groups._GroupBase):  # pylint: disable=protected-access
+            def runTest(self):
+                pass
+
+        case = _Case()
+        case.setUp()
+        try:
+            case.group("team", ["a@company.com", "b@company.com"])
+            case.spend("a@company.com", "b@company.com")
+            st, _ = case.req("PUT", "/v1/caps/groups/team", {"type": "limit", "cost_cap": 1.0, "pool": "shared"})
+            self.assertEqual(st, 200)
+            st, run = case.req("POST", "/v1/caps/enforce", {"dryRun": False})
+            self.assertIn("a@company.com", run["plan"]["suspend"])
+
+            def drop(doc):
+                doc["suspensions"] = {}
+                return doc
+            case.app.store.mutate("user_caps", drop)
+            st, a = case.req("GET", "/v1/caps/users/a%40company.com?fresh=true")
+            self.assertEqual(a["status"], "suspended", a)
+            self.assertEqual(a["block_source"], "auto_cap")
+            self.assertIn("group:team", a["over_cap_reasons"])
+        finally:
+            for fn, args, kwargs in reversed(case._cleanups):  # pylint: disable=protected-access
+                fn(*args, **kwargs)
+
+
 def _shim(tmp: str, name: str, body: str) -> None:
     path = os.path.join(tmp, name)
     with open(path, "w", encoding="utf-8") as fh:

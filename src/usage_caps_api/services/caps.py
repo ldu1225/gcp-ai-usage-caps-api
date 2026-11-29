@@ -820,7 +820,10 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         susp_active = bool(susp and not _suspension_ended(susp, now))
         susp_global = susp_active and susp.get("projects") is None
         status_scope = "all"
-        if global_block or (blocked_svcs and not susp):
+        # Live IAM Deny entries without a block/rule are an automatic cap suspension when the person (or one of
+        # their shared group pools) is over cap: the deny can be applied (real-time path, group pool) before or
+        # without the suspension record, which used to show status=blocked with no block_source.
+        if global_block or (blocked_svcs and not susp and not over):
             status = "blocked"
         elif blocked_svcs or susp_global:
             status = "suspended"
