@@ -2178,8 +2178,8 @@ components:
         blocked_services: { type: array, items: { type: string } }
         enforcement_status:
           type: string
-          enum: [none, propagating, enforced]
-          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2"
+          enum: [none, propagating, enforced, notify_only]
+          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization)"
 
     PricingSource:
       type: object
@@ -2460,8 +2460,8 @@ components:
           additionalProperties: { type: array, items: { type: string } }
         enforcement_status:
           type: string
-          enum: [none, propagating, enforced]
-          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2"
+          enum: [none, propagating, enforced, notify_only]
+          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization)"
         pending_blocked_services:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }

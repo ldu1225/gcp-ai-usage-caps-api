@@ -129,7 +129,9 @@ def read_effective(ctx, scope: str) -> dict | None:
 def _upstream(err: GcpError, scope: str) -> ApiError:
     if err.kind == "denied":
         return ApiError("forbidden", "The control-plane service account cannot access Organization Policy on %s "
-                        "(grant roles/orgpolicy.policyAdmin, enable orgpolicy.googleapis.com, check VPC-SC)." % scope)
+                        "(grant roles/orgpolicy.policyAdmin on the organization, enable orgpolicy.googleapis.com, "
+                        "check VPC-SC). roles/orgpolicy.policyAdmin can only be granted on an organization: a project "
+                        "without an organization cannot use model access policies." % scope)
     return ApiError("upstream_error", "Organization Policy request failed on %s (%s)." % (scope, err.kind))
 
 

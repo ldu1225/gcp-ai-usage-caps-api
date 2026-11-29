@@ -168,6 +168,59 @@ class BlockingSummaryTest(unittest.TestCase):
         self.assertNotIn("api.run.enabled", tail)
 
 
+class TokenClientNetworkRetryTest(unittest.TestCase):
+    def test_transient_urlerror_is_retried(self):
+        import json as _json
+        import urllib.error
+        from usage_caps_api.tokengcp import StaticTokenGcp
+
+        class _Ok:
+            status = 200
+            headers = {}
+
+            def read(self):
+                return _json.dumps({"ok": True}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        client = StaticTokenGcp("tok", environ={}, gcloud_bin="")
+        calls = []
+
+        def fake_open(req, timeout=0):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise urllib.error.URLError(OSError("temporary failure in name resolution"))
+            return _Ok()
+
+        with mock.patch.object(client._opener, "open", side_effect=fake_open), \
+                mock.patch("usage_caps_api.tokengcp.time.sleep"):  # pylint: disable=protected-access
+            payload, _ = client.request("GET", "https://orgpolicy.googleapis.com/v2/x", quota_project="")
+        self.assertEqual(payload, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        client.pool.shutdown(wait=False)
+        client.subpool.shutdown(wait=False)
+
+
+class NotifyOnlyStatusTest(unittest.TestCase):
+    def test_notify_only_block_is_not_reported_as_enforced(self):
+        from usage_caps_api.services import caps
+        row = {"email": "a@x.com", "blocked_services": [], "blocked_projects": {}, "projects": [{"project": "p"}],
+               "_desired_blocked_services": ["gemini_platform"], "_desired_blocked_projects": {},
+               "_enforcement_backend": "notify_only"}
+        out = caps._public_user_cap(row)  # pylint: disable=protected-access
+        self.assertEqual(out["enforcement_status"], "notify_only")
+        self.assertEqual(out["blocked_services"], ["gemini_platform"])
+        self.assertEqual(out["projects"][0]["enforcement_status"], "notify_only")
+        row["_enforcement_backend"] = "iam_deny"
+        row.pop("enforcement_status", None)
+        self.assertEqual(caps._public_user_cap(dict(row, _desired_blocked_services=["gemini_platform"]))  # pylint: disable=protected-access
+                         ["enforcement_status"], "propagating")
+
+
 def _shim(tmp: str, name: str, body: str) -> None:
     path = os.path.join(tmp, name)
     with open(path, "w", encoding="utf-8") as fh:

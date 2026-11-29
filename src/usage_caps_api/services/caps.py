@@ -1010,6 +1010,9 @@ def _public_user_cap(row: dict) -> dict:
 
     if not eff_global and not eff_projects:
         enf_status = "none"
+    elif backend != "iam_deny":
+        # notify_only (e.g. a project without an organization): the block is recorded and notified, never enforced.
+        enf_status = "notify_only"
     elif pending_global or pending_projects:
         enf_status = "propagating"
     else:
@@ -1024,7 +1027,8 @@ def _public_user_cap(row: dict) -> dict:
         p_eff = sorted(p_live | p_desired)
         p_pending = sorted(p_desired - p_live) if backend == "iam_deny" else []
         p_out["blocked_services"] = p_eff
-        p_out["enforcement_status"] = "none" if not p_eff else ("propagating" if p_pending else "enforced")
+        p_out["enforcement_status"] = ("none" if not p_eff else "notify_only" if backend != "iam_deny" else
+                                       "propagating" if p_pending else "enforced")
         pub_projects.append(p_out)
 
     out["blocked_services"] = eff_global

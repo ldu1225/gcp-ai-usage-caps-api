@@ -127,8 +127,16 @@ class StaticTokenGcp:
             except urllib.error.URLError as err:
                 if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
                     raise GcpError("timeout", message="request timed out")
+                # Transient connection/DNS failures (seen in Cloud Shell under 16 parallel reads) are retried: a lost
+                # org-policy read would otherwise skip installer adaptations such as domain restricted sharing.
+                if attempt < 3:
+                    time.sleep(0.5 * attempt)
+                    continue
                 raise GcpError("network", message=type(err).__name__)
             except OSError as err:
+                if attempt < 3:
+                    time.sleep(0.5 * attempt)
+                    continue
                 raise GcpError("network", message=type(err).__name__)
             if status == 401 and attempt == 1 and self._gcloud:
                 refresh = True
