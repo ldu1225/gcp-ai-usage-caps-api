@@ -302,15 +302,13 @@ def phase_user_cap(r: Run):
            "status=%s utilization=%s%% cost=%s" % (snap.get("status"), snap.get("utilization_pct"),
                                                    (snap.get("usage") or {}).get("estimated_cost")))
     run = r.enforce()
-    snap = r.user_cap()
-    # The 5-minute scheduler or the real-time Pub/Sub path may already have suspended the identity.
-    r.step("A5 enforce suspends the identity", r.a.test_sa in ((run.get("plan") or {}).get("suspend") or [])
-           or snap.get("status") == "suspended",
+    # With result=job_started the Enforcer Job applies the plan asynchronously, and the 5-minute scheduler or the
+    # real-time Pub/Sub path may already have denied the identity (then it is not in this run's plan). Between the
+    # deny write and the suspension record the snapshot reports "blocked"; both prove the deny entry exists.
+    denied, secs, snap = r.wait_denied(r.a.propagation_wait)
+    r.step("A5 enforce suspends the identity", member_enforced(run, snap, r.a.test_sa) or denied,
            "result=%s gates=%s" % (run.get("result"), [(g["id"], g["status"]) for g in run.get("gates") or []]))
-    # Between the Enforcer writing the IAM Deny entry and persisting the suspension record the snapshot reports
-    # "blocked" (deny present, no suspension yet); both prove the deny entry exists.
-    ok, secs, snap = r.wait_denied(r.a.propagation_wait)
-    r.step("A6 IAM Deny entry present", ok,
+    r.step("A6 IAM Deny entry present", denied,
            "status=%s blocked_services=%s after %.0fs" % (snap.get("status"), snap.get("blocked_services"), secs))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")
     r.step("A7 model call denied (HTTP 403)", ok, "after %.0fs (last HTTP %d)" % (secs, last), deny_propagation_s=secs)
