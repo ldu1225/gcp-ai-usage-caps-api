@@ -63,7 +63,8 @@ API_MEMBER="serviceAccount:${API_SA}"
 ENFORCER_MEMBER="serviceAccount:${ENFORCER_SA}"
 
 # Least-privilege role sets.
-API_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor"
+# Viewer roles let GET /v1/admin/readiness check the subnet/router, Pub/Sub, Scheduler and Cloud Run it depends on.
+API_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
 ENFORCER_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer"
 API_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/serviceusage.serviceUsageConsumer"
 ENFORCER_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer"
@@ -148,6 +149,9 @@ fi
 for member in "$API_MEMBER" "$ENFORCER_MEMBER"; do
   _retry_iam_grant gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="$member" \
     --role="roles/storage.objectAdmin" || die "could not grant ${member} roles/storage.objectAdmin on gs://${STATE_BUCKET}"
+  # storage.buckets.get: lets the runtime tell "no object yet" (day one) from "bucket missing" without a 403.
+  _retry_iam_grant gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="$member" \
+    --role="roles/storage.legacyBucketReader" || warn "could not grant ${member} roles/storage.legacyBucketReader on gs://${STATE_BUCKET}"
 done
 GENERATED_KEY=""
 if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then

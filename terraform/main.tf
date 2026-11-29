@@ -122,6 +122,11 @@ locals {
     "roles/monitoring.viewer",
     "roles/cloudquotas.admin",
     "roles/discoveryengine.editor",
+    # readiness checks of the subnet/router, Pub/Sub, Scheduler and Cloud Run
+    "roles/compute.networkViewer",
+    "roles/pubsub.viewer",
+    "roles/cloudscheduler.viewer",
+    "roles/run.viewer",
   ]
 
   enforcer_roles = [
@@ -368,6 +373,14 @@ resource "google_storage_bucket_iam_member" "enforcer_state_rw" {
   bucket = google_storage_bucket.state.name
   role   = "roles/storage.objectAdmin"
   member = local.enforcer_sa_member
+}
+
+# storage.buckets.get: the runtime tells "no object yet" from "bucket missing" without a 403.
+resource "google_storage_bucket_iam_member" "state_bucket_reader" {
+  for_each = toset([local.api_sa_member, local.enforcer_sa_member])
+  bucket   = google_storage_bucket.state.name
+  role     = "roles/storage.legacyBucketReader"
+  member   = each.value
 }
 
 # 4. Audit dataset(s) + AI Log Router sinks from every project
