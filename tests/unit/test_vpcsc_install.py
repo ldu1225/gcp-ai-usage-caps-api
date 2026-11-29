@@ -148,5 +148,36 @@ class PrivatePoolScriptTests(unittest.TestCase):
         self.assertIn("worker-pools delete \"$CAPS_BUILD_POOL\"", tear)
 
 
+class ScopedPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"CAPS_INSTALLER_ACCOUNT": "admin@example.com"}, clear=False)
+        self._env.start()
+        os.environ.pop("K_SERVICE", None)
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_scoped_policy_without_org_level_policy_warns(self):
+        class Scoped(PerimeterCloud):
+            org_policy = False
+
+            def _route(self, method, url, params, body):
+                if url.endswith("/v1/accessPolicies"):
+                    pols = [{"name": "accessPolicies/77", "scopes": ["folders/10"]}]
+                    if self.org_policy:
+                        pols.append({"name": "accessPolicies/1"})
+                    return {"accessPolicies": pols}
+                if url.endswith("/v1/accessPolicies/1/servicePerimeters"):
+                    return {}
+                return super()._route(method, url, params, body)
+
+        cloud = Scoped(caller_blocked=False)
+        c = one(readiness.run_readiness(make_ctx(cloud)), "vpcsc.scoped_policy_enforcement", HUB)
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("policies create --organization=", c["remediation"]["commands"][0])
+        cloud.org_policy = True
+        self.assertEqual(find(readiness.run_readiness(make_ctx(cloud)), "vpcsc.scoped_policy_enforcement"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

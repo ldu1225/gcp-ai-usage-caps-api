@@ -58,6 +58,10 @@ def org_perimeters(run, org: str):
         run.set_fact(key, "perimeters_err", err)
         return [], err
     tasks = {}
+    scoped = {str(pol.get("name") or ""): bool(pol.get("scopes")) for pol in policies}
+    # Live finding (v1.4.2 VPC-SC verification): perimeters of a folder/project-scoped policy were not enforced
+    # until the organization also had an organization-level (unscoped) access policy.
+    run.set_fact(key, "org_level_policy", any(not s for s in scoped.values()))
     for pol in policies:
         name = str(pol.get("name") or "")
         if name.startswith("accessPolicies/"):
@@ -78,6 +82,7 @@ def org_perimeters(run, org: str):
                 "status": per.get("status") if isinstance(per.get("status"), dict) else {},
                 "spec": per.get("spec") if isinstance(per.get("spec"), dict) else {},
                 "dry_run": bool(per.get("useExplicitDryRunSpec")),
+                "scoped": scoped.get(pname, False),
             })
     err = first_err if (not out and first_err is not None) else None
     run.set_fact(key, "perimeters", out)
@@ -160,6 +165,17 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
             run.adapt("vpcsc_restricted", overlap)
         out.append(check(cid, "vpcsc", status, *title, detail, impact=["usage", "deployment"] if overlap else [],
                          data={"perimeter": summ, "restricted_used": overlap}, docs_url=DOCS["vpcsc"]))
+        if loc["enforced"].get("scoped") and run.fact("org:" + org, "org_level_policy") is False:
+            out.append(check("vpcsc.scoped_policy_enforcement", "vpcsc", "warn",
+                             "범위 지정 정책 경계의 적용 여부", "Scoped-policy perimeter enforcement",
+                             "Perimeter '%s' belongs to the scoped access policy %s, and organization %s has no "
+                             "organization-level access policy. In live testing such perimeters were not enforced "
+                             "until an organization-level policy existed: requests the perimeter should block may "
+                             "still succeed. Create the organization policy (it can stay empty)."
+                             % (summ["title"], summ["policy"], org),
+                             impact=["security"], data={"policy": summ["policy"]}, docs_url=DOCS["vpcsc"],
+                             commands=["gcloud access-context-manager policies create --organization=%s "
+                                       "--title=org-access-policy" % org]))
         if run.is_hub(pid):
             out.extend(_accessible_services(run, pid, summ))
         probe = caller_access_check(run, pid, loc["enforced"], summ)
