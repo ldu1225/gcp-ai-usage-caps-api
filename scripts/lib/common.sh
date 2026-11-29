@@ -32,7 +32,9 @@ run_quiet() {
 }
 
 # Runs a command quietly (no dry-run echo) and returns its status; used for idempotency probes.
-probe() { "$@" >/dev/null 2>&1; }
+# Disable gcloud prompts (e.g. "API [compute.googleapis.com] not enabled... enable? (y/N)") and detach stdin
+# so a probe can never hang waiting for terminal input.
+probe() { CLOUDSDK_CORE_DISABLE_PROMPTS=1 "$@" </dev/null >/dev/null 2>&1; }
 
 trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
 

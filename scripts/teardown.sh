@@ -59,16 +59,16 @@ del gcloud pubsub topics delete "$TOPIC" --project="$HUB"
 del gcloud run jobs delete "${SERVICE_NAME}-enforcer" --region="$REGION" --project="$HUB"
 del gcloud run services delete "$SERVICE_NAME" --region="$REGION" --project="$HUB"
 # Cloud Build private pool + peering created for hubs inside a VPC-SC perimeter (absent otherwise: no-ops).
-if probe gcloud builds worker-pools describe "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB"; then
+if probe gcloud builds worker-pools describe "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB" --quiet; then
   log "Removing the Cloud Build private pool ${CAPS_BUILD_POOL} and its network ${CAPS_BUILD_NETWORK}"
   del gcloud builds worker-pools delete "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB"
 fi
-if probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB"; then
+if probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB" --quiet; then
   # The Cloud Run service/job are deleted above; their Direct VPC egress addresses are released asynchronously.
   for attempt in 1 2 3 4 5 6; do
-    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" || break
+    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" --quiet || break
     del gcloud compute networks subnets delete "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB"
-    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" || break
+    probe gcloud compute networks subnets describe "$CAPS_RUN_SUBNET" --region="$REGION" --project="$HUB" --quiet || break
     [[ "$DRY_RUN" == "1" ]] && break
     sleep 30
   done
@@ -76,7 +76,7 @@ if probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB"
     --project="$HUB"
   del gcloud compute addresses delete "$CAPS_BUILD_RANGE" --global --project="$HUB"
   del gcloud compute networks delete "$CAPS_BUILD_NETWORK" --project="$HUB"
-  probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB" && \
+  probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB" --quiet && \
     warn "network ${CAPS_BUILD_NETWORK} is still in use (Service Networking releases the peering a while after the pool is deleted); re-run teardown later"
 fi
 
