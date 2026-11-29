@@ -485,6 +485,13 @@ Gemini Platform v1beta1 `publishers/google/models`(글로벌, 실패 시 허브 
 `bigquery.datasets.create`, `logging.sinks.create`, `pubsub.topics.create`, `cloudscheduler.jobs.create`.
 관리 프로젝트: `serviceusage.services.enable`, `resourcemanager.projects.getIamPolicy/setIamPolicy`,
 `logging.sinks.create/get`. 권장: `roles/owner` 또는 `roles/editor` + `roles/resourcemanager.projectIamAdmin`.
+Owner 없이 설치할 때의 검증된 최소 사전 정의 역할(허브): `roles/serviceusage.serviceUsageAdmin`,
+`roles/resourcemanager.projectIamAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/run.admin`,
+`roles/secretmanager.admin`, `roles/storage.admin`, `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`,
+`roles/bigquery.user`, `roles/logging.configWriter`, `roles/pubsub.admin`, `roles/cloudscheduler.admin` + 선택
+`roles/iam.roleAdmin`, `roles/aiplatform.user`. 필수 권한이 빠지면 `iam.deployer.permissions`는 `fail`(차단, 자동 조치 불가)이며
+설치 실행 계정(gcloud 계정 또는 `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`) 기준의 부여 명령을 출력합니다. 사전 점검 CLI는
+기본적으로 설치와 같은 gcloud 계정 토큰으로 점검하고, gcloud 토큰이 없을 때만 ADC를 씁니다(`--client adc`로 강제).
 
 > [!NOTE]
 > bindings 모드는 **조건 없는(unconditional)** 바인딩과 코드에 내장된 역할→권한 표(`ROLE_PERMISSIONS`)만 봅니다.

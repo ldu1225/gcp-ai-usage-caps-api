@@ -253,6 +253,19 @@ run gcloud run deploy "$SERVICE_NAME" \
   --set-env-vars="$ENV_VARS" \
   --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
   --cpu=1 --memory=512Mi --max-instances=5
+# --allow-unauthenticated is only a request: when domain restricted sharing refuses the allUsers binding (or the
+# preflight could not read that policy), gcloud prints "Setting IAM policy failed" and the service answers 403 to
+# every caller. Verify the binding and fall back to --no-invoker-iam-check (the API still requires an API key or a
+# Google OIDC token).
+if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticated "* ]]; then
+  if ! gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+       --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
+    info "allUsers run.invoker was refused (domain restricted sharing?); disabling the Cloud Run invoker IAM check instead"
+    gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
+      >/dev/null || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
+  Ask an administrator for an exception to iam.allowedPolicyMemberDomains on ${HUB}, or for run.services.update."
+  fi
+fi
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
   ACTUAL_URL="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" --format='value(status.url)' 2>/dev/null || true)"
   if [[ -n "$ACTUAL_URL" && "${ACTUAL_URL%/}" != "${RUN_URL%/}" ]]; then
