@@ -247,7 +247,7 @@ class Run:
         st, run = self.api("POST", "/v1/caps/enforce", {"dryRun": False})
         return run if st == 200 else {"error": run, "status": st}
 
-    def wait_suspended(self, run: dict, timeout: int = 240) -> dict:
+    def wait_suspended(self, run: dict, timeout: int = 240, want=("suspended",)) -> dict:
         """User cap snapshot after an enforce call. A deployed API delegates the IAM Deny write to the Enforcer
         Cloud Run Job (result=job_started), so the suspension appears asynchronously: poll until the identity is
         suspended/blocked (or the timeout)."""
@@ -255,7 +255,9 @@ class Run:
         if run.get("result") != "job_started":
             return snap
         deadline = time.monotonic() + timeout
-        while snap.get("status") not in ("suspended", "blocked") and time.monotonic() < deadline:
+        # The job writes the IAM Deny entry before it persists the suspension record, so a user is briefly
+        # reported "blocked" (deny present, no record) before "suspended".
+        while snap.get("status") not in want and time.monotonic() < deadline:
             time.sleep(10)
             snap = self.user_cap()
         return snap

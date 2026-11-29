@@ -330,7 +330,7 @@ class E2EAsyncEnforcerTests(unittest.TestCase):
         from tests.unit.test_e2e_script import _load_script
         mod = _load_script()
         run = mod.Run.__new__(mod.Run)
-        states = iter([{"status": "over_cap"}, {"status": "over_cap"}, {"status": "suspended",
+        states = iter([{"status": "over_cap"}, {"status": "blocked"}, {"status": "suspended",
                                                                          "blocked_services": ["aiplatform"]}])
         run.user_cap = lambda: next(states)
         with mock.patch.object(mod.time, "sleep", lambda _s: None):
