@@ -692,6 +692,27 @@ _grant_adopted_sink_writers() {
   return 0
 }
 
+# _warn_duplicate_tables PROJECT DATASET: a log stored BOTH as date-sharded tables (customer sink defaults) and as a
+# partitioned table (our sink before it adopted the customer sink) is a duplicate copy; the API reads one of them.
+# Data is never deleted automatically: print the command instead.
+_warn_duplicate_tables() {
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  local dups
+  dups="$(bq --headless --project_id="$1" ls --format=json --max_results=1000 "$1:$2" 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    names = [t["tableReference"]["tableId"] for t in json.load(sys.stdin)]
+except Exception:
+    sys.exit(0)
+shard_prefixes = {m.group(1) for m in (re.match(r"^(.+)_[0-9]{8}$", n) for n in names) if m}
+print(" ".join(n for n in names if n in shard_prefixes))' 2>/dev/null || true)"
+  local t
+  for t in $dups; do
+    warn "$1:$2.${t} duplicates the date-sharded ${t}_YYYYMMDD tables of the adopted sink (written by ${AI_SINK} before adoption). Remove the copy: bq rm -f -t $1:$2.${t}"
+  done
+  return 0
+}
+
 # ensure_bq_sink SOURCE_PROJECT DEST_PROJECT DATASET
 ensure_bq_sink() {
   local src="$1" dproject="$2" dataset="$3" dest writer filter="$AI_LOG_FILTER" missing=""
@@ -705,10 +726,12 @@ ensure_bq_sink() {
           run gcloud logging sinks delete "$AI_SINK" --project="$src" --quiet
           info "${src}: removed our duplicate ${AI_SINK} (same dataset, same logs)"
         fi
+        _warn_duplicate_tables "$dproject" "$dataset"
         return 0
       fi
       filter="$(_filter_for_logs "$missing")"
       info "${src}: adopting existing sink(s) into ${dproject}:${dataset}; ${AI_SINK} routes only the logs they miss: ${missing//+/, }"
+      _warn_duplicate_tables "$dproject" "$dataset"
     elif [[ ",${PREFLIGHT_ADOPT_SINKS:-}," == *",${src}:"* ]]; then
       info "${src}: adopting existing AI log sink(s) detected by preflight (${PREFLIGHT_ADOPT_SINKS}); not creating ${AI_SINK}"
       return 0
