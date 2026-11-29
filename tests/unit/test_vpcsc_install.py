@@ -323,5 +323,36 @@ class HubInsideSpokeOutsideTests(unittest.TestCase):
         self.assertEqual(c["status"], "pass", c["detail"])
 
 
+class E2EAsyncEnforcerTests(unittest.TestCase):
+    """Deployed APIs enforce through the Enforcer Job (result=job_started): the E2E waits for the suspension."""
+
+    def test_wait_suspended_polls_after_job_started(self):
+        from tests.unit.test_e2e_script import _load_script
+        mod = _load_script()
+        run = mod.Run.__new__(mod.Run)
+        states = iter([{"status": "over_cap"}, {"status": "over_cap"}, {"status": "suspended",
+                                                                         "blocked_services": ["aiplatform"]}])
+        run.user_cap = lambda: next(states)
+        with mock.patch.object(mod.time, "sleep", lambda _s: None):
+            snap = run.wait_suspended({"result": "job_started"})
+        self.assertEqual(snap["status"], "suspended")
+
+    def test_wait_suspended_returns_immediately_for_inline_enforcement(self):
+        from tests.unit.test_e2e_script import _load_script
+        mod = _load_script()
+        run = mod.Run.__new__(mod.Run)
+        calls = []
+        run.user_cap = lambda: calls.append(1) or {"status": "suspended"}
+        self.assertEqual(run.wait_suspended({"result": "applied"})["status"], "suspended")
+        self.assertEqual(len(calls), 1)
+
+    def test_setup_enables_inference_logging_as_operator(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "scripts", "e2e_live.sh"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(":setPublisherModelConfig", text)
+        self.assertIn('enable_inference_logging "$pid"', text)
+
+
 if __name__ == "__main__":
     unittest.main()

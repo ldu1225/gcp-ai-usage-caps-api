@@ -48,6 +48,29 @@ detect_org_id() {
     | awk '$2=="organization"{print $1; exit}' || true
 }
 
+# Gemini Platform inference request metadata logging, enabled as the operator (roles/aiplatform.admin above). The
+# deployed API's runtime only has fetchPublisherModelConfig (read), so when aiplatform.googleapis.com was enabled
+# after the install (here, by this setup) the API cannot turn logging on itself (POST .../vertex-logging/enable ->
+# denied) and the E2E step "Inference request metadata logging enabled" failed.
+enable_inference_logging() {
+  local pid="$1" url token code attempt out
+  url="https://aiplatform.googleapis.com/v1beta1/projects/${pid}:setPublisherModelConfig"
+  out="$(mktemp "${TMPDIR:-/tmp}/caps-e2e.XXXXXX")"
+  for attempt in 1 2 3 4 5 6; do
+    token="$(gcloud auth print-access-token 2>/dev/null || true)"
+    code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
+      -H "x-goog-user-project: ${pid}" -H "Content-Type: application/json" "$url" \
+      -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' 2>/dev/null || echo 000)"
+    case "$code" in
+      2??|409) log "Gemini Platform inference request metadata logging ENABLED on ${pid}"; rm -f "$out"; return 0 ;;
+    esac
+    sleep $((attempt * 10))   # API just enabled / IAM grant still propagating
+  done
+  warn "could not enable inference request metadata logging on ${pid} (HTTP ${code}): $(head -c 300 "$out")"
+  rm -f "$out"
+  return 0
+}
+
 retry_iam() {
   local attempt=1
   while [[ $attempt -le 5 ]]; do
@@ -107,6 +130,9 @@ cmd_setup() {
       gcloud projects add-iam-policy-binding "$pid" --member "user:${who}" --role "$role" \
         --condition=None --quiet >/dev/null || warn "could not grant ${role} on ${pid} (ask a project IAM admin)"
     done
+  done < <(all_e2e_projects)
+  while IFS= read -r pid; do
+    enable_inference_logging "$pid"
   done < <(all_e2e_projects)
   if ! gcloud auth application-default print-access-token >/dev/null 2>&1; then
     warn "No Application Default Credentials. Run: gcloud auth application-default login"
