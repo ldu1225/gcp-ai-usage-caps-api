@@ -339,6 +339,7 @@ preflight_args() {
   [[ -n "$VPC_NETWORK" ]] && args+=(--vpc-network "$VPC_NETWORK" --vpc-subnet "$VPC_SUBNET")
   [[ -n "$VPC_EGRESS" ]] && args+=(--vpc-egress "$VPC_EGRESS")
   [[ -n "$ORG_ID" ]] && args+=(--org-id "$ORG_ID")
+  [[ "${GRANT_ORG_ROLES:-0}" == "1" ]] && args+=(--grant-org-roles)
   args+=(--runtime-sa "$API_SA" --enforcer-sa "$ENFORCER_SA")
   printf '%s\n' "${args[@]}"
 }

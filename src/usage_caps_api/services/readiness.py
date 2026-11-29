@@ -230,6 +230,7 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
         out += _guard(run, iam_mod.deny_state_checks)
     if run.wants("iam"):
         out += _guard(run, iam_mod.scope_permission_checks)
+        out += _guard(run, iam_mod.deployer_org_permission_check)
     return out
 
 

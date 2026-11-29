@@ -96,6 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-strict", dest="strict", action="store_false")
     p.add_argument("--install-mode", action="store_true",
                    help="auto-fixable failures (APIs, sinks, grants done by the installer) are not blocking")
+    p.add_argument("--grant-org-roles", action="store_true",
+                   help="the installer will grant organization roles: check the installer identity can do it")
     p.add_argument("--client", choices=("auto", "adc", "token"), default="auto")
     p.add_argument("--output", default=None, help="write the formatted report to FILE")
     p.add_argument("--env-file", default=None, help="also write PREFLIGHT_* shell variables to FILE")
@@ -447,6 +449,8 @@ def main(argv=None) -> int:
     account = installer_account()
     if account:
         os.environ["CAPS_INSTALLER_ACCOUNT"] = account
+    if args.grant_org_roles:
+        os.environ["CAPS_API_GRANT_ORG_ROLES"] = "1"
     if label == "token" and not os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
         member = gcloud_identity_member()
         if member:

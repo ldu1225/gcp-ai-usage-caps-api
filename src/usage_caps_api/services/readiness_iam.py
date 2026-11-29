@@ -445,6 +445,63 @@ def deployer_permission_check(run, pid: str) -> dict | None:
                        "self_grant": can_self_grant})
 
 
+def deployer_org_permission_check(run) -> list[dict]:
+    """iam.deployer.org_permissions: with --grant-org-roles (CAPS_API_GRANT_ORG_ROLES=1) the installer identity grants
+    Deny Admin / Deny Reviewer / Organization Policy Administrator on the organization (and, with folder/organization
+    scope, the managed roles on every folder plus an organization custom role). Missing permissions stop the install
+    before anything is created, with the exact grant commands for that identity."""
+    if run.on_cloud_run or str((run.env or {}).get("CAPS_API_GRANT_ORG_ROLES") or "") != "1":
+        return []
+    title = ("설치 실행 계정 조직 권한", "Deployer organization permissions (--grant-org-roles)")
+    cid = "iam.deployer.org_permissions"
+    org = run.org_of(run.hub)
+    if not org:
+        item = check(cid, "iam", "warn", *title,
+                     "--grant-org-roles has no effect: %s has no organization. %s" % (run.hub, NO_ORG_HINT))
+        item["project"] = run.hub
+        return [item]
+    member = deployer_member(run)
+    who = member.split(":", 1)[1] if member != "user:YOUR_ACCOUNT" else "The caller"
+    needed = [("organizations/%s" % org, "%s/organizations/%s:testIamPermissions" % (CRM_V1, org),
+               ["resourcemanager.organizations.getIamPolicy", "resourcemanager.organizations.setIamPolicy"],
+               "roles/resourcemanager.organizationAdmin")]
+    if run.ws.get("scope_type") in ("folder", "organization"):
+        needed.append(("organizations/%s" % org, "%s/organizations/%s:testIamPermissions" % (CRM_V1, org),
+                       ["iam.roles.create"], "roles/iam.organizationRoleAdmin"))
+        if run.ws.get("scope_type") == "folder":
+            for sid in [str(x) for x in run.ws.get("scope_ids") or [] if config.SCOPE_ID_RE.match(str(x))][:10]:
+                needed.append(("folders/%s" % sid, "%s/folders/%s:testIamPermissions" % (CRM_V3, sid),
+                               ["resourcemanager.folders.getIamPolicy", "resourcemanager.folders.setIamPolicy"],
+                               "roles/resourcemanager.folderIamAdmin"))
+    missing, cmds = [], []
+    for res, url, perms, role in needed:
+        try:
+            granted, valid = test_permissions(run, url, perms)
+        except GcpError as err:
+            item = skipped(cid, "iam", *title, err, what="%s testIamPermissions" % res)
+            item["project"] = res
+            return [item]
+        lack = [p for p in perms if p in valid and p not in granted]
+        if lack:
+            missing.append("%s on %s" % (", ".join(lack), res))
+            kind, rid = res.split("/", 1)
+            cmds.append(cmd_bind_org(rid, member, role) if kind == "organizations" else
+                        cmd_bind_folder(rid, member, role))
+    if not missing:
+        item = check(cid, "iam", "pass", *title, "%s can grant the organization roles on organization %s." % (who, org),
+                     data={"identity": member})
+    else:
+        item = check(cid, "iam", "fail", *title,
+                     "%s lacks %s, which --grant-org-roles needs to grant Deny Admin / Deny Reviewer / Organization "
+                     "Policy Administrator. Grant the roles below (or drop --grant-org-roles and hand the printed "
+                     "commands to an organization administrator)." % (who, "; ".join(missing)),
+                     impact=["deployment", "caps_enforcement", "model_governance"],
+                     commands=list(dict.fromkeys(cmds)), blocking=True, auto_fixable=False,
+                     data={"identity": member, "missing": missing})
+    item["project"] = "organizations/%s" % org
+    return [item]
+
+
 def scope_permission_checks(run) -> list[dict]:
     """iam.scope.permissions on folders/organizations when caps.deny_attachment='scope' (cross-project)."""
     if run.deny_attachment != "scope" or run.ws.get("scope_type") not in ("folder", "organization"):
