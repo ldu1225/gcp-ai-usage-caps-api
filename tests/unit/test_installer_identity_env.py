@@ -221,6 +221,21 @@ class NotifyOnlyStatusTest(unittest.TestCase):
                          ["enforcement_status"], "propagating")
 
 
+class FreshCapsStatusTest(unittest.TestCase):
+    def test_fresh_bypasses_the_state_read_cache(self):
+        from usage_caps_api.services import caps
+
+        class _Stop(Exception):
+            pass
+
+        for fresh, expected in ((True, 1), (False, 0)):
+            ctx = mock.Mock()
+            with mock.patch.object(caps, "effective_policy", side_effect=_Stop):
+                with self.assertRaises(_Stop):
+                    caps._compute_caps_status_uncached(ctx, fresh=fresh)  # pylint: disable=protected-access
+            self.assertEqual(ctx.store.clear_cache.call_count, expected)
+
+
 def _shim(tmp: str, name: str, body: str) -> None:
     path = os.path.join(tmp, name)
     with open(path, "w", encoding="utf-8") as fh:

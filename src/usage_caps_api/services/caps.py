@@ -645,6 +645,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                                   deny_client: enforcers.DenyPolicyClient | None = None) -> tuple[dict, dict]:
     """Computes full per-user (and per-user-per-project) cap status, safety gates, and the enforcement plan."""
     now = now or utcnow()
+    if fresh and hasattr(ctx.store, "clear_cache"):
+        # fresh=true must also bypass the 15 s state read cache: suspension records are written by the separate
+        # Enforcer Job process, and a cached copy showed live IAM Deny entries as status=blocked (no suspension,
+        # no over_cap_reasons) right after an automatic suspension.
+        ctx.store.clear_cache()
     policy = effective_policy(ctx)
     win = _period_info(ctx, policy, now)
     state = _load_user_caps_state(ctx)
