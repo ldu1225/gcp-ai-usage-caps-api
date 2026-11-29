@@ -22,6 +22,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
 
 from . import config
@@ -142,6 +144,22 @@ def build_config(args) -> dict:
         caps["enforcement_backend"] = args.enforcement_backend
     cfg["storage"]["backend"] = "memory"
     return config.finalize(cfg)
+
+
+def installer_account() -> str:
+    """Account the installer runs as (for exact VPC-SC ingress remediation); '' when unknown."""
+    for var in ("CAPS_INSTALLER_ACCOUNT", "CLOUDSDK_CORE_ACCOUNT"):
+        if os.environ.get(var, "").strip():
+            return os.environ[var].strip()
+    if not shutil.which("gcloud"):
+        return ""
+    try:
+        out = subprocess.run(["gcloud", "config", "get-value", "account"], capture_output=True, text=True,
+                             timeout=20, check=False).stdout
+    except Exception:  # pylint: disable=broad-except
+        return ""
+    value = (out or "").strip().splitlines()[-1:] or [""]
+    return value[0].strip() if "@" in value[0] else ""
 
 
 def make_gcp(mode: str, quota_project: str):
@@ -352,6 +370,9 @@ def main(argv=None) -> int:
         print("error: no Google access token. Run 'gcloud auth login' (and 'gcloud auth application-default login') "
               "or set GCP_ACCESS_TOKEN.", file=sys.stderr)
         return 3
+    account = installer_account()
+    if account:
+        os.environ["CAPS_INSTALLER_ACCOUNT"] = account
     ctx = Ctx(PreflightApp(cfg, gcp), cfg, None)
     try:
         report = run_readiness(ctx, categories=categories)

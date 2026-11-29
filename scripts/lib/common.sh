@@ -907,6 +907,58 @@ YAML
   [[ $rc -eq 0 ]] || die "container build failed. Check the build log above; or build elsewhere and pass --image IMAGE (or --worker-pool for a private pool)"
 }
 
+# ---------------------------------------------------------------------------
+# Cloud Build private pool for hubs inside a VPC Service Controls perimeter
+# ---------------------------------------------------------------------------
+# VPC-SC protects Cloud Build only for private pools: default-pool workers run outside the perimeter, so they cannot
+# read the source staged in the hub bucket or push to the hub Artifact Registry once storage / artifactregistry /
+# cloudbuild are restricted. When the preflight reports such a perimeter (PREFLIGHT_VPCSC_RESTRICTED) and neither
+# --worker-pool nor --image is given, deploy.sh creates (idempotently) a dedicated VPC network, a Service Networking
+# peering and a private pool in the hub (public egress kept for the python base image and PyPI).
+CAPS_BUILD_NETWORK="${CAPS_BUILD_NETWORK:-ai-usage-caps-build}"
+CAPS_BUILD_RANGE="${CAPS_BUILD_RANGE:-ai-usage-caps-build-range}"
+CAPS_BUILD_POOL="${CAPS_BUILD_POOL:-ai-usage-caps-pool}"
+
+vpcsc_needs_private_pool() {
+  local restricted="${PREFLIGHT_VPCSC_RESTRICTED:-}" svc
+  [[ -n "$restricted" ]] || return 1
+  for svc in cloudbuild.googleapis.com storage.googleapis.com artifactregistry.googleapis.com; do
+    _csv_has "$restricted" "$svc" && return 0
+  done
+  return 1
+}
+
+ensure_vpcsc_worker_pool() {
+  local net="$CAPS_BUILD_NETWORK" range="$CAPS_BUILD_RANGE" pool="$CAPS_BUILD_POOL" out
+  info "hub ${HUB} is inside a VPC Service Controls perimeter: building on Cloud Build private pool ${pool}"
+  enable_apis "$HUB" "compute.googleapis.com servicenetworking.googleapis.com cloudbuild.googleapis.com" ""
+  probe gcloud compute networks describe "$net" --project="$HUB" || \
+    run gcloud compute networks create "$net" --subnet-mode=custom --project="$HUB" --quiet
+  probe gcloud compute addresses describe "$range" --global --project="$HUB" || \
+    run gcloud compute addresses create "$range" --global --purpose=VPC_PEERING --prefix-length=24 \
+      --network="$net" --project="$HUB" --quiet
+  if [[ "${DRY_RUN:-0}" == "1" ]] || ! gcloud services vpc-peerings list --network="$net" --project="$HUB" \
+      --format='value(peering)' 2>/dev/null | grep -q .; then
+    run gcloud services vpc-peerings connect --service=servicenetworking.googleapis.com --ranges="$range" \
+      --network="$net" --project="$HUB" --quiet \
+      || die "could not peer ${net} with Service Networking for the Cloud Build private pool (organization policy
+  compute.restrictVpcPeering? roles/servicenetworking.networksAdmin?). Fix it, or pass --worker-pool / --image."
+  fi
+  if ! probe gcloud builds worker-pools describe "$pool" --region="$REGION" --project="$HUB"; then
+    out="$(mktemp "${TMPDIR:-/tmp}/caps-pool.XXXXXX")"
+    if ! run gcloud builds worker-pools create "$pool" --region="$REGION" --project="$HUB" \
+        --peered-network="projects/${HUB}/global/networks/${net}" --worker-machine-type=e2-standard-2 \
+        --worker-disk-size=100 --quiet 2>"$out"; then
+      cat "$out" >&2
+      rm -f "$out"
+      die "could not create the Cloud Build private pool ${pool} in ${REGION}. Create one in the perimeter and pass
+  --worker-pool projects/${HUB}/locations/${REGION}/workerPools/NAME, or build elsewhere and pass --image IMAGE."
+    fi
+    rm -f "$out"
+  fi
+  WORKER_POOL="projects/${HUB}/locations/${REGION}/workerPools/${pool}"
+}
+
 # sa_domain PROJECT -> the service-account email domain (domain-scoped "example.com:proj" -> proj.example.com.iam...)
 sa_domain() {
   local project="$1"

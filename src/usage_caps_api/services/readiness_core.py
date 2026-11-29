@@ -368,6 +368,8 @@ class Run:
         # The identity the run tests: inside Cloud Run the caller IS the runtime SA (testIamPermissions);
         # elsewhere (CLI preflight) the caller is the deployer, and the runtime SA is evaluated from IAM bindings.
         self.identity_mode = "caller" if self.on_cloud_run else "bindings"
+        # Account running the CLI preflight (installer), for exact VPC-SC remediation (ingress rule identity).
+        self.caller = str(self.env.get("CAPS_INSTALLER_ACCOUNT") or self.env.get("CLOUDSDK_CORE_ACCOUNT") or "").strip()
 
     # -- project roles --------------------------------------------------------
     def is_hub(self, pid: str) -> bool:

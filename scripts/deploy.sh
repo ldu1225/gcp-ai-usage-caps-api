@@ -17,6 +17,7 @@
 #   run.allowedVPCEgress           -> --network/--subnet --vpc-egress=all-traffic (needs --vpc-network/--vpc-subnet)
 #   Binary Authorization           -> --binary-authorization=<policy>
 #   cloudbuild.allowedWorkerPools  -> --worker-pool or local Docker build
+#   VPC-SC perimeter (storage/AR/cloudbuild restricted) -> auto-created Cloud Build private pool (unless --worker-pool/--image)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -175,6 +176,9 @@ else
   probe gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --project="$HUB" || \
     run gcloud artifacts repositories create "$AR_REPO" --repository-format=docker --location="$REGION" --project="$HUB" \
       ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"}
+  if [[ -z "$WORKER_POOL" ]] && vpcsc_needs_private_pool; then
+    ensure_vpcsc_worker_pool
+  fi
   if [[ "${PREFLIGHT_DOCKER_BUILD:-0}" == "1" && -z "$WORKER_POOL" ]]; then
     command -v docker >/dev/null || [[ "$DRY_RUN" == "1" ]] || die "Cloud Build default pool is not allowed and Docker is unavailable: pass --worker-pool or --image"
     run gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet

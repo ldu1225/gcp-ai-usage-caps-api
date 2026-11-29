@@ -58,6 +58,19 @@ fi
 del gcloud pubsub topics delete "$TOPIC" --project="$HUB"
 del gcloud run jobs delete "${SERVICE_NAME}-enforcer" --region="$REGION" --project="$HUB"
 del gcloud run services delete "$SERVICE_NAME" --region="$REGION" --project="$HUB"
+# Cloud Build private pool + peering created for hubs inside a VPC-SC perimeter (absent otherwise: no-ops).
+if probe gcloud builds worker-pools describe "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB"; then
+  log "Removing the Cloud Build private pool ${CAPS_BUILD_POOL} and its network ${CAPS_BUILD_NETWORK}"
+  del gcloud builds worker-pools delete "$CAPS_BUILD_POOL" --region="$REGION" --project="$HUB"
+fi
+if probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB"; then
+  del gcloud services vpc-peerings delete --service=servicenetworking.googleapis.com --network="$CAPS_BUILD_NETWORK" \
+    --project="$HUB"
+  del gcloud compute addresses delete "$CAPS_BUILD_RANGE" --global --project="$HUB"
+  del gcloud compute networks delete "$CAPS_BUILD_NETWORK" --project="$HUB"
+  probe gcloud compute networks describe "$CAPS_BUILD_NETWORK" --project="$HUB" && \
+    warn "network ${CAPS_BUILD_NETWORK} is still in use (Service Networking releases the peering a while after the pool is deleted); re-run teardown later"
+fi
 
 echo "==> Teardown complete (BigQuery datasets and the GCS state bucket were preserved)."
 echo "    IAM grants of ${API_SA} / ${ENFORCER_SA} remain; remove them with 'gcloud projects remove-iam-policy-binding'"

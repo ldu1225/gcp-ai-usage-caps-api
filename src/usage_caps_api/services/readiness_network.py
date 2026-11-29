@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import urllib.parse
 
-from .readiness_core import ACM_V1, COMPUTE_V1, DNS_V1, DOCS, check, skipped
+from .readiness_core import (ACM_V1, BQ_V2, COMPUTE_V1, DNS_V1, DOCS, LOGGING_V2, SERVICEUSAGE_V1, check, is_vpcsc,
+                              reason_of, skipped)
 
 # Google APIs the product calls across projects (runtime/enforcer SAs) that a perimeter can restrict.
 PRODUCT_SERVICES = ("logging.googleapis.com", "bigquery.googleapis.com", "iam.googleapis.com",
@@ -28,6 +29,14 @@ HUB_SERVICES = PRODUCT_SERVICES + ("storage.googleapis.com", "run.googleapis.com
                                    "cloudbilling.googleapis.com", "billingbudgets.googleapis.com")
 SINK_SERVICES = ("bigquery.googleapis.com", "pubsub.googleapis.com")
 ANY_IDENTITY_TYPES = ("ANY_IDENTITY", "ANY_SERVICE_ACCOUNT")
+# Cheap read-only probes of services the installer itself calls from the workstation (first restricted one wins).
+CALLER_PROBES = (
+    ("serviceusage.googleapis.com", SERVICEUSAGE_V1 + "/projects/{p}/services?pageSize=1&filter=state:ENABLED"),
+    ("logging.googleapis.com", LOGGING_V2 + "/projects/{p}/sinks?pageSize=1"),
+    ("bigquery.googleapis.com", BQ_V2 + "/projects/{p}/datasets?maxResults=1"),
+    ("storage.googleapis.com", "https://storage.googleapis.com/storage/v1/b?project={p}&maxResults=1"),
+)
+INSTALLER_LEVEL = "caps_installer"
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +162,9 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
                          data={"perimeter": summ, "restricted_used": overlap}, docs_url=DOCS["vpcsc"]))
         if run.is_hub(pid):
             out.extend(_accessible_services(run, pid, summ))
+        probe = caller_access_check(run, pid, loc["enforced"], summ)
+        if probe:
+            out.append(probe)
     if loc["dry_run"] is not None:
         spec = loc["dry_run"]["spec"]
         overlap = [s for s in used if s in _restricted(spec)]
@@ -162,6 +174,80 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
                                                                             ", ".join(overlap) or "no used services"),
                          data={"perimeter": loc["dry_run"]["name"], "restricted_used": overlap}))
     return out
+
+
+def caller_member(email: str) -> str:
+    email = str(email or "").strip()
+    if not email:
+        return "user:INSTALLER_EMAIL"
+    return ("serviceAccount:%s" if email.endswith(".gserviceaccount.com") else "user:%s") % email
+
+
+def caller_remediation(per: dict, caller: str) -> list[str]:
+    """Exact commands that let the installer workstation reach a perimeter: an IP access level (option A) or an
+    ingress rule for the installer identity (option B)."""
+    pname = per["name"].rsplit("/", 1)[-1]
+    pol = per["policy"]
+    member = caller_member(caller)
+    level = "accessPolicies/%s/accessLevels/%s" % (pol, INSTALLER_LEVEL)
+    ingress = ("- ingressFrom:\n    identities:\n    - %s\n    sources:\n    - accessLevel: \"*\"\n  ingressTo:\n"
+               "    operations:\n    - serviceName: \"*\"\n    resources:\n    - \"*\"\n" % member)
+    return [
+        "# VPC-SC perimeter '%s' (policy %s) blocks this workstation. Option A: access level for its public egress "
+        "IP (roles/accesscontextmanager.policyAdmin):" % (pname, pol),
+        "MY_IP=\"$(curl -s https://ifconfig.me)\"; case \"$MY_IP\" in *:*) MY_CIDR=\"$MY_IP/128\" ;; "
+        "*) MY_CIDR=\"$MY_IP/32\" ;; esac",
+        "printf -- '- ipSubnetworks:\\n  - %s\\n' \"$MY_CIDR\" > caps-installer-level.yaml",
+        "gcloud access-context-manager levels describe %s --policy=%s >/dev/null 2>&1 || "
+        "gcloud access-context-manager levels create %s --policy=%s --title=%s "
+        "--basic-level-spec=caps-installer-level.yaml" % (INSTALLER_LEVEL, pol, INSTALLER_LEVEL, pol, INSTALLER_LEVEL),
+        "gcloud access-context-manager perimeters update %s --policy=%s --add-access-levels=%s" % (pname, pol, level),
+        "# Option B (instead of A): ingress rule for the installer identity %s from any source. "
+        "--set-ingress-policies REPLACES the perimeter's ingress rules: merge with the existing ones first." % member,
+        "cat > caps-installer-ingress-%s.yaml <<'YAML'\n%sYAML" % (pname, ingress),
+        "# gcloud access-context-manager perimeters update %s --policy=%s "
+        "--set-ingress-policies=caps-installer-ingress-%s.yaml" % (pname, pol, pname),
+        "# VPC-SC changes take a few minutes to propagate. Then re-run the same install command (it is idempotent).",
+    ]
+
+
+def caller_access_check(run, pid: str, per: dict, summ: dict) -> dict | None:
+    """vpcsc.caller_access: can the identity running the preflight (the installer workstation) reach the restricted
+    services of the perimeter around `pid`? Only evaluated outside Cloud Run (the runtime is inside the perimeter).
+
+    A VPC-SC denial here is blocking: prepare.sh / deploy.sh would fail half-way (enable APIs, datasets, sinks,
+    buckets...), so the installer stops before creating anything and prints the access level / ingress rule."""
+    if getattr(run, "identity_mode", "caller") == "caller":
+        return None
+    restricted = set(summ.get("restricted_services") or [])
+    probe = next(((svc, url) for svc, url in CALLER_PROBES if svc in restricted), None)
+    title = ("설치 워크스테이션의 VPC-SC 경계 접근", "Installer workstation access through the VPC-SC perimeter")
+    if probe is None:
+        return check("vpcsc.caller_access", "vpcsc", "pass", *title,
+                     "Perimeter '%s' does not restrict the services the installer calls directly." % summ["title"])
+    svc, url = probe
+    number = run.project_number(pid) or pid
+    _, err = run.try_call("GET", url.format(p=urllib.parse.quote(str(number), safe="")), project_hint=pid,
+                          memo=False)
+    caller = getattr(run, "caller", "") or ""
+    data = {"perimeter": per["name"], "policy": per["policy"], "probe_service": svc,
+            "caller": caller_member(caller) if caller else None}
+    if err is None:
+        return check("vpcsc.caller_access", "vpcsc", "pass", *title,
+                     "This workstation reaches %s in %s through perimeter '%s' (access level or ingress rule)."
+                     % (svc, pid, summ["title"]), data=data)
+    if not is_vpcsc(err):
+        return check("vpcsc.caller_access", "vpcsc", "info", *title,
+                     "Probe of %s in %s was not refused by VPC Service Controls (%s)." % (svc, pid, reason_of(err)),
+                     data=data)
+    return check("vpcsc.caller_access", "vpcsc", "fail", *title,
+                 "VPC Service Controls perimeter '%s' (policy %s) refuses %s requests from this workstation%s to %s. "
+                 "The installer enables APIs and creates datasets, sinks, buckets, secrets, the image and Cloud Run "
+                 "from here, so it stops now without creating anything. Attach an access level for this machine's "
+                 "public IP to the perimeter (option A) or add an ingress rule for the installer identity (option B), "
+                 "wait a few minutes, then re-run the same command."
+                 % (summ["title"], per["policy"], svc, (" (%s)" % caller) if caller else "", pid),
+                 impact=["deployment"], commands=caller_remediation(per, caller), data=data, docs_url=DOCS["vpcsc"])
 
 
 def _accessible_services(run, pid, summ) -> list[dict]:
