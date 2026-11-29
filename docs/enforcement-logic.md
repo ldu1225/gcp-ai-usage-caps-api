@@ -174,6 +174,12 @@ sequenceDiagram
 
 Cloud Billing Budget API v1의 `spendCap`(ENFORCED/CONFIGURED)으로 **프로젝트 전체 AI 지출을 강제 중단**합니다(`PUT /v1/caps/projects/{id}`, `POST .../lift`). 해제 후 트래픽 재개까지 최대 약 1시간. (사용자 단위 캡과 별개이며, Billing Export를 사용하지 않습니다.)
 
+금액은 결제 계정 통화로 지정합니다: USD 계정은 `{"monthly_usd": 100}`, 그 외 통화(예: KRW)는
+`{"amount": 150000, "currency": "KRW"}`(결제 계정 통화와 같아야 하며 환율 변환은 하지 않음, 다르면 `currency_mismatch`).
+워크스페이스 밖 프로젝트는 422로 거부되고 아무것도 저장되지 않습니다. `ENFORCED` 전환은 Cloud Billing이 실제 지출(크레딧 제외)을
+집계해 결정하므로 비용 데이터 반영 지연(수 시간)만큼 늦게 일어납니다. 런타임 SA에는 결제 계정의 `roles/billing.costsManager`가
+필요합니다(설치 시 결제 계정 관리자 권한으로 `--spend-caps --billing-account`).
+
 ## 9. 그룹 (Groups)
 
 그룹은 사용자와 **동일한 기능**(지출 캡, 차단, 모델 규칙, 예외, 사용량)을 갖는 정책 주체입니다. 그룹의 유효 멤버는 명시적 `members` + (선택) Google Group에서 동기화된 멤버 − `excluded`(예외)입니다. 그룹도 위의 IAM Deny v2 엔진, 부착점별 desired state, 안전 게이트 G1–G7을 **그대로** 사용합니다.
