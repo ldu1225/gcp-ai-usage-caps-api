@@ -361,6 +361,12 @@ def enforcer_permission_check(run, pid: str) -> dict | None:
     title = ("집행(Enforcer) 서비스 계정 권한", "Enforcer service account permissions")
     cid = "iam.enforcer.permissions"
     member = sa_member(run.enforcer_sa)
+    if _known_no_org(run, pid):
+        return check(cid, "iam", "warn", *title,
+                     "Project %s has no organization: IAM Deny blocking cannot work there (roles/iam.denyAdmin can "
+                     "only be granted on an organization, iam.denypolicies.create is not allowed in custom roles and "
+                     "Owner does not hold it). %s Caps, usage, alerts and webhooks keep working." % (pid, NO_ORG_HINT),
+                     impact=["caps_enforcement"], data={"organization_id": "", "iam_deny_available": False})
     needed = _applicable(run, pid, ENFORCER_PERMISSIONS)
     granted, roles, err, org_unreadable = _bindings_granted_meta(run, pid, member)
     if err is not None:

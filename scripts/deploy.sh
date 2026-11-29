@@ -41,6 +41,7 @@ run_preflight
 check_build_path
 load_project_arrays
 detect_org_id
+adapt_no_org
 
 PROJECT_NUMBER="${PREFLIGHT_PROJECT_NUMBER:-}"
 if [[ -z "$PROJECT_NUMBER" ]]; then
@@ -123,6 +124,9 @@ log "4/9 Organization roles (IAM Deny v2 + model governance org policies)"
 ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
 if [[ "$GRANT_ORG_ROLES" == "1" && -n "$ORG_ID" ]]; then
   for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "$ORG_ID" "${pair%%|*}" "${pair#*|}"; done
+elif [[ -z "$ORG_ID" ]]; then
+  info "skipped: ${HUB} has no organization, so Deny Admin / Deny Reviewer / Organization Policy Administrator cannot be"
+  info "granted anywhere (enforcement backend: ${ENFORCEMENT_BACKEND})."
 else
   info "Deny Admin / Deny Reviewer / Organization Policy Administrator can only be granted on an organization."
   info "Have an Organization Admin run (or re-run with --grant-org-roles):"

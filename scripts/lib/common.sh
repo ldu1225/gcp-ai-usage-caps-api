@@ -94,6 +94,8 @@ init_defaults() {
   VERTEX_LOGGING_ENDPOINT="${VERTEX_LOGGING_ENDPOINT:-https://aiplatform.googleapis.com/v1beta1}"
   SERVICE_ACCOUNT_SUBJECTS="${SERVICE_ACCOUNT_SUBJECTS:-}"
   # Optional runtime settings passed to Cloud Run only when set (environment or flags).
+  ENFORCEMENT_BACKEND_EXPLICIT=0
+  [[ -n "${ENFORCEMENT_BACKEND:-}" ]] && ENFORCEMENT_BACKEND_EXPLICIT=1
   ENFORCEMENT_BACKEND="${ENFORCEMENT_BACKEND:-iam_deny}"
   CAP_SCOPE="${CAP_SCOPE:-}"
   VERTEX_USER_HEADER_LABEL="${VERTEX_USER_HEADER_LABEL:-}"
@@ -185,7 +187,7 @@ parse_common_args() {
       --model-violation-action) need_value "$@"; MODEL_VIOLATION_ACTION="$2"; shift 2 ;;
       --enable-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="true"; shift ;;
       --no-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="false"; shift ;;
-      --enforcement-backend) need_value "$@"; ENFORCEMENT_BACKEND="$2"; shift 2 ;;
+      --enforcement-backend) need_value "$@"; ENFORCEMENT_BACKEND="$2"; ENFORCEMENT_BACKEND_EXPLICIT=1; shift 2 ;;
       --cap-scope) need_value "$@"; CAP_SCOPE="$2"; shift 2 ;;
       --metered-surfaces) need_value "$@"; METERED_SURFACES="$2"; shift 2 ;;
       --vertex-user-header-label) need_value "$@"; VERTEX_USER_HEADER_LABEL="$2"; shift 2 ;;
@@ -207,7 +209,8 @@ finalize_args() {
   if [[ -z "$PROJECT_ID" ]]; then
     PROJECT_ID="$(gcloud config get-value project 2>/dev/null || true)"
   fi
-  [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] || die "pass --project HUB_PROJECT_ID"
+  [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] \
+    || die "no hub project: pass --project HUB_PROJECT_ID (gcloud has no default project either; 'gcloud config set project HUB_PROJECT_ID' also works)"
   [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || die "invalid --project: $PROJECT_ID"
   [[ "$PROJECT_ID" != *:* ]] \
     || die "domain-scoped project ids (${PROJECT_ID}) cannot host the API (bucket, image and service names); use a standard project as --project (it can still govern domain-scoped projects)"
@@ -398,7 +401,8 @@ enable_apis() {
   fi
   local enabled err
   local -a req_todo=() opt_todo=()
-  enabled=" $(gcloud services list --enabled --project="$project" --format='value(config.name)' 2>/dev/null | tr '\n' ' ') "
+  # `|| true`: under set -e + pipefail a failing `gcloud services list` used to end the installer silently here.
+  enabled=" $(gcloud services list --enabled --project="$project" --format='value(config.name)' 2>/dev/null | tr '\n' ' ' || true) "
   for api in ${req[@]+"${req[@]}"}; do [[ "$enabled" == *" ${api} "* ]] || req_todo+=("$api"); done
   for api in ${opt[@]+"${opt[@]}"}; do [[ "$enabled" == *" ${api} "* ]] || opt_todo+=("$api"); done
   if [[ ${#req_todo[@]} -gt 0 ]] && ! gcloud services enable "${req_todo[@]}" --project="$project" --quiet >/dev/null 2>&1; then
@@ -537,6 +541,25 @@ PY
   fi
   warn "Could not grant ${role} on billing account ${acct}; grant it manually (requires Billing Account Admin) for /v1/caps/projects"
   return 1
+}
+
+# adapt_no_org: a project without an organization cannot use IAM Deny (roles/iam.denyAdmin can only be granted on an
+# organization, iam.denypolicies.create is not allowed in custom roles and Owner does not hold it) nor org-policy model
+# governance. Unless the operator chose a backend explicitly, switch to notify_only and say so. Uses ORG_ID (after
+# detect_org_id), ENFORCEMENT_BACKEND, ENFORCEMENT_BACKEND_EXPLICIT.
+adapt_no_org() {
+  [[ -n "$ORG_ID" ]] && return 0
+  [[ "${DRY_RUN:-0}" == "1" && -z "${PREFLIGHT_OVERALL:-}" ]] && return 0
+  info "${HUB} has no organization: IAM Deny blocking and org-policy model governance (vertexai.allowedModels) are"
+  info "not available (Deny Admin / Organization Policy Administrator can only be granted on an organization)."
+  if [[ "$ENFORCEMENT_BACKEND" == "iam_deny" && "${ENFORCEMENT_BACKEND_EXPLICIT:-0}" != "1" ]]; then
+    ENFORCEMENT_BACKEND="notify_only"
+    info "ENFORCEMENT_BACKEND=notify_only selected automatically: caps, usage, alerts and webhooks work; blocks are recorded"
+    info "and notified but not enforced by IAM Deny. Move the project under an organization and re-run to enable blocking."
+  elif [[ "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
+    warn "ENFORCEMENT_BACKEND=iam_deny was requested but cannot work without an organization; blocks will fail"
+  fi
+  return 0
 }
 
 detect_org_id() {
@@ -909,8 +932,11 @@ serviceAccount: "projects/${HUB}/serviceAccounts/${build_sa}"
 options:
   logging: CLOUD_LOGGING_ONLY
 YAML
+  # --billing-project: with service-account credentials (e.g. an installer service account impersonated from another
+  # admin project) Cloud Build bills/quota-checks the CALLER's project, which fails with SERVICE_DISABLED when
+  # cloudbuild.googleapis.com is off there. The hub has the API enabled (step 1).
   local -a flags=(--config="$config" --gcs-source-staging-dir="gs://${build_bucket}/source" --project="$HUB"
-                  --region="$REGION" --quiet)
+                  --billing-project="$HUB" --region="$REGION" --quiet)
   [[ -n "$WORKER_POOL" ]] && flags+=(--worker-pool="$WORKER_POOL")
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     run gcloud builds submit "$ROOT_DIR" "${flags[@]}"

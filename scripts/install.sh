@@ -45,6 +45,36 @@ for arg in "$@"; do
   [[ "$arg" == "-h" || "$arg" == "--help" ]] && show_help 0
 done
 
+# gcloud must be usable before anything else: a gcloud config directory it cannot write (for example a root-owned
+# ~/.config/gcloud left behind in Cloud Shell) makes EVERY gcloud command fail with "Unable to write file ...".
+check_gcloud_usable() {
+  command -v gcloud >/dev/null || { echo "error: gcloud CLI is required (https://cloud.google.com/sdk/docs/install)" >&2; exit 1; }
+  local err cfg
+  if err="$(gcloud config get-value account 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  cfg="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
+  if printf '%s' "$err" | grep -Eq 'Unable to (write|create)|Permission denied|Read-only file system'; then
+    if [[ "${GOOGLE_CLOUD_SHELL:-}" == "true" && -z "${CAPS_API_GCLOUD_CONFIG_FALLBACK:-}" ]]; then
+      # Cloud Shell credentials come from the Cloud Shell metadata server, so a private config directory works.
+      export CAPS_API_GCLOUD_CONFIG_FALLBACK=1
+      CLOUDSDK_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/caps-gcloud-config.XXXXXX")"
+      export CLOUDSDK_CONFIG
+      cp -R "$cfg/." "$CLOUDSDK_CONFIG/" 2>/dev/null || true
+      echo "==> warning: gcloud cannot write its config directory ${cfg} (not owned by $(id -un)); using ${CLOUDSDK_CONFIG}" >&2
+      echo "    for this run. Permanent fix: sudo chown -R $(id -un) ${cfg}" >&2
+      gcloud config get-value account >/dev/null 2>&1 && return 0
+    fi
+    echo "error: gcloud cannot write its config directory ${cfg}: $(printf '%s' "$err" | tail -n 1)" >&2
+    echo "       Fix the ownership and re-run:  sudo chown -R $(id -un) ${cfg}" >&2
+    echo "       (or point CLOUDSDK_CONFIG to a writable directory and run 'gcloud auth login' there)" >&2
+    exit 1
+  fi
+  echo "error: gcloud does not work: $(printf '%s' "$err" | tail -n 1)" >&2
+  exit 1
+}
+check_gcloud_usable
+
 # Detect local checkout vs curl-streamed execution
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 LOCAL_ROOT=""
