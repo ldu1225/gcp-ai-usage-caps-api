@@ -946,6 +946,31 @@ ensure_vertex_reader_role() {
   grant_project_role "$project" "$member" "projects/${project}/roles/${VERTEX_READER_ROLE_ID}"
 }
 
+# Cloud Billing spend caps: besides roles/billing.costsManager on the billing account, creating / changing a budget with
+# a spendCap needs billing.resourcebudgets.configureSpendCap ON THE CAPPED PROJECT (only Owner / Editor have it among
+# predefined project roles; roles/billing.costsManager does not). A three-permission project custom role is used.
+SPEND_CAP_ROLE_ID="gcpAiCapsSpendCapConfigurer"
+SPEND_CAP_PERMISSIONS="billing.resourcebudgets.configureSpendCap,billing.resourcebudgets.read,billing.resourcebudgets.write"
+
+# ensure_spend_cap_role PROJECT MEMBER
+ensure_spend_cap_role() {
+  local project="$1" member="$2" deleted=""
+  if ! probe gcloud iam roles describe "$SPEND_CAP_ROLE_ID" --project="$project"; then
+    run_quiet gcloud iam roles create "$SPEND_CAP_ROLE_ID" --project="$project" \
+      --title="GCP AI Caps spend cap configurer" \
+      --description="Configure Cloud Billing spend caps for this project (GCP AI Usage Caps API)" \
+      --permissions="$SPEND_CAP_PERMISSIONS" --stage=GA --quiet \
+      || run_quiet gcloud iam roles undelete "$SPEND_CAP_ROLE_ID" --project="$project" --quiet \
+      || { warn "could not create custom role ${SPEND_CAP_ROLE_ID} on ${project}: PUT /v1/caps/projects/${project} will fail with 'denied' (grant ${member} a role with billing.resourcebudgets.configureSpendCap there)"; return 0; }
+  elif [[ "${DRY_RUN:-0}" != "1" ]]; then
+    deleted="$(gcloud iam roles describe "$SPEND_CAP_ROLE_ID" --project="$project" --format='value(deleted)' 2>/dev/null || true)"
+    if [[ "$deleted" == "True" || "$deleted" == "true" ]]; then
+      run_quiet gcloud iam roles undelete "$SPEND_CAP_ROLE_ID" --project="$project" --quiet || true
+    fi
+  fi
+  grant_project_role "$project" "$member" "projects/${project}/roles/${SPEND_CAP_ROLE_ID}"
+}
+
 # ensure_vertex_reader_org_role ORG: organization-level variant for folder/organization scope grants; sets
 # VERTEX_READER_ORG_ROLE (empty when the role cannot be created).
 ensure_vertex_reader_org_role() {

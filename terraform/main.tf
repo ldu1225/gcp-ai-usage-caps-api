@@ -339,6 +339,23 @@ resource "google_billing_account_iam_member" "api_billing_costs_manager" {
   member             = local.api_sa_member
 }
 
+# Spend caps are authorized on each capped project: billing.resourcebudgets.configureSpendCap (not in costsManager).
+resource "google_project_iam_custom_role" "spend_cap_configurer" {
+  for_each    = var.grant_billing_roles && var.spend_caps_enabled && var.billing_account_id != "" ? toset(concat([var.project_id], var.grant_managed_roles ? local.managed_projects : [])) : toset([])
+  project     = each.value
+  role_id     = "gcpAiCapsSpendCapConfigurer"
+  title       = "GCP AI Caps spend cap configurer"
+  description = "Configure Cloud Billing spend caps for this project (GCP AI Usage Caps API)"
+  permissions = ["billing.resourcebudgets.configureSpendCap", "billing.resourcebudgets.read", "billing.resourcebudgets.write"]
+}
+
+resource "google_project_iam_member" "api_spend_cap_configurer" {
+  for_each = google_project_iam_custom_role.spend_cap_configurer
+  project  = each.value.project
+  role     = each.value.name
+  member   = local.api_sa_member
+}
+
 # 3. Private Versioned GCS State Bucket
 resource "google_storage_bucket" "state" {
   name                        = local.settings_bucket

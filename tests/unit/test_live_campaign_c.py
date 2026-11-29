@@ -319,5 +319,55 @@ class DenyReadQuotaTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+class SpendCapInstallRoleTests(unittest.TestCase):
+    """Live: costsManager alone -> budgets with spendCap are PERMISSION_DENIED; the capped project needs
+    billing.resourcebudgets.configureSpendCap."""
+
+    def test_deploy_dry_run_grants_spend_cap_role_on_hub_and_managed_projects(self):
+        import tempfile
+        from tests.unit import test_readiness as tr
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _ = tr._stub_env(tmp)
+            res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "deploy.sh"), "--project", tr.HUB,
+                                  "--managed-projects", "spoke-a", "--spend-caps", "--billing-account",
+                                  "0128D2-60A51B-174CE1", "--dry-run"], capture_output=True, text=True, env=env,
+                                 timeout=120, cwd=ROOT)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            out = res.stdout
+            self.assertIn("roles/billing.costsManager", out)
+            for pid in (tr.HUB, "spoke-a"):
+                self.assertIn("gcloud iam roles create gcpAiCapsSpendCapConfigurer --project=%s" % pid, out)
+                self.assertIn("--role=projects/%s/roles/gcpAiCapsSpendCapConfigurer" % pid, out)
+            self.assertIn("billing.resourcebudgets.configureSpendCap", out)
+
+    def test_no_spend_cap_role_without_flag(self):
+        import tempfile
+        from tests.unit import test_readiness as tr
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _ = tr._stub_env(tmp)
+            res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "deploy.sh"), "--project", tr.HUB, "--dry-run"],
+                                 capture_output=True, text=True, env=env, timeout=120, cwd=ROOT)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertNotIn("gcpAiCapsSpendCapConfigurer", res.stdout)
+
+    def test_denied_apply_explains_both_permissions(self):
+        from tests.unit.support import LiveTestServer, build_test_app, make_test_config
+        from usage_caps_api.gcp import GcpError
+        cfg = make_test_config(workspace={"billing": {"account_id": "012345-6789AB-CDEF01"}},
+                               caps={"spend_caps_enabled": True})
+        app, fake = build_test_app(cfg=cfg)
+
+        def deny(m, u, p, b):
+            raise GcpError("denied", status=403, message="The caller does not have permission")
+        fake.rest_handlers.append((lambda m, u, p, b: m == "POST" and u.endswith("/budgets"), deny))
+        with LiveTestServer(app) as srv:
+            st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project", body={"monthly_usd": 1},
+                                      token="gcpai_boot_secret_1234567890")
+        res = body["apply_result"]
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("billing.resourcebudgets.configureSpendCap on project test-ai-project", res["required_permissions"])
+        self.assertIn("gcpAiCapsSpendCapConfigurer", res["remediation"])
+
+
 if __name__ == "__main__":
     unittest.main()

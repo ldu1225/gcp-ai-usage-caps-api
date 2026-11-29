@@ -177,8 +177,10 @@ Cloud Billing Budget API v1의 `spendCap`(ENFORCED/CONFIGURED)으로 **프로젝
 금액은 결제 계정 통화로 지정합니다: USD 계정은 `{"monthly_usd": 100}`, 그 외 통화(예: KRW)는
 `{"amount": 150000, "currency": "KRW"}`(결제 계정 통화와 같아야 하며 환율 변환은 하지 않음, 다르면 `currency_mismatch`).
 워크스페이스 밖 프로젝트는 422로 거부되고 아무것도 저장되지 않습니다. `ENFORCED` 전환은 Cloud Billing이 실제 지출(크레딧 제외)을
-집계해 결정하므로 비용 데이터 반영 지연(수 시간)만큼 늦게 일어납니다. 런타임 SA에는 결제 계정의 `roles/billing.costsManager`가
-필요합니다(설치 시 결제 계정 관리자 권한으로 `--spend-caps --billing-account`).
+집계해 결정하므로 비용 데이터 반영 지연(수 시간)만큼 늦게 일어납니다. 런타임 SA에는 결제 계정의 `roles/billing.costsManager`와, 캡을 거는 **각 프로젝트의**
+`billing.resourcebudgets.configureSpendCap`(설치 프로그램이 만드는 커스텀 역할 `gcpAiCapsSpendCapConfigurer`)이 필요합니다.
+costsManager만으로는 일반 예산은 만들 수 있지만 spendCap 예산은 `PERMISSION_DENIED`입니다(설치 시 결제 계정 관리자 권한으로
+`--spend-caps --billing-account`).
 
 ## 9. 그룹 (Groups)
 

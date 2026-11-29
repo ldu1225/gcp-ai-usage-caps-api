@@ -383,8 +383,16 @@ def _apply_one(ctx, project: str, amount: float, currency: str = "USD", *, dry_r
         return {"project": project, "op": "update", "status": "updated", "amount": amount,
                 "budget": existing["budget"]}
     except GcpError as err:
-        return {"project": project, "op": op, "status": "failed",
-                "message": "Cloud Billing Budget API error (%s)." % err.kind}
+        out = {"project": project, "op": op, "status": "failed",
+               "message": "Cloud Billing Budget API error (%s)." % err.kind}
+        if err.kind == "denied":
+            sa = ((ctx.config.get("hub") or {}).get("runtime_service_account") or "").strip() or "RUNTIME_SERVICE_ACCOUNT"
+            out["required_permissions"] = ["billing.budgets.create/update (roles/billing.costsManager on the billing "
+                                           "account)", "billing.resourcebudgets.configureSpendCap on project %s" % project]
+            out["remediation"] = ("Re-run the installer with --spend-caps --billing-account (it creates the project role "
+                                  "gcpAiCapsSpendCapConfigurer), or grant serviceAccount:%s a role with "
+                                  "billing.resourcebudgets.configureSpendCap on %s." % (sa, project))
+        return out
 
 
 # ---------------------------------------------------------------------------

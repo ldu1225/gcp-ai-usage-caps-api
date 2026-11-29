@@ -138,6 +138,8 @@ else
 fi
 if [[ "$SPEND_CAPS" == "true" && -n "$BILLING_ACCOUNT" ]]; then
   grant_billing_account_role "$BILLING_ACCOUNT" "$API_MEMBER" "roles/billing.costsManager" || true
+  # The spend cap itself is authorized on each capped project (billing.resourcebudgets.configureSpendCap).
+  for pid in "${ALL_ARR[@]}"; do ensure_spend_cap_role "$pid" "$API_MEMBER"; done
 fi
 
 log "5/9 GCS state bucket & bootstrap Admin API key"
