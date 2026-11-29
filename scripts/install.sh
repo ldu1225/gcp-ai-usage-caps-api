@@ -107,6 +107,9 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
 fi
 
 run_preflight
+if [[ "$PREPARE_ONLY" != "1" ]]; then
+  check_build_path
+fi
 if [[ -n "${CAPS_API_PREFLIGHT_ENV:-}" ]]; then
   export CAPS_API_PREFLIGHT_ENV
 fi

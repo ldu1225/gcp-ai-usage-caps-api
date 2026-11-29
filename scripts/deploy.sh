@@ -36,6 +36,7 @@ init_defaults
 parse_common_args "$@"
 finalize_args
 run_preflight
+check_build_path
 load_project_arrays
 detect_org_id
 
@@ -346,4 +347,14 @@ echo " Admin key (any time):"
 echo "   ADMIN=\$(gcloud secrets versions access latest --secret=${BOOT_SECRET} --project=${HUB})"
 echo " First call:"
 echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
+if [[ -n "${PREFLIGHT_INGRESS:-}" ]]; then
+  echo " Ingress:     --ingress=${PREFLIGHT_INGRESS} (organization policy run.allowedIngress). Calls from the internet get"
+  echo "              HTTP 404. Call the API from a VM / GKE / Cloud Run in a VPC network of ${HUB} (Shared VPC"
+  echo "              or VPC Service Controls perimeter included; a VM without an external IP needs Private Google"
+  echo "              Access on its subnet)."
+  if [[ "$PREFLIGHT_INGRESS" == "internal-and-cloud-load-balancing" ]]; then
+    echo "              Internet clients: put an external Application Load Balancer with a serverless NEG in front."
+  fi
+  echo "              Pub/Sub push, Cloud Scheduler and the Enforcer Job in ${HUB} keep working."
+fi
 echo "=================================================================="

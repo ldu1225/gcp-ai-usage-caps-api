@@ -1047,3 +1047,23 @@ ensure_cmek() {
   done
   info "CMEK keys: hub ${REGION_KMS_KEY}; BigQuery ${DATASET_KMS_KEY_EFFECTIVE}"
 }
+
+# check_build_path: cloudbuild.allowedWorkerPools forbids the default Cloud Build pool. Fail BEFORE anything is created
+# when there is neither --worker-pool, --image nor a local Docker daemon, with the commands that unblock the install.
+check_build_path() {
+  [[ "${PREFLIGHT_DOCKER_BUILD:-0}" == "1" ]] || return 0
+  [[ -n "$WORKER_POOL" || -n "$PREBUILT_IMAGE" ]] && return 0
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    info "cloudbuild.allowedWorkerPools: the default Cloud Build pool is not allowed; building with local Docker"
+    return 0
+  fi
+  die "organization policy cloudbuild.allowedWorkerPools does not allow the default Cloud Build pool, and no local
+  Docker daemon is available to build the image. Nothing was created. Choose one and re-run:
+    1) a private worker pool allowed by the policy (create one if needed):
+         gcloud builds worker-pools create caps-pool --region=${REGION} --project=${HUB}
+       then add: --worker-pool projects/${HUB}/locations/${REGION}/workerPools/caps-pool
+    2) a prebuilt image (built elsewhere from this repository's Dockerfile and pushed to Artifact Registry):
+         --image ${REGION}-docker.pkg.dev/PROJECT/REPOSITORY/gcp-ai-usage-caps-api:TAG
+    3) run the installer where Docker is available (for example Google Cloud Shell)."
+}

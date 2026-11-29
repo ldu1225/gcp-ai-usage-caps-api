@@ -144,6 +144,40 @@ class CmekScriptTests(unittest.TestCase):
         self.assertEqual(lines[lines.index("--dataset-location") + 1], "US")
         self.assertEqual(lines[lines.index("--kms-key") + 1], "auto")
 
+    def _build_check(self, extra, docker=False):
+        cmd = ('source scripts/lib/common.sh; init_defaults; parse_common_args --project %s %s; finalize_args; '
+               'check_build_path && echo BUILD_OK' % (HUB, extra))
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _ = _stub_env(tmp)
+            bin_dir = env["PATH"].split(os.pathsep)[0]
+            if docker:
+                path = os.path.join(bin_dir, "docker")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 0\n")
+                os.chmod(path, 0o755)
+            # Hide any real docker binary: keep only the stub dir and system dirs without docker.
+            env["PATH"] = os.pathsep.join([bin_dir, "/usr/bin", "/bin"])
+            env["PREFLIGHT_DOCKER_BUILD"] = "1"
+            return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+
+    def test_worker_pool_policy_without_docker_fails_early_with_choices(self):
+        if os.path.exists("/usr/bin/docker") or os.path.exists("/bin/docker"):
+            self.skipTest("docker installed in a system directory")
+        res = self._build_check("")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("cloudbuild.allowedWorkerPools", res.stderr)
+        self.assertIn("Nothing was created", res.stderr)
+        self.assertIn("gcloud builds worker-pools create caps-pool --region=asia-northeast3 --project=hub-proj",
+                      res.stderr)
+        self.assertIn("--image", res.stderr)
+
+    def test_worker_pool_image_or_docker_pass_the_build_check(self):
+        for extra, docker in (("--worker-pool projects/hub-proj/locations/asia-northeast3/workerPools/p", False),
+                              ("--image asia-northeast3-docker.pkg.dev/p/r/i:1", False), ("", True)):
+            res = self._build_check(extra, docker=docker)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("BUILD_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
