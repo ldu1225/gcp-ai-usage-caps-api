@@ -86,3 +86,5 @@ echo "    (and 'gcloud organizations remove-iam-policy-binding' for org roles) i
 echo "    Gemini Platform inference request metadata logging stays ENABLED (there is no DELETE; set state DISABLED with"
 echo "    setPublisherModelConfig to stop it) and the custom role ${VERTEX_READER_ROLE_ID} remains in each project"
 echo "    ('gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --project=P')."
+echo "    Cloud Billing spend cap budgets created by PUT /v1/caps/projects (display name 'GCP AI Cap: <project>') are kept:"
+echo "    delete them in Cloud Billing > Budgets & alerts (the hard cap keeps pausing Gemini Platform until removed)."

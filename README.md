@@ -450,7 +450,15 @@ terraform init && terraform apply
 
 ### 12.4 삭제
 
-`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (모든 프로젝트의 싱크까지 정리, `--keep-log-sinks` 옵션)
+`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (모든 프로젝트의 싱크까지 정리, `--keep-log-sinks` 옵션).
+설치와 같은 스코프 플래그(`--scope-type folder --scope-ids ID --aggregated-sink`)를 주면 집계 싱크와 스코프 아래 모든 프로젝트의
+Pub/Sub 싱크도 삭제됩니다. `PUT /v1/caps/projects/{project_id}`로 만든 Cloud Billing 지출 한도 예산(표시 이름
+`GCP AI Cap: <project>`)은 남으므로 Cloud Billing > 예산에서 삭제하세요.
+
+**나중에 폴더/조직 스코프에 추가된 프로젝트**는 자동으로 발견됩니다(Enforcer Job은 다음 실행(5분), API는 30분 이내). 집계 싱크가
+이미 로그를 라우팅합니다. Gemini Platform 추론 요청 로그와 실시간 Pub/Sub 싱크를 켜려면 같은 설치 명령을 한 번 더 실행하세요(런타임
+서비스 계정은 로그 설정을 직접 켤 수 없으며, 그 전까지 해당 프로젝트의 Gemini Platform 토큰 사용량은 측정되지 않고 캡은 실시간 대신
+5분 스케줄러로 집행됩니다).
 
 ## 13. API 빠른 시작 (curl · Python)
 

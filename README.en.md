@@ -456,7 +456,16 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 
 ### 12.4 Uninstall
 
-`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them)
+`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them).
+Use the same scope flags as the install (`--scope-type folder --scope-ids ID --aggregated-sink`) so the aggregated sink and the
+Pub/Sub sinks of every project under the scope are removed too. Cloud Billing spend cap budgets created by
+`PUT /v1/caps/projects/{project_id}` (display name `GCP AI Cap: <project>`) are kept; delete them in Cloud Billing > Budgets.
+
+**Projects added to a folder / organization scope later** are discovered automatically: the Enforcer Job on its next run
+(5 minutes), the API within 30 minutes. The aggregated sink already routes their logs. Re-run the same install command once
+to enable Gemini Platform inference request logging and the real-time Pub/Sub sink there (the runtime service account
+cannot enable logging itself; until then Gemini Platform token usage is not measured there, and caps are enforced by the
+5-minute scheduler instead of in real time).
 
 ## 13. API quick start (curl, Python)
 
