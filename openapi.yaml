@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.1
+  version: 1.4.2
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -2252,6 +2252,10 @@ components:
           description: "Per surface: logs | requests_only | unavailable"
           additionalProperties: { type: string }
         unattributed_projects: { type: array, items: { type: string } }
+        degraded_sources:
+          type: array
+          items: { type: string }
+          description: "Log/BigQuery sources that failed to read during this window (non-empty holds G3 auto-release)"
         telemetry_ok: { type: boolean }
         truncated: { type: boolean }
         data_refreshed_at: { type: ["string", "null"], format: date-time }

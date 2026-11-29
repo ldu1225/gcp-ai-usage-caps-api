@@ -1,18 +1,34 @@
 # Changelog
 
-## [Unreleased] - VPC Service Controls (live-verified)
-*VPC 서비스 제어 경계 안팎 설치 실환경 검증 (허브+스포크 같은 경계, 허브만 경계 안, 경계 밖 설치 PC)*
-*Install inside / across VPC-SC perimeters verified live (hub + spoke in one perimeter, hub inside & spoke outside, installer outside)*
+## [1.4.2] - 2026-11-29
+*엔터프라이즈 조직 정책 · CMEK · VPC-SC · 기존 환경 수용 · 비-USD 예산 캡 · 최소 권한 설치 · Cloud Shell · 조직 없는 프로젝트 전 시나리오 실환경 검증*
+*Full enterprise matrix verified live on GCP: org policies, CMEK, VPC-SC, existing sinks/datasets, non-USD spend caps, least-privilege installer, Cloud Shell, no-org projects*
 
-- **설치 PC가 경계 밖이면 설치가 중간에 실패**: 새 사전 점검 `vpcsc.caller_access`가 제한 서비스를 실제 호출해 확인하고, 거부되면 아무것도 만들지 않고 중단하며 액세스 수준(이 PC 공인 IP) 또는 ingress 규칙 명령을 그대로 출력합니다. *New `vpcsc.caller_access` blocks before anything is created and prints the exact access level / ingress rule.*
-- **경계 안 허브에서 이미지 빌드 실패**: Cloud Build 기본 풀은 경계 밖입니다. 비공개 풀(VPC, Service Networking 피어링 포함)을 자동 생성해 빌드합니다. *Auto Cloud Build private pool for perimeter hubs.*
-- **경계 안 Cloud Run이 자기 GCS 상태·BigQuery·Logging도 못 읽던 문제**: VPC egress 없이 나가는 호출은 경계 밖으로 판정됩니다. 서브넷(Private Google Access)을 자동 생성해 `--vpc-egress=all-traffic`으로 배포합니다. *Auto Direct VPC egress (all-traffic, PGA subnet) for Cloud Run in a perimeter.*
-- **조직/폴더 수준 호출 거부로 readiness가 blocked**: `vpcsc.hub_org_egress`가 `resources: "*"` egress 규칙을 출력하고, 조직/폴더 대상 거부만 있으면 `warn`. *Org/folder egress rule guidance; such denials are warnings.*
-- **`vpcsc.cross_project`가 무관한 규칙만 있어도 통과(warn)하던 문제**: 규칙이 실제 경로(ID, 대상, 서비스, 출처)를 덮는지 평가하고 빠진 규칙만 YAML로 출력합니다(싱크 writer ingress 포함). *Real rule coverage evaluation.*
-- **범위 지정 액세스 정책의 경계가 적용되지 않던 환경 감지** (`vpcsc.scoped_policy_enforcement`). *Warns when a scoped-policy perimeter exists without an organization-level policy.*
-- **실시간 집행 지연(약 5분)**: BigQuery 스트리밍 싱크의 순서 없는 반영 때문에 fresh 읽기가 최근 항목을 놓쳤습니다. 최근 10분은 Cloud Logging으로 다시 읽어 대체합니다. *Fresh Gemini Platform reads re-read the last 10 minutes from Cloud Logging.*
-- 새 프로젝트의 첫 Cloud Scheduler 작업 일시 오류(`Failed to perform tenant project creation`) 재시도.
-- 실환경 E2E: 배포형 API의 비동기 Enforcer Job 대기, 운영자 권한으로 추론 요청 로그 활성화.
+### 보안·강화 조직 정책 & CMEK (Hardened Org Policies & CMEK)
+- **CMEK 의무화(`gcp.restrictNonCmekServices`) 완전 지원**: `--kms-key auto|KEY`와 `--dataset-kms-key` 추가. KMS 키링·키 생성(허브 리전), Cloud Storage / Secret Manager / Artifact Registry / Pub/Sub / BigQuery / Cloud Run / Cloud Scheduler(`gcloud scheduler cmek-config update`) 서비스 에이전트 권한 부여와 암호화 적용.
+  *Full CMEK support (`--kms-key auto|KEY`, `--dataset-kms-key`) across GCS, Secret Manager, Artifact Registry, Pub/Sub, BigQuery, Cloud Run, and Cloud Scheduler.*
+- **내부 전용 Cloud Run(`run.allowedIngress=internal-and-cloud-load-balancing`) 및 전체 VPC Egress(`run.allowedVPCEgress=all-traffic`)**: 사전 점검이 자동 적응(`PREFLIGHT_INGRESS`, `PREFLIGHT_VPC_EGRESS_REQUIRED`)하며, VPC·PGA 서브넷·Cloud NAT 연결 상태에서 VPC 내부 호출·Pub/Sub·Scheduler까지 실환경 검증.
+- **비공개 Cloud Build 풀 / 로컬 Docker / 사전 빌드 이미지(`--image`)**: `cloudbuild.allowedWorkerPools` 제약 시 전용 풀 사용, 풀·Docker 모두 없으면 생성 전 중단하고 정확한 옵션 안내, Apple Silicon 및 Cloud Shell 로컬 Docker(`linux/amd64`) 폴백 검증.
+- **비-서울 리전 & 멀티 리전 BigQuery**: `--region us-central1 --dataset-location US` 실환경 검증; 사전 점검이 `--dataset-location`을 반영.
+
+### VPC Service Controls (VPC-SC)
+- **경계 밖 설치 PC 조기 차단(`vpcsc.caller_access`)**: 제한 서비스를 실제 호출해 거부되면 아무것도 만들지 않고 공인 IP 액세스 수준(Option A) 또는 ingress 규칙(Option B) 명령을 출력.
+- **경계 안 허브 자동 적응**: Cloud Build 비공개 풀(VPC·Service Networking 피어링)과 Cloud Run Direct VPC Egress(`--vpc-egress=all-traffic`, PGA 서브넷)를 자동 생성해 Cloud Run이 자기 GCS·BigQuery·Logging에 정상 접근.
+- **교차 경계(`vpcsc.cross_project`) 및 조직 Egress(`vpcsc.hub_org_egress`) 정밀 점검**: 실제 ID·대상·서비스·싱크 writer ingress 누락분만 정확한 YAML 규칙으로 출력; 범위 지정 액세스 정책 경고(`vpcsc.scoped_policy_enforcement`); VPC-SC 장애 시 `degraded_sources`로 G3 자동 해제 보류 실증.
+
+### 스코프·기존 환경 수용·예산 캡·런타임 안정성 (Scope, Adoption, Spend Caps & Runtime)
+- **폴더 스코프 + 집계 싱크(`--aggregated-sink`)**: 하위 프로젝트 자동 탐색, 신규 추가 프로젝트 자동 편입, `teardown.sh`의 집계·프로젝트 싱크 정리 검증.
+- **기존 데이터셋·싱크 재사용(`--reuse-dataset --reuse-sinks`)**: `bq add-iam-policy-binding` 대신 `GRANT ... ON SCHEMA` 사용, 기존 싱크가 이미 수집하는 로그 유형을 중복 라우팅하지 않음(정확히 1회 집계).
+- **BigQuery 스트리밍 지연으로 카운트가 일시 감소하던 문제 해결**: 정산 기준선(`BQ_SETTLE_SECONDS`, 기본 900초) 이전만 BigQuery에서 읽고 최근 구간은 Cloud Logging에서 일관되게 읽어 Gemini Platform·Antigravity 사용량과 원장(`usage_facts`) 모두 단조 증가 보장.
+- **비-USD 결제 계정 프로젝트 예산 캡(`--spend-caps`)**: `PUT /v1/caps/projects/{project_id}`에 `amount`+`currency`(예: KRW)와 `GET /v1/caps/projects`의 `billing_currency` 추가; `billing.resourcebudgets.configureSpendCap` 커스텀 역할(`gcpAiCapsSpendCapConfigurer`) 자동 부여; `ENFORCED` 403 -> `lift` -> 200 실증.
+- **런타임 안전성**: 워크스페이스 밖 프로젝트 캡 저장 시 422 반환, IAM Deny 429 지수 백오프 + 직전 정상 상태 폴백, `fresh=true`의 15초 DocStore 캐시 우회, 한도 초과 상태의 실시간 Deny를 `status=suspended`(`auto_cap`)로 일관 표시, 새 허브의 `setPublisherModelConfig` 403 전파 재시도, 런타임 뷰어 역할(`compute.networkViewer`, `pubsub.viewer`, `cloudscheduler.viewer`, `run.viewer`)과 버킷 리더 권한 추가.
+
+### 설치 계정·업그레이드·Cloud Shell·조직 없음·결제·정리 (Installer, Upgrade & Edge Cases)
+- **최소 권한 설치 전용 서비스 계정(Owner 불필요)**: 사전 점검이 ADC가 아닌 gcloud 실행 계정(impersonation 포함)을 검증하고 빠진 허브/관리 프로젝트/`--grant-org-roles` 조직 권한을 정확한 `add-iam-policy-binding` 명령과 함께 사전 차단; 다른 프로젝트의 SA로 설치할 때 허브에 API 쿼터를 청구(`CLOUDSDK_BILLING_QUOTA_PROJECT`).
+- **Cloud Shell & DRS**: 루트 소유 `~/.config/gcloud` 자동 폴백, `enable_apis`의 조용한 `set -e` 종료 수정, DRS로 `allUsers`가 거부되면 `--no-invoker-iam-check`로 자동 폴백, 토큰 클라이언트 일시 네트워크 오류 재시도.
+- **조직 없는 프로젝트**: `iam.denyAdmin`/`orgpolicy.policyAdmin` 불가 환경을 감지해 `ENFORCEMENT_BACKEND=notify_only`로 자동 전환하고 차단 상태를 `enforcement_status=notify_only`로 정확히 표시.
+- **결제 미연결 & 정리(`teardown.sh`)**: 열린 결제 계정을 찾아 정확한 `gcloud billing projects link` 명령 출력; `probe()`에 `CLOUDSDK_CORE_DISABLE_PROMPTS=1`과 `</dev/null`을 적용해 Compute API 미활성 프로젝트에서 `teardown.sh`가 프롬프트로 멈추지 않도록 수정.
+- **업그레이드(v1.4.0 -> v1.4.2)**: 동일 URL·부트스트랩 키·기존 API 키·캡·그룹 보존, Enforcer Job 이미지 다이제스트 동기화 검증.
 
 ## [1.4.1] - 2026-11-28
 *어떤 고객 환경에서도 한 줄 설치 · 깡통 프로젝트 실설치 검증 · 런타임 안전성 수정*

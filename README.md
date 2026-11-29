@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.4.1" src="https://img.shields.io/badge/API-1.4.1-1A73E8">
+  <img alt="API 1.4.2" src="https://img.shields.io/badge/API-1.4.2-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -414,7 +414,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 - **기존 프로젝트**: 같은 명령을 다시 실행해도 안전합니다(멱등). 기존 데이터셋·싱크·서비스 계정은 재사용하고, 관리자 키는 바꾸지 않습니다.
 - **리소스 위치 제한**(`gcp.resourceLocations`): 시크릿·버킷·빌드를 모두 `--region`(기본 `asia-northeast3`) 안에, 데이터셋은 `--dataset-location`(기본 `--region`, 예: `--region us-central1 --dataset-location US`)에 만듭니다. 사전 점검이 두 위치 모두 정책과 대조합니다.
 - **조직 정책 강화 환경**: DRS(`--no-invoker-iam-check` 자동), `cloudbuild.allowedWorkerPools`(`--worker-pool` 또는 `--image`), `run.allowedVPCEgress`(`--vpc-network/--vpc-subnet --vpc-egress all-traffic`, Webhook에는 Cloud NAT), `run.allowedIngress`(VPC 내부 또는 외부 ALB에서 호출), **CMEK 강제**(`gcp.restrictNonCmekServices` → `--kms-key auto`, Cloud Scheduler 포함), **VPC Service Controls**(경계 밖에서 실행하면 사전 점검이 정확한 액세스 수준·ingress 규칙을 출력하고 멈춤, 경계 안에서는 전용 Cloud Build 풀과 Private Google Access VPC 송신을 자동 구성)를 지원합니다. 자세한 내용: [docs/multi-project-deployment.md §6.1](docs/multi-project-deployment.md#61-조직-정책이-강화된-프로젝트-hardened-enterprise).
-- **필요 권한**: 허브 프로젝트 Owner, 또는 허브에 아래 사전 정의 역할(빈 프로젝트에 설치 전용 서비스 계정으로 실제 검증): `roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/run.admin`, `roles/secretmanager.admin`, `roles/storage.admin`, `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`, `roles/bigquery.user`, `roles/logging.configWriter`, `roles/pubsub.admin`, `roles/cloudscheduler.admin`, 그리고 `roles/iam.roleAdmin`(로그 상태 조회용 커스텀 역할 생성), `roles/aiplatform.user`(Gemini Platform 추론 요청 로그 활성화). 마지막 두 역할이 없으면 경고 후 해당 단계만 건너뜁니다. 관리 프로젝트마다 `roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/logging.configWriter`(같은 단계용으로 마지막 두 역할)가 필요합니다. 사전 점검이 설치 실행 계정의 권한을 먼저 확인하고, 빠진 역할이 있으면 아무것도 만들기 전에 멈추고 그 계정에 맞는 `gcloud projects add-iam-policy-binding` 명령을 출력합니다. 조직 역할은 `--grant-org-roles` 또는 출력된 명령을 조직 관리자에게 전달하세요.
+- **필요 권한**: 허브 프로젝트 Owner, 또는 허브에 아래 사전 정의 역할(빈 프로젝트에 설치 전용 서비스 계정으로 실제 검증): `roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/iam.serviceAccountAdmin`, `roles/iam.serviceAccountUser`, `roles/run.admin`, `roles/secretmanager.admin`, `roles/storage.admin`, `roles/artifactregistry.admin`, `roles/cloudbuild.builds.editor`, `roles/bigquery.user`, `roles/logging.configWriter`, `roles/pubsub.admin`, `roles/cloudscheduler.admin`, 그리고 `roles/iam.roleAdmin`(로그 상태 조회용 커스텀 역할 생성), `roles/aiplatform.user`(Gemini Platform 추론 요청 로그 활성화). 마지막 두 역할이 없으면 경고 후 해당 단계만 건너뜁니다. 관리 프로젝트마다 `roles/serviceusage.serviceUsageAdmin`, `roles/resourcemanager.projectIamAdmin`, `roles/logging.configWriter`(같은 단계용으로 마지막 두 역할)가 필요합니다. `--grant-org-roles`를 함께 쓸 때는 조직에 `roles/resourcemanager.organizationAdmin`(폴더/조직 스코프이면 `roles/resourcemanager.folderIamAdmin`·`roles/iam.organizationRoleAdmin` 추가)이 필요합니다. 사전 점검이 설치 실행 계정의 권한을 먼저 확인하고, 빠진 역할이 있으면 아무것도 만들기 전에 멈추고 그 계정에 맞는 `add-iam-policy-binding` 명령을 출력합니다. 조직 권한이 없다면 `--grant-org-roles` 없이 설치한 뒤 출력된 명령을 조직 관리자에게 전달하세요.
 - **설치 전용 서비스 계정**: `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=SA_EMAIL`로 서비스 계정으로 실행할 수 있습니다(해당 계정에 대한 `roles/iam.serviceAccountTokenCreator` 필요). 사전 점검도 ADC가 아닌 같은 계정으로 확인하고, API 할당량은 허브로 청구되므로 서비스 계정이 다른 프로젝트에 있어도 됩니다.
 - **조직이 없는 프로젝트**: IAM Deny 차단과 조직 정책 기반 모델 거버넌스는 동작할 수 없습니다(`roles/iam.denyAdmin`, `roles/orgpolicy.policyAdmin`은 조직에서만 부여 가능하고, 해당 권한은 커스텀 역할에 넣을 수 없으며 Owner에도 없습니다). 사전 점검이 이를 알리고 설치 스크립트가 `ENFORCEMENT_BACKEND=notify_only`를 자동 선택합니다. 사용량·캡·알림·웹훅·허브 그룹은 동작하며, 차단은 기록·통지만 되고 강제되지 않습니다. Google 그룹 동기화에는 Google Workspace / Cloud Identity가 필요합니다.
 - **결제 계정**: 허브에 결제 계정이 연결되어 있어야 합니다. 없으면 사전 점검이 아무것도 만들기 전에 멈추고 정확한 `gcloud billing projects link HUB --billing-account=ID` 명령(볼 수 있는 열린 결제 계정이 하나면 그 ID 포함)을 출력합니다.
@@ -512,7 +512,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.1, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.2, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
