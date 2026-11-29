@@ -194,7 +194,7 @@ def _central_dataset_checks(run) -> list[dict]:
         item["project"] = run.audit_project
         out.append(item)
     if run.wants("orgpolicy"):
-        loc = run.fact(run.audit_project, "dataset_location") or run.region
+        loc = run.fact(run.audit_project, "dataset_location") or run.dataset_location
         pol, _, err = run.effective_policy("projects/%s" % run.audit_project, "gcp.resourceLocations")
         title = ("중앙 데이터세트 위치 정책", "Central dataset location policy")
         if err is not None:

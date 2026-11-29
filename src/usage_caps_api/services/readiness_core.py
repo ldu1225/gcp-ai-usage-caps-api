@@ -343,6 +343,8 @@ class Run:
         self.vpc_network = str(hub.get("vpc_network") or "").strip()
         self.vpc_subnet = str(hub.get("vpc_subnet") or "").strip()
         self.vpc_egress = str(hub.get("vpc_egress") or "").strip()
+        self.dataset_location = str(hub.get("dataset_location") or "").strip().lower() or self.region
+        self.kms_key = str(hub.get("kms_key") or "").strip()
         self.topic = str(hub.get("usage_events_topic") or "").strip() or "%s-usage-events" % self.service_name
         self.dataset = ctx.audit_dataset
         self.audit_project = ctx.central_audit_project

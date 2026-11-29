@@ -78,6 +78,8 @@ init_defaults() {
   VPC_EGRESS=""
   WORKER_POOL=""
   PREBUILT_IMAGE=""
+  KMS_KEY=""
+  DATASET_KMS_KEY=""
   QUOTA_CONTACT_EMAIL=""
   MODEL_VIOLATION_ACTION="block_service"
   DENY_ATTACHMENT="projects"
@@ -127,6 +129,12 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --mode manual|auto            Default cap enforcement mode           --no-realtime  No Pub/Sub pipeline
   --vpc-network N --vpc-subnet S [--vpc-egress all-traffic|private-ranges-only]
   --worker-pool projects/P/locations/R/workerPools/W   --image IMAGE (prebuilt, skip build)
+  --kms-key auto|projects/P/locations/L/keyRings/R/cryptoKeys/K
+                                CMEK (gcp.restrictNonCmekServices): encrypt the dataset, buckets, secret, Artifact
+                                Registry repository, Pub/Sub topic and Cloud Run service/job with Cloud KMS. "auto"
+                                creates key ring ai-usage-caps / key ai-usage-caps-cmek in the hub region (and in
+                                --dataset-location when it differs); the installer grants the service agents access
+  --dataset-kms-key KEY         CMEK key for the BigQuery dataset when it must differ from --kms-key (other location)
   --quota-contact-email EMAIL   Contact for quota increase requests
   --model-violation-action ACT  Default block_service
   --no-vertex-inference-logging Do not enable Gemini Platform inference request metadata logging (default: enabled on
@@ -171,6 +179,8 @@ parse_common_args() {
       --vpc-egress) need_value "$@"; VPC_EGRESS="$2"; shift 2 ;;
       --worker-pool) need_value "$@"; WORKER_POOL="$2"; shift 2 ;;
       --image) need_value "$@"; PREBUILT_IMAGE="$2"; shift 2 ;;
+      --kms-key) need_value "$@"; KMS_KEY="$2"; shift 2 ;;
+      --dataset-kms-key) need_value "$@"; DATASET_KMS_KEY="$2"; shift 2 ;;
       --quota-contact-email) need_value "$@"; QUOTA_CONTACT_EMAIL="$2"; shift 2 ;;
       --model-violation-action) need_value "$@"; MODEL_VIOLATION_ACTION="$2"; shift 2 ;;
       --enable-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="true"; shift ;;
@@ -228,6 +238,12 @@ finalize_args() {
   if [[ -n "$VPC_NETWORK" && -z "$VPC_SUBNET" ]] || [[ -z "$VPC_NETWORK" && -n "$VPC_SUBNET" ]]; then
     die "--vpc-network and --vpc-subnet go together"
   fi
+  local kms_re='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$'
+  [[ -z "$KMS_KEY" || "$KMS_KEY" == "auto" || "$KMS_KEY" =~ $kms_re ]] \
+    || die "--kms-key must be 'auto' or projects/P/locations/L/keyRings/R/cryptoKeys/K"
+  [[ -z "$DATASET_KMS_KEY" || "$DATASET_KMS_KEY" =~ $kms_re ]] \
+    || die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
+  [[ -z "$DATASET_KMS_KEY" || -n "$KMS_KEY" ]] || die "--dataset-kms-key needs --kms-key"
   HUB="$PROJECT_ID"
   DATASET_LOCATION="${DATASET_LOCATION:-$REGION}"
   if [[ -n "$REUSE_DATASET" ]]; then
@@ -311,6 +327,8 @@ load_preflight_env() {
 preflight_args() {
   local -a args=(--project "$HUB" --region "$REGION" --dataset "$DATASET" --service-name "$SERVICE_NAME"
                  --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT")
+  [[ -n "$DATASET_LOCATION" ]] && args+=(--dataset-location "$DATASET_LOCATION")
+  [[ -n "$KMS_KEY" ]] && args+=(--kms-key "$KMS_KEY")
   [[ -n "$MANAGED_PROJECTS" ]] && args+=(--managed-projects "$MANAGED_PROJECTS")
   [[ "$SCOPE_TYPE" != "projects" ]] && args+=(--scope-type "$SCOPE_TYPE" --scope-ids "$SCOPE_IDS")
   [[ -n "$AUDIT_PROJECT" ]] && args+=(--audit-project "$AUDIT_PROJECT")
@@ -527,7 +545,9 @@ ensure_dataset() {  # ensure_dataset PROJECT DATASET LOCATION
     info "dataset ${project}:${dataset} exists (adopted)"
     return 0
   fi
-  run bq --headless --project_id="$project" mk --dataset --location="$location" \
+  local -a kms=()
+  [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && kms=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
+  run bq --headless --project_id="$project" mk --dataset --location="$location" ${kms[@]+"${kms[@]}"} \
     --description="AI telemetry logs for GCP AI Usage & Spend Caps API" "${project}:${dataset}" \
     || die "could not create dataset ${project}:${dataset} in ${location} (location policy? use --dataset-location or --reuse-dataset)"
 }
@@ -840,7 +860,7 @@ cloud_build_image() {
   wait_for_sa "$build_sa" "$HUB"
   if ! probe gcloud storage buckets describe "gs://${build_bucket}" --project="$HUB"; then
     run gcloud storage buckets create "gs://${build_bucket}" --project="$HUB" --location="$REGION" \
-      --uniform-bucket-level-access --public-access-prevention --quiet
+      --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"} --quiet
     local lifecycle
     lifecycle="$(mktemp "${TMPDIR:-/tmp}/caps-lifecycle.XXXXXX")"
     printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"age":7}}]}' >"$lifecycle"
@@ -895,4 +915,135 @@ sa_domain() {
   else
     printf '%s.iam.gserviceaccount.com' "$project"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# CMEK (gcp.restrictNonCmekServices): --kms-key auto|KEY [--dataset-kms-key KEY]
+# ---------------------------------------------------------------------------
+CMEK_RING="ai-usage-caps"
+CMEK_KEY_ID="ai-usage-caps-cmek"
+CMEK_ROLE="roles/cloudkms.cryptoKeyEncrypterDecrypter"
+
+# kms_key_for LOCATION -> the key used for resources in LOCATION ("" when CMEK is off).
+kms_key_for() {
+  local loc
+  loc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [[ -z "$KMS_KEY" ]] && return 0
+  if [[ "$KMS_KEY" == "auto" ]]; then
+    printf 'projects/%s/locations/%s/keyRings/%s/cryptoKeys/%s' "$HUB" "$loc" "$CMEK_RING" "$CMEK_KEY_ID"
+  else
+    printf '%s' "$KMS_KEY"
+  fi
+}
+
+# kms_location KEY -> the location segment of a key resource name.
+kms_location() { local k="${1#*/locations/}"; printf '%s' "${k%%/*}"; }
+
+# cmek_vars: REGION_KMS_KEY, DATASET_KMS_KEY_EFFECTIVE and the per-resource flag arrays (empty when CMEK is off).
+cmek_vars() {
+  REGION_KMS_KEY="$(kms_key_for "$REGION")"
+  DATASET_KMS_KEY_EFFECTIVE="${DATASET_KMS_KEY:-$(kms_key_for "$DATASET_LOCATION")}"
+  CMEK_BUCKET_FLAGS=()
+  CMEK_AR_FLAGS=()
+  CMEK_RUN_FLAGS=()
+  CMEK_TOPIC_FLAGS=()
+  if [[ -n "$REGION_KMS_KEY" ]]; then
+    CMEK_BUCKET_FLAGS=(--default-encryption-key="$REGION_KMS_KEY")
+    CMEK_AR_FLAGS=(--kms-key="$REGION_KMS_KEY")
+    CMEK_RUN_FLAGS=(--key="$REGION_KMS_KEY")
+    CMEK_TOPIC_FLAGS=(--topic-encryption-key="$REGION_KMS_KEY")
+  fi
+  return 0
+}
+
+# _project_number PROJECT
+_project_number() { gcloud projects describe "$1" --format='value(projectNumber)' 2>/dev/null || true; }
+
+# _ensure_service_identity PROJECT_NUMBER SERVICE: creates the Google-managed service agent (idempotent).
+_ensure_service_identity() {
+  curl -sS -o /dev/null --max-time 60 -X POST -H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)" \
+    "https://serviceusage.googleapis.com/v1beta1/projects/$1/services/$2:generateServiceIdentity" >/dev/null 2>&1 || true
+}
+
+# _ensure_kms_key KEY: creates the key ring and key of an "auto" key when missing.
+_ensure_kms_key() {
+  local key="$1" project loc ring kid
+  project="${key#projects/}"; project="${project%%/*}"
+  loc="$(kms_location "$key")"
+  ring="${key#*/keyRings/}"; ring="${ring%%/*}"
+  kid="${key##*/cryptoKeys/}"
+  if ! probe gcloud kms keyrings describe "$ring" --location="$loc" --project="$project"; then
+    run gcloud kms keyrings create "$ring" --location="$loc" --project="$project" --quiet \
+      || die "could not create Cloud KMS key ring ${ring} in ${loc} (needs roles/cloudkms.admin; location policy?)"
+  fi
+  if ! probe gcloud kms keys describe "$kid" --keyring="$ring" --location="$loc" --project="$project"; then
+    run gcloud kms keys create "$kid" --keyring="$ring" --location="$loc" --project="$project" \
+      --purpose=encryption --rotation-period=90d \
+      --next-rotation-time="$(python3 -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+      --quiet || die "could not create Cloud KMS key ${key}"
+  fi
+}
+
+# _grant_key KEY MEMBER
+_grant_key() {
+  local key="$1" member="$2" loc ring kid project
+  project="${key#projects/}"; project="${project%%/*}"
+  loc="$(kms_location "$key")"; ring="${key#*/keyRings/}"; ring="${ring%%/*}"; kid="${key##*/cryptoKeys/}"
+  _retry_iam_grant gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
+    --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet \
+    || die "could not grant ${CMEK_ROLE} on ${key} to ${member} (needs roles/cloudkms.admin on the key)"
+}
+
+# ensure_cmek: Cloud KMS key(s) + encrypter/decrypter grants for every service agent that encrypts hub resources
+# (Cloud Storage, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run) and for the BigQuery encryption service
+# account of every dataset project. Idempotent; no-op without --kms-key.
+ensure_cmek() {
+  cmek_vars
+  [[ -z "$KMS_KEY" ]] && return 0
+  log "CMEK: Cloud KMS key(s) and service agent grants (${REGION_KMS_KEY})"
+  local num key bq_sa gcs_sa p
+  local -a ds_projects=()
+  enable_apis "$HUB" "cloudkms.googleapis.com storage.googleapis.com bigquery.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com" "pubsub.googleapis.com"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run and BigQuery service agents"
+    return 0
+  fi
+  if [[ "$KMS_KEY" == "auto" ]]; then
+    _ensure_kms_key "$REGION_KMS_KEY"
+    [[ -z "$DATASET_KMS_KEY" && "$DATASET_KMS_KEY_EFFECTIVE" != "$REGION_KMS_KEY" ]] && _ensure_kms_key "$DATASET_KMS_KEY_EFFECTIVE"
+  fi
+  local rloc dloc
+  rloc="$(kms_location "$REGION_KMS_KEY")"
+  dloc="$(kms_location "$DATASET_KMS_KEY_EFFECTIVE")"
+  [[ "$rloc" == "$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]')" ]] \
+    || warn "--kms-key is in ${rloc}, the hub region is ${REGION}: Cloud Storage, Artifact Registry, Secret Manager and Cloud Run need a key in ${REGION}"
+  [[ "$dloc" == "$(printf '%s' "$DATASET_LOCATION" | tr '[:upper:]' '[:lower:]')" ]] \
+    || die "the BigQuery dataset key is in ${dloc} but the dataset location is ${DATASET_LOCATION}: pass --dataset-kms-key with a key in ${DATASET_LOCATION} (or --kms-key auto)"
+  num="${PREFLIGHT_PROJECT_NUMBER:-$(_project_number "$HUB")}"
+  [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read the project number of ${HUB}"
+  for svc in secretmanager.googleapis.com artifactregistry.googleapis.com pubsub.googleapis.com run.googleapis.com; do
+    _ensure_service_identity "$num" "$svc"
+  done
+  gcs_sa="$(gcloud storage service-agent --project="$HUB" 2>/dev/null || true)"
+  [[ -n "$gcs_sa" ]] || gcs_sa="service-${num}@gs-project-accounts.iam.gserviceaccount.com"
+  for member in "serviceAccount:${gcs_sa}" \
+                "serviceAccount:service-${num}@gcp-sa-secretmanager.iam.gserviceaccount.com" \
+                "serviceAccount:service-${num}@gcp-sa-artifactregistry.iam.gserviceaccount.com" \
+                "serviceAccount:service-${num}@gcp-sa-pubsub.iam.gserviceaccount.com" \
+                "serviceAccount:service-${num}@serverless-robot-prod.iam.gserviceaccount.com"; do
+    _grant_key "$REGION_KMS_KEY" "$member"
+  done
+  if [[ "$DATASET_MODE" == "central" ]]; then
+    ds_projects=("$AUDIT_PROJECT")
+  else
+    ds_projects=(${ALL_ARR[@]+"${ALL_ARR[@]}"})
+  fi
+  for p in ${ds_projects[@]+"${ds_projects[@]}"}; do
+    bq_sa="$(bq --headless --project_id="$p" show --encryption_service_account 2>/dev/null | grep -Eo '[a-z0-9.-]+@bigquery-encryption\.iam\.gserviceaccount\.com' | head -n 1 || true)"
+    if [[ -z "$bq_sa" ]]; then
+      bq_sa="bq-$(_project_number "$p")@bigquery-encryption.iam.gserviceaccount.com"
+    fi
+    _grant_key "$DATASET_KMS_KEY_EFFECTIVE" "serviceAccount:${bq_sa}"
+  done
+  info "CMEK keys: hub ${REGION_KMS_KEY}; BigQuery ${DATASET_KMS_KEY_EFFECTIVE}"
 }

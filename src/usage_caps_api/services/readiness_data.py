@@ -148,13 +148,13 @@ def bigquery_checks(run, pid: str) -> list[dict]:
 def dataset_exists_check(run, pid: str) -> dict:
     title = ("감사 로그 BigQuery 데이터세트", "Audit BigQuery dataset")
     meta, err = run.dataset_meta(pid, run.dataset)
-    cmd = "bq --project_id=%s mk --dataset --location=%s %s:%s" % (pid, run.region, pid, run.dataset)
+    cmd = "bq --project_id=%s mk --dataset --location=%s %s:%s" % (pid, run.dataset_location, pid, run.dataset)
     if err is not None:
         if err.kind == "not_found":
             run.set_fact(pid, "dataset_exists", False)
             return check("bq.dataset.exists", "bigquery", "warn", *title,
                          "Dataset %s:%s does not exist yet; prepare.sh creates it in %s (or adopt an existing dataset "
-                         "with --reuse-dataset PROJECT:DATASET)." % (pid, run.dataset, run.region),
+                         "with --reuse-dataset PROJECT:DATASET)." % (pid, run.dataset, run.dataset_location),
                          impact=["usage"], commands=[cmd], auto_fixable=True)
         cmds = [cmd_enable(pid, ["bigquery.googleapis.com"])] if run.api_enabled(pid, "bigquery.googleapis.com") is False else []
         return skipped("bq.dataset.exists", "bigquery", *title, err, what="dataset %s:%s" % (pid, run.dataset),

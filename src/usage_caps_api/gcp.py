@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import logging
+import os
 import re
 import threading
 import time
@@ -361,6 +362,10 @@ class Gcp:
             labels={"app": "gcp-ai-usage-caps-api", "module": re.sub(r"[^a-z0-9_\-]", "_", module.lower())[:63]},
             maximum_bytes_billed=int(max_bytes),
         )
+        kms_key = os.environ.get("BIGQUERY_KMS_KEY", "").strip()
+        if kms_key:
+            # gcp.restrictNonCmekServices: query results (anonymous tables) are encrypted with the dataset key.
+            job_config.destination_encryption_configuration = bigquery.EncryptionConfiguration(kms_key_name=kms_key)
         job = None
         try:
             job = client.query(sql, job_config=job_config, timeout=30)

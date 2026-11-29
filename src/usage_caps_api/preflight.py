@@ -66,6 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scope-ids", default="", help="comma-separated numeric folder/organization ids")
     p.add_argument("--region", default=None, help="hub region (Cloud Run, GCS, Artifact Registry)")
     p.add_argument("--dataset", default=None, help="BigQuery audit dataset id")
+    p.add_argument("--dataset-location", default=None, help="BigQuery audit dataset location (default: --region)")
+    p.add_argument("--kms-key", default=None,
+                   help="Cloud KMS key (projects/P/locations/L/keyRings/R/cryptoKeys/K) or 'auto' used for CMEK")
     p.add_argument("--audit-project", default=None, help="central audit dataset project (default: the hub)")
     p.add_argument("--central-dataset", action="store_true", help="use the hub as the central audit project (default)")
     p.add_argument("--per-project-datasets", action="store_true", help="legacy: one audit dataset per project")
@@ -125,7 +128,8 @@ def build_config(args) -> dict:
                                             if config.LOCATION_RE.match(l.lower())] or ["global"]
     for attr, key in (("region", "region"), ("vpc_network", "vpc_network"), ("vpc_subnet", "vpc_subnet"),
                       ("vpc_egress", "vpc_egress"), ("runtime_sa", "runtime_service_account"),
-                      ("enforcer_sa", "enforcer_service_account"), ("service_name", "service_name")):
+                      ("enforcer_sa", "enforcer_service_account"), ("service_name", "service_name"),
+                      ("dataset_location", "dataset_location"), ("kms_key", "kms_key")):
         val = getattr(args, attr)
         if val:
             hub[key] = val.strip()

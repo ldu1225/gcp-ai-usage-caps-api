@@ -170,6 +170,10 @@ DEFAULTS = {
         "vpc_network": "",
         "vpc_subnet": "",
         "vpc_egress": "",
+        # Planned BigQuery audit dataset location (default: region) and the Cloud KMS key the installer uses for
+        # CMEK (--kms-key); both are only read by the readiness preflight.
+        "dataset_location": "",
+        "kms_key": "",
         "usage_events_topic": "",
         "state_bucket": "",
     },

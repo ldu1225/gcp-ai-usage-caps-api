@@ -45,6 +45,8 @@ for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do
   enable_apis "$pid" "$MANAGED_REQUIRED" "$MANAGED_OPTIONAL"
 done
 
+ensure_cmek
+
 log "2. Audit dataset (${DATASET_MODE})"
 if [[ "$DATASET_MODE" == "central" ]]; then
   if [[ -n "$REUSE_DATASET" ]]; then

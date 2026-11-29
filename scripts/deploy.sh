@@ -74,6 +74,7 @@ HUB_OPTIONAL="cloudbuild.googleapis.com cloudscheduler.googleapis.com cloudbilli
 [[ "$REALTIME" == "1" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} pubsub.googleapis.com"
 [[ "$SPEND_CAPS" == "true" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} billingbudgets.googleapis.com"
 enable_apis "$HUB" "$HUB_REQUIRED" "$HUB_OPTIONAL"
+ensure_cmek
 
 log "2/9 Service accounts & hub roles"
 probe gcloud iam service-accounts describe "$API_SA" --project="$HUB" || \
@@ -133,7 +134,7 @@ fi
 log "5/9 GCS state bucket & bootstrap Admin API key"
 if ! probe gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HUB"; then
   run gcloud storage buckets create "gs://${STATE_BUCKET}" --project="$HUB" --location="$REGION" \
-    --uniform-bucket-level-access --public-access-prevention
+    --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
   run gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning
 fi
 for member in "$API_MEMBER" "$ENFORCER_MEMBER"; do
@@ -144,8 +145,18 @@ GENERATED_KEY=""
 if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
   if [[ "$DRY_RUN" != "1" ]]; then
     GENERATED_KEY="gcpai_$(python3 -c 'import secrets; print(secrets.token_hex(6) + "_" + secrets.token_urlsafe(32))')"
-    printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
-      --replication-policy=user-managed --locations="$REGION" >/dev/null
+    if [[ -n "$REGION_KMS_KEY" ]]; then
+      # CMEK needs a replication policy file (--kms-key-name only applies to automatic replication).
+      REPL_FILE="$(mktemp "${TMPDIR:-/tmp}/caps-repl.XXXXXX")"
+      printf '{"userManaged":{"replicas":[{"location":"%s","customerManagedEncryption":{"kmsKeyName":"%s"}}]}}' \
+        "$REGION" "$REGION_KMS_KEY" >"$REPL_FILE"
+      printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
+        --replication-policy-file="$REPL_FILE" >/dev/null
+      rm -f "$REPL_FILE"
+    else
+      printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
+        --replication-policy=user-managed --locations="$REGION" >/dev/null
+    fi
     info "Bootstrap Admin API key created and stored in Secret Manager '${BOOT_SECRET}':"
     info "  ${GENERATED_KEY}"
   else
@@ -161,7 +172,8 @@ if [[ -n "$PREBUILT_IMAGE" ]]; then
   info "using prebuilt image ${PREBUILT_IMAGE}"
 else
   probe gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --project="$HUB" || \
-    run gcloud artifacts repositories create "$AR_REPO" --repository-format=docker --location="$REGION" --project="$HUB"
+    run gcloud artifacts repositories create "$AR_REPO" --repository-format=docker --location="$REGION" --project="$HUB" \
+      ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"}
   if [[ "${PREFLIGHT_DOCKER_BUILD:-0}" == "1" && -z "$WORKER_POOL" ]]; then
     command -v docker >/dev/null || [[ "$DRY_RUN" == "1" ]] || die "Cloud Build default pool is not allowed and Docker is unavailable: pass --worker-pool or --image"
     run gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
@@ -189,6 +201,7 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 [[ -n "$VPC_NETWORK" ]] && ENV_PAIRS+=("VPC_NETWORK=${VPC_NETWORK}" "VPC_SUBNET=${VPC_SUBNET}" "VPC_EGRESS=${VPC_EGRESS:-all-traffic}")
 [[ "$REALTIME" == "1" ]] && ENV_PAIRS+=("USAGE_EVENTS_TOPIC=${TOPIC}" "USAGE_EVENTS_SUBSCRIPTION=${SUB_REF}")
 [[ -n "$QUOTA_CONTACT_EMAIL" ]] && ENV_PAIRS+=("QUOTA_CONTACT_EMAIL=${QUOTA_CONTACT_EMAIL}")
+[[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && ENV_PAIRS+=("BIGQUERY_KMS_KEY=${DATASET_KMS_KEY_EFFECTIVE}")
 [[ -n "$BILLING_ACCOUNT" ]] && ENV_PAIRS+=("BILLING_ACCOUNT_ID=${BILLING_ACCOUNT}")
 # Optional v1.2 runtime settings (costs = log token counts x Cloud Billing Catalog SKU prices; no billing export).
 for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS \
@@ -210,6 +223,7 @@ else
 fi
 [[ -n "${PREFLIGHT_INGRESS:-}" ]] && RUN_FLAGS+=("--ingress=${PREFLIGHT_INGRESS}")
 [[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && RUN_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
+RUN_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 VPC_FLAGS=()
 if [[ -n "$VPC_NETWORK" ]]; then
   VPC_FLAGS=("--network=${VPC_NETWORK}" "--subnet=${VPC_SUBNET}" "--vpc-egress=${VPC_EGRESS:-all-traffic}")
@@ -236,6 +250,7 @@ JOB_VERB="create"
 probe gcloud run jobs describe "$ENFORCER_JOB" --region="$REGION" --project="$HUB" && JOB_VERB="update"
 JOB_FLAGS=()
 [[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && JOB_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
+JOB_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 run gcloud run jobs "$JOB_VERB" "$ENFORCER_JOB" \
   --project="$HUB" --region="$REGION" --image="$IMAGE" \
   --service-account="$ENFORCER_SA" --command="python3" --args="-m,usage_caps_api.enforce_job" \
@@ -281,7 +296,8 @@ run_quiet gcloud scheduler jobs "$PRICING_VERB" http "$PRICING_JOB" \
 
 log "9/9 Real-time pipeline: ONE hub topic, a Pub/Sub sink in every project"
 if [[ "$REALTIME" == "1" ]]; then
-  probe gcloud pubsub topics describe "$TOPIC" --project="$HUB" || run gcloud pubsub topics create "$TOPIC" --project="$HUB"
+  probe gcloud pubsub topics describe "$TOPIC" --project="$HUB" || run gcloud pubsub topics create "$TOPIC" --project="$HUB" \
+    ${CMEK_TOPIC_FLAGS[@]+"${CMEK_TOPIC_FLAGS[@]}"}
   for pid in "${ALL_ARR[@]}"; do
     ensure_pubsub_sink "$pid"
   done

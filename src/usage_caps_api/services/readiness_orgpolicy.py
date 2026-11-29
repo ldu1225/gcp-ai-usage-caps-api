@@ -169,7 +169,7 @@ def _dataset_location(run, pid) -> str:
     meta, err = run.dataset_meta(pid, run.dataset)
     if err is None and isinstance(meta, dict) and meta.get("location"):
         return str(meta["location"]).lower()
-    return run.region
+    return run.dataset_location
 
 
 # -- 2. domain restricted sharing ---------------------------------------------------------
@@ -356,10 +356,20 @@ def _cmek(run, pid, pol) -> list[dict]:
     need = sorted(relevant if p["all"] == "DENY" else (set(p["denied"]) & relevant))
     if need:
         run.adapt("cmek_required", need)
+        if run.kms_key and (run.is_hub(pid) or not run.central):
+            key = run.kms_key if run.kms_key != "auto" else (
+                "projects/%s/locations/%s/keyRings/ai-usage-caps/cryptoKeys/ai-usage-caps-cmek" % (run.hub, run.region))
+            return [check(cid, "orgpolicy", "warn", *title,
+                          "CMEK is required for %s; the installer encrypts the BigQuery dataset, GCS buckets, Secret "
+                          "Manager secret, Artifact Registry repository, Pub/Sub topic and Cloud Run service/job with "
+                          "%s (--kms-key%s) and grants the service agents roles/cloudkms.cryptoKeyEncrypterDecrypter."
+                          % (", ".join(need), key, " auto: created if missing" if run.kms_key == "auto" else ""),
+                          impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need, "kms_key": key})]
         return [check(cid, "orgpolicy", "fail", *title,
-                      "Resources of %s cannot be created without customer-managed encryption keys (CMEK). The "
-                      "installer does not provision CMEK; ask for a project exception or pre-create CMEK-protected "
-                      "resources and adopt them (--reuse-dataset)." % ", ".join(need),
+                      "Resources of %s cannot be created without customer-managed encryption keys (CMEK). Re-run "
+                      "the installer with --kms-key auto (creates a Cloud KMS key in %s and grants the service "
+                      "agents) or --kms-key projects/P/locations/%s/keyRings/R/cryptoKeys/K (needs "
+                      "roles/cloudkms.admin on the key)." % (", ".join(need), run.region, run.region),
                       impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need})]
     if p["set"]:
         return [check(cid, "orgpolicy", "info", *title, "Set, but does not cover services this product creates here.")]
