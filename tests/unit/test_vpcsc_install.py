@@ -276,5 +276,52 @@ class HubOrgEgressTests(unittest.TestCase):
         self.assertEqual(net.denials_check(run)["status"], "fail")
 
 
+class HubInsideSpokeOutsideTests(unittest.TestCase):
+    """B2: hub in a perimeter, managed project outside."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"CAPS_INSTALLER_ACCOUNT": "admin@example.com"}, clear=False)
+        self._env.start()
+        os.environ.pop("K_SERVICE", None)
+
+    def tearDown(self):
+        self._env.stop()
+
+    def _cloud(self, egress=None, ingress=None):
+        cloud = PerimeterCloud(caller_blocked=False, spoke_inside=False)
+        st = cloud.perimeters[0]["status"]
+        st["restrictedServices"] += ["aiplatform.googleapis.com", "iam.googleapis.com"]
+        st["egressPolicies"] = egress or []
+        st["ingressPolicies"] = ingress or []
+        return cloud
+
+    def test_partial_rules_fail_with_exact_missing_yaml(self):
+        from tests.unit.test_readiness import ENFORCER, RUNTIME
+        org_only = [{"egressFrom": {"identities": ["serviceAccount:%s" % RUNTIME, "serviceAccount:%s" % ENFORCER]},
+                     "egressTo": {"resources": ["*"], "operations": [{"serviceName": "logging.googleapis.com"}]}}]
+        c = one(readiness.run_readiness(make_ctx(self._cloud(egress=org_only))), "vpcsc.cross_project", SPOKE)
+        self.assertEqual(c["status"], "fail")
+        self.assertEqual(sorted(c["data"]["yaml"]), ["hub_egress", "hub_ingress_sink_writer"])
+        cmds = "\n".join(c["remediation"]["commands"])
+        self.assertIn("service-%s@gcp-sa-logging.iam.gserviceaccount.com" % NUMBERS[SPOKE], cmds)
+        self.assertIn("accessLevel: \"*\"", cmds)
+        self.assertIn("--set-ingress-policies=vpcsc-ingress-sinks-%s.yaml" % SPOKE, cmds)
+        self.assertIn("--set-egress-policies=vpcsc-egress-hub-to-%s.yaml" % SPOKE, cmds)
+
+    def test_complete_rules_pass(self):
+        from tests.unit.test_readiness import ENFORCER, RUNTIME
+        sas = ["serviceAccount:%s" % RUNTIME, "serviceAccount:%s" % ENFORCER]
+        egress = [{"egressFrom": {"identities": sas},
+                   "egressTo": {"resources": ["projects/%s" % NUMBERS[SPOKE]], "operations": [{"serviceName": "*"}]}}]
+        writer = "serviceAccount:service-%s@gcp-sa-logging.iam.gserviceaccount.com" % NUMBERS[SPOKE]
+        ingress = [{"ingressFrom": {"identities": [writer], "sources": [{"accessLevel": "*"}]},
+                    "ingressTo": {"resources": ["projects/%s" % NUMBERS[HUB]],
+                                  "operations": [{"serviceName": "bigquery.googleapis.com"},
+                                                 {"serviceName": "pubsub.googleapis.com"}]}}]
+        c = one(readiness.run_readiness(make_ctx(self._cloud(egress=egress, ingress=ingress))),
+                "vpcsc.cross_project", SPOKE)
+        self.assertEqual(c["status"], "pass", c["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

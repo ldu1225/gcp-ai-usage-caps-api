@@ -386,6 +386,46 @@ def hub_org_egress_check(run) -> dict | None:
                  data={"services": services}, docs_url=DOCS["vpcsc"])
 
 
+def _identities_match(frm: dict, identities) -> bool:
+    ids = {str(i).lower() for i in frm.get("identities") or []}
+    itype = str(frm.get("identityType") or "")
+    if itype == "ANY_IDENTITY":
+        return True
+    if itype == "ANY_SERVICE_ACCOUNT":
+        return all(str(i).startswith("serviceAccount:") for i in identities)
+    return all(str(i).lower() in ids for i in identities)
+
+
+def _rules_cover(rules, side_from: str, side_to: str, identities, services, target_number,
+                 source_number=None) -> bool:
+    """True when the rules let all `identities` call every one of `services` on projects/<target_number>.
+    Ingress rules must also accept the source (any access level '*', or the source project)."""
+    remaining = set(services)
+    target = "projects/%s" % target_number
+    for rule in rules or []:
+        frm = (rule or {}).get(side_from) or {}
+        to = (rule or {}).get(side_to) or {}
+        if not _identities_match(frm, identities):
+            continue
+        res = [str(r) for r in to.get("resources") or []]
+        if "*" not in res and target not in res:
+            continue
+        if side_from == "ingressFrom":
+            srcs = frm.get("sources") or []
+            ok_src = any(str(s.get("accessLevel") or "") == "*" or
+                         (source_number and str(s.get("resource") or "") == "projects/%s" % source_number)
+                         for s in srcs if isinstance(s, dict))
+            if not ok_src:
+                continue
+        names = {str(o.get("serviceName") or "") for o in to.get("operations") or [] if isinstance(o, dict)}
+        if "*" in names:
+            return True
+        remaining -= names
+        if not remaining:
+            return True
+    return not remaining
+
+
 def cross_project_check(run, managed: str) -> dict | None:
     """vpcsc.cross_project for one managed project (None when there is nothing to say)."""
     title = ("허브-관리 프로젝트 간 VPC-SC 경로", "Hub <-> managed project VPC-SC path")
@@ -425,59 +465,73 @@ def cross_project_check(run, managed: str) -> dict | None:
         item["project"] = managed
         return item
     sas = ["serviceAccount:%s" % run.runtime_sa, "serviceAccount:%s" % run.enforcer_sa]
-    ingress_ok = egress_ok = True
-    if man_per:
-        ids, any_id = _rule_identities(man_per["status"].get("ingressPolicies"), "ingressFrom")
-        ingress_ok = any_id or all(s.lower() in ids for s in sas)
-    if hub_per:
-        ids, any_id = _rule_identities(hub_per["status"].get("egressPolicies"), "egressFrom")
-        egress_ok = any_id or all(s.lower() in ids for s in sas)
     hub_num = run.project_number(run.hub)
     man_num = run.project_number(managed)
     writer = "serviceAccount:service-%s@gcp-sa-logging.iam.gserviceaccount.com" % (man_num or "MANAGED_NUMBER")
-    commands, yaml_blocks = [], {}
+    man_sink_services = [s for s in SINK_SERVICES if man_per and not hub_per and s in _restricted(man_per["status"])]
+    needs = []  # (key, ok, description)
     if man_per and services:
-        y = ingress_yaml(sas, hub_num if hub_per else None, services, man_num or "MANAGED_NUMBER")
-        yaml_blocks["managed_ingress"] = y
-        fname = "vpcsc-ingress-%s.yaml" % managed
-        commands.append("cat > %s <<'YAML'\n%sYAML" % (fname, y))
-        commands.append("# Merge with the existing rules first (--set-ingress-policies REPLACES them):\n"
-                        "# gcloud access-context-manager perimeters update %s --policy=%s --set-ingress-policies=%s"
-                        % (man_per["name"].rsplit("/", 1)[-1], man_per["policy"], fname))
+        ok = _rules_cover(man_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", sas, services,
+                          man_num, source_number=hub_num if hub_per else None)
+        needs.append(("managed_ingress", ok, "ingress into %s for the runtime/enforcer service accounts" % managed))
     if hub_per and services:
-        y = egress_yaml(sas, services, man_num or "MANAGED_NUMBER")
-        yaml_blocks["hub_egress"] = y
-        fname = "vpcsc-egress-hub-to-%s.yaml" % managed
-        commands.append("cat > %s <<'YAML'\n%sYAML" % (fname, y))
-        commands.append("# gcloud access-context-manager perimeters update %s --policy=%s --set-egress-policies=%s"
-                        % (hub_per["name"].rsplit("/", 1)[-1], hub_per["policy"], fname))
+        ok = _rules_cover(hub_per["status"].get("egressPolicies"), "egressFrom", "egressTo", sas, services, man_num)
+        needs.append(("hub_egress", ok, "egress from the hub perimeter to %s for the runtime/enforcer service accounts"
+                      % managed))
     if hub_per and sink_services:
-        y = ingress_yaml([writer], man_num if man_per else None, sink_services, hub_num or "HUB_NUMBER")
-        yaml_blocks["hub_ingress_sink_writer"] = y
-        fname = "vpcsc-ingress-sinks-%s.yaml" % managed
+        ok = _rules_cover(hub_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", [writer],
+                          sink_services, hub_num, source_number=man_num if man_per else None)
+        needs.append(("hub_ingress_sink_writer", ok, "ingress into the hub for the Log Router writer %s of %s"
+                      % (writer.split(":", 1)[1], managed)))
+    if man_sink_services:
+        ok = _rules_cover(man_per["status"].get("egressPolicies"), "egressFrom", "egressTo", [writer],
+                          man_sink_services, hub_num)
+        needs.append(("managed_egress_sink_writer", ok, "egress from %s's perimeter to the hub for its Log Router "
+                      "writer" % managed))
+    commands, yaml_blocks, missing = [], {}, []
+    for key, ok, desc in needs:
+        if ok:
+            continue
+        missing.append(desc)
+        if key == "managed_ingress":
+            y = ingress_yaml(sas, hub_num if hub_per else None, services, man_num or "MANAGED_NUMBER")
+            per, flag, fname = man_per, "--set-ingress-policies", "vpcsc-ingress-%s.yaml" % managed
+        elif key == "hub_egress":
+            y = egress_yaml(sas, services, man_num or "MANAGED_NUMBER")
+            per, flag, fname = hub_per, "--set-egress-policies", "vpcsc-egress-hub-to-%s.yaml" % managed
+        elif key == "hub_ingress_sink_writer":
+            y = ingress_yaml([writer], man_num if man_per else None, sink_services, hub_num or "HUB_NUMBER")
+            per, flag, fname = hub_per, "--set-ingress-policies", "vpcsc-ingress-sinks-%s.yaml" % managed
+        else:
+            y = egress_yaml([writer], man_sink_services, hub_num or "HUB_NUMBER")
+            per, flag, fname = man_per, "--set-egress-policies", "vpcsc-egress-sinks-%s.yaml" % managed
+        yaml_blocks[key] = y
         commands.append("cat > %s <<'YAML'\n%sYAML" % (fname, y))
+        commands.append("# Merge with the perimeter's existing rules first (%s REPLACES them):\n"
+                        "# gcloud access-context-manager perimeters update %s --policy=%s %s=%s"
+                        % (flag, per["name"].rsplit("/", 1)[-1], per["policy"], flag, fname))
     data = {"hub_perimeter": hub_name, "managed_perimeter": man_name, "restricted_services": services,
-            "sink_services": sink_services, "yaml": yaml_blocks}
-    if ingress_ok and egress_ok:
-        item = check(cid, "vpcsc", "warn", *title,
-                     "Hub (%s) and %s (%s) are in different perimeters restricting %s; existing ingress/egress rules "
-                     "mention the product identities (or ANY identity) - verify they cover these services and the "
-                     "Log Router writer identity %s." % (hub_name or "none", managed, man_name or "none",
-                                                         ", ".join(services or sink_services), writer.split(":", 1)[1]),
-                     impact=["usage", "caps_enforcement", "model_governance"], commands=commands, data=data,
-                     docs_url=DOCS["vpcsc"])
+            "sink_services": sink_services, "yaml": yaml_blocks, "missing": missing}
+    if not missing:
+        item = check(cid, "vpcsc", "pass", *title,
+                     "Hub (%s) and %s (%s) are in different perimeters; existing ingress/egress rules cover the product "
+                     "service accounts, the services %s and the Log Router writer %s."
+                     % (hub_name or "none", managed, man_name or "none", ", ".join(services or sink_services),
+                        writer.split(":", 1)[1]), data=data)
     else:
         item = check(cid, "vpcsc", "fail", *title,
-                     "Hub (%s) and %s (%s) are separated by VPC Service Controls restricting %s. The hub runtime and "
-                     "enforcer service accounts cannot read logs, apply deny/model policies or quotas there, and the "
-                     "Log Router sink cannot write into the hub dataset, until a perimeter administrator adds the "
-                     "ingress/egress rules below (or a perimeter bridge)." % (hub_name or "no perimeter", managed,
-                                                                              man_name or "no perimeter",
-                                                                              ", ".join(services or sink_services)),
+                     "Hub (%s) and %s (%s) are separated by VPC Service Controls restricting %s. Missing: %s. Until a "
+                     "perimeter administrator adds the rules below (or a perimeter bridge), the hub runtime and "
+                     "enforcer cannot read logs, apply deny/model policies or quotas there, and the Log Router sink "
+                     "cannot deliver into the hub dataset/topic." % (hub_name or "no perimeter", managed,
+                                                                     man_name or "no perimeter",
+                                                                     ", ".join(services or sink_services),
+                                                                     "; ".join(missing)),
                      impact=["usage", "caps_enforcement", "model_governance", "quota_management"],
                      commands=commands, data=data, docs_url=DOCS["vpcsc"])
     item["project"] = managed
     return item
+
 
 
 def denials_check(run) -> dict | None:
