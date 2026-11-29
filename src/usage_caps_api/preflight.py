@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import os
 import re
 import sys
@@ -146,6 +147,12 @@ def build_config(args) -> dict:
 def make_gcp(mode: str, quota_project: str):
     """(client, label). ADC via google-auth when importable and working, else the static-token client."""
     if mode in ("auto", "adc"):
+        # In auto mode a missing/expired ADC is expected (e.g. a laptop with only `gcloud auth login`): probe quietly
+        # instead of logging "credential refresh failed: RefreshError" and fall back to the gcloud access token.
+        gcp_log = logging.getLogger("usage_caps_api.gcp")
+        saved = gcp_log.level
+        if mode == "auto":
+            gcp_log.setLevel(logging.CRITICAL)
         try:
             import google.auth  # type: ignore  # noqa: F401
             import requests  # type: ignore  # noqa: F401
@@ -156,6 +163,8 @@ def make_gcp(mode: str, quota_project: str):
         except Exception:  # pylint: disable=broad-except
             if mode == "adc":
                 raise
+        finally:
+            gcp_log.setLevel(saved)
     from .tokengcp import StaticTokenGcp
     return StaticTokenGcp(max_workers=16), "token"
 

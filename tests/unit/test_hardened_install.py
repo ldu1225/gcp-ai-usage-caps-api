@@ -60,6 +60,23 @@ class DatasetLocationPreflightTests(_Env):
         self.assertEqual(args.kms_key, "auto")
 
 
+class QuietAdcProbeTests(unittest.TestCase):
+    def test_auto_mode_falls_back_without_logging_a_credential_error(self):
+        import logging
+
+        from usage_caps_api import gcp as gcp_mod
+
+        def boom(self, quota_project):
+            logging.getLogger("usage_caps_api.gcp").error("credential refresh failed: RefreshError")
+            raise gcp_mod.GcpError("credentials", message="RefreshError")
+
+        with mock.patch.object(gcp_mod.Gcp, "auth_headers", boom), \
+                self.assertNoLogs("usage_caps_api.gcp", level="ERROR"):
+            client, label = preflight.make_gcp("auto", "hub-proj")
+        self.assertEqual(label, "token")
+        self.assertEqual(logging.getLogger("usage_caps_api.gcp").level, logging.NOTSET)
+
+
 class CmekPreflightTests(_Env):
     def test_cmek_required_without_key_fails_with_kms_key_hint(self):
         cloud = FakeCloud()
