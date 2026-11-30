@@ -65,4 +65,6 @@ Keys issued with the old bootstrap key keep working; they are independent record
   `run.allowedIngress` automatically.
 - Keep Data Access audit logs and inference request logging on for every managed project, or usage is under-counted.
 - Review `GET /v1/audit-logs` and `GET /v1/admin/api-keys` regularly; remove keys with no recent `last_used_at`.
+- `503` on `/v1/internal/usage-event` is deliberate back-pressure (Pub/Sub redelivers); exclude that path from 5xx
+  alerts and alert on every other 5xx.
 - Subscribe a webhook to `readiness.degraded` so a broken log pipeline does not go unnoticed.

@@ -732,6 +732,8 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 쿼터 상향 | Google 심사(수 시간에서 수 일) | 상태 추적, Webhook |
 | Gemini Enterprise | 좌석 과금 제품, 요청 수만 추적 | `cost_basis=license` |
 | 조직 역할 | Org Policy 관리자, Deny 관리자는 조직 수준 부여만 가능 | `--grant-org-roles` |
+| 실시간 이벤트 `503` | 한도 초과 이벤트가 30초 내 연속 도착하면 `/v1/internal/usage-event`가 의도적으로 `503`을 반환(Pub/Sub가 재전송) | 장애가 아님. 5xx 알림에서 이 경로 제외 |
+| Antigravity 이중 집계 제외 | Gemini Platform 로그의 Google origin 라벨로 사본을 식별. 라벨이 없는 환경에서는 제외가 일어나지 않음 | 응답의 `telemetry.excluded_duplicate_requests`로 확인, `caps.antigravity_vertex_origin_*`로 값 조정 |
 
 ## 18. 개발 · 테스트
 

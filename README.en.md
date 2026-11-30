@@ -741,6 +741,8 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.4
 | Quota increases | Reviewed by Google (hours to days) | Status tracking, webhooks |
 | Gemini Enterprise | Per-seat product, only request counts tracked | `cost_basis=license` |
 | Organization roles | Org Policy admin and Deny admin can only be granted at org level | `--grant-org-roles` |
+| Real-time event `503` | When over-cap events arrive within 30 seconds of each other, `/v1/internal/usage-event` returns `503` on purpose (Pub/Sub redelivers) | Not an outage. Exclude this path from 5xx alerts |
+| Antigravity double-count exclusion | The copy is identified by Google origin labels on the Gemini Platform log. Without those labels nothing is excluded | Check `telemetry.excluded_duplicate_requests` in responses; adjust `caps.antigravity_vertex_origin_*` |
 
 ## 18. Development and tests
 
