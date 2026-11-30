@@ -46,7 +46,7 @@ def _agy_origin_vertex(ts, *, by="product", prompt=100_000, cand=20_000):
 def _agy(email, ts, *, quota=None, prompt=100_000, cand=20_000, insert_id=None):
     e = make_inference_entry(email, prompt=prompt, cand=cand, ts=ts, insert_id=insert_id)
     if quota:
-        e["jsonPayload"]["quotaType"] = quota
+        e["jsonPayload"]["metadata"]["quotaType"] = quota   # real Antigravity log shape
     return e
 
 
@@ -154,14 +154,24 @@ class Def02IncludedQuotaTests(unittest.TestCase):
         self.assertAlmostEqual(users["data"][0]["estimated_cost"], AGY_COST, places=6)
 
     def test_bigquery_included_condition(self):
+        # Real sink shape: jsonpayload_v1_inferenceresponselog.metadata.quotatype (STRING) + labels; the response
+        # content column must never be scanned.
         schema = TableSchema.from_dicts([
             {"name": "labels", "type": "RECORD", "fields": [{"name": "user_id", "type": "STRING"}]},
-            {"name": "jsonPayload", "type": "RECORD", "fields": [{"name": "quotaType", "type": "STRING"}]}])
+            {"name": "jsonpayload_v1_inferenceresponselog", "type": "RECORD", "fields": [
+                {"name": "metadata", "type": "RECORD", "fields": [{"name": "quotatype", "type": "STRING"}]},
+                {"name": "output", "type": "RECORD", "fields": [{"name": "content", "type": "STRING"}]}]}])
         sql = usage.included_quota_sql(schema)
-        self.assertIn("TO_JSON_STRING(t.", sql)
-        self.assertEqual(sql.count("TO_JSON_STRING"), 2)
-        self.assertIn("REGULAR_QUOTA", sql)
+        self.assertIn("quotatype", sql)
+        self.assertIn("IN ('REGULAR_QUOTA')", sql)
+        self.assertNotIn("output", sql)
+        self.assertNotIn("TO_JSON_STRING(t.`jsonpayload", sql)
         self.assertEqual(usage.included_quota_sql(schema, values=()), "FALSE")
+
+    def test_response_content_never_triggers_included_quota(self):
+        e = _agy("alice@company.com", self.ts, quota="OVERAGE_QUOTA", insert_id="a1")
+        e["jsonPayload"]["output"] = {"candidates": [{"messages": [{"content": "REGULAR_QUOTA"}]}]}
+        self.assertFalse(usage.is_included_quota_entry(e))
 
     def test_project_cap_spend_excludes_included_quota(self):
         res = usage.UsageResult("t")

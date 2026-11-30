@@ -240,37 +240,54 @@ def agy_origin_sql(schema, alias: str = "t", ids: tuple | None = None) -> str | 
 
 
 def _has_marker(obj, wanted: frozenset, depth: int = 0) -> bool:
-    if depth > 5:
+    if depth > 3:
         return False
     if isinstance(obj, str):
         return obj.strip().upper() in wanted
     if isinstance(obj, dict):
         return any(_has_marker(v, wanted, depth + 1) for v in obj.values())
-    if isinstance(obj, list):
-        return any(_has_marker(v, wanted, depth + 1) for v in obj[:100])
     return False
 
 
+# Antigravity `inference_response` carries the quota bucket in jsonPayload.metadata.quotaType (REGULAR_QUOTA for the
+# seat's included quota, OVERAGE_QUOTA otherwise). Labels are also checked in case a future log version moves it.
+AGY_QUOTA_FIELDS = ("quotaType", "quota_type")
+
+
 def is_included_quota_entry(entry: dict, values: tuple | None = None) -> bool:
-    """True when an Antigravity log entry (labels or jsonPayload) carries an included-quota marker value."""
+    """True when an Antigravity log entry's quota marker (metadata.quotaType or a label) is an included-quota value.
+
+    Only the metadata block and labels are inspected - never the response content."""
     wanted = frozenset(values if values is not None else DEFAULT_AGY_INCLUDED_QUOTA_VALUES)
     if not wanted or not isinstance(entry, dict):
         return False
-    return _has_marker(entry.get("labels"), wanted) or _has_marker(entry.get("jsonPayload"), wanted)
+    payload = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    for name in AGY_QUOTA_FIELDS:
+        val = meta.get(name, payload.get(name))
+        if isinstance(val, str):
+            return val.strip().upper() in wanted
+    return _has_marker(entry.get("labels"), wanted)
 
 
 def included_quota_sql(schema, alias: str = "t", values: tuple | None = None) -> str:
-    """BigQuery boolean: the Antigravity sink row's labels / payload carry an included-quota marker value."""
+    """BigQuery boolean: the Antigravity sink row's quotaType (or a label) is an included-quota value."""
     vals = [v for v in (values if values is not None else DEFAULT_AGY_INCLUDED_QUOTA_VALUES) if _QUOTA_VALUE_RE.match(v)]
     if not vals or schema is None:
         return "FALSE"
-    cols = [node.name for name, node in (schema.tree or {}).items()
-            if name == "labels" or name == "jsonpayload" or name.startswith("jsonpayload_")]
-    if not cols:
-        return "FALSE"
-    pattern = "|".join(vals)
-    return "(%s)" % " OR ".join("IFNULL(REGEXP_CONTAINS(UPPER(TO_JSON_STRING(%s.%s)), r'\"(%s)\"'), FALSE)"
-                                % (alias, quote_ident(c), pattern) for c in cols)
+    quoted = ", ".join("'%s'" % v for v in vals)
+    parts = []
+    cands = []
+    for name in AGY_QUOTA_FIELDS:
+        cands.extend(payload_paths(schema, "metadata.%s" % name))
+        cands.extend(payload_paths(schema, name))
+    col = expr(alias, schema, *cands, cast="STRING")
+    if col:
+        parts.append("IFNULL(UPPER(TRIM(%s)) IN (%s), FALSE)" % (col, quoted))
+    if "labels" in (schema.tree or {}):
+        parts.append("IFNULL(REGEXP_CONTAINS(UPPER(TO_JSON_STRING(%s.%s)), r'\"(%s)\"'), FALSE)"
+                     % (alias, quote_ident(schema.tree["labels"].name), "|".join(vals)))
+    return "(%s)" % " OR ".join(parts) if parts else "FALSE"
 
 
 def merge_surface(current: str | None, new: str | None) -> str | None:
