@@ -97,7 +97,7 @@ if mode == "issue":
     print(json.dumps({"key": key, "id": data.get("id"), "scopes": data.get("scopes")}))
 elif mode == "list":
     for k in data.get("data") or data.get("keys") or (data if isinstance(data, list) else []):
-        print("%-28s %-28s %-8s %s" % (k.get("id"), k.get("name"), "revoked" if k.get("revoked") else "active",
+        print("%-28s %-28s %-8s %s" % (k.get("id"), k.get("name"), k.get("status") or ("revoked" if k.get("revoked_at") or k.get("revoked") else "active"),
                                        ",".join(k.get("scopes") or [])))
 else:
     print("revoked %s" % os.environ["KEY_ID"])
