@@ -215,9 +215,16 @@ class _CachingCertRequest:
 
 def _jwt_alg(token: str) -> str:
     try:
-        seg = token.split(".")[0]
-        seg += "=" * (-len(seg) % 4)
-        return str(json.loads(base64.urlsafe_b64decode(seg.encode("ascii"))).get("alg") or "")
+        parts = token.split(".")
+        if len(parts) != 3:
+            return ""
+        seg = parts[0]
+        rem = len(seg) % 4
+        if rem > 0:
+            seg += "=" * (4 - rem)
+        header = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")))
+        alg = header.get("alg")
+        return str(alg) if isinstance(alg, str) else ""
     except Exception:
         return ""
 
@@ -451,11 +458,12 @@ class RateLimiter:
                 self._last_prune = now
                 stale = [k for k, (_, t) in self._buckets.items() if now - t > 600]
                 for k in stale:
-                    del self._buckets[k]
+                    self._buckets.pop(k, None)
                 if len(self._buckets) >= self.MAX_BUCKETS:
-                    oldest = sorted(self._buckets.items(), key=lambda kv: kv[1][1])[:len(self._buckets) // 4 + 1]
-                    for k, _ in oldest:
-                        del self._buckets[k]
+                    excess = len(self._buckets) - int(self.MAX_BUCKETS * 0.75)
+                    oldest_keys = [k for k, _ in sorted(self._buckets.items(), key=lambda kv: kv[1][1])[:excess]]
+                    for k in oldest_keys:
+                        self._buckets.pop(k, None)
             tokens, last = self._buckets.get((key, bucket), (float(limit), now))
             tokens = min(float(limit), tokens + (now - last) * rate)
             if tokens < 1.0:
