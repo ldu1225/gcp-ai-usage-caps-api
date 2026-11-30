@@ -42,6 +42,9 @@ class CapsApiError(Exception):
 
 class CapsClient:
     def __init__(self, base_url: str, api_key: str, *, timeout: int = 60, max_retries: int = 3):
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError("base_url must use an http or https scheme with a valid host")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
@@ -69,7 +72,11 @@ class CapsClient:
             except urllib.error.HTTPError as err:
                 raw = err.read().decode("utf-8", "replace")
                 if err.code == 429 and attempt < self.max_retries:
-                    time.sleep(min(30, int(err.headers.get("Retry-After") or 2 ** attempt)))
+                    try:
+                        retry_after = int(err.headers.get("Retry-After") or "")
+                    except ValueError:
+                        retry_after = 2 ** attempt
+                    time.sleep(max(0, min(30, retry_after)))
                     continue
                 try:
                     e = json.loads(raw).get("error") or {}
@@ -131,7 +138,7 @@ class CapsClient:
 
     # -- Vertex AI inference request logging (token source) ----------------------
     def vertex_logging_status(self, project_id: str):
-        return self.request("GET", "/v1/projects/%s/vertex-logging" % project_id)
+        return self.request("GET", "/v1/projects/%s/vertex-logging" % urllib.parse.quote(project_id, safe=""))
 
     def enable_vertex_logging(self, project_id: str, dry_run: bool = False):
         return self.request("POST", "/v1/projects/%s/vertex-logging/enable" % project_id, body={"dryRun": dry_run})
