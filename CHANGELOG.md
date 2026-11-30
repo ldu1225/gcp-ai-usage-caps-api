@@ -9,6 +9,7 @@
 - **릴리스 고정 설치 `CAPS_API_REF`**: 원클릭 설치가 지정한 태그·브랜치를 설치(기본 `main`). 운영 환경은 `CAPS_API_REF=v1.4.5` 권장.
 - **`telemetry.excluded_duplicate_requests.antigravity_origin`**: DEF-01로 제외된 Gemini Platform 사본 요청 수를 `/v1/usage/*`·`/v1/usage/facts` 응답에 노출(제외가 실제로 일어나는지 운영자가 확인 가능). 제외 발생 시 INFO 로그.
 - **예제 Python 클라이언트**: 정수가 아닌 `Retry-After`(소수·HTTP 날짜) 허용, 모든 경로 파라미터 URL 인코딩.
+- **의존성 보안 업데이트**: `cryptography` 46.0.3 → 50.0.2, `requests` 2.32.5 → 2.34.2 (공개된 보안 권고 8건 해소: OpenSSL 번들, 인증서 검증, 임시 파일 재사용 등).
 - **저장소**: GitHub Actions CI(단위 테스트·셸 문법·OpenAPI 검증·히스토리 자격증명 스캔), `SECURITY.md`(제보 절차·키 교체·운영 점검표), README·OpenAPI·패키지·변경 이력의 버전 일치 테스트.
 
 ## [1.4.4] - 2026-11-30

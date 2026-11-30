@@ -11,20 +11,18 @@ REL-06  DEF-01 exclusions were invisible: nothing told an operator how many Gemi
 from __future__ import annotations
 
 import datetime as dt
-import http.server
 import importlib.util
 import os
 import pathlib
 import re
 import signal
-import threading
+import subprocess
+import sys
 import unittest
-from unittest import mock
 
 from tests.unit.support import build_test_app, make_inference_entry, make_test_config, make_vertex_entry
 
 import usage_caps_api
-from usage_caps_api import app as app_module
 from usage_caps_api import auth
 from usage_caps_api.services import base as svc_base
 from usage_caps_api.services import usage, usage_facts
@@ -51,45 +49,72 @@ class Rel01InstallerNeverPrintsKeysTests(unittest.TestCase):
         self.assertIn("never printed", text)
 
 
+_SERVER_UNDER_SIGNAL = r"""
+import http.server
+from unittest import mock
+from usage_caps_api import app as m
+
+
+class FakeApp:
+    config = {"server": {"host": "127.0.0.1", "port": 0}}
+    store = mock.Mock(kind="memory")
+
+    def make_handler(self):
+        return http.server.BaseHTTPRequestHandler
+
+
+real_server = m.Server
+
+
+def make_server(*args, **kwargs):
+    httpd = real_server(*args, **kwargs)
+    # serve_forever() calls this on every loop turn: READY is only printed once the signal handlers are installed.
+    httpd.service_actions = lambda: print("READY", flush=True)
+    return httpd
+
+
+m.App, m.Server, m._configure_logging = FakeApp, make_server, lambda: None
+m.run_server()
+print("STOPPED", flush=True)
+"""
+
+
 class Rel02GracefulShutdownTests(unittest.TestCase):
-    def test_sigterm_stops_the_server_without_deadlock(self):
-        captured = {}
+    def _run_and_signal(self, signum) -> tuple[int | None, str]:
+        """Runs run_server() in a child process, signals it once it serves, returns (exit code, output).
 
-        class FakeApp:
-            config = {"server": {"host": "127.0.0.1", "port": 0}}
-            store = mock.Mock(kind="memory")
-
-            def make_handler(self):
-                return http.server.BaseHTTPRequestHandler
-
-        real_server = app_module.Server
-
-        def make_server(*args, **kwargs):
-            captured["httpd"] = real_server(*args, **kwargs)
-            return captured["httpd"]
-
-        rescued = []
-
-        def rescue():   # only fires if the handler deadlocked; lets the test fail instead of hanging forever
-            rescued.append(True)
-            captured["httpd"].shutdown()
-
-        old_term, old_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
-        kill = threading.Timer(0.4, lambda: os.kill(os.getpid(), signal.SIGTERM))
-        watchdog = threading.Timer(8.0, rescue)
+        A child process is required: a handler that deadlocks serve_forever() cannot be recovered in-process, and
+        the test must fail (not hang) when that regression comes back."""
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        proc = subprocess.Popen([sys.executable, "-c", _SERVER_UNDER_SIGNAL], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, env=env)
         try:
-            with mock.patch.object(app_module, "App", FakeApp), \
-                    mock.patch.object(app_module, "Server", make_server), \
-                    mock.patch.object(app_module, "_configure_logging", lambda: None):
-                kill.start()
-                watchdog.start()
-                app_module.run_server()
+            first = proc.stdout.readline()
+            self.assertEqual(first.strip(), "READY", "server did not start: %r" % first)
+            proc.send_signal(signum)
+            try:
+                out, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return None, ""
+            return proc.returncode, out
         finally:
-            kill.cancel()
-            watchdog.cancel()
-            signal.signal(signal.SIGTERM, old_term)
-            signal.signal(signal.SIGINT, old_int)
-        self.assertEqual(rescued, [], "SIGTERM handler deadlocked serve_forever()")
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdout.close()
+
+    def test_sigterm_stops_the_server_without_deadlock(self):
+        code, out = self._run_and_signal(signal.SIGTERM)
+        self.assertIsNotNone(code, "SIGTERM handler deadlocked serve_forever() (no exit within 10s)")
+        self.assertEqual(code, 0, out)
+        self.assertIn("STOPPED", out)
+
+    def test_sigint_stops_the_server_without_deadlock(self):
+        code, out = self._run_and_signal(signal.SIGINT)
+        self.assertIsNotNone(code, "SIGINT handler deadlocked serve_forever() (no exit within 10s)")
+        self.assertEqual(code, 0, out)
+        self.assertIn("STOPPED", out)
 
 
 class Rel03VersionConsistencyTests(unittest.TestCase):
