@@ -86,6 +86,8 @@ class Run:
     def sa_token(self) -> str:
         if self._sa_token and time.time() - self._sa_token_at < 1800:
             return self._sa_token
+        if not self.a.test_sa or self.a.test_sa.startswith("-"):
+            raise SystemExit("Invalid test service account name: %r" % self.a.test_sa)
         out = subprocess.run(["gcloud", "auth", "print-access-token", "--impersonate-service-account=" + self.a.test_sa],
                              capture_output=True, text=True, check=False)
         if out.returncode != 0:
