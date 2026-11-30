@@ -306,10 +306,12 @@ class App:
 
         class Handler(BaseHandler):
             def handle_api(self, method: str, path: str, query: str):
+                rip = self.rate_ip(app.environ)
                 if path in ("/v1/openapi.yaml", "/openapi.yaml", "/v1/openapi.json", "/openapi.json"):
                     if method != "GET":
                         raise ApiError("method_not_allowed", "Method not allowed.", status=405,
                                        headers=[("Allow", "GET")])
+                    app.limiter.check("anon:" + rip, "general")
                     if path.endswith(".json"):
                         self.send_text(200, app.openapi_json(), content_type="application/json; charset=utf-8")
                     else:
@@ -323,9 +325,20 @@ class App:
                 caller = None
                 try:
                     if not is_public or optional_auth:
-                        caller = app.authenticator.authenticate(
-                            self.headers, self.client_ip(), path, allow_optional=is_public,
-                        )
+                        has_auth_hdr = bool((self.headers.get("Authorization") or "").strip())
+                        if has_auth_hdr:
+                            # Block credential-stuffing IPs before authenticate() so invalid keys cannot amplify GCS reads.
+                            app.limiter.check_not_exhausted("authfail:" + rip, "auth_fail")
+                        else:
+                            app.limiter.check("anon:" + rip, "general")
+                        try:
+                            caller = app.authenticator.authenticate(
+                                self.headers, self.client_ip(), path, allow_optional=is_public,
+                            )
+                        except ApiError as auth_err:
+                            if has_auth_hdr and auth_err.code in ("unauthenticated", "forbidden"):
+                                app.limiter.allow("authfail:" + rip, "auth_fail")
+                            raise
                     if caller is not None:
                         req_scope = opts.get("scope")
                         if req_scope and not caller.has_scope(req_scope):
@@ -334,7 +347,7 @@ class App:
                                            "Missing required scope '%s'." % needed, status=403)
                         app.limiter.check(caller.rate_key, opts.get("rate") or "general")
                     else:
-                        app.limiter.check("anon:" + (self.client_ip() or "unknown"), "general")
+                        app.limiter.check("anon:" + rip, "general")
 
                     body = {}
                     if method in ("POST", "PUT", "PATCH", "DELETE"):

@@ -351,6 +351,9 @@ class BaseHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._dispatch("GET")
 
+    def do_HEAD(self):
+        self._dispatch("HEAD")
+
     def do_POST(self):
         self._dispatch("POST")
 
@@ -386,6 +389,17 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (AttributeError, IndexError, TypeError):
             return ""
 
+    def rate_ip(self, environ=None) -> str:
+        """Client IP for rate limiting. On Cloud Run, Google Front End appends the true caller IP to the
+        rightmost position of X-Forwarded-For; earlier comma-separated entries are attacker-controlled."""
+        env = os.environ if environ is None else environ
+        if env.get("K_SERVICE"):
+            raw = self.headers.get("X-Forwarded-For") or ""
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        return self.client_ip() or "unknown"
+
     def _dispatch(self, method: str):
         self._t0 = time.monotonic()
         self._status = 0
@@ -395,7 +409,17 @@ class BaseHandler(BaseHTTPRequestHandler):
             split = urllib.parse.urlsplit(self.path)
             path = split.path or "/"
             if path in ("/health", "/healthz"):
-                self.send_json(200, {"status": "ok"})
+                if method in ("GET", "HEAD"):
+                    self.send_json(200, {"status": "ok"})
+                else:
+                    raise ApiError("method_not_allowed", "Method '%s' is not allowed for this endpoint." % method,
+                                   status=405, headers=[("Allow", "GET, HEAD")])
+            elif method == "HEAD":
+                if path == "/v1/health":
+                    self.handle_api("GET", path, split.query)
+                else:
+                    raise ApiError("method_not_allowed", "Method 'HEAD' is not allowed for this endpoint.",
+                                   status=405, headers=[("Allow", ", ".join(ALLOWED_METHODS))])
             else:
                 self.handle_api(method, path, split.query)
         except ApiError as err:
@@ -455,7 +479,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
-        if body:
+        if body and getattr(self, "command", "") != "HEAD":
             self.wfile.write(body)
 
     def send_json(self, status: int, payload, extra_headers=()):

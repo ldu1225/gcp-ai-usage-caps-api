@@ -430,6 +430,7 @@ RATE_LIMITS = {
     "write": 60,
     "enforce": 20,
     "usage_event": 6000,
+    "auth_fail": 30,
 }
 
 
@@ -463,6 +464,27 @@ class RateLimiter:
                 return False, max(1, int(math.ceil((1.0 - tokens) / rate)))
             self._buckets[(key, bucket)] = (tokens - 1.0, now)
             return True, 0
+
+    def is_exhausted(self, key: str, bucket: str) -> tuple[bool, int]:
+        """Read-only check: returns (True, retry_after) if the bucket has <1 token left without consuming one."""
+        limit = self.limits.get(bucket, 300)
+        rate = limit / 60.0
+        now = time.monotonic()
+        with self._lock:
+            entry = self._buckets.get((key, bucket))
+            if entry is None:
+                return False, 0
+            tokens, last = entry
+            tokens = min(float(limit), tokens + (now - last) * rate)
+            if tokens < 1.0:
+                return True, max(1, int(math.ceil((1.0 - tokens) / rate)))
+            return False, 0
+
+    def check_not_exhausted(self, key: str, bucket: str):
+        exhausted, retry = self.is_exhausted(key, bucket)
+        if exhausted:
+            raise ApiError("rate_limited", "Too many failed authentication attempts. Retry after %d seconds." % retry,
+                           headers=[("Retry-After", str(retry))])
 
     def check(self, key: str, bucket: str):
         allowed, retry = self.allow(key, bucket)

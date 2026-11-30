@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.6] - 2026-11-30
+*2차 보안 심화 점검: 인증 실패 레이트 리밋(GCS 증폭 차단), Cloud Run 실제 클라이언트 IP 식별, OpenAPI 엔드포인트 레이트 리밋, HEAD 헬스 체크*
+*Second-pass security hardening: auth-failure rate limiting (stops GCS read amplification), Cloud Run client IP extraction, OpenAPI rate limiting, HEAD health probes*
+
+- **인증 실패 레이트 리밋 (`auth_fail`, IP당 분당 30회)**: 잘못된 `Bearer gcpai_...` 키를 반복 전송해 `store.load("api_keys")`(GCS) 호출을 증폭시키거나 키를 무차별 대입하는 공격을 `authenticate()` 호출 전에 `429 Retry-After`로 차단. 정상 호출자는 별도 버킷으로 영향 없음.
+- **Cloud Run 실제 클라이언트 IP (`rate_ip`)**: `K_SERVICE` 환경에서 Google Front End가 `X-Forwarded-For` 맨 뒤에 붙이는 실제 호출자 IP를 사용(공격자가 맨 앞에 끼워 넣는 위조 IP 무시). 로컬 루프백 개발 예외(`is_loopback`)는 기존처럼 원본 TCP peer 주소만 신뢰.
+- **`/v1/openapi.yaml` · `/v1/openapi.json` 레이트 리밋 적용**: 익명 `general` 버킷으로 제한.
+- **`HEAD /v1/health` · `HEAD /healthz` 지원**: Uptime 체크·로드밸런서의 `HEAD` 프로브가 `405` 대신 `200`(빈 본문 + 보안 헤더)을 반환.
+
 ## [1.4.5] - 2026-11-30
 *운영 준비 점검: 설치 시 키 비출력, 정상 종료, 릴리스 고정 설치, 이중 집계 제외 건수 노출, CI·보안 정책*
 *Production-readiness pass: installer never prints keys, graceful shutdown, pinned installs, exclusion visibility, CI and security policy*
