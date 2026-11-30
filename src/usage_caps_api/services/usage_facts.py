@@ -167,24 +167,28 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
         "trajectory": expr("t", s, "labels.trajectory_id", cast="STRING"),
     }
     prompt_sql = "IFNULL(%s, 0) + IFNULL(%s, 0)" % (f["prompt"] or "0", f["tool_prompt"] or "0")
+    included_sql = usage.included_quota_sql(s, "t", usage.agy_included_quota_values(ctx))
     sql = (
         "WITH %s,\nu AS (SELECT %s AS ts, %s AS email, %s AS principal, %s AS model, IFNULL(%s, 0) AS total, "
         "%s AS prompt, IFNULL(%s, 0) AS cand, IFNULL(%s, 0) AS cached, IFNULL(%s, 0) AS thoughts, %s AS project, "
-        "%s AS client, %s AS client_version, LOWER(%s) AS location, %s AS experience, %s AS trajectory "
-        "FROM s t WHERE %s IS NOT NULL)\n"
+        "%s AS client, %s AS client_version, LOWER(%s) AS location, %s AS experience, %s AS trajectory, "
+        "%s AS included FROM s t WHERE %s IS NOT NULL)\n"
         "SELECT TIMESTAMP_TRUNC(ts, HOUR) AS hour, email, model, project, client, client_version, location, experience, "
-        "COUNT(*) AS requests, SUM(total) AS tokens, SUM(prompt) AS prompt_tokens, SUM(cand) AS candidate_tokens, "
-        "SUM(cached) AS cached_tokens, SUM(thoughts) AS thoughts_tokens, COUNTIF(prompt > @long_ctx) AS long_requests, "
-        "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
-        "SUM(IF(prompt > @long_ctx, GREATEST(total - prompt, cand + thoughts, 0), 0)) AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, ANY_VALUE(principal) AS principal, "
+        "included, COUNT(*) AS requests, SUM(total) AS tokens, SUM(prompt) AS prompt_tokens, "
+        "SUM(cand) AS candidate_tokens, "
+        "SUM(cached) AS cached_tokens, SUM(thoughts) AS thoughts_tokens, "
+        "COUNTIF(prompt > @long_ctx AND NOT included) AS long_requests, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, prompt, 0)) AS long_input_tokens, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, GREATEST(total - prompt, cand + thoughts, 0), 0)) "
+        "AS long_output_tokens, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, cached, 0)) AS long_cached_tokens, ANY_VALUE(principal) AS principal, "
         "ARRAY_AGG(DISTINCT trajectory IGNORE NULLS LIMIT 5000) AS sessions, MAX(ts) AS last_ts\n"
-        "FROM u GROUP BY hour, email, model, project, client, client_version, location, experience"
+        "FROM u GROUP BY hour, email, model, project, client, client_version, location, experience, included"
         % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["user"], f["principal"] or null, f["model"] or null,
            f["total"] or "0", prompt_sql, f["candidates"] or "0", f["cached"] or "0", f["thoughts"] or "0",
            "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null, f["client"] or null,
            cols["client_version"] or null, cols["location"] or null, cols["experience"] or null,
-           cols["trajectory"] or null, f["user"])
+           cols["trajectory"] or null, included_sql, f["user"])
     )
     rows = ctx.query(sql, dict(usage._window_params(start, end), long_ctx=usage._long_threshold(ctx)), "usage")  # pylint: disable=protected-access
     out = []
@@ -196,7 +200,8 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
         counts = usage.token_counts(prompt=to_int(r.get("prompt_tokens")), cand=to_int(r.get("candidate_tokens")),
                                     cached=to_int(r.get("cached_tokens")), total=to_int(r.get("tokens")),
                                     thoughts=to_int(r.get("thoughts_tokens")), requests=to_int(r.get("requests")),
-                                    long={k: to_int(r.get(k)) for k in usage.LONG_COUNTERS})
+                                    long={k: to_int(r.get(k)) for k in usage.LONG_COUNTERS},
+                                    traffic=usage.INCLUDED_QUOTA_TRAFFIC if r.get("included") is True else None)
         a = _atom(r.get("hour") or r.get("last_ts"), "antigravity", person, "log_identity", counts,
                   project=r.get("project") or src.project, model=model or "unspecified", publisher=pub,
                   location=r.get("location"), client=r.get("client"), client_version=r.get("client_version"),
@@ -209,6 +214,7 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
 def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
     log_id = usage._agy_log_id(ctx)  # pylint: disable=protected-access
     long_ctx = usage._long_threshold(ctx)  # pylint: disable=protected-access
+    included_values = usage.agy_included_quota_values(ctx)
     res = ctx.run({p: (lambda pr=p: usage._logging_project(ctx, pr, log_id, ranges[pr][0], ranges[pr][1]))  # pylint: disable=protected-access
                    for p in ranges})
     out, truncated = [], False
@@ -221,7 +227,7 @@ def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
         entries, trunc = val
         truncated = truncated or trunc
         for e in entries:
-            item = usage.parse_agy_entry(e, long_ctx)
+            item = usage.parse_agy_entry(e, long_ctx, included_values)
             if not item or item["person"] is None:
                 continue
             labels = e.get("labels") if isinstance(e.get("labels"), dict) else {}
@@ -318,11 +324,22 @@ def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], b
         return atoms, truncated, ("logs" if inf_rows is not None else "unavailable")
     directory = usage.user_directory(ctx, {identity.person_key(a.get("email")) for a in (audit_rows or [])
                                            if a.get("email")})
-    for person, kind, row, counts in usage.attribute_vertex(inf_rows, audit_rows or [], directory):
+    agy_rows = [r for r in inf_rows if r.get("agy_origin")]
+    own_rows = [r for r in inf_rows if not r.get("agy_origin")]
+    for person, kind, row, counts in usage.attribute_vertex(own_rows, audit_rows or [], directory):
         a = _atom(row.get("minute") or row.get("ts"), "gemini_platform", person, kind, counts,
                   project=row.get("project") or ctx.project, model=row["model"], publisher=row.get("publisher"),
                   location=row.get("location"), app=row.get("app"), traffic=row.get("traffic"))
         if a:
+            atoms.append(a)
+    # The Gemini Platform copy of an Antigravity request (DEF-01): never audit-correlated to a person; tagged so
+    # collect_atoms drops it whenever the Antigravity log (which counts it once, with the person) was read.
+    for row in agy_rows:
+        a = _atom(row.get("minute") or row.get("ts"), "gemini_platform", None, "unattributed", row["counts"],
+                  project=row.get("project") or ctx.project, model=row["model"], publisher=row.get("publisher"),
+                  location=row.get("location"), app=row.get("app"), traffic=row.get("traffic"))
+        if a:
+            a["agy_origin"] = True
             atoms.append(a)
     return atoms, truncated, "logs"
 
@@ -429,6 +446,11 @@ def collect_atoms(ctx, start, end, *, surfaces=None, fresh: bool = False) -> dic
             truncated = truncated or trunc
         atoms.extend(got)
         token_sources[name] = src_kind
+    # DEF-01: the Gemini Platform copy of an Antigravity request is counted once, from the Antigravity log. Keep it
+    # only as a fail-safe when Antigravity was requested but its telemetry could not be read.
+    keep_agy_origin = "antigravity" in wanted and token_sources.get("antigravity") != "logs"
+    if not keep_agy_origin:
+        atoms = [a for a in atoms if not a.get("agy_origin")]
     return {"atoms": atoms, "token_sources": token_sources, "truncated": truncated}
 
 
@@ -476,8 +498,7 @@ def aggregate(atoms: list[dict], granularity: str, group_by: tuple[str, ...]) ->
         if a.get("agent_name"):
             f["agent_names"].add(a["agent_name"])
         mkey = a.get("model") or "unspecified"
-        m = f["by_model"].setdefault(mkey, dict(usage._new_counters(), surface=a["surface"],  # pylint: disable=protected-access
-                                                publisher=a.get("publisher")))
+        m = usage._model_bucket(f["by_model"], mkey, a["surface"], a.get("publisher"))  # pylint: disable=protected-access
         usage._add(m, c)  # pylint: disable=protected-access
     return facts
 
@@ -532,7 +553,9 @@ def format_fact(f: dict, granularity: str, pricing, *, computed_at: str, include
     row["latency_ms_avg"] = int(round(ex.get("latency_ms_sum", 0) / samples)) if samples else None
     row["sessions"] = len(f["sessions"]) if f["sessions"] else None
     row["attribution"] = dict(sorted(f["attribution"].items()))
-    priced_models = {m: rec for m, rec in f["by_model"].items() if rec.get("surface") != "gemini_enterprise"}
+    # Gemini Enterprise (per-seat licence) buckets carry no tokens and no list cost; anything with tokens is priced.
+    priced_models = {m: rec for m, rec in f["by_model"].items()
+                     if rec.get("surface") != "gemini_enterprise" or int(rec.get("total_tokens") or 0) > 0}
     bases = sorted({pricing_svc.cost_basis(m, rec, pricing) for m, rec in f["by_model"].items()})
     cost, partial = (pricing_svc.estimate_cost({"by_model": priced_models}, pricing) if priced_models else (None, False))
     row["list_cost"] = cost

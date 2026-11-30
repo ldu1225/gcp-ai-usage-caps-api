@@ -47,6 +47,12 @@ caps:
   inference_log: "businessaicode.googleapis.com%2Finference_response"
   vertex_inference_log: "aiplatform.googleapis.com%2Finference_request"   # Vertex AI token source (enable per project)
   vertex_user_header_label: "user"  # portal sends x-goog-agent-platform-observability-label-user: <email|uid>
+  # Gemini Platform inference rows carrying these origin labels are the Platform copy of an Antigravity request
+  # (Gemini 1P overage / pay-as-you-go) and are counted once, under antigravity (labels.goog-originating-*).
+  antigravity_vertex_origin_product_ids: ["48c6cd67-05ce-4112-a170-ad8e0c7c136c"]
+  antigravity_vertex_origin_service_ids: ["a153-a454-6272"]
+  # Antigravity requests served from the seat's included quota: counted as usage, priced at 0 ([] disables).
+  antigravity_included_quota_values: ["REGULAR_QUOTA"]
   vertex_logging_endpoint: "https://aiplatform.googleapis.com/v1beta1"
   cap_scope: "total"              # total (one cap across all projects) | per_project (cap applies in each project)
   project_defaults: {}            # {project_id: {cost_cap, token_cap, request_cap}} per-user cap inside one project

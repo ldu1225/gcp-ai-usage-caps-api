@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.3
+  version: 1.4.4
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -2392,7 +2392,7 @@ components:
         list_cost: { type: ["number", "null"] }
         cost_partial: { type: boolean }
         currency: { type: ["string", "null"] }
-        cost_basis: { type: string, description: "official_sku | override | default_rate | license | not_token_priced | unpriced | no_tokens | mixed" }
+        cost_basis: { type: string, description: "official_sku | override | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
         billing: { type: array, items: { $ref: "#/components/schemas/CostLine" } }
 
     UsageExport:
@@ -2720,7 +2720,7 @@ components:
         by_traffic: { type: object }
         unattributed_requests: { type: integer }
         unattributed_tokens: { type: integer }
-        cost_basis: { type: string, enum: [official_sku, override, default_rate, license, not_token_priced, unpriced, no_tokens] }
+        cost_basis: { type: string, enum: [official_sku, override, default_rate, license, included_quota, not_token_priced, unpriced, no_tokens] }
         catalog_status: { type: string, enum: [model_garden, observed_only] }
         first_seen_in_range: { type: [string, "null"] }
         last_seen: { type: [string, "null"] }

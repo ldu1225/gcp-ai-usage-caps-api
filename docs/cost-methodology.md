@@ -76,6 +76,12 @@ flowchart LR
 > [!NOTE]
 > 다음 SKU는 텍스트 토큰 단가가 아니므로 분류에서 제외합니다: 이미지·오디오·비디오·Live/양방향·임베딩·그라운딩/검색·튜닝·스토리지·시간 단위 SKU, 그리고 Provisioned Throughput 약정 SKU. 설정 `pricing.excluded_sku_patterns`(필수 포함: `code assist`, `duet ai`)에 해당하는 SKU도 제외됩니다. 이미지·영상 생성처럼 토큰으로 과금되지 않는 모델은 `cost_basis = not_token_priced`로 표시되고 비용 합계에서 빠집니다.
 
+> [!NOTE]
+> **v1.4.4 이중 집계·무료분 처리**
+> - Antigravity의 Gemini 1P Overage / Pay-as-you-go 호출은 고객 프로젝트의 Gemini Platform 엔드포인트를 거치므로 `aiplatform.googleapis.com/inference_request`에도 한 번 더 기록됩니다. `labels.goog-originating-logical-product-id` / `labels.goog-originating-service-id`가 Antigravity 값인 행은 Antigravity 로그(사용자 포함)로 한 번만 집계하고 Gemini Platform(`unattributed`)에서는 제외합니다. Antigravity 텔레메트리를 읽지 못한 경우에만 과소 집계를 막기 위해 유지합니다.
+> - 좌석 기본 제공 쿼터(`REGULAR_QUOTA`)로 처리된 Antigravity 호출은 사용량(`by_traffic.included_quota`)으로는 집계하되 정가를 매기지 않습니다(`cost_basis = included_quota`).
+> - 프로젝트 월간 하드캡의 지출은 캡에 설정된 `services`의 서피스만 합산합니다.
+
 ## 4. 계산식
 
 모델 `m`, 트래픽 티어 `t`(on_demand · flex · priority · batch · provisioned)마다 (모든 단가는 **1M 토큰당**):
@@ -200,6 +206,6 @@ curl -s "$BASE/v1/usage/models?start=2026-11-01&end=2026-11-30&group_by=traffic"
 | `pricing_source.method` | 항상 `log_token_counts_x_official_sku_prices` |
 | `pricing_source.billing_export` | 항상 `not_used` |
 | `pricing_source.catalog_synced_at` | 마지막 SKU 동기화 시각 (24시간 이상 지났으면 Scheduler 확인) |
-| `cost_basis` | `official_sku` · `override` · `default_rate` · `license` · `not_token_priced` · `unpriced` · `no_tokens` |
+| `cost_basis` | `official_sku` · `override` · `default_rate` · `license` · `included_quota` · `not_token_priced` · `unpriced` · `no_tokens` |
 | `cost_partial` | 일부 토큰에 단가가 없어 합계가 과소일 수 있음 |
 | `telemetry.token_sources` | 서비스별 토큰 출처: `logs` · `requests_only` · `unavailable` |

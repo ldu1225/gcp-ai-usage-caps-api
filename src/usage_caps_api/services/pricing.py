@@ -53,6 +53,8 @@ WORD_RE = re.compile(r"[a-z0-9.]+")
 CREDIT_MODEL_PREFIXES = ("gemini",)
 _MODEL_PATH_RE = re.compile(r"^(?:publishers/[^/]+/models/|models/)")
 TRAFFIC_TO_TIER = {"flex": "flex", "priority": "priority", "batch": "batch"}
+# Usage served from a per-seat included quota (Antigravity REGULAR_QUOTA): counted, never priced at list price.
+INCLUDED_QUOTA_TRAFFIC = "included_quota"
 
 
 def credit_eligible(model: str, prefixes=CREDIT_MODEL_PREFIXES) -> bool:
@@ -320,6 +322,15 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
                 od[k] += v
     else:
         buckets = {"on_demand": {k: max(0, to_int(agg.get(k))) for k in bucket_keys}}
+    # Seat-included quota (Antigravity REGULAR_QUOTA) is usage without a per-token list price: never priced, and not
+    # reported as "unpriced" either (cost is known to be 0).
+    included_tokens = 0
+    if INCLUDED_QUOTA_TRAFFIC in buckets:
+        buckets.pop(INCLUDED_QUOTA_TRAFFIC)
+        included_tokens = to_int((traffic.get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
+        tokens = max(0, tokens - included_tokens)
+        if not buckets:
+            return [], True, 0
     lines: list[dict] = []
 
     def add(tier_name: str, tier_key: str | None, component: str, rate_key: str, n: int, unit: float, used: bool):
@@ -423,8 +434,13 @@ def estimate_cost(rec: dict, pricing: Pricing | None) -> tuple[float | None, boo
 
 
 def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
-    if (agg or {}).get("surface") == "gemini_enterprise":
+    agg = agg or {}
+    tokens = to_int(agg.get("total_tokens"))
+    if agg.get("surface") == "gemini_enterprise" and tokens <= 0:
         return "license"
+    included = to_int(((agg.get("by_traffic") or {}).get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
+    if tokens > 0 and included >= tokens:
+        return "included_quota"
     if model and mc.is_non_token_model(model):
         return "not_token_priced"
     if pricing is None:

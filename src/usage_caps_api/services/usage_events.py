@@ -63,8 +63,12 @@ def _item(person, project, ts, key, model, publisher, surface, counts) -> dict:
 
 
 def entry_usage(entry: dict, log_id: str, projects: list[str], *, vertex_log_id: str | None = None,
-                header_label: str = "user", directory: dict | None = None, long_ctx: int = 200000) -> dict | None:
-    """Normalizes one pushed log entry (Antigravity or Gemini Platform) into a usage item, or None when not applicable."""
+                header_label: str = "user", directory: dict | None = None, long_ctx: int = 200000,
+                included_values: tuple | None = None, agy_ids: tuple | None = None) -> dict | None:
+    """Normalizes one pushed log entry (Antigravity or Gemini Platform) into a usage item, or None when not applicable.
+
+    The Gemini Platform copy of an Antigravity request is ignored: the Antigravity entry for the same call is pushed
+    too and is the one counted (DEF-01)."""
     name = entry.get("logName")
     if not isinstance(name, str) or "/logs/" not in name:
         return None
@@ -73,7 +77,7 @@ def entry_usage(entry: dict, log_id: str, projects: list[str], *, vertex_log_id:
         return None
     lid = usage_svc.log_id_of(name)
     if lid == urllib.parse.unquote(str(log_id or "")):
-        parsed = usage_svc.parse_agy_entry(entry, long_ctx)
+        parsed = usage_svc.parse_agy_entry(entry, long_ctx, included_values)
         if parsed is None or parsed["person"] is None:
             return None
         ts = parsed["ts"] or timeutil.parse_rfc3339(entry.get("receiveTimestamp"))
@@ -85,8 +89,8 @@ def entry_usage(entry: dict, log_id: str, projects: list[str], *, vertex_log_id:
         return _item(parsed["person"], project, ts, key, parsed["model"], parsed["publisher"], "antigravity",
                      parsed["counts"])
     if vertex_log_id and lid == urllib.parse.unquote(vertex_log_id):
-        parsed = usage_svc.parse_vertex_entry(entry, header_label=header_label, long_ctx=long_ctx)
-        if parsed is None:
+        parsed = usage_svc.parse_vertex_entry(entry, header_label=header_label, long_ctx=long_ctx, agy_ids=agy_ids)
+        if parsed is None or parsed.get("agy_origin"):
             return None
         person = usage_svc.resolve_user_label(parsed.get("user_label"), directory or {})
         if person is None and identity.service_account_subjects() and identity.is_service_account(parsed.get("principal")):
@@ -107,8 +111,7 @@ def _aggregate_items(items: list[dict]) -> dict:
             prompt=it.get("input_tokens", 0), cand=it.get("output_tokens", 0), cached=it.get("cached_tokens", 0),
             total=it.get("total_tokens", 0))
         usage_svc._add(rec, counts)  # pylint: disable=protected-access
-        m = rec["by_model"].setdefault(it["model"], dict(usage_svc._new_counters(),  # pylint: disable=protected-access
-                                                         surface=it.get("surface"), publisher=it.get("publisher")))
+        m = usage_svc._model_bucket(rec["by_model"], it["model"], it.get("surface"), it.get("publisher"))  # pylint: disable=protected-access
         usage_svc._add(m, counts)  # pylint: disable=protected-access
     return rec
 
@@ -185,7 +188,8 @@ def handle_usage_event(ctx) -> dict:
         urllib.parse.unquote(log_id) else {}
     item = entry_usage(entry, log_id, ctx.all_projects, vertex_log_id=vertex_log,
                        header_label=usage_svc.header_label_key(ctx), directory=directory,
-                       long_ctx=int((ctx.config.get("pricing") or {}).get("long_context_threshold_tokens") or 200000))
+                       long_ctx=int((ctx.config.get("pricing") or {}).get("long_context_threshold_tokens") or 200000),
+                       included_values=usage_svc.agy_included_quota_values(ctx), agy_ids=usage_svc.agy_origin_ids(ctx))
     if item is None:
         return _ack("ignored", reason="not_matching_inference_entry")
 
@@ -325,9 +329,12 @@ def handle_usage_event(ctx) -> dict:
                 p_amt, p_cur = spend_caps_svc._cap_amount_currency(pcfg)
                 if p_amt is not None:
                     u_res = internal.get("usage")
-                    counters = spend_caps_svc._project_counters(u_res) if u_res is not None else {}
+                    p_svcs = spend_caps_svc._cap_services(pcfg)  # pylint: disable=protected-access
+                    counters = (spend_caps_svc._project_counters(u_res, {event_project: p_svcs})  # pylint: disable=protected-access
+                                if u_res is not None else {})
                     base_spend = spend_caps_svc._project_spend_in_currency(ctx, policy, counters, p_cur).get(event_project, 0.0)
-                    proj_unseen = _aggregate_items([it for it in unseen_items if it.get("project") == event_project])
+                    proj_unseen = _aggregate_items([it for it in unseen_items if it.get("project") == event_project
+                                                   and (it.get("surface") or "antigravity") in p_svcs])
                     alt_p = pricing if p_cur == (pricing.currency or "USD").upper() else pricing_svc.resolve_pricing(
                         ctx, dict(policy, currency=p_cur))
                     ev_cost = float(pricing_svc.estimate_cost(proj_unseen, alt_p)[0] or 0.0)

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.4] - 2026-11-30
+*리뷰 지적 결함 수정: Antigravity 이중 집계, 무료 쿼터 과금, surface 혼합 시 비용 소실, 프로젝트 캡 `services` 무시*
+*Reviewer findings fixed: Antigravity double count, included-quota pricing, mixed-surface cost loss, project cap `services` scope*
+
+- **DEF-01 Antigravity Gemini 1P Overage / PayGo 이중 집계 제거**: 같은 호출이 Antigravity 로그와 고객 프로젝트 Gemini Platform `inference_request`(미귀속)에 두 번 잡혀 원장·사용자 합계·프로젝트 하드캡이 2배가 되던 문제. `goog-originating-logical-product-id` / `goog-originating-service-id` 라벨로 Gemini Platform 사본을 식별해 Cloud Logging·BigQuery·Pub/Sub 실시간 경로 모두에서 제외(Antigravity 텔레메트리 장애 시에만 유지). 설정: `caps.antigravity_vertex_origin_product_ids`, `caps.antigravity_vertex_origin_service_ids`.
+- **DEF-02 좌석 기본 쿼터(REGULAR_QUOTA) 무과금**: 기본 제공분 Antigravity 호출을 `included_quota` 트래픽으로 분리해 토큰은 집계하고 비용은 0, `cost_basis = included_quota`. 설정: `caps.antigravity_included_quota_values`(빈 목록이면 비활성).
+- **DEF-03 surface 혼합 시 비용 null/오표기 제거**: 모델 버킷의 surface가 먼저 들어온 행으로 고정되어 Gemini Enterprise가 먼저 오면 `/v1/usage/facts` 비용이 null, `/v1/usage/users`는 `license`로 오표기되던 문제. 토큰이 없는 Gemini Enterprise는 토큰 서피스를 덮어쓰지 않으며, 토큰이 있는 버킷은 항상 단가 계산.
+- **NEW-02 프로젝트 하드캡 `services` 적용**: 캡 지출을 설정된 서피스만으로 계산(`services: ["gemini_platform"]` 캡이 Antigravity 비용으로 차단되지 않음). 실시간 Pub/Sub 판정, dry-run, lift, 목록 모두 동일. 프로젝트 캡 비용 계산이 트래픽 티어(Flex/Priority/Batch)·모달리티 단가도 사용자 API와 동일하게 반영.
+
 ## [1.4.3] - 2026-11-29
 *100% 빌링 권한 무의존 완성: 프로젝트 월간 하드캡(`/v1/caps/projects*`) 기본 엔진을 로그 토큰 × 공식 SKU + IAM Deny v2로 전환*
 *100% billing-permission-free across every endpoint: project monthly hard caps (`/v1/caps/projects*`) now run on log-token SKU cost + IAM Deny v2 by default*

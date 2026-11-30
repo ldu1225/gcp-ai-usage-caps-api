@@ -54,6 +54,23 @@ _MODEL_ONLY_RE = re.compile(r"models/([^/:@\s]+)", re.IGNORECASE)
 _SAFE_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{0,159}$")
 _HEADER_SAFE_RE = re.compile(r"[^a-z0-9_\-]")
 
+# Antigravity Gemini 1P overage / pay-as-you-go calls are served through the customer project's Gemini Platform
+# endpoint, so the same request is logged twice: once in `businessaicode.googleapis.com/inference_response` (with the
+# person) and once in `aiplatform.googleapis.com/inference_request` (no person -> project `unattributed`). The
+# Gemini Platform copy carries these origin labels; it is Antigravity traffic and must not be counted as
+# `gemini_platform` (override: caps.antigravity_vertex_origin_product_ids / caps.antigravity_vertex_origin_service_ids).
+AGY_ORIGIN_PRODUCT_LABEL = "goog-originating-logical-product-id"
+AGY_ORIGIN_SERVICE_LABEL = "goog-originating-service-id"
+DEFAULT_AGY_ORIGIN_PRODUCT_IDS = ("48c6cd67-05ce-4112-a170-ad8e0c7c136c",)
+DEFAULT_AGY_ORIGIN_SERVICE_IDS = ("a153-a454-6272",)
+# Antigravity requests served from the seat's included (free) quota are logged with this quota marker. They are
+# counted as usage (traffic `included_quota`) but carry no per-token list cost
+# (override: caps.antigravity_included_quota_values; an empty list disables the split).
+INCLUDED_QUOTA_TRAFFIC = pricing_svc.INCLUDED_QUOTA_TRAFFIC
+DEFAULT_AGY_INCLUDED_QUOTA_VALUES = ("REGULAR_QUOTA",)
+_ORIGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,99}$")
+_QUOTA_VALUE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
 # Counter schema shared by every bucket (user / model / surface / project / unattributed).
 PUBLIC_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
                    "thoughts_tokens", "total_tokens")
@@ -162,6 +179,114 @@ def agy_fields(src, alias: str = "t") -> dict:
     }
 
 
+def _caps_cfg(ctx) -> dict:
+    cfg = getattr(ctx, "config", None) if ctx is not None else None
+    return ((cfg or {}).get("caps") or {}) if isinstance(cfg, dict) else {}
+
+
+def _value_list(raw, default, pattern, upper: bool = False) -> tuple[str, ...]:
+    if raw is None:
+        vals = default
+    elif isinstance(raw, str):
+        vals = raw.split(",")
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        vals = raw
+    else:
+        vals = default
+    out = set()
+    for v in vals or ():
+        s = str(v).strip()
+        s = s.upper() if upper else s
+        if pattern.match(s):
+            out.add(s)
+    return tuple(sorted(out))
+
+
+def agy_origin_ids(ctx=None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(logical product ids, service ids) whose Gemini Platform inference rows are Antigravity traffic."""
+    caps = _caps_cfg(ctx)
+    return (_value_list(caps.get("antigravity_vertex_origin_product_ids"), DEFAULT_AGY_ORIGIN_PRODUCT_IDS,
+                        _ORIGIN_ID_RE),
+            _value_list(caps.get("antigravity_vertex_origin_service_ids"), DEFAULT_AGY_ORIGIN_SERVICE_IDS,
+                        _ORIGIN_ID_RE))
+
+
+def agy_included_quota_values(ctx=None) -> tuple[str, ...]:
+    """Quota markers of Antigravity requests served from the seat's included (free) quota."""
+    return _value_list(_caps_cfg(ctx).get("antigravity_included_quota_values"), DEFAULT_AGY_INCLUDED_QUOTA_VALUES,
+                       _QUOTA_VALUE_RE, upper=True)
+
+
+def is_agy_origin(labels, ids: tuple | None = None) -> bool:
+    """True when a Gemini Platform log entry's labels mark it as an Antigravity-originated request."""
+    if not isinstance(labels, dict):
+        return False
+    products, services = ids if ids is not None else (DEFAULT_AGY_ORIGIN_PRODUCT_IDS, DEFAULT_AGY_ORIGIN_SERVICE_IDS)
+    norm = {str(k).strip().lower().replace("_", "-"): str(v).strip() for k, v in labels.items()
+            if isinstance(v, (str, int)) and not isinstance(v, bool)}
+    return (norm.get(AGY_ORIGIN_PRODUCT_LABEL) in set(products)) or (norm.get(AGY_ORIGIN_SERVICE_LABEL) in set(services))
+
+
+def agy_origin_sql(schema, alias: str = "t", ids: tuple | None = None) -> str | None:
+    """BigQuery boolean for the same test (sink columns: `labels.goog_originating_*`), or None if absent."""
+    products, services = ids if ids is not None else (DEFAULT_AGY_ORIGIN_PRODUCT_IDS, DEFAULT_AGY_ORIGIN_SERVICE_IDS)
+    parts = []
+    for label, vals in ((AGY_ORIGIN_PRODUCT_LABEL, products), (AGY_ORIGIN_SERVICE_LABEL, services)):
+        col = expr(alias, schema, "labels.%s" % label.replace("-", "_"), cast="STRING")
+        clean = [v for v in vals if _ORIGIN_ID_RE.match(v)]
+        if col and clean:
+            parts.append("IFNULL(%s, '') IN (%s)" % (col, ", ".join("'%s'" % v for v in clean)))
+    return "(%s)" % " OR ".join(parts) if parts else None
+
+
+def _has_marker(obj, wanted: frozenset, depth: int = 0) -> bool:
+    if depth > 5:
+        return False
+    if isinstance(obj, str):
+        return obj.strip().upper() in wanted
+    if isinstance(obj, dict):
+        return any(_has_marker(v, wanted, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_marker(v, wanted, depth + 1) for v in obj[:100])
+    return False
+
+
+def is_included_quota_entry(entry: dict, values: tuple | None = None) -> bool:
+    """True when an Antigravity log entry (labels or jsonPayload) carries an included-quota marker value."""
+    wanted = frozenset(values if values is not None else DEFAULT_AGY_INCLUDED_QUOTA_VALUES)
+    if not wanted or not isinstance(entry, dict):
+        return False
+    return _has_marker(entry.get("labels"), wanted) or _has_marker(entry.get("jsonPayload"), wanted)
+
+
+def included_quota_sql(schema, alias: str = "t", values: tuple | None = None) -> str:
+    """BigQuery boolean: the Antigravity sink row's labels / payload carry an included-quota marker value."""
+    vals = [v for v in (values if values is not None else DEFAULT_AGY_INCLUDED_QUOTA_VALUES) if _QUOTA_VALUE_RE.match(v)]
+    if not vals or schema is None:
+        return "FALSE"
+    cols = [node.name for name, node in (schema.tree or {}).items()
+            if name == "labels" or name == "jsonpayload" or name.startswith("jsonpayload_")]
+    if not cols:
+        return "FALSE"
+    pattern = "|".join(vals)
+    return "(%s)" % " OR ".join("IFNULL(REGEXP_CONTAINS(UPPER(TO_JSON_STRING(%s.%s)), r'\"(%s)\"'), FALSE)"
+                                % (alias, quote_ident(c), pattern) for c in cols)
+
+
+def merge_surface(current: str | None, new: str | None) -> str | None:
+    """Surface label of a per-model bucket fed by several surfaces, independent of arrival order.
+
+    Gemini Enterprise rows carry no tokens (per-seat licence), so they never relabel a token-bearing surface;
+    otherwise the first surface is kept (unchanged behaviour for Antigravity + Gemini Platform on one model)."""
+    if not current:
+        return new
+    if not new or new == current:
+        return current
+    if current == "gemini_enterprise":
+        return new
+    return current
+
+
 def _new_counters() -> dict:
     return {k: 0 for k in COUNTERS}
 
@@ -213,6 +338,34 @@ def token_counts(*, prompt: int, cand: int, cached: int, total: int, thoughts: i
     if traffic:
         rec["by_traffic"] = {traffic: {k: rec[k] for k in TRAFFIC_COUNTERS}}
     return rec
+
+
+def _model_bucket(by_model: dict, model: str, surface: str | None, publisher: str | None) -> dict:
+    """by_model[model] with an order-independent surface label (Gemini Enterprise never masks a token surface)."""
+    rec = by_model.get(model)
+    if rec is None:
+        rec = by_model[model] = dict(_new_counters(), surface=surface, publisher=publisher)
+    else:
+        rec["surface"] = merge_surface(rec.get("surface"), surface)
+        if publisher and not rec.get("publisher"):
+            rec["publisher"] = publisher
+    return rec
+
+
+def _add_surface_slice(prec: dict, surface: str | None, model: str | None, publisher: str | None, counts: dict):
+    """prec["by_surface"][surface] = counters + by_model, so project caps can be scoped to their `services`."""
+    srec = prec.setdefault("by_surface", {}).setdefault(surface or "unknown", dict(_new_counters(), by_model={}))
+    _add(srec, counts)
+    if model:
+        _add(_model_bucket(srec["by_model"], model, surface, publisher), counts)
+
+
+def _merge_surface_slices(dst: dict, src: dict):
+    for surf, srec in (src.get("by_surface") or {}).items():
+        d = dst.setdefault("by_surface", {}).setdefault(surf, dict(_new_counters(), by_model={}))
+        _add(d, srec)
+        for model, mrec in (srec.get("by_model") or {}).items():
+            _add(_model_bucket(d["by_model"], model, mrec.get("surface"), mrec.get("publisher")), mrec)
 
 
 class UsageResult:
@@ -272,10 +425,7 @@ class UsageResult:
         _add(u, counts)
         self.attribution[attribution] = self.attribution.get(attribution, 0) + int(counts.get("requests") or 0)
         if model:
-            mrec = u["by_model"].setdefault(model, dict(_new_counters(), surface=surface, publisher=publisher))
-            if publisher and not mrec.get("publisher"):
-                mrec["publisher"] = publisher
-            _add(mrec, counts)
+            _add(_model_bucket(u["by_model"], model, surface, publisher), counts)
             self._see_model(model, publisher, surface, project, person, int(counts.get("requests") or 0),
                             int(counts.get("total_tokens") or 0), ts)
         srec = u["by_surface"].setdefault(surface, _new_counters())
@@ -284,8 +434,8 @@ class UsageResult:
         prec = u["by_project"].setdefault(proj_key, dict(_new_counters(), by_model={}))
         _add(prec, counts)
         if model:
-            pm = prec["by_model"].setdefault(model, dict(_new_counters(), surface=surface, publisher=publisher))
-            _add(pm, counts)
+            _add(_model_bucket(prec["by_model"], model, surface, publisher), counts)
+        _add_surface_slice(prec, surface, model, publisher, counts)
         if isinstance(ts, dt.datetime):
             if u["last_active"] is None or ts > u["last_active"]:
                 u["last_active"] = ts
@@ -308,10 +458,10 @@ class UsageResult:
         prec["reasons"][reason] = prec["reasons"].get(reason, 0) + int(counts.get("requests") or 0)
         self.attribution["unattributed"] += int(counts.get("requests") or 0)
         if model:
-            mrec = prec["by_model"].setdefault(model, dict(_new_counters(), surface=surface, publisher=publisher))
-            _add(mrec, counts)
+            _add(_model_bucket(prec["by_model"], model, surface, publisher), counts)
             self._see_model(model, publisher, surface, proj, None, int(counts.get("requests") or 0),
                             int(counts.get("total_tokens") or 0), ts)
+        _add_surface_slice(prec, surface, model, publisher, counts)
 
     def add_daily(self, person: str, bucket_date: dt.date, *, requests: int, tokens: int):
         cur = self.daily.setdefault((person, bucket_date), {"requests": 0, "total_tokens": 0})
@@ -325,18 +475,15 @@ class UsageResult:
             u = self.user(person)
             _add(u, rec)
             for model, mrec in (rec.get("by_model") or {}).items():
-                dst = u["by_model"].setdefault(model, dict(_new_counters(), surface=mrec.get("surface"),
-                                                           publisher=mrec.get("publisher")))
-                _add(dst, mrec)
+                _add(_model_bucket(u["by_model"], model, mrec.get("surface"), mrec.get("publisher")), mrec)
             for surf, srec in (rec.get("by_surface") or {}).items():
                 _add(u["by_surface"].setdefault(surf, _new_counters()), srec)
             for proj, prec in (rec.get("by_project") or {}).items():
                 dst = u["by_project"].setdefault(proj, dict(_new_counters(), by_model={}))
                 _add(dst, prec)
                 for model, pm in (prec.get("by_model") or {}).items():
-                    dm = dst["by_model"].setdefault(model, dict(_new_counters(), surface=pm.get("surface"),
-                                                                publisher=pm.get("publisher")))
-                    _add(dm, pm)
+                    _add(_model_bucket(dst["by_model"], model, pm.get("surface"), pm.get("publisher")), pm)
+                _merge_surface_slices(dst, prec)
             la = rec.get("last_active")
             if isinstance(la, dt.datetime) and (u["last_active"] is None or la > u["last_active"]):
                 u["last_active"] = la
@@ -346,9 +493,8 @@ class UsageResult:
             for r, n in (prec.get("reasons") or {}).items():
                 dst["reasons"][r] = dst["reasons"].get(r, 0) + n
             for model, mrec in (prec.get("by_model") or {}).items():
-                dm = dst["by_model"].setdefault(model, dict(_new_counters(), surface=mrec.get("surface"),
-                                                            publisher=mrec.get("publisher")))
-                _add(dm, mrec)
+                _add(_model_bucket(dst["by_model"], model, mrec.get("surface"), mrec.get("publisher")), mrec)
+            _merge_surface_slices(dst, prec)
         for model, m in other.models_seen.items():
             cur = self.models_seen.setdefault(model, {"publisher": None, "surfaces": set(), "projects": set(),
                                                       "users": set(), "requests": 0, "total_tokens": 0,
@@ -439,23 +585,25 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
     lname = expr("t", src.schema, "logName", cast="STRING")
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null
     prompt_sql = "IFNULL(%s, 0) + IFNULL(%s, 0)" % (f["prompt"] or "0", f["tool_prompt"] or "0")
+    included_sql = included_quota_sql(src.schema, "t", agy_included_quota_values(ctx))
     base = (
         "WITH %s,\nu AS (SELECT %s AS ts, %s AS email, %s AS principal, %s AS model, "
         "IFNULL(%s, 0) AS total, %s AS prompt, IFNULL(%s, 0) AS cand, IFNULL(%s, 0) AS cached, "
-        "IFNULL(%s, 0) AS thoughts, %s AS project FROM s t WHERE %s)"
+        "IFNULL(%s, 0) AS thoughts, %s AS project, %s AS included FROM s t WHERE %s)"
         % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["user"], f["principal"] or null,
            f["model"] or null, f["total"] or "0", prompt_sql, f["candidates"] or "0",
-           f["cached"] or "0", f["thoughts"] or "0", proj_sql, where)
+           f["cached"] or "0", f["thoughts"] or "0", proj_sql, included_sql, where)
     )
     main_sql = (
-        base + "\nSELECT email, model, project, COUNT(*) AS requests, SUM(total) AS tokens, "
+        base + "\nSELECT email, model, project, included, COUNT(*) AS requests, SUM(total) AS tokens, "
         "SUM(prompt) AS prompt_tokens, SUM(cand) AS candidate_tokens, SUM(cached) AS cached_tokens, "
-        "SUM(thoughts) AS thoughts_tokens, COUNTIF(prompt > @long_ctx) AS long_requests, "
-        "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
-        "SUM(IF(prompt > @long_ctx, GREATEST(total - prompt, cand + thoughts, 0), 0)) AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, "
+        "SUM(thoughts) AS thoughts_tokens, COUNTIF(prompt > @long_ctx AND NOT included) AS long_requests, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, prompt, 0)) AS long_input_tokens, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, GREATEST(total - prompt, cand + thoughts, 0), 0)) "
+        "AS long_output_tokens, "
+        "SUM(IF(prompt > @long_ctx AND NOT included, cached, 0)) AS long_cached_tokens, "
         "ANY_VALUE(principal) AS principal, MIN(ts) AS first_ts, MAX(ts) AS last_ts\n"
-        "FROM u GROUP BY email, model, project"
+        "FROM u GROUP BY email, model, project, included"
     )
     tasks = {"main": lambda: ctx.query(main_sql, params, "usage")}
     if rng is not None:
@@ -488,6 +636,7 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
             thoughts=to_int(row.get("thoughts_tokens")),
             long={k: to_int(row.get(k)) for k in LONG_COUNTERS},
             ts=rl, raw_principal=row.get("principal"),
+            traffic=INCLUDED_QUOTA_TRAFFIC if row.get("included") is True else None,
         )
         if model and isinstance(row.get("first_ts"), dt.datetime):
             usage._see_model(model, pub, "antigravity", rp, person, 0, 0, row["first_ts"])  # pylint: disable=protected-access
@@ -591,7 +740,7 @@ def _agy_log_id(ctx) -> str:
     return log_id
 
 
-def parse_agy_entry(entry: dict, long_ctx: int) -> dict | None:
+def parse_agy_entry(entry: dict, long_ctx: int, included_values: tuple | None = None) -> dict | None:
     labels = entry.get("labels") if isinstance(entry.get("labels"), dict) else {}
     raw_principal = labels.get("user_id")
     if not isinstance(raw_principal, str) or not raw_principal.strip():
@@ -603,14 +752,16 @@ def parse_agy_entry(entry: dict, long_ctx: int) -> dict | None:
     thoughts = to_int(meta.get("thoughtsTokenCount"))
     total = to_int(meta.get("totalTokenCount"))
     cached = to_int(meta.get("cachedContentTokenCount"))
-    is_long = prompt > long_ctx
+    included = is_included_quota_entry(entry, included_values)
+    is_long = prompt > long_ctx and not included
     pub, model = clean_model(labels.get("model_id") or labels.get("model"))
     counts = token_counts(prompt=prompt, cand=cand, cached=cached, total=total, thoughts=thoughts, long={
         "long_requests": 1 if is_long else 0, "long_input_tokens": prompt if is_long else 0,
         "long_output_tokens": max(total - prompt, cand + thoughts, 0) if is_long else 0,
-        "long_cached_tokens": cached if is_long else 0})
+        "long_cached_tokens": cached if is_long else 0},
+        traffic=INCLUDED_QUOTA_TRAFFIC if included else None)
     return {"raw_principal": raw_principal, "person": identity.person_key(raw_principal), "publisher": pub,
-            "model": model or "unspecified", "counts": counts,
+            "model": model or "unspecified", "counts": counts, "included_quota": included,
             "ts": timeutil.parse_rfc3339(entry.get("timestamp")),
             "project": entry_project(entry.get("logName"))}
 
@@ -626,6 +777,7 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
     usage = UsageResult("logging")
     tz = timeutil.get_zone(ctx.tz_name)
     long_ctx = _long_threshold(ctx)
+    included_values = agy_included_quota_values(ctx)
     tasks = {p: (lambda pr=p: _logging_project(ctx, pr, log_id, ranges[pr][0], ranges[pr][1], email=email))
              for p in projects}
     res = ctx.run(tasks)
@@ -639,7 +791,7 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
         entries, truncated = val
         usage.truncated = usage.truncated or truncated
         for entry in entries:
-            item = parse_agy_entry(entry, long_ctx)
+            item = parse_agy_entry(entry, long_ctx, included_values)
             if item is None:
                 continue
             usage.records += 1
@@ -741,8 +893,10 @@ def _norm_project(raw, fallback: str | None = None) -> str | None:
     return fallback
 
 
-def parse_vertex_entry(entry: dict, *, header_label: str, long_ctx: int) -> dict | None:
-    """Parses one `aiplatform.googleapis.com/inference_request` entry. Returns None for failed requests."""
+def parse_vertex_entry(entry: dict, *, header_label: str, long_ctx: int, agy_ids: tuple | None = None) -> dict | None:
+    """Parses one `aiplatform.googleapis.com/inference_request` entry. Returns None for failed requests.
+
+    `agy_origin` is True for the Gemini Platform copy of an Antigravity request (see DEFAULT_AGY_ORIGIN_*)."""
     if not isinstance(entry, dict):
         return None
     payload = entry.get("jsonPayload") if isinstance(entry.get("jsonPayload"), dict) else {}
@@ -812,6 +966,7 @@ def parse_vertex_entry(entry: dict, *, header_label: str, long_ctx: int) -> dict
             "principal": principal if isinstance(principal, str) else None,
             "location": str(res_labels.get("location") or "").strip().lower() or None,
             "app": str(labels.get("app") or "").strip()[:120] or None,
+            "agy_origin": is_agy_origin(labels, agy_ids),
             "ts": ts, "key": str(entry.get("insertId") or "")}
 
 
@@ -926,14 +1081,19 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
                     *hpaths, cast="STRING")
 
     user_sql = _header_sql(src.schema, f)
+    agy_ids = agy_origin_ids(ctx)
+    origin_sql = agy_origin_sql(src.schema, "t", agy_ids)
     # Cloud Logging BigQuery sinks infer schema incrementally from the first observed row (e.g. a 404 error or
-    # Gemini-only call before Claude/header rows arrive). Refresh live when token or header columns are missing.
-    if (not f["g_prompt"] and not f["g_total"]) or (not f["c_in"] and not f["c_out"]) or not user_sql:
+    # Gemini-only call before Claude/header rows arrive). Refresh live when token, header or origin-label columns are
+    # missing (the Antigravity origin labels only appear once such a request has been logged).
+    if (not f["g_prompt"] and not f["g_total"]) or (not f["c_in"] and not f["c_out"]) or not user_sql \
+            or not origin_sql:
         if _refresh_vertex_schema(ctx, src):
             f = _vertex_fields(src)
             if not f["model"]:
                 raise GcpError("invalid", message="inference_request sink table lacks resource.labels.model_user_id")
             user_sql = _header_sql(src.schema, f)
+            origin_sql = agy_origin_sql(src.schema, "t", agy_ids)
     null = "CAST(NULL AS STRING)"
     log_proj = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % f["log"] if f["log"] else null
     proj = f["project"] or log_proj
@@ -961,19 +1121,22 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
     sql = (
         "WITH %s,\nv AS (SELECT %s AS ts, %s AS raw_ts, %s AS project, %s AS log_project, %s AS publisher, %s AS model, "
         "%s AS user_label, %s AS principal, IFNULL(%s, 'ON_DEMAND') AS traffic, %s AS prompt, %s AS cand, "
-        "%s AS thoughts, %s AS cached, %s AS cwrite, %s AS total, LOWER(%s) AS location, %s AS app, %s "
+        "%s AS thoughts, %s AS cached, %s AS cwrite, %s AS total, LOWER(%s) AS location, %s AS app, "
+        "%s AS agy_origin, %s "
         "FROM s t WHERE %s AND %s IS NOT NULL)\n"
         "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, project, log_project, publisher, model, user_label, principal, "
-        "traffic, location, app, COUNT(*) AS requests, SUM(prompt) AS prompt_tokens, SUM(cand) AS candidate_tokens, "
+        "traffic, location, app, agy_origin, COUNT(*) AS requests, SUM(prompt) AS prompt_tokens, "
+        "SUM(cand) AS candidate_tokens, "
         "SUM(thoughts) AS thoughts_tokens, SUM(cached) AS cached_tokens, SUM(cwrite) AS cache_write_tokens, "
         "SUM(total) AS tokens, COUNTIF(prompt > @long_ctx) AS long_requests, "
         "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
         "SUM(IF(prompt > @long_ctx, GREATEST(total - prompt, cand + thoughts, 0), 0)) AS long_output_tokens, "
         "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, %s, MAX(ts) AS last_ts, MAX(raw_ts) AS max_log_ts\n"
-        "FROM v GROUP BY minute, project, log_project, publisher, model, user_label, principal, traffic, location, app"
+        "FROM v GROUP BY minute, project, log_project, publisher, model, user_label, principal, traffic, location, app, "
+        "agy_origin"
         % (src.cte("s", start="w_start", end="w_end"), start_ts, f["ts"], proj, log_proj, f["publisher"] or null, f["model"],
            user_sql or null, f["principal"] or null, f["traffic"] or "CAST(NULL AS STRING)", prompt, cand, thoughts,
-           cached, cwrite, total, f["location"] or null, f["app"] or null,
+           cached, cwrite, total, f["location"] or null, f["app"] or null, origin_sql or "FALSE",
            ", ".join("%s AS x_%s" % (sql_e, name) for name, sql_e in extra_cols), where, f["model"],
            ", ".join("SUM(x_%s) AS %s" % (name, name) for name, _ in extra_cols))
     )
@@ -998,6 +1161,7 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
                     "traffic": traffic, "user_label": r.get("user_label"), "principal": r.get("principal"),
                     "location": (str(r.get("location") or "").strip().lower() or None),
                     "app": (str(r.get("app") or "").strip()[:120] or None),
+                    "agy_origin": r.get("agy_origin") is True,
                     "ts": r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute,
                     "log_ts": log_ts,
                     "minute": _minute(minute) if isinstance(minute, dt.datetime) else _minute(r.get("last_ts"))})
@@ -1099,6 +1263,7 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
         raise GcpError("invalid", message="invalid vertex_inference_log")
     label = header_label_key(ctx)
     long_ctx = _long_threshold(ctx)
+    agy_ids = agy_origin_ids(ctx)
     projects = list(ctx.projects)
     if ranges is not None:
         projects = [p for p in projects if p in ranges]
@@ -1124,7 +1289,7 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
                 ok_out.add(p)
             truncated = truncated or trunc
             for e in entries:
-                item = parse_vertex_entry(e, header_label=label, long_ctx=long_ctx)
+                item = parse_vertex_entry(e, header_label=label, long_ctx=long_ctx, agy_ids=agy_ids)
                 if item:
                     item["project"] = item["project"] or p
                     item["minute"] = _minute(item["ts"])
@@ -1327,10 +1492,37 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
     return inf_rows, audit_rows, truncated
 
 
-def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict] | None, truncated: bool, *,
-                        email: str | None = None, rng=None, directory: dict | None = None) -> UsageResult:
-    """Attributes raw Gemini Platform inference/audit rows into a UsageResult (CPU-only)."""
+def drop_agy_origin(inf_rows: list[dict] | None) -> tuple[list[dict] | None, int]:
+    """Removes Gemini Platform inference rows that are the Platform copy of an Antigravity request (DEF-01).
+
+    Returns (rows, removed_requests). These requests are already counted once from the Antigravity log with the
+    person; keeping them would count the same call a second time as project `unattributed` Gemini Platform usage."""
     if not inf_rows:
+        return inf_rows, 0
+    kept = [r for r in inf_rows if not r.get("agy_origin")]
+    removed = sum(int((r.get("counts") or {}).get("requests") or 0) for r in inf_rows if r.get("agy_origin"))
+    return kept, removed
+
+
+def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict] | None, truncated: bool, *,
+                        email: str | None = None, rng=None, directory: dict | None = None,
+                        keep_agy_origin: bool = False) -> UsageResult:
+    """Attributes raw Gemini Platform inference/audit rows into a UsageResult (CPU-only).
+
+    Antigravity-originated rows are excluded unless `keep_agy_origin` (Antigravity telemetry unavailable)."""
+    had_rows = bool(inf_rows)
+    if not keep_agy_origin:
+        inf_rows, removed = drop_agy_origin(inf_rows)
+        if removed:
+            LOG.debug("excluded %d Antigravity-originated Gemini Platform requests (counted under antigravity)",
+                      removed)
+    if not inf_rows:
+        if had_rows:
+            # Inference logging works; every row in the window was Antigravity traffic counted under antigravity.
+            empty = UsageResult("vertex")
+            empty.token_sources["gemini_platform"] = "logs"
+            empty.ok = True
+            return empty
         # No inference request entries while audit logs show Gemini Platform calls -> logging is not enabled / routed.
         if audit_rows:
             ctx.warn("gemini_platform", "inference_logs_missing",
@@ -1504,12 +1696,14 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
     res = ctx.run(tasks)
     combined = UsageResult("combined")
     any_ok = False
+    agy_ok = False
     for name in ("antigravity", "gemini_enterprise"):
         if name not in res:
             continue
         ok, val = res[name]
         if ok and isinstance(val, UsageResult) and val.ok:
             any_ok = True
+            agy_ok = agy_ok or name == "antigravity"
             combined.merge(val)
         elif not ok:
             ctx.warn_error(name, val, "%s usage" % name)
@@ -1523,6 +1717,10 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
             vx = _build_vertex_usage(
                 ctx, inf_rows, audit_rows, truncated,
                 email=email, rng=rng, directory=user_directory(ctx, extra_people),
+                # The Gemini Platform copy of an Antigravity request is dropped (it is counted from the Antigravity
+                # log) unless Antigravity was requested and its telemetry failed - then keep it so caps never
+                # under-count.
+                keep_agy_origin=("antigravity" in wanted and not agy_ok),
             )
             if vx.ok:
                 any_ok = True

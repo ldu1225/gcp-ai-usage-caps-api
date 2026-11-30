@@ -278,13 +278,27 @@ def _cap_amount_currency(cfg_item: dict | None) -> tuple[float | None, str]:
         return None, cur
 
 
-def _project_counters(usage_res: usage_svc.UsageResult) -> dict[str, dict]:
-    """Combines attributed `users[*].by_project[pid]` and `unattributed[pid]` into per-project model counters."""
+def _cap_services(cfg_item: dict | None) -> frozenset[str]:
+    """Surfaces a project cap meters and blocks (`services`; default every metered surface)."""
+    raw = cfg_item.get("services") if isinstance(cfg_item, dict) else None
+    svcs = [s for s in config.normalize_services(raw or ()) if s in config.VALID_SERVICES]
+    return frozenset(svcs or config.VALID_SERVICES)
+
+
+def _services_map(stored: dict) -> dict[str, frozenset[str]]:
+    return {pid: _cap_services(item) for pid, item in (stored or {}).items() if isinstance(item, dict)}
+
+
+def _project_counters(usage_res: usage_svc.UsageResult,
+                      services: dict[str, frozenset[str]] | None = None) -> dict[str, dict]:
+    """Combines attributed `users[*].by_project[pid]` and `unattributed[pid]` into per-project model counters.
+
+    `services` ({project: surfaces}) scopes a project's spend to the surfaces its cap is configured for, so a cap with
+    `services: ["gemini_platform"]` is never tripped by Antigravity or Gemini Enterprise usage (NEW-02). Projects not
+    in the map count every surface."""
     by_proj: dict[str, dict] = {}
 
-    def _merge(pid: str, src: dict) -> None:
-        if not pid or not isinstance(src, dict):
-            return
+    def _merge_one(pid: str, src: dict) -> None:
         dst = by_proj.setdefault(pid, {"requests": 0, "total_tokens": 0, "by_model": {}})
         dst["requests"] += int(src.get("requests") or 0)
         dst["total_tokens"] += int(src.get("total_tokens") or 0)
@@ -295,6 +309,32 @@ def _project_counters(usage_res: usage_svc.UsageResult) -> dict[str, dict]:
             for k, v in mrec.items():
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     mdst[k] = mdst.get(k, 0) + v
+            for t, tr in (mrec.get("by_traffic") or {}).items():
+                tdst = mdst.setdefault("by_traffic", {}).setdefault(t, {})
+                for k, v in (tr or {}).items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        tdst[k] = tdst.get(k, 0) + v
+            for k, v in (mrec.get("extra") or {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    edst = mdst.setdefault("extra", {})
+                    edst[k] = edst.get(k, 0) + v
+
+    def _merge(pid: str, src: dict) -> None:
+        if not pid or not isinstance(src, dict):
+            return
+        wanted = (services or {}).get(pid)
+        if wanted is None or frozenset(wanted) >= frozenset(config.VALID_SERVICES):
+            _merge_one(pid, src)
+            return
+        slices = src.get("by_surface")
+        if not isinstance(slices, dict):
+            # Pre-v1.4.4 cached aggregate without per-surface slices: count everything (fail-safe for caps).
+            _merge_one(pid, src)
+            return
+        by_proj.setdefault(pid, {"requests": 0, "total_tokens": 0, "by_model": {}})
+        for surf, srec in slices.items():
+            if config.normalize_service(surf) in wanted and isinstance(srec, dict):
+                _merge_one(pid, srec)
 
     for rec in (usage_res.users or {}).values():
         for pid, prec in (rec.get("by_project") or {}).items():
@@ -421,7 +461,7 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
 
     if usage_res is None:
         usage_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
-    counters = _project_counters(usage_res)
+    counters = _project_counters(usage_res, _services_map(stored))
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in targets if stored.get(p)}
     spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
 
@@ -846,7 +886,7 @@ def list_project_caps(ctx) -> dict:
     # Compute billing-free log-based spend + live `gcp-ai-caps-project-cap` state for workspace projects.
     ws_projects = [p for p in projects if p in set(ctx.all_projects)]
     usage_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=fresh)
-    counters = _project_counters(usage_res)
+    counters = _project_counters(usage_res, _services_map(stored))
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in ws_projects if stored.get(p)}
     spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
     iam_targets = [p for p in ws_projects if p in stored or p in set(doc.get("active_deny_projects") or ())]
@@ -963,7 +1003,8 @@ def put_project_cap(ctx) -> dict:
             pol = caps_svc.effective_policy(ctx)
             period, start_utc, end_utc = current_period(ctx, pol)
             u_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
-            spend = _project_spend_in_currency(ctx, pol, _project_counters(u_res), currency).get(project, 0.0)
+            spend = _project_spend_in_currency(ctx, pol, _project_counters(u_res, {project: frozenset(services)}),
+                                               currency).get(project, 0.0)
             will_enforce = action == "hard_cap" and spend >= amount
             apply_result = {
                 "project": project, "mode": "log_iam_deny", "status": "dry_run",
@@ -1104,7 +1145,8 @@ def lift_project_cap(ctx) -> dict:
     live_exists = bool(live_iam and live_iam.exists and not live_iam.error and not live_iam.foreign)
     amount, cur = _cap_amount_currency(cfg_item)
     u_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
-    spend = _project_spend_in_currency(ctx, policy, _project_counters(u_res), cur).get(project, 0.0)
+    spend = _project_spend_in_currency(ctx, policy, _project_counters(u_res, {project: _cap_services(cfg_item)}),
+                                       cur).get(project, 0.0)
     is_enforced = live_exists or cfg_item.get("enforced_period") == period or (
         cfg_item.get("action", "hard_cap") == "hard_cap" and cfg_item.get("lifted_period") != period
         and amount is not None and spend >= amount
