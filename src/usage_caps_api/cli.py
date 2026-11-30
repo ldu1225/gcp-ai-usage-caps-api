@@ -46,6 +46,9 @@ def main(argv=None, *, app: App | None = None) -> int:
         if args.command == "keys":
             if args.keys_action == "create":
                 scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+                invalid_scopes = [s for s in scopes if s not in auth.ALL_SCOPES]
+                if not scopes or invalid_scopes:
+                    raise ApiError(400, f"Invalid scope(s): {', '.join(invalid_scopes) if invalid_scopes else 'scopes required'}")
                 created = auth.create_api_key(
                     app.store, name=args.name, scopes=scopes, created_by="cli", expires_at=args.expires_at,
                 )
@@ -60,6 +63,9 @@ def main(argv=None, *, app: App | None = None) -> int:
                 return 0
     except ApiError as err:
         sys.stderr.write(json.dumps({"error": {"code": err.code, "message": err.message}}, ensure_ascii=False) + "\n")
+        return 1
+    except Exception as err:
+        sys.stderr.write(json.dumps({"error": {"code": 500, "message": "Internal CLI error occurred"}}, ensure_ascii=False) + "\n")
         return 1
     return 1
 
