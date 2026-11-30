@@ -207,6 +207,38 @@ def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[
     return results
 
 
+def _dispatch_once(ctx, key: str, event_type: str, payload: dict) -> bool:
+    """Dispatches `event_type` at most once per `key`. Records `key` only when there are no subscribed webhooks or
+    at least one delivery succeeded; total failure leaves `key` unrecorded so the next cycle retries."""
+    try:
+        doc, _ = ctx.store.load(WEBHOOKS_DOC)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    if key in (doc.get("notified") or {}):
+        return False
+    results = dispatch_event(ctx, event_type, payload)
+    if results and not any(r.get("delivered") for r in results):
+        return False
+
+    def mark(cur):
+        sent = dict(cur.get("notified") or {})
+        if key in sent:
+            return False
+        # Prune oldest keys to keep doc bounded.
+        if len(sent) > 5000:
+            for k in list(sent.keys())[:1000]:
+                del sent[k]
+        sent[key] = now_iso()
+        cur["notified"] = sent
+        return True
+
+    try:
+        ctx.store.mutate(WEBHOOKS_DOC, mark)
+    except Exception:  # pylint: disable=broad-except
+        return False
+    return True
+
+
 def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: int,
                           utilization_pct: float, usage: dict, limit: dict, project: str | None = None) -> bool:
     """Emits `cap.threshold_reached` (or `cap.exceeded` at >=100%) at most once per (user, [project,] period,
@@ -214,29 +246,8 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
     dedupe_key = "%s|%s|%d" % (email.lower(), period_start or "all", int(threshold_pct))
     if project:
         dedupe_key += "|" + project
-    already = {"sent": False}
-
-    def mark(doc):
-        sent = dict(doc.get("notified") or {})
-        if dedupe_key in sent:
-            already["sent"] = True
-            return False
-        # Prune oldest keys to keep doc bounded.
-        if len(sent) > 5000:
-            for k in list(sent.keys())[:1000]:
-                del sent[k]
-        sent[dedupe_key] = now_iso()
-        doc["notified"] = sent
-        return True
-
-    try:
-        ctx.store.mutate(WEBHOOKS_DOC, mark)
-    except Exception:
-        return False
-    if already["sent"]:
-        return False
     event_name = "cap.exceeded" if int(threshold_pct) >= 100 else "cap.threshold_reached"
-    dispatch_event(ctx, event_name, {
+    return _dispatch_once(ctx, dedupe_key, event_name, {
         "email": email,
         "period_start": period_start,
         "threshold_pct": int(threshold_pct),
@@ -246,31 +257,9 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
         "usage": usage,
         "limit": limit,
     })
-    return True
 
 
 def notify_once(ctx, dedupe_key: str, event_type: str, payload: dict) -> bool:
     """Dispatches `event_type` at most once per `dedupe_key` (bounded dedupe ledger shared with cap thresholds)."""
     key = "%s|%s" % (event_type, dedupe_key)
-    already = {"sent": False}
-
-    def mark(doc):
-        sent = dict(doc.get("notified") or {})
-        if key in sent:
-            already["sent"] = True
-            return False
-        if len(sent) > 5000:
-            for k in list(sent.keys())[:1000]:
-                del sent[k]
-        sent[key] = now_iso()
-        doc["notified"] = sent
-        return True
-
-    try:
-        ctx.store.mutate(WEBHOOKS_DOC, mark)
-    except Exception:  # pylint: disable=broad-except
-        return False
-    if already["sent"]:
-        return False
-    dispatch_event(ctx, event_type, payload)
-    return True
+    return _dispatch_once(ctx, key, event_type, payload)

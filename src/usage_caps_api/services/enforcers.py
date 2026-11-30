@@ -719,8 +719,15 @@ class ProjectCapPolicyState:
     foreign: bool = False
 
 
+_SERVICE_AGENT_SET_RE = re.compile(
+    r"^principalSet://cloudresourcemanager\.googleapis\.com/projects/[0-9]{1,30}/type/ServiceAgent$"
+)
+
+
 def _valid_exception_uri(value) -> bool:
-    return isinstance(value, str) and identity.principal_uri(value) == value
+    return isinstance(value, str) and (
+        identity.principal_uri(value) == value or bool(_SERVICE_AGENT_SET_RE.fullmatch(value))
+    )
 
 
 def _project_cap_state_of(ap: str, policy: dict) -> ProjectCapPolicyState:

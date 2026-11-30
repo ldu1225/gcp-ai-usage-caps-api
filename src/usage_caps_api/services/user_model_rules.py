@@ -247,20 +247,44 @@ def _pattern_hit(model: str, pattern: str, publisher: str | None = None) -> bool
     return reg.matches(model, ppat)
 
 
+def _rule_uses_publisher_pattern(rule: dict | None) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    for p in rule.get("models") or ():
+        if isinstance(p, str) and "/" in p:
+            return True
+    for lim in rule.get("limits") or ():
+        p = lim.get("model") if isinstance(lim, dict) else None
+        if isinstance(p, str) and "/" in p:
+            return True
+    return False
+
+
+def _warm_publisher_hints(ctx, rules) -> None:
+    """On a cold-start container, load persisted model_catalog publishers once if any rule uses publisher/* patterns."""
+    if reg._PUBLISHER_HINTS or not any(_rule_uses_publisher_pattern(r) for r in rules):  # pylint: disable=protected-access
+        return
+    try:
+        reg.load_catalog(ctx, allow_discovery=False)
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
 def limit_violations(rule: dict, stats: dict, *, metrics=LIMIT_METRICS) -> list[dict]:
-    """stats: {model: {minute_requests, minute_tokens, day_requests, day_tokens, month_requests, month_tokens,
-    month_cost}} -> list of exceeded limits."""
+    """stats: {model: {publisher?, minute_requests, minute_tokens, day_requests, day_tokens, month_requests,
+    month_tokens, month_cost}} -> list of exceeded limits."""
     out = []
     for lim in (rule or {}).get("limits") or []:
         pattern = lim.get("model") or "*"
-        matched = [m for m in stats if pattern == "*" or _pattern_hit(m, pattern)]
+        matched = [m for m in stats if pattern == "*" or _pattern_hit(m, pattern, stats[m].get("publisher"))]
         if not matched:
             continue
         agg = {}
         for m in matched:
             for k, v in stats[m].items():
-                if v is not None:
-                    agg[k] = (agg.get(k) or 0) + v
+                if k == "publisher" or v is None or isinstance(v, (str, bool)):
+                    continue
+                agg[k] = (agg.get(k) or 0) + v
         checks = (("rpm", "minute_requests"), ("tpm", "minute_tokens"), ("daily_requests", "day_requests"),
                   ("daily_tokens", "day_tokens"), ("monthly_requests", "month_requests"),
                   ("monthly_tokens", "month_tokens"), ("monthly_cost", "month_cost"))
@@ -364,7 +388,7 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
                 "id": "mv_" + secrets.token_hex(8),
                 "email": email,
                 "type": v["type"],
-                "model": v.get("model"),
+                "model": v.get("model") or v.get("model_pattern"),
                 "publisher": v.get("publisher"),
                 "surface": v.get("surface"),
                 "projects": v_projects,
@@ -511,8 +535,10 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
     policy = caps_svc.effective_policy(ctx)
     period = caps_svc._period_info(ctx, policy, now)  # pylint: disable=protected-access
     day_start, day_id = _day_window(ctx, now)
+    active_rules = [r for r in (state["default"], *state["rules"].values(), *state["group_rules"].values()) if r]
+    _warm_publisher_hints(ctx, active_rules)
     need_month = any(any(k.startswith("monthly") for lim in (r or {}).get("limits") or [] for k in lim)
-                     for r in [state["default"], *state["rules"].values(), *state["group_rules"].values()] if r)
+                     for r in active_rules)
     day_usage = usage_svc.collect_usage(ctx.child(params={}), day_start, now, fresh=True)
     month_usage = usage_svc.collect_usage(ctx.child(params={}), period["start"], now, fresh=True) if need_month else None
     pricing = pricing_svc.resolve_pricing(ctx, policy) if need_month else None
@@ -544,8 +570,10 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
                 hits.add(surface)
         stats = {}
         for model, mrec in (rec.get("by_model") or {}).items():
-            stats.setdefault(model, {})
-            stats[model].update(day_requests=mrec.get("requests", 0), day_tokens=mrec.get("total_tokens", 0))
+            s = stats.setdefault(model, {})
+            s.update(day_requests=mrec.get("requests", 0), day_tokens=mrec.get("total_tokens", 0))
+            if mrec.get("publisher") and not s.get("publisher"):
+                s["publisher"] = mrec["publisher"]
         if month_usage is not None:
             mrec_all = month_usage.users.get(email) or {}
             for proj, prec in (mrec_all.get("by_project") or {}).items():
@@ -558,6 +586,8 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
                     model_surfaces.setdefault(model, set()).add(mrec["surface"])
                 s = stats.setdefault(model, {})
                 s.update(month_requests=mrec.get("requests", 0), month_tokens=mrec.get("total_tokens", 0))
+                if mrec.get("publisher") and not s.get("publisher"):
+                    s["publisher"] = mrec["publisher"]
                 if pricing is not None:
                     cost, _ = pricing_svc.estimate_cost({"by_model": {model: mrec}}, pricing)
                     s["month_cost"] = cost
@@ -592,6 +622,7 @@ def check_event(ctx, item: dict, recent_items: list[dict]) -> dict | None:
     rule, source = effective_rule(state, email, now)
     if not rule:
         return None
+    _warm_publisher_hints(ctx, (rule,))
     from . import caps as caps_svc
     caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     surface = item.get("surface") or "antigravity"
@@ -616,6 +647,8 @@ def check_event(ctx, item: dict, recent_items: list[dict]) -> dict | None:
             s = stats.setdefault(it["model"], {"minute_requests": 0, "minute_tokens": 0})
             s["minute_requests"] += 1
             s["minute_tokens"] += int(it.get("total_tokens") or 0)
+            if it.get("publisher") and not s.get("publisher"):
+                s["publisher"] = it["publisher"]
         violations += [dict(v, surface=surface, projects=[project] if project else [])
                        for v in limit_violations(rule, stats, metrics=REALTIME_METRICS)]
     if not violations:
@@ -696,6 +729,7 @@ def get_user_rule(ctx) -> dict:
     email = _email(ctx)
     state = load_rules(ctx)
     rule, source = effective_rule(state, email)
+    _warm_publisher_hints(ctx, (rule,))
     now = utcnow()
     day_start, _ = _day_window(ctx, now)
     today = []
@@ -705,7 +739,7 @@ def get_user_rule(ctx) -> dict:
             surface = mrec.get("surface") or "antigravity"
             today.append({"model": model, "surface": surface, "requests": mrec.get("requests", 0),
                           "total_tokens": mrec.get("total_tokens", 0),
-                          "status": access_violation(rule, model, surface) or "allowed"})
+                          "status": access_violation(rule, model, surface, mrec.get("publisher")) or "allowed"})
     except Exception:  # pylint: disable=broad-except
         today = None
     doc, _ = ctx.store.load(RULES_DOC)

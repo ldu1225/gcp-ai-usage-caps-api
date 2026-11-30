@@ -244,8 +244,9 @@ def _validate_cap_exceptions(raw) -> list[str]:
     return out
 
 
-def _protected_exceptions(ctx, policy: dict, extra=()) -> frozenset[str]:
-    """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, protected admins, explicit exceptions)."""
+def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = None) -> frozenset[str]:
+    """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, protected admins, Google-managed
+    project Service Agents, explicit exceptions)."""
     hub = ctx.config.get("hub") or {}
     candidates = [
         hub.get("runtime_service_account"),
@@ -260,6 +261,15 @@ def _protected_exceptions(ctx, policy: dict, extra=()) -> frozenset[str]:
         uri = identity.principal_uri(item)
         if uri:
             out.add(uri)
+    if project:
+        # Exempt Google-managed Service Agents so a public:all cap never breaks GCP managed features (e.g. BigQuery ML,
+        # Gemini Platform pipelines). Safe fallback when project number cannot be resolved (offline tests / missing CRM).
+        try:
+            num = project_number(ctx, project)
+        except Exception:  # pylint: disable=broad-except
+            num = None
+        if isinstance(num, str) and num.isdigit():
+            out.add("principalSet://cloudresourcemanager.googleapis.com/projects/%s/type/ServiceAgent" % num)
     return frozenset(out)
 
 
@@ -480,7 +490,7 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         prev_enforced = bool(cfg_item and cfg_item.get("enforced_period") == period)
         action = (cfg_item.get("action") or "hard_cap") if cfg_item else None
         want_svcs = frozenset(cfg_item.get("services") or config.VALID_SERVICES) if cfg_item else frozenset()
-        exceptions = _protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or ())
+        exceptions = _protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid)
         degraded = _telemetry_degraded_for(usage_res, pid)
 
         if cfg_item is None:

@@ -396,9 +396,9 @@ class Authenticator:
         internal = {str(e).strip().lower() for e in (auth_cfg.get("oidc_internal_service_accounts") or []) if e}
         if own_sa and email == own_sa:
             scopes.update({"caps:write", "caps:read", "usage:read", INTERNAL_SCOPE})
-        elif email in internal or not own_sa:
-            # Pub/Sub push / Scheduler identities explicitly allowed to call /v1/internal/* (or legacy deployments
-            # without a known runtime SA).
+        elif email in internal or (not own_sa and not internal and not self.environ.get("K_SERVICE")):
+            # Pub/Sub push / Scheduler identities explicitly allowed to call /v1/internal/* (or local/legacy non-Cloud-Run
+            # setups with neither a runtime SA nor an explicit internal list). Fail closed on Cloud Run metadata outages.
             scopes.add(INTERNAL_SCOPE)
         return Caller(id=email, name=email, auth_type="oidc", scopes=frozenset(scopes), rate_key="oidc:" + email)
 
