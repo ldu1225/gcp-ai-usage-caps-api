@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.5] - 2026-11-30
+*운영 준비 점검: 설치 시 키 비출력, 정상 종료, 릴리스 고정 설치, 이중 집계 제외 건수 노출, CI·보안 정책*
+*Production-readiness pass: installer never prints keys, graceful shutdown, pinned installs, exclusion visibility, CI and security policy*
+
+- **설치 스크립트가 부트스트랩 Admin 키를 출력하지 않음**: 키는 Secret Manager에만 저장되고 완료 화면에는 조회 명령만 표시(터미널 기록·CI 로그·화면 공유 유출 방지).
+- **SIGTERM 정상 종료**: 시그널 핸들러가 `serve_forever()` 스레드에서 `shutdown()`을 직접 호출해 교착되던 문제 수정. Cloud Run 리비전 교체·스케일인 시 강제 종료(SIGKILL) 대기 없이 종료.
+- **릴리스 고정 설치 `CAPS_API_REF`**: 원클릭 설치가 지정한 태그·브랜치를 설치(기본 `main`). 운영 환경은 `CAPS_API_REF=v1.4.5` 권장.
+- **`telemetry.excluded_duplicate_requests.antigravity_origin`**: DEF-01로 제외된 Gemini Platform 사본 요청 수를 `/v1/usage/*`·`/v1/usage/facts` 응답에 노출(제외가 실제로 일어나는지 운영자가 확인 가능). 제외 발생 시 INFO 로그.
+- **예제 Python 클라이언트**: 정수가 아닌 `Retry-After`(소수·HTTP 날짜) 허용, 모든 경로 파라미터 URL 인코딩.
+- **저장소**: GitHub Actions CI(단위 테스트·셸 문법·OpenAPI 검증·히스토리 자격증명 스캔), `SECURITY.md`(제보 절차·키 교체·운영 점검표), README·OpenAPI·패키지·변경 이력의 버전 일치 테스트.
+
 ## [1.4.4] - 2026-11-30
 *리뷰 지적 결함 수정: Antigravity 이중 집계, 무료 쿼터 과금, surface 혼합 시 비용 소실, 프로젝트 캡 `services` 무시*
 *Reviewer findings fixed: Antigravity double count, included-quota pricing, mixed-surface cost loss, project cap `services` scope*

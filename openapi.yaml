@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.4
+  version: 1.4.5
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -373,6 +373,10 @@ paths:
                       token_sources: { type: object, additionalProperties: { type: string } }
                       truncated: { type: boolean }
                       cache_hit: { type: boolean }
+                      excluded_duplicate_requests:
+                        type: object
+                        description: "Requests left out because another surface already counts the same call. `antigravity_origin`: Gemini Platform copies of Antigravity requests (counted once, under antigravity). Window-wide, not narrowed by row filters."
+                        additionalProperties: { type: integer }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -2313,6 +2317,10 @@ components:
           description: "Log/BigQuery sources that failed to read during this window (non-empty holds G3 auto-release)"
         telemetry_ok: { type: boolean }
         truncated: { type: boolean }
+        excluded_duplicate_requests:
+          type: object
+          description: "Requests left out because another surface already counts the same call. `antigravity_origin`: Gemini Platform copies of Antigravity requests (counted once, under antigravity). Window-wide, not narrowed by row filters."
+          additionalProperties: { type: integer }
         data_refreshed_at: { type: ["string", "null"], format: date-time }
         data_complete_through: { type: ["string", "null"], format: date-time }
 

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]   # same minor as the Dockerfile base image
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Shell syntax
+        run: |
+          for f in scripts/*.sh scripts/lib/*.sh; do bash -n "$f"; done
+      - name: OpenAPI 3.1 validation
+        run: python -c "from openapi_spec_validator import validate; import yaml; validate(yaml.safe_load(open('openapi.yaml', encoding='utf-8')))"
+      - name: Unit tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests/unit -t . -v
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No credentials in history
+        run: |
+          set -euo pipefail
+          # GitHub tokens, private keys, Google API keys and real (long, non-placeholder) Caps API keys.
+          pattern='ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|gho_[A-Za-z0-9]{36}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|gcpai_[0-9a-f]{12}_[A-Za-z0-9_-]{43}'
+          if git log -p --all --no-color | grep -nE -- "$pattern"; then
+            echo "::error::credential-like string found in git history"; exit 1
+          fi
+          echo "no credential-like strings in history"

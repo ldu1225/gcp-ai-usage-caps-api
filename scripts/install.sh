@@ -23,6 +23,8 @@ set -euo pipefail
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
+# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.4.5
+REPO_REF="${CAPS_API_REF:-main}"
 
 show_help() {
   cat <<'HELP'
@@ -93,16 +95,16 @@ if [[ -z "$LOCAL_ROOT" ]]; then
       echo "       or set CAPS_API_INSTALL_DIR to another directory." >&2
       exit 1
     fi
-    echo "==> Updating gcp-ai-usage-caps-api in $INSTALL_DIR"
-    git -C "$INSTALL_DIR" fetch --depth 1 --quiet "$REPO_URL" main
+    echo "==> Updating gcp-ai-usage-caps-api in $INSTALL_DIR (${REPO_REF})"
+    git -C "$INSTALL_DIR" fetch --depth 1 --quiet "$REPO_URL" "$REPO_REF"
     git -C "$INSTALL_DIR" reset --hard --quiet FETCH_HEAD
   elif [[ -e "$INSTALL_DIR" ]]; then
     echo "error: $INSTALL_DIR exists but is not a git checkout of gcp-ai-usage-caps-api." >&2
     echo "       Move it away or set CAPS_API_INSTALL_DIR to another directory." >&2
     exit 1
   else
-    echo "==> Cloning gcp-ai-usage-caps-api into $INSTALL_DIR"
-    git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+    echo "==> Cloning gcp-ai-usage-caps-api (${REPO_REF}) into $INSTALL_DIR"
+    git -c advice.detachedHead=false clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR"
   fi
   chmod +x "$INSTALL_DIR/scripts/"*.sh
   exec "$INSTALL_DIR/scripts/install.sh" "$@"

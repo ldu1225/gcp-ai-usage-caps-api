@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.4.3" src="https://img.shields.io/badge/API-1.4.3-1A73E8">
+  <img alt="API 1.4.5" src="https://img.shields.io/badge/API-1.4.5-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -487,6 +487,15 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 > [!WARNING]
 > `roles/orgpolicy.policyAdmin`(모델 정책 쓰기)과 `roles/iam.denyAdmin`(차단)은 **조직 수준에서만 부여할 수 있습니다.** `--grant-org-roles`를 쓰거나 출력되는 명령을 조직 관리자에게 전달하세요. Google Group 동기화에는 Google 관리 콘솔의 Groups Reader 역할이 별도로 필요합니다([4장](#4-그룹-groups)).
 
+**릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
+
+```bash
+CAPS_API_REF=v1.4.5 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.5/scripts/install.sh) \
+  --project HUB_PROJECT --grant-org-roles
+```
+
+부트스트랩 Admin 키는 화면에 출력되지 않고 Secret Manager(`<서비스명>-bootstrap-key`)에만 저장됩니다. 키 교체·폐기·취약점 제보 절차는 [`SECURITY.md`](SECURITY.md)를 참고하세요.
+
 ### 12.2 Terraform
 
 ```bash
@@ -588,7 +597,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.3, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.4.5, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|

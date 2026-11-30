@@ -173,8 +173,8 @@ if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
       printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
         --replication-policy=user-managed --locations="$REGION" >/dev/null
     fi
-    info "Bootstrap Admin API key created and stored in Secret Manager '${BOOT_SECRET}':"
-    info "  ${GENERATED_KEY}"
+    # Never print the key: terminal scrollback, CI logs and screen shares outlive the install.
+    info "Bootstrap Admin API key created and stored in Secret Manager '${BOOT_SECRET}' (not printed)"
   else
     echo "[dry-run] create secret $BOOT_SECRET"
   fi
@@ -375,10 +375,9 @@ echo " API URL:     ${RUN_URL}"
 echo " OpenAPI 3.1: ${RUN_URL}/v1/openapi.yaml"
 echo " Readiness:   GET ${RUN_URL}/v1/admin/readiness"
 if [[ -n "$GENERATED_KEY" ]]; then
-  echo " Bootstrap Admin API Key (saved in Secret Manager '${BOOT_SECRET}'):"
-  echo "   ${GENERATED_KEY}"
+  echo " Bootstrap Admin API Key: created in Secret Manager '${BOOT_SECRET}' (never printed)"
 fi
-echo " Admin key (any time):"
+echo " Admin key (read it only when needed; do not paste it into chats, tickets or agent prompts):"
 echo "   ADMIN=\$(gcloud secrets versions access latest --secret=${BOOT_SECRET} --project=${HUB})"
 echo " Issue a key per consumer app (console, portal, agent):"
 echo "   bash scripts/issue_api_key.sh --project ${HUB} --region ${REGION} --name <app> [--store-secret PROJECT/SECRET]"

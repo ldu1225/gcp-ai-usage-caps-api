@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 
 from . import __version__, auth, config, identity, timeutil
 from .cache import TTLCache
@@ -380,8 +381,10 @@ def run_server():
     httpd = Server((host, port), app.make_handler())
 
     def _shutdown(signum, _frame):
+        # shutdown() waits for serve_forever() to return, and this handler runs on the thread that is inside
+        # serve_forever(): calling it here deadlocks until the platform sends SIGKILL. Stop from another thread.
         LOG.info("shutting down signal=%s", signum)
-        httpd.shutdown()
+        threading.Thread(target=httpd.shutdown, name="shutdown", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)

@@ -402,6 +402,8 @@ class UsageResult:
         self.attribution: dict[str, int] = {k: 0 for k in ATTRIBUTION_KINDS}
         self.token_sources: dict[str, str] = {}     # surface -> "logs" | "requests_only" | "unavailable"
         self.degraded: set[str] = set()             # log sources that failed while reading (partial telemetry)
+        # Gemini Platform copies of Antigravity requests left out because the Antigravity log already counts them.
+        self.excluded_agy_origin_requests = 0
         self.computed_at: dt.datetime | None = None  # when the logs were read (cache snapshots keep the original time)
 
     def user(self, person: str) -> dict:
@@ -536,6 +538,8 @@ class UsageResult:
                 self.project_last[p] = last
         self.token_sources.update(other.token_sources)
         self.degraded |= set(getattr(other, "degraded", ()) or ())
+        self.excluded_agy_origin_requests = (int(getattr(self, "excluded_agy_origin_requests", 0) or 0)
+                                             + int(getattr(other, "excluded_agy_origin_requests", 0) or 0))
 
 
 def _window_params(start: dt.datetime, end: dt.datetime) -> dict:
@@ -1528,17 +1532,19 @@ def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict]
 
     Antigravity-originated rows are excluded unless `keep_agy_origin` (Antigravity telemetry unavailable)."""
     had_rows = bool(inf_rows)
+    removed = 0
     if not keep_agy_origin:
         inf_rows, removed = drop_agy_origin(inf_rows)
         if removed:
-            LOG.debug("excluded %d Antigravity-originated Gemini Platform requests (counted under antigravity)",
-                      removed)
+            LOG.info("excluded %d Antigravity-originated Gemini Platform requests (counted under antigravity)",
+                     removed)
     if not inf_rows:
         if had_rows:
             # Inference logging works; every row in the window was Antigravity traffic counted under antigravity.
             empty = UsageResult("vertex")
             empty.token_sources["gemini_platform"] = "logs"
             empty.ok = True
+            empty.excluded_agy_origin_requests = removed
             return empty
         # No inference request entries while audit logs show Gemini Platform calls -> logging is not enabled / routed.
         if audit_rows:
@@ -1559,6 +1565,7 @@ def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict]
         ctx, {identity.person_key(a.get("email")) for a in (audit_rows or []) if a.get("email")})
     usage = UsageResult("vertex")
     usage.truncated = truncated
+    usage.excluded_agy_origin_requests = removed
     tz = timeutil.get_zone(ctx.tz_name)
     for person, kind, row, counts in attribute_vertex(inf_rows, audit_rows or [], directory):
         usage.records += int(counts.get("requests") or 0)
@@ -1886,6 +1893,8 @@ def usage_meta(usage: UsageResult) -> dict:
         "telemetry_ok": usage.ok,
         "degraded_sources": sorted(getattr(usage, "degraded", ()) or ()),
         "truncated": usage.truncated,
+        "excluded_duplicate_requests": {
+            "antigravity_origin": int(getattr(usage, "excluded_agy_origin_requests", 0) or 0)},
     }
 
 

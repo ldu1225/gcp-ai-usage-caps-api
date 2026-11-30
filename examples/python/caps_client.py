@@ -69,7 +69,7 @@ class CapsClient:
             except urllib.error.HTTPError as err:
                 raw = err.read().decode("utf-8", "replace")
                 if err.code == 429 and attempt < self.max_retries:
-                    time.sleep(min(30, int(err.headers.get("Retry-After") or 2 ** attempt)))
+                    time.sleep(self._retry_delay(err.headers.get("Retry-After"), attempt))
                     continue
                 try:
                     e = json.loads(raw).get("error") or {}
@@ -87,6 +87,22 @@ class CapsClient:
             if not page.get("has_more"):
                 return
             cursor = page.get("next_cursor")
+
+    @staticmethod
+    def _retry_delay(retry_after, attempt: int) -> float:
+        """Seconds to wait before a retry. `Retry-After` may be absent, fractional or an HTTP date (RFC 9110)."""
+        try:
+            delay = float(retry_after)
+        except (TypeError, ValueError):
+            delay = float(2 ** attempt)
+        if delay != delay or delay < 0:  # NaN / negative
+            delay = float(2 ** attempt)
+        return min(30.0, delay)
+
+    @staticmethod
+    def _seg(value) -> str:
+        """One URL path segment: '/', '?', '#', '..' in a caller-supplied id can never change the route."""
+        return urllib.parse.quote(str(value), safe="")
 
     @staticmethod
     def _email(email: str) -> str:
@@ -131,10 +147,10 @@ class CapsClient:
 
     # -- Vertex AI inference request logging (token source) ----------------------
     def vertex_logging_status(self, project_id: str):
-        return self.request("GET", "/v1/projects/%s/vertex-logging" % project_id)
+        return self.request("GET", "/v1/projects/%s/vertex-logging" % self._seg(project_id))
 
     def enable_vertex_logging(self, project_id: str, dry_run: bool = False):
-        return self.request("POST", "/v1/projects/%s/vertex-logging/enable" % project_id, body={"dryRun": dry_run})
+        return self.request("POST", "/v1/projects/%s/vertex-logging/enable" % self._seg(project_id), body={"dryRun": dry_run})
 
     def enable_vertex_logging_bulk(self, projects=("*",), dry_run: bool = True):
         return self.request("POST", "/v1/vertex-logging/enable", body={"projects": list(projects), "dryRun": dry_run})
@@ -144,25 +160,25 @@ class CapsClient:
         return list(self.paginate("/v1/models", **params))
 
     def get_model(self, model_id: str):
-        return self.request("GET", "/v1/models/" + urllib.parse.quote(model_id, safe=""))
+        return self.request("GET", "/v1/models/" + self._seg(model_id))
 
     def get_model_access(self, scope_type: str, scope_id: str):
-        return self.request("GET", "/v1/model-access/%s/%s" % (scope_type, scope_id))
+        return self.request("GET", "/v1/model-access/%s/%s" % (self._seg(scope_type), self._seg(scope_id)))
 
     def set_model_access(self, scope_type: str, scope_id: str, *, mode: str, models=None, actions=None,
                          dry_run: bool = False, force: bool = False, etag: str | None = None, reason: str = ""):
         body = {"mode": mode, "models": models or [], "dryRun": dry_run, "force": force, "reason": reason}
         if actions:
             body["actions"] = actions
-        return self.request("PUT", "/v1/model-access/%s/%s" % (scope_type, scope_id), body=body,
+        return self.request("PUT", "/v1/model-access/%s/%s" % (self._seg(scope_type), self._seg(scope_id)), body=body,
                             headers={"If-Match": etag} if etag else None)
 
     def allow_model(self, scope_type: str, scope_id: str, model_id: str, dry_run: bool = False):
-        return self.request("POST", "/v1/model-access/%s/%s/models/%s/allow" % (scope_type, scope_id, model_id),
+        return self.request("POST", "/v1/model-access/%s/%s/models/%s/allow" % (self._seg(scope_type), self._seg(scope_id), self._seg(model_id)),
                             body={"dryRun": dry_run})
 
     def restrict_model(self, scope_type: str, scope_id: str, model_id: str, dry_run: bool = False):
-        return self.request("POST", "/v1/model-access/%s/%s/models/%s/restrict" % (scope_type, scope_id, model_id),
+        return self.request("POST", "/v1/model-access/%s/%s/models/%s/restrict" % (self._seg(scope_type), self._seg(scope_id), self._seg(model_id)),
                             body={"dryRun": dry_run})
 
     def bulk_model_access(self, *, mode: str, models, scopes=("projects/*",), dry_run: bool = True):
@@ -187,12 +203,12 @@ class CapsClient:
                             headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())})
 
     def quota_request(self, request_id: str):
-        return self.request("GET", "/v1/quota-requests/" + request_id)
+        return self.request("GET", "/v1/quota-requests/" + self._seg(request_id))
 
     def wait_operation(self, operation_id: str, *, poll_seconds: int = 30, timeout_seconds: int = 1800):
         deadline = time.time() + timeout_seconds
         while True:
-            op = self.request("GET", "/v1/operations/" + operation_id)
+            op = self.request("GET", "/v1/operations/" + self._seg(operation_id))
             if op.get("status") != "propagating" or time.time() > deadline:
                 return op
             time.sleep(poll_seconds)

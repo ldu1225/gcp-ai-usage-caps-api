@@ -449,9 +449,12 @@ def collect_atoms(ctx, start, end, *, surfaces=None, fresh: bool = False) -> dic
     # DEF-01: the Gemini Platform copy of an Antigravity request is counted once, from the Antigravity log. Keep it
     # only as a fail-safe when Antigravity was requested but its telemetry could not be read.
     keep_agy_origin = "antigravity" in wanted and token_sources.get("antigravity") != "logs"
+    excluded = 0
     if not keep_agy_origin:
+        excluded = sum(int((a.get("counts") or {}).get("requests") or 0) for a in atoms if a.get("agy_origin"))
         atoms = [a for a in atoms if not a.get("agy_origin")]
-    return {"atoms": atoms, "token_sources": token_sources, "truncated": truncated}
+    return {"atoms": atoms, "token_sources": token_sources, "truncated": truncated,
+            "excluded_agy_origin_requests": excluded}
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +656,9 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
                     "total_tokens": sum(r["total_tokens"] for r in rows),
                     "total_list_cost": round(sum(costs), 6) if costs else None},
         "telemetry": {"attribution": attribution, "token_sources": got["token_sources"],
-                      "truncated": bool(got["truncated"]), "cache_hit": not ran},
+                      "truncated": bool(got["truncated"]), "cache_hit": not ran,
+                      "excluded_duplicate_requests": {
+                          "antigravity_origin": int(got.get("excluded_agy_origin_requests") or 0)}},
     }
 
 
