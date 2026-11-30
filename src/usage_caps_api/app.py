@@ -337,6 +337,9 @@ class App:
 
                     body = {}
                     if method in ("POST", "PUT", "PATCH", "DELETE"):
+                        cl = self.headers.get("Content-Length")
+                        if cl and cl.isdigit() and int(cl) > 10 * 1024 * 1024:
+                            raise ApiError("payload_too_large", "Request body too large.", status=413)
                         raw = self.read_body_bytes()
                         if raw:
                             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
