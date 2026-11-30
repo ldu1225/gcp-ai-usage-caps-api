@@ -43,9 +43,11 @@ class TTLCache:
         with self._lock:
             if prefix is None:
                 self._data.clear()
+                self._key_locks = {k: v for k, v in self._key_locks.items() if v.locked()}
                 return
             for key in [k for k in self._data if isinstance(k, tuple) and k and k[0] == prefix]:
                 del self._data[key]
+            self._key_locks = {k: v for k, v in self._key_locks.items() if v.locked()}
 
     def clear_matching(self, predicate):
         with self._lock:
@@ -56,7 +58,8 @@ class TTLCache:
         with self._lock:
             lock = self._key_locks.get(key)
             if lock is None:
-                if len(self._key_locks) > 4096:
+                threshold = max(self.max_entries, 1024)
+                if len(self._key_locks) >= threshold:
                     self._key_locks = {k: v for k, v in self._key_locks.items() if v.locked()}
                 lock = threading.Lock()
                 self._key_locks[key] = lock
