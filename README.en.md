@@ -21,6 +21,10 @@
 > [!IMPORTANT]
 > **Cost = token counts from logs x official Cloud Billing Catalog SKU prices.** The Cloud Billing export to BigQuery is NOT used and NOT required. Amounts are list-price (or contract-price) estimates; credits, committed-use discounts and taxes are excluded. See [Cost methodology](docs/cost-methodology.md).
 
+> [!TIP]
+> **Key differentiator — 100% proxy-free metering, user attribution and non-bypassable blocking for direct Gemini Platform API calls (`vertexai=True` / `aiplatform.googleapis.com`).**
+> Every Gemini (`generateContent` / `streamGenerateContent`) and partner Claude (`rawPredict` / `streamRawPredict`) call made via `google-genai` SDK (`vertexai=True`), REST, or an internal AI portal using **OAuth / ADC (personal Google accounts or service accounts)** is metered from Cloud Logging (`inference_request`) and enforced with **IAM Deny v2 (`HTTP 403`)** per user, per group, and per project — no gateway proxy required. By contrast, AI Studio API keys (`vertexai=False`, `generativelanguage.googleapis.com`) and Express Mode / standard API keys carry no per-user IAM identity and cannot be attributed or blocked per person; see the full matrix and bypass-prevention guardrail in [7. Gemini Platform API Call Modes: Logging, Attribution & Blocking](#7-gemini-platform-api-call-modes-logging-attribution--blocking).
+
 > [!NOTE]
 > **There is no built-in model list.** The catalog is live Model Garden plus models actually observed in logs. Notations such as `<model-id>` and `<publisher>/*` in this document are placeholders; always use the IDs returned by `GET /v1/models`.
 
@@ -34,7 +38,7 @@
 4. [Groups](#4-groups)
 5. [Multi-project users](#5-multi-project-users)
 6. [Cost methodology](#6-cost-methodology)
-7. [Gemini Platform per-user attribution](#7-gemini-platform-per-user-attribution)
+7. [Gemini Platform API call modes: logging, attribution & blocking](#7-gemini-platform-api-call-modes-logging-attribution--blocking)
 8. [Model governance](#8-model-governance)
 9. [Rate limits and quotas](#9-rate-limits-and-quotas)
 10. [Webhooks](#10-webhooks)
@@ -273,17 +277,38 @@ Gemini Platform request label `labels.app` or the Gemini Enterprise app (engine)
 `usageMetadata.*TokensDetails`. Values that are not in the logs (web search counts, Gemini Enterprise tokens, display
 names) are not provided.
 
-## 7. Gemini Platform per-user attribution
+## 7. Gemini Platform API call modes: logging, attribution & blocking
 
-Gemini Platform token counts are recorded only in the **inference request metadata log** (`aiplatform.googleapis.com/inference_request`). It must be enabled per project, and the caller is usually the portal's service account, so usage is attributed to people in this order:
+Without deploying an internal LLM proxy or gateway, direct Gemini Platform traffic sent via **`vertexai=True` (`aiplatform.googleapis.com`) + OAuth / IAM (ADC)** is metered from **inference request metadata logs** (`aiplatform.googleapis.com/inference_request`) and enforced with **IAM Deny v2 (`aiplatform.googleapis.com/endpoints.predict`)** returning `HTTP 403`.
+
+### 7.1 Support matrix by call mode (`vertexai=True` vs API Key vs AI Studio)
+
+| Call mode | Endpoint | Token & cost logging | Per-user attribution | Per-user block (IAM Deny) | Project monthly hard cap |
+|---|---|---|---|---|---|
+| **1. `vertexai=True` + personal Google account (OAuth/ADC)** | `aiplatform.googleapis.com` | **Yes** (`inference_request`) | **Yes** (`--enable-data-access-logs` correlation or header label) | **Yes** (`403` for that user only) | **Yes** (`403`) |
+| **2. `vertexai=True` + per-workload service account (SA/ADC)** | `aiplatform.googleapis.com` | **Yes** (`inference_request`) | **Yes** (`log_identity` per SA when `SERVICE_ACCOUNT_SUBJECTS=true`) | **Yes** (`403` for that SA only) | **Yes** (`403`) |
+| **3. `vertexai=True` + shared internal portal SA** | `aiplatform.googleapis.com` | **Yes** (`inference_request`) | **Yes** (100% exact `header_label` when portal sends `x-goog-agent-platform-observability-label-user`) | **Partial** (IAM only sees the shared SA; enforce per-user denial in the portal via `user.suspended` webhook or `GET /v1/users/{email}`) | **Yes** (`403`) |
+| **4. `vertexai=True` + standard GCP project API key** | `aiplatform.googleapis.com` | **Yes** (project-level total) | **No** (per GCP behavior, `DATA_READ` audit logs attribute all calls to one bound SA) | **No** (no individual IAM principal; only the bound SA or entire project can be denied) | **Yes** (`403`) |
+| **5. `vertexai=True` + Express Mode API key** (`@gmail.com` only) | `aiplatform.googleapis.com` (projectless) | **No** (projectless endpoint) | **No** (no customer-accessible `DATA_READ` audit logs) | **No** | **No** |
+| **6. `vertexai=False` + AI Studio API key (`AIza...`)** | `generativelanguage.googleapis.com` | **No** (different service) | **No** (bypasses IAM) | **No** | **No** |
+
+> **Why can't API keys be tracked or blocked per person?**
+> - **AI Studio keys (`vertexai=False`)** route to `generativelanguage.googleapis.com`, not `aiplatform.googleapis.com`, and do not use IAM principals.
+> - **Standard GCP project API keys (`vertexai=True, api_key=...`)** authenticate every call through a single bound service account, so individual employees cannot be distinguished in audit logs or targeted by per-user IAM Deny rules. (Google Cloud documentation likewise recommends **ADC / IAM** over API keys for production and per-caller audit attribution.)
+> - **Express Mode API keys** are `@gmail.com`-only projectless endpoints that do not write customer-accessible audit logs.
+
+### 7.2 Attribution precedence and enabling inference logs
+
+`aiplatform.googleapis.com/inference_request` must be enabled per project (enabled by default in `prepare.sh`). Calls are attributed to a person or service account in this order:
 
 | Order | Method | Accuracy | `telemetry.attribution` key |
 |---|---|---|---|
-| 1 | Header sent by the portal: `x-goog-agent-platform-observability-label-user: <email or uid>` | Exact | `header_label` |
-| 2 | Data Access audit log correlation (same project, model and minute; proportional to request counts) | Approximate | `audit_correlated` |
-| 3 | Neither available: kept per project as `unattributed` (never dropped) | Exact per project | `unattributed` |
+| 1 | Request header `x-goog-agent-platform-observability-label-user: <email or uid>` | Exact (real-time) | `header_label` |
+| 2 | Service account in log `principal` when `SERVICE_ACCOUNT_SUBJECTS=true` | Exact | `log_identity` |
+| 3 | Data Access audit log (`--enable-data-access-logs`) correlation (same project, model and minute; proportional to request counts) | Approximate | `audit_correlated` |
+| 4 | None available: kept per project as `unattributed` (never dropped, and **always included in project monthly caps**) | Exact per project | `unattributed` |
 
-Antigravity logs carry the user identity directly and are counted as `log_identity`.
+Antigravity logs carry the user identity directly and are always counted as `log_identity`.
 
 ```bash
 # Inference log status / enable for one project / enable for all (default dryRun=true)
@@ -294,7 +319,32 @@ curl -s -X POST "$BASE/v1/vertex-logging/enable" -H "Authorization: Bearer $ADMI
   -H "Content-Type: application/json" -d '{"projects":["*"],"dryRun":false}'
 ```
 
-Add the header when the portal calls Gemini Platform:
+### 7.3 `google-genai` SDK (`vertexai=True`) and REST examples
+
+**1) `google-genai` Python SDK (recommended — `vertexai=True` + ADC, per-request user header without recreating the client)**
+
+```python
+from google import genai
+from google.genai import types
+
+# Direct Gemini Platform calls authenticated via OAuth / ADC (personal account or service account)
+client = genai.Client(vertexai=True, project="team-a-prod", location="global")
+
+def generate(user_email: str, prompt: str) -> str:
+    resp = client.models.generate_content(
+        model="<model-id>",  # pick from GET /v1/models
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            http_options=types.HttpOptions(
+                # Signed-in portal user (shared SA): exact real-time token & cost attribution
+                headers={"x-goog-agent-platform-observability-label-user": user_email},
+            ),
+        ),
+    )
+    return resp.text
+```
+
+**2) Direct REST call (Gemini `generateContent` / Claude partner model `rawPredict`)**
 
 ```python
 import google.auth, google.auth.transport.requests, requests
@@ -319,6 +369,17 @@ def generate(user_email: str, prompt: str) -> dict:
 ```
 
 The header suffix can be changed with `VERTEX_USER_HEADER_LABEL` (default `user`), and the logging configuration endpoint can be overridden with `VERTEX_LOGGING_ENDPOINT`. The surface id is `gemini_platform`; the legacy id `vertex_ai` is still accepted as an alias.
+
+### 7.4 Per-user blocking on shared-SA portals & enterprise bypass prevention
+
+* **Direct personal ADC calls (local dev, notebooks, CLI)**: IAM Deny v2 directly blocks **only that user with `HTTP 403`** when they exceed a cap — no portal or proxy required.
+* **Shared-SA internal portals**: Attach `x-goog-agent-platform-observability-label-user` so the Caps API meters per employee, evaluates caps, and fires the signed `user.suspended` webhook. Because IAM only sees the backend SA, the portal rejects requests for suspended users based on the webhook or `GET /v1/users/{email}` (while IAM Deny v2 independently enforces the project-wide monthly hard cap with `HTTP 403`).
+* **Preventing AI Studio / API key bypass (enterprise best practice)**: Enforce Org Policy **`constraints/gcp.restrictServiceUsage`** to disallow `generativelanguage.googleapis.com` (and unnecessary `apikeys.googleapis.com`) on managed projects so 100% of corporate AI traffic goes through governed `aiplatform.googleapis.com` + OAuth / ADC.
+
+### 7.5 GCP inference metadata log (`inference_request`) method coverage
+
+* **Full token & cost metering**: Gemini `generateContent` / `streamGenerateContent` (including image output) and Anthropic Claude `rawPredict` / `streamRawPredict` across On-Demand, Flex, Priority, and Provisioned Throughput.
+* **Not logged by GCP `inference_request`**: OpenAI-compatible `chatCompletions`, `embedContent`, `predict` (e.g., Imagen), batch jobs, fine-tuned models, and custom containers (tracked as `requests_only` when Data Access audit logs are enabled).
 
 ## 8. Model governance
 
@@ -644,6 +705,7 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.4
 | Cost is an estimate | List (or contract) price x tokens; credits, committed-use and negotiated discounts (without override), taxes, grounding / media charges not included | Contract price overrides, reconcile with the monthly invoice |
 | Gemini Platform user attribution | The inference log principal is usually a service account; a portal header or Data Access audit logs are needed to reach a person | Exact header attribution, proportional audit-log attribution, per-project `unattributed` |
 | Gemini Platform inference log coverage | Only `generateContent` / `streamGenerateContent` and partner model `rawPredict` / `streamRawPredict`; must be enabled per project | Other calls counted as audit-log requests only (`requests_only`) |
+| API Key / AI Studio calls | AI Studio (`generativelanguage.googleapis.com`, `vertexai=False`) and Express Mode API keys are not logged or blocked; standard project API keys (`vertexai=True, api_key=...`) attribute all calls to one bound SA (project caps apply, per-user attribution/blocking do not) | Use `vertexai=True` + OAuth/ADC; enforce Org Policy `constraints/gcp.restrictServiceUsage` to block `generativelanguage.googleapis.com` and unnecessary `apikeys.googleapis.com` ([Section 7](#7-gemini-platform-api-call-modes-logging-attribution--blocking)) |
 | Cloud Logging cost | Ingestion / retention of inference and audit logs is charged to customer projects | `_Default` exclusion filters, keep only the hub sink |
 | Time to block | IAM Deny v2 propagates in **1-2 minutes**; in-flight requests complete | Detection in seconds (Pub/Sub) or at most 5 minutes |
 | IAM Deny capacity | 2,500 denied principals per attachment point | Warning from 2,000, excess deferred (G6) |

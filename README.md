@@ -21,6 +21,10 @@
 > [!IMPORTANT]
 > **비용 = 로그의 토큰 수 x 공식 Cloud Billing Catalog SKU 단가.** Cloud Billing Export(BigQuery 결제 내보내기)는 사용하지 않으며 필요하지도 않습니다. 금액은 목록가(또는 계약 단가) 기준 추정치이며 크레딧·약정 할인·세금은 제외됩니다. 자세한 내용은 [비용 산정 방식](docs/cost-methodology.md)을 참고하세요.
 
+> [!TIP]
+> **핵심 강점 — Gemini Platform API(`vertexai=True` / `aiplatform.googleapis.com`) 직접 호출까지 별도 프록시 없이 100% 가시화 · 사용자 귀속 · 우회 불가 차단.**
+> `google-genai` SDK(`vertexai=True`), REST, 사내 AI 포털에서 **OAuth/ADC(개인 계정 · 서비스 계정)**로 호출하는 Gemini(`generateContent`/`streamGenerateContent`) 및 파트너 모델 Claude(`rawPredict`/`streamRawPredict`) 요청을 Cloud Logging 추론 로그(`inference_request`)만으로 토큰·비용 집계하고, 사용자·그룹·프로젝트 단위로 **IAM Deny v2(`HTTP 403`)** 차단까지 집행합니다. 반면 AI Studio API Key(`vertexai=False`, `generativelanguage.googleapis.com`)나 Express Mode / 표준 API Key는 IAM 개인 주체가 없어 유저별 추적·차단이 구조적으로 불가합니다 — 호출 방식별 전체 지원 표와 우회 방지 가이드는 [7. Gemini Platform API 호출 방식별 로깅 · 사용자 귀속 · 차단](#7-gemini-platform-api-호출-방식별-로깅--사용자-귀속--차단)을 확인하세요.
+
 > [!NOTE]
 > **내장 모델 목록이 없습니다.** 모델 카탈로그는 실시간 Model Garden 조회와 로그에서 실제로 관측된 모델의 합집합입니다. 이 문서의 `<model-id>`, `<publisher>/*` 같은 표기는 자리표시자이며, 실제 ID는 항상 `GET /v1/models` 응답 값을 사용하세요.
 
@@ -34,7 +38,7 @@
 4. [그룹 (Groups)](#4-그룹-groups)
 5. [멀티 프로젝트 사용자](#5-멀티-프로젝트-사용자)
 6. [비용 산정 방식](#6-비용-산정-방식)
-7. [Gemini Platform 사용자별 귀속](#7-gemini-platform-사용자별-귀속)
+7. [Gemini Platform API 호출 방식별 로깅 · 사용자 귀속 · 차단](#7-gemini-platform-api-호출-방식별-로깅--사용자-귀속--차단)
 8. [모델 거버넌스](#8-모델-거버넌스)
 9. [Rate Limit · 쿼터](#9-rate-limit--쿼터)
 10. [Webhook](#10-webhook)
@@ -266,17 +270,38 @@ curl -s -H "Authorization: Bearer $KEY" \
 
 차원별 출처: `location` = `resource.labels.location`, `client` = Antigravity `labels.client_name`, `app` = Gemini Platform 요청 라벨 `labels.app` 또는 Gemini Enterprise 앱(engine) id, `agent` = Gemini Enterprise `agentInfo.agent`, `reasoning_level` = Antigravity `experience` 접미사, 모달리티 = Gemini Platform `usageMetadata.*TokensDetails`. 로그에 없는 값(웹 검색 횟수, Gemini Enterprise 토큰, 표시 이름)은 제공하지 않습니다.
 
-## 7. Gemini Platform 사용자별 귀속
+## 7. Gemini Platform API 호출 방식별 로깅 · 사용자 귀속 · 차단
 
-Gemini Platform 토큰 수는 **추론 요청 메타데이터 로그**(`aiplatform.googleapis.com/inference_request`)에만 기록됩니다. 이 로그는 프로젝트마다 활성화해야 하고, 호출 주체가 대개 포털의 서비스 계정이므로 다음 순서로 실제 사람에게 귀속합니다.
+별도의 사내 LLM 프록시/게이트웨이를 구축하지 않아도, 개발자·앱·포털이 **`vertexai=True` (`aiplatform.googleapis.com`) + OAuth/IAM(ADC)**으로 직접 호출하는 Gemini Platform 트래픽 전체를 **추론 요청 메타데이터 로그**(`aiplatform.googleapis.com/inference_request`)로 집계하고 **IAM Deny v2(`aiplatform.googleapis.com/endpoints.predict`)**로 `HTTP 403` 차단할 수 있습니다.
+
+### 7.1 호출 방식별 지원 매트릭스 (`vertexai=True` vs API Key vs AI Studio)
+
+| 호출 방식 | 엔드포인트 | 토큰·비용 로깅 | 사용자별 귀속 | 사용자별 차단 (IAM Deny) | 프로젝트 월간 하드캡 |
+|---|---|---|---|---|---|
+| **1. `vertexai=True` + 개인 Google 계정 (OAuth/ADC)** | `aiplatform.googleapis.com` | **O** (`inference_request`) | **O** (`--enable-data-access-logs` 상관 또는 헤더 라벨) | **O** (해당 유저만 `403`) | **O** (`403`) |
+| **2. `vertexai=True` + 워크로드별 서비스 계정 (SA/ADC)** | `aiplatform.googleapis.com` | **O** (`inference_request`) | **O** (`SERVICE_ACCOUNT_SUBJECTS=true` 시 SA 단위 `log_identity`) | **O** (해당 SA만 `403`) | **O** (`403`) |
+| **3. `vertexai=True` + 사내 포털 공유 SA 1개** | `aiplatform.googleapis.com` | **O** (`inference_request`) | **O** (`x-goog-agent-platform-observability-label-user` 헤더 전송 시 `header_label` 100% 정확) | **△** (IAM은 SA만 보이므로 `user.suspended` Webhook / `GET /v1/users/{email}`로 포털에서 개인 차단) | **O** (`403`) |
+| **4. `vertexai=True` + 표준 GCP 프로젝트 API Key** | `aiplatform.googleapis.com` | **O** (프로젝트 합계 집계) | **X** (GCP 공식 동작상 `DATA_READ` 감사 로그에도 바인딩된 단일 SA 1개로만 기록됨) | **X** (개인 IAM 주체 없음 — 바인딩된 SA 전체 또는 프로젝트 전체만 차단 가능) | **O** (`403`) |
+| **5. `vertexai=True` + Express Mode API Key** (`@gmail.com` 전용) | `aiplatform.googleapis.com` (projectless) | **X** (프로젝트 없는 엔드포인트) | **X** (`DATA_READ` 감사 로그 미생성) | **X** | **X** |
+| **6. `vertexai=False` + AI Studio API Key (`AIza...`)** | `generativelanguage.googleapis.com` | **X** (별도 서비스) | **X** (IAM 미경유) | **X** | **X** |
+
+> **왜 API Key는 사용자별 추적·차단이 안 되나요?**
+> - **AI Studio 키 (`vertexai=False`)**는 `aiplatform.googleapis.com`이 아닌 `generativelanguage.googleapis.com`으로 호출되며 IAM 주체를 타지 않습니다.
+> - **표준 GCP 프로젝트 API Key (`vertexai=True, api_key=...`)**는 Google Cloud 정책상 모든 요청이 미리 바인딩된 단일 서비스 계정 1개로만 인증·기록되어, 어느 직원이 썼는지 구분하거나 특정 직원만 IAM Deny로 막을 수 없습니다. (Google Cloud 공식 문서도 프로덕션 및 호출자별 감사에는 API Key 대신 **ADC/IAM**을 권장합니다.)
+> - **Express Mode API Key**는 개인 `@gmail.com` 전용의 프로젝트 없는 엔드포인트로, 고객 Cloud Logging에 감사 로그 자체가 생성되지 않습니다.
+
+### 7.2 사용자 귀속 우선순위 및 추론 로그 활성화
+
+`aiplatform.googleapis.com/inference_request`는 프로젝트마다 활성화해야 하며(`prepare.sh` 기본 활성화), 호출 주체에 따라 다음 순서로 실제 사용자 또는 서비스 계정에 귀속합니다.
 
 | 순서 | 방법 | 정확도 | `telemetry.attribution` 키 |
 |---|---|---|---|
-| 1 | 포털이 보낸 헤더 `x-goog-agent-platform-observability-label-user: <이메일 또는 uid>` | 정확 | `header_label` |
-| 2 | Data Access 감사 로그 상관(같은 프로젝트·모델·분 단위, 요청 수 비례 배분) | 근사 | `audit_correlated` |
-| 3 | 둘 다 불가하면 프로젝트 단위 `unattributed`로 보존(버리지 않음) | 프로젝트 합계 정확 | `unattributed` |
+| 1 | 요청 헤더 `x-goog-agent-platform-observability-label-user: <이메일 또는 uid>` | 정확 (실시간) | `header_label` |
+| 2 | `SERVICE_ACCOUNT_SUBJECTS=true`일 때 로그 `principal` 서비스 계정 | 정확 | `log_identity` |
+| 3 | Data Access 감사 로그(`--enable-data-access-logs`) 상관(같은 프로젝트·모델·분 단위, 요청 수 비례 배분) | 근사 | `audit_correlated` |
+| 4 | 모두 불가하면 프로젝트 단위 `unattributed`로 보존(버리지 않으며 **프로젝트 월간 캡에는 전부 합산**) | 프로젝트 합계 정확 | `unattributed` |
 
-Antigravity 로그는 사용자 ID를 직접 담고 있으므로 `log_identity`로 집계됩니다.
+Antigravity 로그는 사용자 ID를 직접 담고 있으므로 항상 `log_identity`로 집계됩니다.
 
 ```bash
 # 추론 요청 로그 상태 / 단일 프로젝트 활성화 / 전체 일괄 활성화(기본 dryRun=true)
@@ -287,7 +312,32 @@ curl -s -X POST "$BASE/v1/vertex-logging/enable" -H "Authorization: Bearer $ADMI
   -H "Content-Type: application/json" -d '{"projects":["*"],"dryRun":false}'
 ```
 
-포털에서 Gemini Platform을 호출할 때 헤더를 추가합니다.
+### 7.3 `google-genai` SDK (`vertexai=True`) 및 REST 호출 예시
+
+**1) `google-genai` Python SDK (권장 — `vertexai=True` + ADC, 클라이언트 재생성 없이 요청별 헤더 전달)**
+
+```python
+from google import genai
+from google.genai import types
+
+# OAuth/ADC(개발자 개인 계정 또는 서비스 계정)로 Gemini Platform 직접 호출
+client = genai.Client(vertexai=True, project="team-a-prod", location="global")
+
+def generate(user_email: str, prompt: str) -> str:
+    resp = client.models.generate_content(
+        model="<model-id>",  # GET /v1/models 응답에서 선택
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            http_options=types.HttpOptions(
+                # 사내 포털(공유 SA) 로그인 사용자 — Caps API가 토큰·비용을 실시간 100% 정확 귀속
+                headers={"x-goog-agent-platform-observability-label-user": user_email},
+            ),
+        ),
+    )
+    return resp.text
+```
+
+**2) REST 직접 호출 (Gemini `generateContent` / Claude 파트너 모델 `rawPredict`)**
 
 ```python
 import google.auth, google.auth.transport.requests, requests
@@ -312,6 +362,17 @@ def generate(user_email: str, prompt: str) -> dict:
 ```
 
 헤더 접미사는 `VERTEX_USER_HEADER_LABEL`(기본 `user`)로 바꿀 수 있고, 로그 설정 API 엔드포인트는 `VERTEX_LOGGING_ENDPOINT`로 재정의할 수 있습니다. 서비스 id는 `gemini_platform`이며, 이전 id `vertex_ai`도 별칭으로 계속 허용됩니다.
+
+### 7.4 공유 SA 포털 개인 차단 & 기업 우회 방지 가이드
+
+* **개인 Google 계정 ADC 호출 (개발자 로컬·노트북·CLI)**: 포털이나 게이트웨이 없이도 한도 초과 시 IAM Deny v2가 **해당 직원 계정만 `HTTP 403`으로 직접 차단**합니다.
+* **사내 포털(공유 SA 1개) 호출**: 포털이 `x-goog-agent-platform-observability-label-user` 헤더만 보내면 Caps API가 직원별 비용 계산·한도 판정·`user.suspended` Webhook 발송까지 수행합니다. IAM은 백엔드 SA만 식별하므로, 포털이 Webhook을 수신하거나 `GET /v1/users/{email}` 상태를 확인해 해당 직원 요청만 거절하면 개인별 차단까지 완성됩니다(프로젝트 전체 월간 하드캡은 별도로 IAM Deny v2가 직접 `403` 차단).
+* **AI Studio / API Key 우회 방지 (엔터프라이즈 권장)**: 직원이 AI Studio(`generativelanguage.googleapis.com`)나 API Key로 거버넌스를 우회하지 못하도록 조직 정책 **`constraints/gcp.restrictServiceUsage`**로 관리 프로젝트에서 `generativelanguage.googleapis.com`(및 불필요한 `apikeys.googleapis.com`)을 차단하고 **`aiplatform.googleapis.com` + OAuth/ADC**만 허용하면 전사 호출의 100% 가시화·차단을 달성할 수 있습니다.
+
+### 7.5 GCP 추론 로그(`inference_request`) 지원 메서드 범위
+
+* **토큰·비용 정밀 집계 지원**: Gemini `generateContent` / `streamGenerateContent` (이미지 출력 포함), Anthropic Claude `rawPredict` / `streamRawPredict` (On-Demand, Flex, Priority, Provisioned Throughput 모두 지원).
+* **GCP 자체 미기록 메서드**: OpenAI 호환 `chatCompletions`, `embedContent`, `predict`(Imagen 등), 배치·파인튜닝 모델·커스텀 컨테이너는 Google Cloud가 `inference_request` 로그를 생성하지 않습니다(Data Access 감사 로그 활성화 시 요청 수 `requests_only`로 추적).
 
 ## 8. 모델 거버넌스
 
@@ -636,6 +697,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 비용은 추정치 | 목록가(또는 계약가) x 토큰. 크레딧, 약정 할인, 협상 할인(override 미입력), 세금, 그라운딩·미디어 요금 미반영 | 계약 단가 override, 월말 청구서와 대사 |
 | Gemini Platform 사용자 귀속 | 추론 로그 주체는 대개 서비스 계정. 포털 헤더 또는 Data Access 감사 로그가 있어야 사람에게 귀속 | 헤더 정확 귀속, 감사 로그 비례 배분, 프로젝트 `unattributed` |
 | Gemini Platform 추론 로그 범위 | `generateContent` / `streamGenerateContent`와 파트너 모델 `rawPredict` / `streamRawPredict`만 기록. 프로젝트별 활성화 필요 | 미활성·기타 호출은 감사 로그 요청 수만(`requests_only`) |
+| API Key / AI Studio 호출 | AI Studio(`generativelanguage.googleapis.com`, `vertexai=False`)와 Express Mode API Key는 로깅·차단 대상 아님; 표준 프로젝트 API Key(`vertexai=True, api_key=...`)는 단일 바인딩 SA로 기록되어 개인 귀속·개인 차단 불가(프로젝트 캡만 가능) | `vertexai=True` + OAuth/ADC 사용 권장; 조직 정책 `constraints/gcp.restrictServiceUsage`로 `generativelanguage.googleapis.com`·불필요한 `apikeys.googleapis.com` 차단 ([섹션 7](#7-gemini-platform-api-호출-방식별-로깅--사용자-귀속--차단)) |
 | Cloud Logging 비용 | 추론 요청 로그·감사 로그 수집/보관 요금이 고객 프로젝트에 부과 | `_Default` 제외 필터, 허브 싱크만 유지 |
 | 차단 반영 시간 | IAM Deny v2 전파 **1-2분**, 진행 중 요청은 완료 | 감지는 수 초(Pub/Sub) 또는 최대 5분 |
 | IAM Deny 용량 | 부착점당 거부 주체 2,500명 | 2,000명부터 경고, 초과분 보류(G6) |
