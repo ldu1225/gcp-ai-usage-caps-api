@@ -523,9 +523,22 @@ Pub/Sub 싱크도 삭제됩니다. `PUT /v1/caps/projects/{project_id}`로 만�
 
 ## 13. API 빠른 시작 (curl · Python)
 
+> [!IMPORTANT]
+> **API 서버와 키는 고객사마다 따로입니다.** 각 고객사가 자기 허브 프로젝트에 이 API를 배포하고(12장), 그 배포 전용 부트스트랩 관리자 키(허브 Secret Manager `gcp-ai-usage-caps-api-bootstrap-key`)로 **자기 앱마다 최소 권한 키를 직접 발급**합니다. 다른 회사·팀이 띄운 API URL이나 키를 쓰지 마세요. 키는 발급한 API에서만 유효합니다.
+>
+> ```bash
+> # 콘솔·포털·Gemini Enterprise 에이전트 등 소비자별로 키 발급 (평문은 1회만 출력, 서버에는 해시만 저장)
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --name ge-agent --scopes usage:read,caps:read
+> # 출력하지 않고 바로 Secret Manager에 저장
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --name caps-dashboard --store-secret <CONSOLE_PROJECT>/caps-dashboard-api-key
+> # 목록 / 즉시 폐기
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --list
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --revoke <KEY_ID>
+> ```
+
 ```bash
-BASE=https://gcp-ai-usage-caps-api-XXXX.asia-northeast3.run.app
-ADMIN=gcpai_...   # 부트스트랩 관리자 키 (Secret Manager)
+BASE=https://gcp-ai-usage-caps-api-<HUB_PROJECT_NUMBER>.<REGION>.run.app   # 고객사 자신의 API URL
+ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project=<HUB_PROJECT>)
 
 # 포털용 최소 권한 키 발급 (평문은 1회만 반환, 서버에는 해시만 저장)
 curl -s -X POST "$BASE/v1/admin/api-keys" -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
@@ -725,7 +738,7 @@ PYTHONPATH=src ALLOW_LOCAL_INSECURE=true STORAGE_BACKEND=file PROJECT_ID=my-hub 
 테스트 전용 서비스 계정을 사용자처럼 다루므로 사람 계정은 차단되지 않습니다.
 
 ```bash
-export PROJECT_ID=duleetest
+export PROJECT_ID=<your-hub-project>
 scripts/e2e_live.sh all        # setup + 로컬 API + 검증 + 리포트(e2e-report-*.md)
 ```
 

@@ -378,6 +378,8 @@ if [[ -n "$GENERATED_KEY" ]]; then
 fi
 echo " Admin key (any time):"
 echo "   ADMIN=\$(gcloud secrets versions access latest --secret=${BOOT_SECRET} --project=${HUB})"
+echo " Issue a key per consumer app (console, portal, agent):"
+echo "   bash scripts/issue_api_key.sh --project ${HUB} --region ${REGION} --name <app> [--store-secret PROJECT/SECRET]"
 echo " First call:"
 echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
 if [[ -n "${PREFLIGHT_INGRESS:-}" ]]; then

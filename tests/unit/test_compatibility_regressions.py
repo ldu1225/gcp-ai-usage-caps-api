@@ -47,7 +47,7 @@ class CompatibilityRegressionTests(unittest.TestCase):
         identity.configure(service_account_subjects=True)
         entry = {
             "insertId": "live-1",
-            "logName": "projects/duleetest/logs/aiplatform.googleapis.com%2Finference_request",
+            "logName": "projects/acme-ai-hub/logs/aiplatform.googleapis.com%2Finference_request",
             "timestamp": "2026-11-26T14:27:20Z",
             "severity": "INFO",
             "resource": {
@@ -56,14 +56,14 @@ class CompatibilityRegressionTests(unittest.TestCase):
                     "location": "global",
                     "publisher": "google",
                     "model_user_id": "gemini-2.5-flash",
-                    "resource_container": "projects/484712896449",
+                    "resource_container": "projects/123456789012",
                 },
             },
             "jsonPayload": {
                 "requestStartTime": "2026-11-26T14:27:19Z",
                 "trafficType": "ON_DEMAND",
                 "principal": {
-                    "id": "caps-e2e-tester@duleetest.iam.gserviceaccount.com",
+                    "id": "caps-e2e-tester@acme-ai-hub.iam.gserviceaccount.com",
                     "type": "SERVICE_ACCOUNT",
                 },
                 "generateContentDetails": {
@@ -78,15 +78,15 @@ class CompatibilityRegressionTests(unittest.TestCase):
         }
         parsed = usage.parse_vertex_entry(entry, header_label="user", long_ctx=200000)
         self.assertIsNotNone(parsed)
-        self.assertEqual(parsed["project"], "duleetest")
-        self.assertEqual(parsed["principal"], "caps-e2e-tester@duleetest.iam.gserviceaccount.com")
+        self.assertEqual(parsed["project"], "acme-ai-hub")
+        self.assertEqual(parsed["principal"], "caps-e2e-tester@acme-ai-hub.iam.gserviceaccount.com")
         self.assertEqual(parsed["counts"]["output_tokens"], 28)
 
         # Attribution without custom header resolves SA via log_identity
         attributed = list(usage.attribute_vertex([parsed], [], {}))
         self.assertEqual(len(attributed), 1)
         person, kind, _, counts = attributed[0]
-        self.assertEqual(person, "caps-e2e-tester@duleetest.iam.gserviceaccount.com")
+        self.assertEqual(person, "caps-e2e-tester@acme-ai-hub.iam.gserviceaccount.com")
         self.assertEqual(kind, "log_identity")
         self.assertEqual(counts["total_tokens"], 35)
 

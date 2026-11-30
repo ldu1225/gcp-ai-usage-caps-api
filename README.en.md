@@ -531,9 +531,22 @@ cannot enable logging itself; until then Gemini Platform token usage is not meas
 
 ## 13. API quick start (curl, Python)
 
+> [!IMPORTANT]
+> **Every customer runs its own API server and issues its own keys.** Deploy this API in your own hub project (section 12); the deployment's bootstrap admin key (hub Secret Manager `gcp-ai-usage-caps-api-bootstrap-key`) lets you **issue a least-privilege key per consumer app**. Never use an API URL or key from another company or team; a key only works on the API that issued it.
+>
+> ```bash
+> # one key per consumer (console, portal, Gemini Enterprise agent, ...); plaintext shown once, only a hash is stored
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --name ge-agent --scopes usage:read,caps:read
+> # store straight into Secret Manager without printing
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --name caps-dashboard --store-secret <CONSOLE_PROJECT>/caps-dashboard-api-key
+> # list / revoke immediately
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --list
+> bash scripts/issue_api_key.sh --project <HUB_PROJECT> --revoke <KEY_ID>
+> ```
+
 ```bash
-BASE=https://gcp-ai-usage-caps-api-XXXX.asia-northeast3.run.app
-ADMIN=gcpai_...   # bootstrap admin key (Secret Manager)
+BASE=https://gcp-ai-usage-caps-api-<HUB_PROJECT_NUMBER>.<REGION>.run.app   # your own API URL
+ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project=<HUB_PROJECT>)
 
 # Least-privilege key for the portal (plaintext returned once; only a hash is stored)
 curl -s -X POST "$BASE/v1/admin/api-keys" -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
@@ -734,7 +747,7 @@ unblock and restore, with propagation latencies in a report). A dedicated test s
 so no human account is blocked.
 
 ```bash
-export PROJECT_ID=duleetest
+export PROJECT_ID=<your-hub-project>
 scripts/e2e_live.sh all        # setup + local API + verification + report (e2e-report-*.md)
 ```
 

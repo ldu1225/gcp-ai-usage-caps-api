@@ -7,6 +7,7 @@
 - **DEF-01 Antigravity Gemini 1P Overage / PayGo 이중 집계 제거**: 같은 호출이 Antigravity 로그와 고객 프로젝트 Gemini Platform `inference_request`(미귀속)에 두 번 잡혀 원장·사용자 합계·프로젝트 하드캡이 2배가 되던 문제. `goog-originating-logical-product-id` / `goog-originating-service-id` 라벨로 Gemini Platform 사본을 식별해 Cloud Logging·BigQuery·Pub/Sub 실시간 경로 모두에서 제외(Antigravity 텔레메트리 장애 시에만 유지). 설정: `caps.antigravity_vertex_origin_product_ids`, `caps.antigravity_vertex_origin_service_ids`.
 - **DEF-02 좌석 기본 쿼터(REGULAR_QUOTA) 무과금**: 기본 제공분 Antigravity 호출을 `included_quota` 트래픽으로 분리해 토큰은 집계하고 비용은 0, `cost_basis = included_quota`. 설정: `caps.antigravity_included_quota_values`(빈 목록이면 비활성).
 - **DEF-03 surface 혼합 시 비용 null/오표기 제거**: 모델 버킷의 surface가 먼저 들어온 행으로 고정되어 Gemini Enterprise가 먼저 오면 `/v1/usage/facts` 비용이 null, `/v1/usage/users`는 `license`로 오표기되던 문제. 토큰이 없는 Gemini Enterprise는 토큰 서피스를 덮어쓰지 않으며, 토큰이 있는 버킷은 항상 단가 계산.
+- **고객사별 API 키 발급 도구 `scripts/issue_api_key.sh`**: 각 고객사가 자기 허브에 배포한 API의 부트스트랩 키로 소비자(콘솔·포털·Gemini Enterprise 에이전트)별 최소 권한 키를 발급·목록·폐기. `--store-secret`으로 출력 없이 Secret Manager 저장. 문서·스크립트·테스트의 작성자 테스트 프로젝트 기본값 제거(`scripts/e2e_live*.sh|py`는 `PROJECT_ID` 필수).
 - **NEW-02 프로젝트 하드캡 `services` 적용**: 캡 지출을 설정된 서피스만으로 계산(`services: ["gemini_platform"]` 캡이 Antigravity 비용으로 차단되지 않음). 실시간 Pub/Sub 판정, dry-run, lift, 목록 모두 동일. 프로젝트 캡 비용 계산이 트래픽 티어(Flex/Priority/Batch)·모달리티 단가도 사용자 API와 동일하게 반영.
 
 ## [1.4.3] - 2026-11-29
@@ -114,7 +115,7 @@
 - Gemini Platform BigQuery 집계에 리전·앱 라벨 그룹 키와 추가 카운터를 포함(기존 응답 값은 동일).
 
 ### 테스트 (Tests)
-- `tests/unit/test_usage_facts.py` 추가(시간 합 = 일 합, `/v1/usage/users`와 합계 일치, `fact_id` 안정성, 차원 추출, SKU 라인 합계, 내보내기, 페이지네이션·검증). 오프라인 테스트 177개 통과. `duleetest`·`dulee-ai-test` 실데이터 14일: 요청 1,849 · 토큰 5,162,196 · 비용 $25.3145로 `/v1/usage/users`와 일치.
+- `tests/unit/test_usage_facts.py` 추가(시간 합 = 일 합, `/v1/usage/users`와 합계 일치, `fact_id` 안정성, 차원 추출, SKU 라인 합계, 내보내기, 페이지네이션·검증). 오프라인 테스트 177개 통과. 허브·스포크 2개 테스트 프로젝트 실데이터 14일: 요청 1,849 · 토큰 5,162,196 · 비용 $25.3145로 `/v1/usage/users`와 일치.
 
 ## [1.3.1] - 2026-11-27
 *고객사 포털 연동 마찰 제거 · 즉시 반영되는 차단 상태 · 정규화된 단가 · 응답 속도 개선*

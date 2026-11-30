@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live end-to-end verification against a real Google Cloud project (for example `duleetest`).
+"""Live end-to-end verification against a real Google Cloud project (your own test project).
 
 What it proves, with real Gemini Platform calls and real IAM Deny v2 policies:
 
@@ -19,7 +19,7 @@ Requirements: Python 3.10+, the gcloud CLI logged in as an operator who can impe
 
 Example:
   python3 scripts/e2e_live_test.py --api-url http://127.0.0.1:8080 --admin-key "$BOOTSTRAP_ADMIN_KEY" \
-      --project duleetest --test-sa caps-e2e-tester@duleetest.iam.gserviceaccount.com
+      --project <your-test-project> --test-sa caps-e2e-tester@<your-test-project>.iam.gserviceaccount.com
 """
 
 from __future__ import annotations
@@ -406,7 +406,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--api-url", default=os.environ.get("CAPS_API_URL", "http://127.0.0.1:8080"))
     p.add_argument("--admin-key", default=os.environ.get("CAPS_ADMIN_KEY") or os.environ.get("BOOTSTRAP_ADMIN_KEY"))
-    p.add_argument("--project", default=os.environ.get("PROJECT_ID", "duleetest"))
+    p.add_argument("--project", default=os.environ.get("PROJECT_ID"), required=not os.environ.get("PROJECT_ID"),
+                   help="your own test project (or set PROJECT_ID)")
     p.add_argument("--location", default=os.environ.get("E2E_LOCATION", "global"))
     p.add_argument("--test-sa", default=os.environ.get("E2E_TEST_SA"))
     p.add_argument("--model", default=os.environ.get("E2E_MODEL"),

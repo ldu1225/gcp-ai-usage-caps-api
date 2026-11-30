@@ -1,6 +1,6 @@
 # 실환경 E2E 검증 가이드 (Live E2E Test)
 
-이 문서는 실제 Google Cloud 프로젝트(예: `duleetest`)에서 **한도 초과 시 실제로 차단(HTTP 403)되는지**를
+이 문서는 실제 Google Cloud 프로젝트(고객사 자신의 테스트 프로젝트)에서 **한도 초과 시 실제로 차단(HTTP 403)되는지**를
 처음부터 끝까지 자동으로 검증하는 절차입니다. 실제 Gemini Platform
 모델 호출과 실제 IAM Deny v2 정책을 사용합니다.
 
@@ -39,7 +39,7 @@
 git clone https://github.com/ldu1225/gcp-ai-usage-caps-api.git
 cd gcp-ai-usage-caps-api
 
-export PROJECT_ID=duleetest
+export PROJECT_ID=<your-test-project>
 # 선택: 모델 지정 (미지정 시 GET /v1/models 의 최신 GA flash 계열 모델을 자동 선택)
 # export E2E_MODEL=<model-id>
 
@@ -68,7 +68,7 @@ scripts/e2e_live.sh run --quick     # C 단계(그룹 차단) 생략
 배포 시 `SERVICE_ACCOUNT_SUBJECTS=true`(Terraform: `service_account_subjects = true`)로 설정해야 합니다.
 
 ```bash
-export PROJECT_ID=duleetest
+export PROJECT_ID=<your-test-project>
 export CAPS_API_URL=https://<service>.run.app        # Cloud Run IAM 인증이 필요하면 아래 proxy 사용
 export CAPS_ADMIN_KEY=gcpai_...                      # admin 스코프 API 키
 scripts/e2e_live.sh setup

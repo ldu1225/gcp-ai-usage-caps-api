@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end test helper for one real Google Cloud project (default: duleetest).
+# Live end-to-end test helper for one real Google Cloud project (your own test project; PROJECT_ID is required).
 #
 #   scripts/e2e_live.sh setup     # APIs, test service account, IAM grants (idempotent)
 #   scripts/e2e_live.sh server    # run the API locally with your ADC credentials (foreground)
@@ -8,13 +8,13 @@
 #   scripts/e2e_live.sh cleanup   # remove the managed deny policy entries for the test SA and delete the SA
 #
 # Environment (all optional):
-#   PROJECT_ID=duleetest  E2E_LOCATION=global  E2E_MODEL=<model-id>  PORT=8080
+#   PROJECT_ID=<your-test-project>  E2E_LOCATION=global  E2E_MODEL=<model-id>  PORT=8080
 #   CAPS_API_URL=https://...run.app (use a deployed API instead of the local server)
 #   CAPS_ADMIN_KEY=gcpai_...        (admin API key; generated for the local server when unset)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROJECT_ID="${PROJECT_ID:-duleetest}"
+PROJECT_ID="${PROJECT_ID:?PROJECT_ID is required (your own test project)}"
 PORT="${PORT:-8080}"
 SA_NAME="${E2E_SA_NAME:-caps-e2e-tester}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
