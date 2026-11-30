@@ -555,6 +555,8 @@ cannot enable logging itself; until then Gemini Platform token usage is not meas
 > bash scripts/issue_api_key.sh --project <HUB_PROJECT> --list
 > bash scripts/issue_api_key.sh --project <HUB_PROJECT> --revoke <KEY_ID>
 > ```
+>
+> Need a standalone web console built purely on this API? Deploy [`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console) into your own project.
 
 ```bash
 BASE=https://gcp-ai-usage-caps-api-<HUB_PROJECT_NUMBER>.<REGION>.run.app   # your own API URL

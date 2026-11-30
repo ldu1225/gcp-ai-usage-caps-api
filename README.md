@@ -546,6 +546,8 @@ Pub/Sub 싱크도 삭제됩니다. `PUT /v1/caps/projects/{project_id}`로 만�
 > bash scripts/issue_api_key.sh --project <HUB_PROJECT> --list
 > bash scripts/issue_api_key.sh --project <HUB_PROJECT> --revoke <KEY_ID>
 > ```
+>
+> 이 API만으로 동작하는 독립 웹 콘솔이 필요하면 [`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console) 저장소를 고객사 프로젝트에 함께 배포하세요.
 
 ```bash
 BASE=https://gcp-ai-usage-caps-api-<HUB_PROJECT_NUMBER>.<REGION>.run.app   # 고객사 자신의 API URL
