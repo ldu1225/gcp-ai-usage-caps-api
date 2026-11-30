@@ -464,7 +464,9 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 
 ```bash
 # 가장 단순한 설치: 프로젝트 하나 (새로 만든 빈 프로젝트도 그대로 됩니다. 결제 계정만 연결되어 있으면 됩니다)
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) --project HUB_PROJECT
+# --grant-org-roles: IAM Deny 차단(403)·모델 조직 정책에 필요한 조직 역할까지 부여 (조직 관리자 권한 필요).
+# 빼고 설치하면 사용량·비용·캡·알림은 동작하지만 차단은 비활성이며, 완료 화면에 조직 관리자용 명령이 출력됩니다.
+bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) --project HUB_PROJECT --grant-org-roles
 
 # 관리자 키는 언제든 다시 꺼낼 수 있습니다 (재설치·중단 후에도 Secret Manager에 남아 있음)
 ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project=HUB_PROJECT)

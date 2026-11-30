@@ -123,6 +123,7 @@ else
 fi
 
 log "4/9 Organization roles (IAM Deny v2 + model governance org policies)"
+ORG_ROLES_PENDING=0
 ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
 if [[ "$GRANT_ORG_ROLES" == "1" && -n "$ORG_ID" ]]; then
   for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "$ORG_ID" "${pair%%|*}" "${pair#*|}"; done
@@ -130,6 +131,7 @@ elif [[ -z "$ORG_ID" ]]; then
   info "skipped: ${HUB} has no organization, so Deny Admin / Deny Reviewer / Organization Policy Administrator cannot be"
   info "granted anywhere (enforcement backend: ${ENFORCEMENT_BACKEND})."
 else
+  ORG_ROLES_PENDING=1
   info "Deny Admin / Deny Reviewer / Organization Policy Administrator can only be granted on an organization."
   info "Have an Organization Admin run (or re-run with --grant-org-roles):"
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
@@ -380,6 +382,15 @@ echo " Admin key (any time):"
 echo "   ADMIN=\$(gcloud secrets versions access latest --secret=${BOOT_SECRET} --project=${HUB})"
 echo " Issue a key per consumer app (console, portal, agent):"
 echo "   bash scripts/issue_api_key.sh --project ${HUB} --region ${REGION} --name <app> [--store-secret PROJECT/SECRET]"
+if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]]; then
+  echo ""
+  echo " !! BLOCKING IS NOT ACTIVE YET: usage, costs, caps and alerts work, but IAM Deny blocking (HTTP 403) and model"
+  echo " !! org policies need organization roles. Re-run with --grant-org-roles, or have an Organization Admin run:"
+  for pair in "${ORG_ROLE_PAIRS[@]}"; do
+    echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
+  done
+  echo ""
+fi
 echo " First call:"
 echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
 if [[ -n "${PREFLIGHT_INGRESS:-}" ]]; then

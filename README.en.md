@@ -471,7 +471,10 @@ Install order: **1. Preflight**, **2. prepare** (APIs, dataset, sinks, audit log
 
 ```bash
 # Simplest install: one project (a brand-new empty project works as is; it only needs a linked billing account)
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) --project HUB_PROJECT
+# --grant-org-roles: also grants the organization roles IAM Deny blocking (403) and model org policies need (requires an
+# Organization Admin). Without it usage, costs, caps and alerts work but blocking stays off; the summary prints the
+# commands for your Organization Admin.
+bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) --project HUB_PROJECT --grant-org-roles
 
 # Read the admin key again at any time (it stays in Secret Manager across re-runs and interrupted installs)
 ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project=HUB_PROJECT)

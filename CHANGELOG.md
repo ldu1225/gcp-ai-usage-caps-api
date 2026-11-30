@@ -8,6 +8,7 @@
 - **DEF-02 좌석 기본 쿼터(REGULAR_QUOTA) 무과금**: 기본 제공분 Antigravity 호출을 `included_quota` 트래픽으로 분리해 토큰은 집계하고 비용은 0, `cost_basis = included_quota`. 설정: `caps.antigravity_included_quota_values`(빈 목록이면 비활성).
 - **DEF-03 surface 혼합 시 비용 null/오표기 제거**: 모델 버킷의 surface가 먼저 들어온 행으로 고정되어 Gemini Enterprise가 먼저 오면 `/v1/usage/facts` 비용이 null, `/v1/usage/users`는 `license`로 오표기되던 문제. 토큰이 없는 Gemini Enterprise는 토큰 서피스를 덮어쓰지 않으며, 토큰이 있는 버킷은 항상 단가 계산.
 - **고객사별 API 키 발급 도구 `scripts/issue_api_key.sh`**: 각 고객사가 자기 허브에 배포한 API의 부트스트랩 키로 소비자(콘솔·포털·Gemini Enterprise 에이전트)별 최소 권한 키를 발급·목록·폐기. `--store-secret`으로 출력 없이 Secret Manager 저장. 문서·스크립트·테스트의 작성자 테스트 프로젝트 기본값 제거(`scripts/e2e_live*.sh|py`는 `PROJECT_ID` 필수).
+- **설치 완료 화면 경고**: `--grant-org-roles` 없이 설치해 조직 역할(Deny Admin·Deny Reviewer·Org Policy Admin)이 빠진 경우, 완료 화면에 "차단 비활성" 경고와 조직 관리자용 명령을 출력(빈 프로젝트 신규 설치 실환경 검증에서 발견). README 최소 설치 예시에 `--grant-org-roles` 반영.
 - **NEW-02 프로젝트 하드캡 `services` 적용**: 캡 지출을 설정된 서피스만으로 계산(`services: ["gemini_platform"]` 캡이 Antigravity 비용으로 차단되지 않음). 실시간 Pub/Sub 판정, dry-run, lift, 목록 모두 동일. 프로젝트 캡 비용 계산이 트래픽 티어(Flex/Priority/Batch)·모달리티 단가도 사용자 API와 동일하게 반영.
 
 ## [1.4.3] - 2026-11-29
