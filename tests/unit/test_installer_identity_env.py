@@ -169,11 +169,11 @@ class BillingLinkCommandTest(unittest.TestCase):
     def test_single_open_account_gives_exact_command(self):
         run = _Run()
         run.responses["/billingAccounts"] = {"billingAccounts": [
-            {"name": "billingAccounts/01E9C5-E0B654-4D2CB0", "open": True},
+            {"name": "billingAccounts/012345-6789AB-CDEF01", "open": True},
             {"name": "billingAccounts/0AAAAA-BBBBBB-CCCCCC", "open": False}]}
         cmds, note = readiness_project._billing_link_commands(run, "p")  # pylint: disable=protected-access
-        self.assertEqual(cmds, ["gcloud billing projects link p --billing-account=01E9C5-E0B654-4D2CB0"])
-        self.assertIn("01E9C5-E0B654-4D2CB0", note)
+        self.assertEqual(cmds, ["gcloud billing projects link p --billing-account=012345-6789AB-CDEF01"])
+        self.assertIn("012345-6789AB-CDEF01", note)
         # billingAccounts.list rejects a server-side "open=true" filter (INVALID_ARGUMENT): none is sent.
         self.assertNotIn("filter", run.calls[0][2].get("params") or {})
 
