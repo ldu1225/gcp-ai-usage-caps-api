@@ -11,4 +11,9 @@ if SRC_DIR not in sys.path:
 from usage_caps_api.app import run_server  # noqa: E402
 
 if __name__ == "__main__":
-    run_server()
+    try:
+        run_server()
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except Exception as e:
+        sys.exit(1)
