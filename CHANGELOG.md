@@ -1,5 +1,8 @@
 # Changelog
 
+## [Unreleased]
+- **라이브 E2E 스크립트(`scripts/e2e_live_test.py`)가 고객 정책과 독립적으로 동작**: 운영 정책이 Antigravity만 계량·차단하거나 기본 한도가 걸려 있어도, 테스트 동안만 3개 서비스 계량·차단 + 기본 한도 해제로 바꾸고 종료 시 원래 정책으로 복원합니다(테스트 중 다른 사용자가 기본 한도로 차단되는 부작용 방지). API 동작 변경 없음.
+
 ## [1.4.9] - 2026-12-01
 *정산 API 이중 크레딧 수정: 라이선스 크레딧은 Antigravity 전용, 좌석 기본 쿼터와 중복 차감 금지*
 *Chargeback double-credit fix: the license credit offsets Antigravity Gemini cost only and is never stacked on the seat-included quota*

@@ -283,9 +283,16 @@ def phase_preflight(r: Run) -> bool:
     code = r.call_model()
     r.step("Test identity can call the model before any cap", code == 200, "HTTP %d" % code)
     st, pol = r.api("GET", "/v1/caps/policy")
+    # The test calls Gemini Platform with a service account, so it must not depend on the customer's surface scope
+    # (e.g. a production policy that meters and blocks Antigravity only). While metering is widened, the default caps
+    # are switched off so no other identity is caught by a production default cap. Everything is restored in cleanup.
     r.original_policy = {k: pol.get(k) for k in ("enforcement_mode", "enforcement_backend", "surge_guard_min",
-                                                  "change_budget_min")}
-    st, _ = r.api("PUT", "/v1/caps/policy", {"enforcement_mode": "auto", "enforcement_backend": "iam_deny"})
+                                                  "change_budget_min", "metered_surfaces", "default_block_services",
+                                                  "cost_cap", "token_cap", "request_cap")}
+    all_services = ["antigravity", "gemini_platform", "gemini_enterprise"]
+    st, _ = r.api("PUT", "/v1/caps/policy", {"enforcement_mode": "auto", "enforcement_backend": "iam_deny",
+                                             "metered_surfaces": all_services, "default_block_services": all_services,
+                                             "cost_cap": 0, "token_cap": 0, "request_cap": 0})
     r.cleanup.append(("restore policy", lambda: r.api("PUT", "/v1/caps/policy", {
         k: v for k, v in r.original_policy.items() if v is not None})))
     r.step("Cap policy set to auto / iam_deny for the test", st == 200, "original=%s" % r.original_policy)
