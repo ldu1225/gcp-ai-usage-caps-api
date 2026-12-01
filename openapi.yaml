@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.7
+  version: 1.4.8
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -1141,8 +1141,8 @@ paths:
       responses:
         "200":
           description: Event acknowledged
-        "503":
-          description: Temporary throttle; Pub/Sub retries delivery
+        "429":
+          description: Enforcement throttle active (Retry-After); Pub/Sub push redelivers with backoff
 
   /v1/internal/pricing/sync:
     post:

@@ -354,7 +354,11 @@ def handle_usage_event(ctx) -> dict:
 
     with TRACKER.run_lock:
         if TRACKER.last_trigger is not None and (now - TRACKER.last_trigger) < MIN_TRIGGER_INTERVAL:
-            raise ApiError("unavailable", "Enforcement throttle active; retry shortly.", status=503)
+            # Intended back-pressure, not a server fault: 429 makes Pub/Sub push redeliver with backoff while Cloud Run
+            # logs it as a 4xx WARNING (a 503 is logged as ERROR and trips customers' 5xx alert policies).
+            wait = max(1, int((MIN_TRIGGER_INTERVAL - (now - TRACKER.last_trigger)).total_seconds() + 0.999))
+            raise ApiError("rate_limited", "Enforcement throttle active; retry shortly.", status=429,
+                           headers=[("Retry-After", str(wait))])
         TRACKER.last_trigger = now
         res = caps_svc.enforce_cycle(ctx, trigger="usage_event", dry_run=False, use_job_if_configured=True)
         if proj_over and res.get("result") != "job_started":

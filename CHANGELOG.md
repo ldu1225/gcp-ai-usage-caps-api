@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.8] - 2026-12-01
+*실운영 로그 점검 후속: 실시간 집행 스로틀 응답을 503 → 429(Retry-After)로 변경, 오탐 5xx 알림 제거*
+*Live log review follow-up: real-time enforcement throttle answers 429 (Retry-After) instead of 503, removing false 5xx alerts*
+
+- **`POST /v1/internal/usage-event` 스로틀 응답 `429 Retry-After`**: 초과 사용 이벤트가 30초 집행 간격 안에 다시 들어오면 기존에는 `503`을 반환해 Pub/Sub이 재전송하도록 했지만, Cloud Run이 이를 ERROR 등급 5xx로 기록해 고객사의 5xx 오류율 알림을 오탐으로 울렸습니다. 이제 `429` + `Retry-After`(남은 초)로 응답합니다. Pub/Sub 푸시는 2xx 외 응답을 동일하게 재전송하므로 집행 누락은 없습니다(실환경 검증: 503 2건 모두 재전송 후 200 처리 확인).
+- 라이브 검증: `google/*` 일간 요청 한도 실제 위반 감지, 임시 프로젝트에서 IAM Deny v2 `ServiceAgent` 예외 생성·조회(`foreign=False`)·삭제, 26단계 E2E.
+
 ## [1.4.7] - 2026-12-01
 *외부 리뷰어 결함 4건 수정: 퍼블리셔 모델 한도(`google/*`, `anthropic/*`), 웹훅 실패 시 재전송, 프로젝트 하드캡 ServiceAgent 예외, Cloud Run OIDC 메타데이터 장애 Fail-Closed*
 *Reviewer findings fixed: publisher-qualified model limits (`google/*`, `anthropic/*`), webhook retry after transient failure, GCP ServiceAgent exception on project hard caps, Cloud Run OIDC metadata outage fail-closed*

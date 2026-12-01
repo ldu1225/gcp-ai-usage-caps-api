@@ -23,7 +23,7 @@ set -euo pipefail
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
-# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.4.7
+# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.4.8
 REPO_REF="${CAPS_API_REF:-main}"
 
 show_help() {

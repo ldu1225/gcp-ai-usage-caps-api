@@ -142,6 +142,27 @@ class CapsGatesAndEventsTests(unittest.TestCase):
         self.assertTrue(any(ev["event"] == "cap.exceeded" for _, ev, _ in delivered))
         self.assertTrue(any(ev["event"] == "user.blocked" for _, ev, _ in delivered))
 
+    def test_throttled_over_cap_event_is_429_with_retry_after_not_5xx(self):
+        from usage_caps_api.httpkit import ApiError
+        cfg = make_test_config(caps={"cost_cap": 1.0, "enforcement_mode": "auto", "enforcement_backend": "iam_deny"})
+        app, fake_gcp = build_test_app(cfg=cfg)
+        caller = auth.Caller("pubsub-sa", "PubSub", "oidc", frozenset([auth.INTERNAL_SCOPE, "admin"]), "pubsub")
+        now = dt.datetime.now(dt.timezone.utc)
+        e = make_inference_entry("dave@company.com", model="gemini-test-pro",
+                                 prompt=400_000, cand=800_000, ts=now, insert_id="ev-throttle")
+        fake_gcp.log_entries.append(e)
+        push = {"message": {"data": base64.b64encode(json.dumps(e).encode("utf-8")).decode("ascii")}}
+        saved = usage_events.TRACKER.last_trigger
+        usage_events.TRACKER.last_trigger = now
+        try:
+            with self.assertRaises(ApiError) as ctx_err:
+                usage_events.handle_usage_event(svc_base.Ctx(app, app.config, caller, body=push))
+        finally:
+            usage_events.TRACKER.last_trigger = saved
+        self.assertEqual(ctx_err.exception.status, 429)
+        retry = dict(ctx_err.exception.headers).get("Retry-After")
+        self.assertTrue(retry and 1 <= int(retry) <= 30)
+
 
 if __name__ == "__main__":
     unittest.main()
