@@ -150,6 +150,19 @@ class Rev01PublisherModelLimitsTests(unittest.TestCase):
         self.assertTrue(any(v.get("model") == "google/*" and v.get("metric") == "rpm"
                             for v in res_b["violations"]))
 
+    def test_users_affected_by_model_evaluates_publisher_pattern(self):
+        app, _ = build_test_app(cfg=make_test_config())
+        ctx = _ctx(app)
+        _put(app.store, user_model_rules.RULES_DOC, {
+            "default": None,
+            "rules": {"intern@company.com": {"mode": "deny_list", "models": ["anthropic/*"], "surfaces": ["gemini_platform"]}},
+            "group_rules": {},
+            "violations": [],
+            "actioned": {},
+        })
+        out = user_model_rules.users_affected_by_model(ctx, "claude-sonnet-4-5", publisher="anthropic")
+        self.assertEqual(out, [{"scope": "user", "email": "intern@company.com", "decision": "denied"}])
+
 
 class Rev02WebhookRetryOnFailureTests(unittest.TestCase):
     def _setup_hook(self, events):

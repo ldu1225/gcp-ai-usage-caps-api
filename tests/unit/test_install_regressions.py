@@ -119,15 +119,21 @@ class GcsStateBucketTest(unittest.TestCase):
 
 class RuntimeServiceAccountRetryTest(unittest.TestCase):
     def test_failed_lookup_is_retried(self):
+        import time
         from usage_caps_api import auth
         saved = dict(auth._RUNTIME_SA)  # pylint: disable=protected-access
         try:
-            auth._RUNTIME_SA.update({"value": None, "checked": False, "failed_at": 0.0})  # pylint: disable=protected-access
+            auth._RUNTIME_SA.update({"value": None, "checked": False, "failed_at": None})  # pylint: disable=protected-access
             env = {"K_SERVICE": "svc"}
             with mock.patch("urllib.request.urlopen", side_effect=OSError("metadata timeout")):
                 self.assertIsNone(auth.runtime_service_account(env))
             self.assertFalse(auth._RUNTIME_SA["checked"])  # pylint: disable=protected-access
-            auth._RUNTIME_SA["failed_at"] = 1.0  # pylint: disable=protected-access  (long ago -> retry now)
+            # Immediate retry during cooldown must not hammer metadata server
+            with mock.patch("urllib.request.urlopen") as m_open:
+                self.assertIsNone(auth.runtime_service_account(env))
+                m_open.assert_not_called()
+            # Rewind failed_at past cooldown relative to current monotonic clock (works even when VM uptime < 60s)
+            auth._RUNTIME_SA["failed_at"] = time.monotonic() - auth.RUNTIME_SA_RETRY_SECONDS - 1.0  # pylint: disable=protected-access
 
             class Resp(io.BytesIO):
                 def __enter__(self):

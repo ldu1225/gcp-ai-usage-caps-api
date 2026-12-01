@@ -849,18 +849,22 @@ def evaluate_handler(ctx) -> dict:
     return evaluate_all(ctx, dry_run=dry_run, trigger="api")
 
 
-def users_affected_by_model(ctx, model: str) -> list[dict]:
+def users_affected_by_model(ctx, model: str, publisher: str | None = None) -> list[dict]:
     state = load_rules(ctx)
+    _warm_publisher_hints(ctx, [state["default"], *state["rules"].values(), *state["group_rules"].values()])
     out = []
     if state["default"]:
-        v = access_violation(state["default"], model, "antigravity") or access_violation(state["default"], model, "gemini_platform")
+        v = (access_violation(state["default"], model, "antigravity", publisher)
+             or access_violation(state["default"], model, "gemini_platform", publisher))
         out.append({"scope": "default", "decision": "denied" if v else "allowed"})
     for email, rule in sorted(state["rules"].items()):
         if rule.get("mode") in ("allow_list", "deny_list"):
-            v = access_violation(rule, model, "antigravity") or access_violation(rule, model, "gemini_platform")
+            v = (access_violation(rule, model, "antigravity", publisher)
+                 or access_violation(rule, model, "gemini_platform", publisher))
             out.append({"scope": "user", "email": email, "decision": "denied" if v else "allowed"})
     for gid, rule in sorted(state["group_rules"].items()):
         if rule.get("mode") in ("allow_list", "deny_list"):
-            v = access_violation(rule, model, "antigravity") or access_violation(rule, model, "gemini_platform")
+            v = (access_violation(rule, model, "antigravity", publisher)
+                 or access_violation(rule, model, "gemini_platform", publisher))
             out.append({"scope": "group", "group": gid, "decision": "denied" if v else "allowed"})
     return out[:200]

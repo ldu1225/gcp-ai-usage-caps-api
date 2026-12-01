@@ -4,10 +4,10 @@
 *외부 리뷰어 결함 4건 수정: 퍼블리셔 모델 한도(`google/*`, `anthropic/*`), 웹훅 실패 시 재전송, 프로젝트 하드캡 ServiceAgent 예외, Cloud Run OIDC 메타데이터 장애 Fail-Closed*
 *Reviewer findings fixed: publisher-qualified model limits (`google/*`, `anthropic/*`), webhook retry after transient failure, GCP ServiceAgent exception on project hard caps, Cloud Run OIDC metadata outage fail-closed*
 
-- **퍼블리셔 패턴 모델 한도(`google/*`, `anthropic/*`) 정상 작동**: `limit_violations()`가 `_pattern_hit()`에 `publisher`를 전달하지 않아 퍼블리셔 패턴의 RPM/일간/월간 비용·토큰 한도가 전혀 걸리지 않던 버그 수정. `evaluate_all()`·`check_event()`·`get_user_rule()`에서 `publisher`를 전달하고, 콜드 스타트 컨테이너에서 Antigravity 베어 모델 ID를 처리할 때도 저장된 `model_catalog` 퍼블리셔 힌트를 자동 로드.
+- **퍼블리셔 패턴 모델 한도(`google/*`, `anthropic/*`) 정상 작동**: `limit_violations()`가 `_pattern_hit()`에 `publisher`를 전달하지 않아 퍼블리셔 패턴의 RPM/일간/월간 비용·토큰 한도가 전혀 걸리지 않던 버그 수정. `evaluate_all()`·`check_event()`·`get_user_rule()`·`users_affected_by_model()`(`GET /v1/models/{id}/access`)에서 `publisher`를 전달하고, 콜드 스타트 컨테이너에서 Antigravity 베어 모델 ID를 처리할 때도 저장된 `model_catalog` 퍼블리셔 힌트를 자동 로드.
 - **웹훅 일시 장애 시 누락 방지(자동 재시도)**: `notify_threshold_once()`와 `notify_once()`가 전송 전에 중복 방지 키(`notified`)를 먼저 기록해, 사내 포털 재시작·5초 타임아웃 등으로 전송이 전부 실패해도 다음 주기부터 재전송하지 않던 문제 수정. 최소 1건 이상 `delivered=True`(또는 구독 웹훅 0건)일 때만 기록하고, 전부 실패하면 미기록 후 다음 주기에 자동 재전송.
 - **프로젝트 월간 하드캡 GCP ServiceAgent 자동 예외**: `public:all` IAM Deny 정책(`gcp-ai-caps-project-cap`)의 `exceptionPrincipals`에 해당 프로젝트의 공식 Google 관리형 Service Agent URI(`principalSet://cloudresourcemanager.googleapis.com/projects/{project_number}/type/ServiceAgent`)를 자동 포함해 BigQuery ML·Gemini Platform 파이프라인 등 GCP 관리형 기능의 연쇄 403 장애 방지(`_project_cap_state_of()` 정상 인식 포함).
-- **Cloud Run 메타데이터 일시 장애 시 OIDC `INTERNAL_SCOPE` Fail-Closed**: `K_SERVICE` 환경에서 `runtime_service_account()`가 일시적으로 `None`을 반환해도 `OIDC_INTERNAL_SERVICE_ACCOUNTS`에 없는 외부 OIDC SA에 `/v1/internal/*` 권한이 열리지 않도록 조건 강화.
+- **Cloud Run 메타데이터 일시 장애 시 OIDC `INTERNAL_SCOPE` Fail-Closed 및 재시도 보강**: `K_SERVICE` 환경에서 `runtime_service_account()`가 일시적으로 `None`을 반환해도 `OIDC_INTERNAL_SERVICE_ACCOUNTS`에 없는 외부 OIDC SA에 `/v1/internal/*` 권한이 열리지 않도록 조건 강화. 신규 기동 컨테이너(`monotonic < 60s`)에서도 메타데이터 조회 재시도 타임스탬프 판정이 정확히 동작하도록 `failed_at` 센티널을 `None`으로 보강.
 
 ## [1.4.6] - 2026-11-30
 *2차 보안 심화 점검: 인증 실패 레이트 리밋(GCS 증폭 차단), Cloud Run 실제 클라이언트 IP 식별, OpenAPI 엔드포인트 레이트 리밋, HEAD 헬스 체크*

@@ -599,7 +599,7 @@ def get_model_access(ctx) -> dict:
     pub, mid, _ = resolve(catalog, ctx.path_params.get("model_id") or "")
     entry = catalog.get(mid) or {"id": mid, "publisher": pub, "surfaces": ["gemini_platform"], "supported_actions": ["predict"]}
     projects = {p: model_access.access_evaluator(ctx, p, catalog)(entry) for p in ctx.all_projects[:50]}
-    users = user_model_rules.users_affected_by_model(ctx, mid)
+    users = user_model_rules.users_affected_by_model(ctx, mid, publisher=pub)
     return {"object": "model_access", "model": mid, "publisher": pub, "projects": projects, "user_rules": users}
 
 

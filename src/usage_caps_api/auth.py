@@ -256,7 +256,7 @@ class GoogleOidcVerifier:
         return email
 
 
-_RUNTIME_SA = {"value": None, "checked": False, "failed_at": 0.0}
+_RUNTIME_SA = {"value": None, "checked": False, "failed_at": None}
 RUNTIME_SA_RETRY_SECONDS = 60.0
 _RUNTIME_SA_LOCK = threading.Lock()
 
@@ -271,7 +271,7 @@ def runtime_service_account(environ=None) -> str | None:
             return _RUNTIME_SA["value"]
         if not env.get("K_SERVICE"):
             return None
-        if _RUNTIME_SA["failed_at"] and time.monotonic() - _RUNTIME_SA["failed_at"] < RUNTIME_SA_RETRY_SECONDS:
+        if _RUNTIME_SA["failed_at"] is not None and time.monotonic() - _RUNTIME_SA["failed_at"] < RUNTIME_SA_RETRY_SECONDS:
             return None
         try:
             import urllib.request
