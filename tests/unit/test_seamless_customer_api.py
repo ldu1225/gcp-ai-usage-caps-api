@@ -320,5 +320,51 @@ class SeamlessCustomerApiTests(unittest.TestCase):
             self.assertEqual(ma3["data"][0]["mode"], "deny_list")
 
 
+class ExplicitUnblockThroughEnforcerJobTests(unittest.TestCase):
+    """Live finding (v1.4.11): with iam_deny + an enforcer job, POST /v1/users/{email}/unblock only triggered the job and
+    dropped the explicit lift. The job then treated it as a usage-based restore and withheld it while telemetry was
+    empty (G3), so the person stayed denied although the API answered status=active."""
+
+    def test_unblock_is_applied_by_the_job_even_when_telemetry_is_empty(self):
+        from usage_caps_api.services import enforcers
+        job_ref = "projects/test-ai-project/locations/asia-northeast3/jobs/gcp-ai-caps-enforcer"
+        cfg = make_test_config(workspace={"projects": [TEAM_B]},
+                               caps={"enforcement_job": job_ref, "enforcement_mode": "auto"})
+        app, fake_gcp = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp())
+        job_runs = []
+
+        def run_job(method, url, params, body):
+            job_runs.append(url)
+            return {"name": "operations/op-1", "metadata": {"name": job_ref + "/executions/exec-1"}}
+        fake_gcp.rest_handlers.append((lambda m, u, p, b: "run.googleapis.com/v2/" in u and u.endswith(":run"), run_job))
+        caller = auth.Caller("admin", "admin", "api_key", frozenset(["admin", "caps:write", "users:write"]), "admin")
+        ctx = svc_base.Ctx(app, app.config, caller, params={}, path_params={})
+        client = enforcers.DenyPolicyClient(ctx)
+        # A leftover project-scoped deny entry for a person without any block / rule / suspension record, no usage
+        # telemetry at all (G3 warns) -> the regular cycle would withhold the restore.
+        ap = enforcers.project_attachment(TEAM_B)
+        st0 = enforcers.extend_state(ctx, enforcers.read_state(ctx, client=client), [ap], client=client)
+        enforcers.apply(ctx, st0, {}, dry_run=False, client=client,
+                        per_attachment={ap: {"principal://goog/subject/carol@company.com": frozenset(["gemini_platform"])}})
+        self.assertIn("carol@company.com",
+                      enforcers.extend_state(ctx, enforcers.read_state(ctx, client=client), [ap],
+                                             client=client).services_at(ap))
+
+        uctx = svc_base.Ctx(app, app.config, caller, body={"reason": "test"},
+                            path_params={"email": "carol@company.com"})
+        res = caps_svc.unblock_user(uctx)
+        self.assertEqual(res["enforcement"]["mode"], "enforcer_job")
+        self.assertEqual(len(job_runs), 1)
+        doc, _ = app.store.load(caps_svc.USER_CAPS_DOC)
+        self.assertIn("carol@company.com", (doc.get("pending_breakglass_restores") or {}).get("all") or [])
+
+        # The job run: the explicit lift is applied although G3 withholds usage-based restores.
+        run = caps_svc.enforce_cycle(ctx, trigger="job", dry_run=False, deny_client=client)
+        self.assertIn(run["result"], ("success", "breakglass_restored"), run)
+        st_after = enforcers.extend_state(ctx, enforcers.read_state(ctx, client=client), [ap], client=client)
+        self.assertNotIn("carol@company.com", st_after.services_at(ap))
+        doc, _ = app.store.load(caps_svc.USER_CAPS_DOC)
+        self.assertNotIn("pending_breakglass_restores", doc)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.11] - 2026-12-01
+*관리자 해제(unblock)가 Enforcer Job 경로에서 누락되던 결함 수정*
+*Explicit unblock no longer lost on the enforcer-job path*
+
+- **`POST /v1/users/{email}/unblock`(및 프로젝트 단위 해제·그룹 해제/멤버 제외) 즉시 반영**: `iam_deny` + Enforcer Job 구성에서 API는 Job만 실행하고 "명시적 해제" 의도를 전달하지 않았습니다. Job의 정기 집행은 이를 사용량 기반 복구로 취급해, 텔레메트리가 비었거나 불완전할 때(G3) 복구를 보류했고 API는 `status=active`를 반환하는데 실제 IAM Deny 항목은 남아 403이 계속되는 경우가 있었습니다(라이브 검증 중 발견). 이제 해제 의도를 `pending_breakglass_restores`에 영속 기록하고 Job이 G3·게이트와 무관하게 적용한 뒤, 적용된 항목만 제거합니다.
+- 라이브 E2E 스크립트 정리 단계에서 테스트 계정을 마지막에 명시적으로 해제(테스트 후 차단 잔류 방지). 회귀 테스트 1건 추가(345/345, 신규 기동 컨테이너 시계 포함).
+
 ## [1.4.10] - 2026-12-01
 *신규 기동 컨테이너 시계 결함 일괄 수정 + 라이브 E2E 정책 독립성*
 *Fresh-container clock fixes (monotonic "never" sentinels) + live E2E independent of the customer policy*

@@ -293,6 +293,9 @@ def phase_preflight(r: Run) -> bool:
     st, _ = r.api("PUT", "/v1/caps/policy", {"enforcement_mode": "auto", "enforcement_backend": "iam_deny",
                                              "metered_surfaces": all_services, "default_block_services": all_services,
                                              "cost_cap": 0, "token_cap": 0, "request_cap": 0})
+    # Registered first so it runs last (cleanup is reversed): the test identity never stays denied after the run.
+    r.cleanup.append(("unblock test identity", lambda: r.api("POST", "/v1/users/%s/unblock" % r.q(r.a.test_sa),
+                                                             {"reason": "e2e cleanup"})))
     r.cleanup.append(("restore policy", lambda: r.api("PUT", "/v1/caps/policy", {
         k: v for k, v in r.original_policy.items() if v is not None})))
     r.step("Cap policy set to auto / iam_deny for the test", st == 200, "original=%s" % r.original_policy)

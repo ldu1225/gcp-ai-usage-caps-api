@@ -1500,6 +1500,59 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     }
 
 
+def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: dict | None = None,
+                      group_restores: dict | None = None) -> None:
+    """Durably records an explicit lift (unblock, project unblock, group unblock / member removal / exclusion) for the
+    enforcer job. The job applies it unconditionally; it is not a usage-based restore, so G3 never withholds it."""
+    if not (force_unblock or restore_projects or group_restores):
+        return
+
+    def _queue(doc):
+        bg = dict(doc.get("pending_breakglass_restores") or {})
+        bg_all = list(bg.get("all") or [])
+        bg_proj = {k: list(v) for k, v in (bg.get("projects") or {}).items()}
+        bg_groups = {k: list(v) for k, v in (bg.get("groups") or {}).items()}
+        if force_unblock and force_unblock not in bg_all:
+            bg_all.append(force_unblock)
+        for person, ps in (restore_projects or {}).items():
+            cur = list(bg_proj.get(person) or [])
+            cur += [p for p in ps if p not in cur]
+            bg_proj[person] = cur
+        for person, gids in (group_restores or {}).items():
+            cur = list(bg_groups.get(person) or [])
+            cur += [g for g in (gids or ()) if g not in cur]
+            bg_groups[person] = cur
+        doc["pending_breakglass_restores"] = {"all": bg_all, "projects": bg_proj, "groups": bg_groups}
+        return doc
+    ctx.store.mutate(USER_CAPS_DOC, _queue)
+
+
+def _pending_breakglass(ctx) -> tuple[list[str], dict, dict]:
+    doc, _ = ctx.store.load(USER_CAPS_DOC)
+    bg = doc.get("pending_breakglass_restores") or {}
+    return (list(bg.get("all") or []), {k: list(v or ()) for k, v in (bg.get("projects") or {}).items()},
+            {k: list(v or ()) for k, v in (bg.get("groups") or {}).items()})
+
+
+def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups) -> None:
+    """Removes only the entries that were applied (a lift queued while the job ran stays for the next run)."""
+    def _clear(doc):
+        bg = dict(doc.get("pending_breakglass_restores") or {})
+        rest_all = [e for e in (bg.get("all") or []) if e not in set(applied_all)]
+        rest_proj = {k: [p for p in v if p not in set(applied_proj.get(k) or ())]
+                     for k, v in (bg.get("projects") or {}).items()}
+        rest_groups = {k: [g for g in v if g not in set(applied_groups.get(k) or ())]
+                       for k, v in (bg.get("groups") or {}).items()}
+        rest_proj = {k: v for k, v in rest_proj.items() if v}
+        rest_groups = {k: v for k, v in rest_groups.items() if v}
+        if rest_all or rest_proj or rest_groups:
+            doc["pending_breakglass_restores"] = {"all": rest_all, "projects": rest_proj, "groups": rest_groups}
+        else:
+            doc.pop("pending_breakglass_restores", None)
+        return doc
+    ctx.store.mutate(USER_CAPS_DOC, _clear)
+
+
 def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
                              deny_client: enforcers.DenyPolicyClient | None = None,
                              force_unblock: str | None = None,
@@ -1563,7 +1616,10 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
         return {"backend": "notify_only", "applied": bool(res.get("applied")), "items": res.get("items") or [],
                 "note": "Existing IAM deny entry removed (break-glass unblock in notify_only mode)."}
     # If an external Cloud Run Enforcer Job is configured and no explicit direct client is injected, trigger it.
+    # Explicit lifts are queued first: the job's own cycle would otherwise treat them as usage-based restores and
+    # withhold them while telemetry is unhealthy (G3), leaving an unblocked person denied.
     if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
+        _queue_breakglass(ctx, force_unblock, restore_projects, group_restores)
         try:
             job_res = _trigger_enforcer_job(ctx)
             if job_res:
@@ -1700,6 +1756,40 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                         "executed": bool(apply_res.get("applied")), "result": "breakglass_restored",
                         "gates": gates, "plan": plan, "changes": apply_res.get("items") or [],
                     }
+        # Explicit lifts queued by unblock / project unblock / group lifts (iam_deny with an enforcer job). They are
+        # applied even when telemetry is unhealthy (G3) or a gate aborted additions: lifting is never gated.
+        bg_all, bg_proj, bg_groups = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
+                                      else ([], {}, {}))
+        delegate = bool(use_job_if_configured and deny_client is None
+                        and (ctx.config.get("caps") or {}).get("enforcement_job"))
+        if (bg_all or bg_proj or bg_groups) and plan["aborted"] and backend == "iam_deny" and not dry_run:
+            if delegate:
+                job_res = _trigger_enforcer_job(ctx)
+                if job_res:
+                    return {
+                        "object": "enforcement_run", "trigger": trigger, "mode": "apply",
+                        "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
+                        "executed": True, "result": "job_started", "job": job_res,
+                        "gates": gates, "plan": plan, "changes": [],
+                    }
+            bg_deny = enforcers.extend_state(ctx, internal["deny_state"],
+                                             [enforcers.project_attachment(p) for ps in bg_proj.values() for p in ps
+                                              if enforcers.project_attachment(p)], client=deny_client)
+            if bg_deny.readable:
+                per_ap = _desired_by_attachment(ctx, policy, internal["state"], bg_deny, restores=bg_all,
+                                                restore_projects=bg_proj, group_restores=bg_groups)
+                apply_res = enforcers.apply(ctx, bg_deny, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
+                ok_bg = not apply_res["violations"] and all(
+                    it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"])
+                if ok_bg:
+                    _clear_breakglass(ctx, bg_all, bg_proj, bg_groups)
+                _invalidate_caps_caches(ctx)
+                return {
+                    "object": "enforcement_run", "trigger": trigger, "mode": "apply",
+                    "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
+                    "executed": bool(apply_res.get("applied")), "result": "breakglass_restored" if ok_bg else "failed",
+                    "gates": gates, "plan": plan, "changes": apply_res.get("items") or [],
+                }
         if dry_run or plan["aborted"] or backend == "notify_only":
             result = "dry_run" if dry_run else ("aborted" if plan["aborted"] else "notify_only")
             return {
@@ -1739,6 +1829,7 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         # 4. Direct IAM Deny v2 apply
         deny_state = internal["deny_state"]
         scoped = {p for ps in (plan.get("suspend_projects") or {}).values() for p in ps}
+        scoped |= {p for ps in bg_proj.values() for p in ps}
         deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
                                                               if enforcers.project_attachment(p)], client=deny_client)
         per_ap = _desired_by_attachment(
@@ -1747,12 +1838,19 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             add_suspensions=plan["suspend"],
             suspend_projects=plan.get("suspend_projects"),
             add_blocks=plan["block"],
-            restores=plan["restore"],
+            restores=list(plan["restore"]) + [e for e in bg_all if e not in set(plan["restore"])],
+            restore_projects=bg_proj,
+            group_restores=bg_groups,
         )
         apply_res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
         ok_apply = not apply_res["violations"] and all(
             it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"]
         )
+        if ok_apply and (bg_all or bg_proj or bg_groups):
+            _clear_breakglass(ctx, bg_all, bg_proj, bg_groups)
+            for em in bg_all:
+                if em not in set(plan["restore"]):
+                    changes.append({"email": em, "action": "breakglass_restore", "status": "applied"})
         action_status = "applied" if ok_apply else "failed"
         for action, emails in (("suspend", plan["suspend"]), ("block", plan["block"]), ("restore", plan["restore"])):
             for em in emails:
