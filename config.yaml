@@ -89,7 +89,7 @@ caps:
   spend_caps_enabled: false
   enforcement_job: ""
   usage_events_subscription: ""
-  credit_per_user_month: 10.0
+  credit_per_user_month: 10.0      # license credit per user (USD); offsets Antigravity Gemini cost only, skipped when REGULAR_QUOTA is logged
   credit_model_prefixes:
     - "gemini"
   chargeback_allocation_mode: "credit_share"  # credit_share | list

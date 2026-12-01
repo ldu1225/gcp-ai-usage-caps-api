@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.9] - 2026-12-01
+*정산 API 이중 크레딧 수정: 라이선스 크레딧은 Antigravity 전용, 좌석 기본 쿼터와 중복 차감 금지*
+*Chargeback double-credit fix: the license credit offsets Antigravity Gemini cost only and is never stacked on the seat-included quota*
+
+- **`GET /v1/billing/users` 크레딧 범위**: 사용자별 라이선스 크레딧(`caps.credit_per_user_month`)이 모든 서피스의 Gemini 비용에서 차감되던 문제 수정. 크레딧은 Antigravity의 Gemini 모델 비용에만 적용됩니다(Gemini Platform API·Gemini Enterprise 사용분은 차감 없음).
+- **좌석 기본 쿼터와 이중 차감 제거**: 로그에 기본 쿼터(`REGULAR_QUOTA`) 트래픽이 있는 사용자는 Google이 원천에서 크레딧을 이미 적용했고 그 사용분은 0원으로 계산되므로, 남은 초과분(실제 종량 과금)에서 크레딧을 다시 빼지 않습니다. 기존에는 최대 사용자당 월 USD 10만큼 청구 대상이 과소 계산될 수 있었습니다.
+- 프로젝트별 크레딧 배분 기준도 Antigravity Gemini 비용으로 변경. 회귀 테스트 2건 추가.
+
 ## [1.4.8] - 2026-12-01
 *실운영 로그 점검 후속: 실시간 집행 스로틀 응답을 503 → 429(Retry-After)로 변경, 오탐 5xx 알림 제거*
 *Live log review follow-up: real-time enforcement throttle answers 429 (Retry-After) instead of 503, removing false 5xx alerts*

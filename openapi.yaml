@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.8
+  version: 1.4.9
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -235,6 +235,10 @@ paths:
         (user, project) - users assigned to several projects are split per project. Uses integer-cent exact
         allocation (largest remainder) so per-user, per-project, and grand totals always agree to the cent.
         Gemini Platform usage without a person is listed per project under `unattributed`.
+        `credit_applied` (mode `credit_share`, USD): the per-user license credit (`caps.credit_per_user_month`) offsets
+        Gemini model cost in Antigravity only (never Gemini Platform API or Gemini Enterprise usage), and is 0 for a
+        user whose seat-included quota traffic (REGULAR_QUOTA) is in the logs, because Google already applied the
+        credit at the source and that usage is priced at 0.
       parameters:
         - name: month
           in: query

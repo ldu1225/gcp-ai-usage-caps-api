@@ -83,6 +83,37 @@ class PricingAndChargebackTests(unittest.TestCase):
         self.assertEqual(alice["credit_applied"], 7.5)
         self.assertEqual(alice["chargeable"], 9.0)
 
+    def _report(self, entries):
+        from tests.unit.support import make_test_config
+        app, fake_gcp = build_test_app(cfg=make_test_config(workspace={"projects": ["proj-a"]}))
+        fake_gcp.log_entries = entries
+        caller = auth.Caller("test", "test", "api_key", frozenset(["usage:read"]), "test")
+        month_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
+        return chargeback.billing_users_report(svc_base.Ctx(app, app.config, caller, params={"month": month_str}))
+
+    def test_license_credit_never_applies_to_gemini_platform_api_usage(self):
+        from tests.unit.support import make_vertex_entry
+        now = dt.datetime.now(dt.timezone.utc)
+        # Carol calls Gemini only through the Gemini Platform API: 2M in x $1.25 + 500k out x $10 = $7.50, no credit.
+        report = self._report([make_vertex_entry(project="proj-a", model="gemini-test-pro", user="carol@company.com",
+                                                 prompt=2_000_000, cand=500_000, ts=now, insert_id="gp-1")])
+        carol = next(u for u in report["data"] if u["email"] == "carol@company.com")
+        self.assertEqual(carol["credit_applied"], 0.0)
+        self.assertEqual(carol["chargeable"], 7.5)
+
+    def test_no_second_credit_when_seat_included_quota_already_applied(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        included = make_inference_entry("dan@company.com", project="proj-a", model="gemini-test-pro",
+                                        prompt=4_000_000, cand=1_000_000, ts=now, insert_id="agy-inc")
+        included["jsonPayload"]["metadata"]["quotaType"] = "REGULAR_QUOTA"
+        overage = make_inference_entry("dan@company.com", project="proj-a", model="gemini-test-pro",
+                                       prompt=2_000_000, cand=500_000, ts=now, insert_id="agy-over")
+        report = self._report([included, overage])
+        dan = next(u for u in report["data"] if u["email"] == "dan@company.com")
+        # Included quota is priced at 0; the $7.50 overage is real pay-as-you-go spend, not covered by credit again.
+        self.assertEqual(dan["credit_applied"], 0.0)
+        self.assertEqual(dan["chargeable"], 7.5)
+
 
 if __name__ == "__main__":
     unittest.main()

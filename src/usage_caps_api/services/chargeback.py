@@ -73,6 +73,23 @@ def allocate(total: int, weights: list, fallback=None) -> list[int]:
     return parts
 
 
+def _antigravity_credit_basis(prec: dict, pricing, prefixes) -> tuple[float, bool]:
+    """(credit-eligible Antigravity Gemini cost, included-quota traffic seen) for one project record.
+
+    The license credit (Gemini Enterprise Standard USD 10 / Plus USD 15 per user and month) covers Gemini models used in
+    Antigravity only; Gemini Platform API calls and Gemini Enterprise requests never draw on it. When Antigravity logs
+    carry the seat-included quota traffic type, Google has already applied the credit at the source: that usage is
+    priced at 0 (pricing.INCLUDED_QUOTA_TRAFFIC) and what remains is real overage, so no further credit is due."""
+    srec = (prec.get("by_surface") or {}).get("antigravity") or {}
+    by_model = srec.get("by_model") or {}
+    included = any(int(((m.get("by_traffic") or {}).get(pricing_svc.INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens")
+                       or 0) > 0 for m in by_model.values())
+    if not by_model:
+        return 0.0, included
+    gemini, _, _, _ = pricing_svc.split_cost({"by_model": by_model}, pricing, prefixes)
+    return float(gemini or 0.0), included
+
+
 def parse_month(raw: str | None, tz_name: str, now: dt.datetime | None = None) -> str:
     cur = (now or dt.datetime.now(dt.timezone.utc)).astimezone(timeutil.get_zone(tz_name)).strftime("%Y-%m")
     text = str(raw or "").strip()
@@ -122,29 +139,34 @@ def billing_users_report(ctx) -> dict:
             partial_users.add(email)
         total_cost = gemini_cost + other_cost
         cost_cents = to_cents(total_cost) if (known and pricing.configured) else None
+
+        by_proj = list((rec.get("by_project") or {}).items())
+        if not by_proj:
+            by_proj = [("unknown", rec)]
+
+        proj_gemini, proj_total, proj_agy_gemini = [], [], []
+        included_at_source = False
+        for _proj, prec in by_proj:
+            g, o, _, _ = pricing_svc.split_cost(prec, pricing, prefixes)
+            proj_gemini.append(g)
+            proj_total.append(g + o)
+            agy_g, inc = _antigravity_credit_basis(prec, pricing, prefixes)
+            proj_agy_gemini.append(agy_g)
+            included_at_source = included_at_source or inc
+
         if cost_cents is not None:
-            if mode == "list" or pricing.currency != "USD":
+            if mode == "list" or pricing.currency != "USD" or included_at_source:
                 credit_cents = 0
                 chargeable_cents = cost_cents
             else:
-                credit_used = min(gemini_cost, credit_per_user)
+                credit_used = min(sum(proj_agy_gemini), credit_per_user)
                 credit_cents = min(cost_cents, to_cents(credit_used) or 0)
                 chargeable_cents = max(0, cost_cents - credit_cents)
         else:
             credit_cents = None
             chargeable_cents = None
 
-        by_proj = list((rec.get("by_project") or {}).items())
-        if not by_proj:
-            by_proj = [("unknown", rec)]
-
-        proj_gemini, proj_total = [], []
-        for _proj, prec in by_proj:
-            g, o, _, _ = pricing_svc.split_cost(prec, pricing, prefixes)
-            proj_gemini.append(g)
-            proj_total.append(g + o)
-
-        c_parts = allocate(credit_cents, proj_gemini, fallback=proj_total) if credit_cents is not None else [None] * len(by_proj)
+        c_parts = allocate(credit_cents, proj_agy_gemini, fallback=proj_gemini) if credit_cents is not None else [None] * len(by_proj)
         ch_parts = allocate(chargeable_cents, proj_total, fallback=[p["total_tokens"] for _, p in by_proj]) if chargeable_cents is not None else [None] * len(by_proj)
 
         for idx, (proj, prec) in enumerate(by_proj):
