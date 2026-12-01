@@ -40,6 +40,10 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests/unit -t . -v
+      - name: Unit tests on a fresh-container clock (time.monotonic() starts near 0, like a new Cloud Run sandbox)
+        env:
+          PYTHONPATH: tests/freshclock:src
+        run: python -m unittest discover -s tests/unit -t .
 
   secrets:
     runs-on: ubuntu-latest

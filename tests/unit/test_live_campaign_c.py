@@ -268,8 +268,8 @@ class DenyReadQuotaTests(unittest.TestCase):
     def setUp(self):
         from usage_caps_api.services import enforcers
         self.enf = enforcers
-        enforcers._QUOTA_PRESSURE["at"] = 0.0
-        self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=0.0))
+        enforcers._QUOTA_PRESSURE["at"] = None
+        self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=None))
 
     def _client(self, responses, waits=(1, 2, 4)):
         from usage_caps_api.cache import TTLCache
@@ -319,6 +319,32 @@ class DenyReadQuotaTests(unittest.TestCase):
         self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # pressure: <10 s old cache
         self.assertEqual(len(calls), 2)
 
+    def test_fresh_read_is_live_on_a_freshly_started_container(self):
+        # Cloud Run sandboxes start with a monotonic clock near 0; "no 429 yet" must not look like quota pressure.
+        from unittest import mock
+        with mock.patch.object(self.enf.time, "monotonic", return_value=5.0):
+            client, calls, _ = self._client([{"etag": "e1"}, {"etag": "e2"}])
+            client.get(self.AP, self.PID, fresh=True)
+            self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")
+        self.assertEqual(len(calls), 2)
+
+
+class FreshContainerClockTests(unittest.TestCase):
+    """Cloud Run sandboxes start with time.monotonic() near 0: "never happened" must not be modelled as monotonic 0."""
+
+    def test_api_key_last_used_is_recorded_on_a_freshly_started_container(self):
+        from unittest import mock
+        from tests.unit.support import build_test_app
+        from usage_caps_api import auth
+        app, _ = build_test_app()
+
+        def seed(doc):
+            doc["keys"] = [{"id": "k_fresh", "name": "fresh"}]
+        app.store.mutate(auth.API_KEYS_DOC, seed)
+        with mock.patch.object(auth.time, "monotonic", return_value=5.0):
+            app.authenticator._touch_last_used("k_fresh")  # pylint: disable=protected-access
+        doc, _ = app.store.load(auth.API_KEYS_DOC)
+        self.assertTrue(doc["keys"][0].get("last_used_at"))
 
 class SpendCapInstallRoleTests(unittest.TestCase):
     """Live: costsManager alone -> budgets with spendCap are PERMISSION_DENIED; the capped project needs

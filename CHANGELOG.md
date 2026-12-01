@@ -1,6 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [1.4.10] - 2026-12-01
+*신규 기동 컨테이너 시계 결함 일괄 수정 + 라이브 E2E 정책 독립성*
+*Fresh-container clock fixes (monotonic "never" sentinels) + live E2E independent of the customer policy*
+
+- **IAM Deny 정책 읽기 쿼터 압박 오판 수정**: "429를 한 번도 받지 않음"을 monotonic 0으로 표현해, 기동 직후(monotonic < 쿨다운) 컨테이너에서 `fresh=true` 읽기가 캐시로 대체될 수 있던 문제 수정(CI 신규 VM에서 간헐 실패로 발견). `None` 센티널 사용.
+- **API 키 `last_used_at` 기록 누락 수정**: 기동 후 5분 이내 컨테이너에서 키 사용 시각이 기록되지 않던 문제 수정(Cloud Run 단기 인스턴스에서 키가 미사용처럼 보일 수 있었음).
+- ADC 실패 재시도 타임스탬프도 `None` 센티널로 통일. 신규 기동 컨테이너 회귀 테스트 2건 추가.
 - **라이브 E2E 스크립트(`scripts/e2e_live_test.py`)가 고객 정책과 독립적으로 동작**: 운영 정책이 Antigravity만 계량·차단하거나 기본 한도가 걸려 있어도, 테스트 동안만 3개 서비스 계량·차단 + 기본 한도 해제로 바꾸고 종료 시 원래 정책으로 복원합니다(테스트 중 다른 사용자가 기본 한도로 차단되는 부작용 방지). API 동작 변경 없음.
 
 ## [1.4.9] - 2026-12-01

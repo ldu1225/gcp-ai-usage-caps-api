@@ -72,7 +72,7 @@ DENY_CACHE_TTL = 45.0
 # live read. Writes drop the cache entry, so a read after a write is always live.
 DENY_FRESH_FLOOR = 10.0
 DENY_QUOTA_COOLDOWN = 60.0
-_QUOTA_PRESSURE = {"at": 0.0}
+_QUOTA_PRESSURE = {"at": None}   # monotonic time of the last 429; None = never (monotonic can be < cooldown on a fresh container)
 # Last successfully read policy, used only when a read stays rate limited after every retry (planning is still safe:
 # writes carry the etag and a stale etag fails with a conflict that triggers a live re-read).
 DENY_LAST_GOOD_TTL = 300.0
@@ -250,7 +250,8 @@ class DenyPolicyClient:
         if cache is not None and ttl > 0:
             entry = self._entry(cache, ckey)
             now = time.monotonic()
-            pressure = now - _QUOTA_PRESSURE["at"] < DENY_QUOTA_COOLDOWN
+            at = _QUOTA_PRESSURE["at"]
+            pressure = at is not None and now - at < DENY_QUOTA_COOLDOWN
             if entry is not None and (not fresh or (pressure and now - entry["t"] < DENY_FRESH_FLOOR)):
                 return copy.deepcopy(entry["v"])
         url = _policy_url(ap, pid)

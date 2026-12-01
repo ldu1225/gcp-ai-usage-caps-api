@@ -324,7 +324,8 @@ class Authenticator:
     def _touch_last_used(self, key_id: str):
         now = time.monotonic()
         with self._touch_lock:
-            if now - self._last_used_touch.get(key_id, 0.0) < 300.0:
+            last = self._last_used_touch.get(key_id)   # None = not touched by this process yet
+            if last is not None and now - last < 300.0:
                 return
             self._last_used_touch[key_id] = now
         try:
