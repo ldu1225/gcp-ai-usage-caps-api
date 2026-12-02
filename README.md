@@ -18,6 +18,9 @@
 
 **GCP AI Usage & Spend Caps API**는 Google Cloud의 **Antigravity**, **Gemini Platform**, **Gemini Enterprise** 사용을 **사용자 · 그룹 · 프로젝트 단위로 측정하고, 지출 한도를 걸고, 실제로 차단까지 집행하는** UI 없는(Headless) M2M 관리 API입니다. **허브(메인) 프로젝트 한 곳**에 설치하면 여러 관리 대상 프로젝트 전체를 관할하며, 이미 운영 중인 사내 AI 통합 포털은 REST 호출과 Webhook 수신만으로 Google Cloud AI를 다른 AI 서비스와 같은 방식으로 통제할 수 있습니다. 비용은 로그의 토큰 수에 공식 SKU 단가를 곱해 계산하므로 결제 데이터 접근이 필요 없고, 차단은 IAM Deny v2로 집행되어 우회할 수 없습니다.
 
+> [!TIP]
+> **처음이세요?** [빠른 시작 가이드](docs/quickstart.md)가 허브 프로젝트 고르기, 사전 준비, 설치, 그리고 내부 대시보드([`ai-control-plane`](https://github.com/ldu1225/ai-control-plane))·고객용 콘솔([`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console))·자체 포털 연결까지 순서대로 안내합니다.
+
 > [!IMPORTANT]
 > **비용 = 로그의 토큰 수 x 공식 Cloud Billing Catalog SKU 단가.** Cloud Billing Export(BigQuery 결제 내보내기)는 사용하지 않으며 필요하지도 않습니다. 금액은 목록가(또는 계약 단가) 기준 추정치이며 크레딧·약정 할인·세금은 제외됩니다. 자세한 내용은 [비용 산정 방식](docs/cost-methodology.md)을 참고하세요.
 
@@ -763,6 +766,7 @@ scripts/e2e_live.sh all        # setup + 로컬 API + 검증 + 리포트(e2e-rep
 
 | 문서 | 내용 |
 |---|---|
+| [docs/quickstart.md](docs/quickstart.md) | 빠른 시작: 허브 고르기, 사전 준비, 설치, 내부 대시보드·고객용 콘솔·자체 포털 연결 |
 | [docs/architecture.md](docs/architecture.md) | 구성도, 데이터 흐름, 사용자 귀속, 그룹, 상태 저장소 |
 | [docs/enforcement-logic.md](docs/enforcement-logic.md) | 차단 엔진(IAM Deny v2 부착점, G1-G7, 프로젝트 한정 차단, 그룹, 복구 규칙) |
 | [docs/cost-methodology.md](docs/cost-methodology.md) | 비용 산정 방식(수식, SKU 차원, 티어, 환율, override, 계산 예시) |

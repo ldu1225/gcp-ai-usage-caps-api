@@ -18,6 +18,9 @@
 
 **GCP AI Usage & Spend Caps API** is a headless, machine-to-machine admin API that **measures, caps and enforces** the use of Google Cloud **Antigravity**, **Gemini Platform** and **Gemini Enterprise** **per user, per group and per project**. Install it once in a **hub (main) project** and it governs every managed project; an existing enterprise AI portal only needs REST calls and a webhook receiver to govern Google Cloud AI the same way it governs other AI services. Cost is computed from token counts in logs multiplied by official SKU prices, so no billing data access is required, and blocks are enforced with IAM Deny v2 so they cannot be bypassed.
 
+> [!TIP]
+> **New here?** The [quickstart guide](docs/quickstart.md) (Korean, with an English summary) walks through choosing the hub project, prerequisites, the install and connecting the internal dashboard ([`ai-control-plane`](https://github.com/ldu1225/ai-control-plane)), the customer console ([`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console)) or your own portal.
+
 > [!IMPORTANT]
 > **Cost = token counts from logs x official Cloud Billing Catalog SKU prices.** The Cloud Billing export to BigQuery is NOT used and NOT required. Amounts are list-price (or contract-price) estimates; credits, committed-use discounts and taxes are excluded. See [Cost methodology](docs/cost-methodology.md).
 
@@ -775,6 +778,7 @@ The detailed documents are written in Korean with English summaries.
 
 | Document | Content |
 |---|---|
+| [docs/quickstart.md](docs/quickstart.md) | Quickstart (Korean): choosing the hub, prerequisites, install, connecting the internal dashboard, customer console and your own portal |
 | [docs/architecture.md](docs/architecture.md) | Components, data flows, user attribution, groups, state store |
 | [docs/enforcement-logic.md](docs/enforcement-logic.md) | Enforcement engine (IAM Deny v2 attachment points, G1-G7, per-project blocks, groups, restore rules) |
 | [docs/cost-methodology.md](docs/cost-methodology.md) | Cost methodology (formulas, SKU dimensions, tiers, currency, overrides, examples) |
