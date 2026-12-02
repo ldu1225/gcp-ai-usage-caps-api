@@ -4,12 +4,13 @@
 > connect every dashboard to that one API with **its own scoped key**: the internal operations dashboard
 > ([`ai-control-plane`](https://github.com/ldu1225/ai-control-plane)), the ready-made customer console
 > ([`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console)), or your own portal or agent.
-> This guide covers how to choose the hub, the prerequisites, the install, the three connection paths, a 5-minute
-> verification and the common pitfalls.
+> Save your own values once (section 3.1) and every command below can be pasted as is.
 
 이 문서는 처음 설치하는 분을 위한 안내서입니다. 순서대로 따라 하면 **Caps API를 한 번 설치하고**, 그 API 하나에
-**내부 운영 대시보드**와 **고객용 콘솔**(또는 직접 만든 포털)을 연결할 수 있습니다. 명령은 모두 Cloud Shell에 그대로
-붙여 넣을 수 있게 썼습니다.
+**내부 운영 대시보드**와 **고객용 콘솔**(또는 직접 만든 포털)을 연결할 수 있습니다.
+
+**값은 한 번만 넣습니다.** [3.1](#31-내-값-한-번에-저장하기)에서 내 프로젝트 ID, 조직 ID, 리전을 파일 하나에 저장하면,
+그 뒤의 명령은 모두 고치지 않고 Cloud Shell에 그대로 붙여 넣으면 됩니다.
 
 ---
 
@@ -34,33 +35,20 @@
 
 ## 0. 한눈에 보기
 
-```mermaid
-flowchart LR
-    subgraph HUB["허브 프로젝트 (예: ai-governance-hub)"]
-        API["Caps API (Cloud Run)"]
-        ENF["집행 작업 + 스케줄러"]
-        BQ["중앙 BigQuery 로그"]
-    end
-    subgraph SPOKES["스포크 프로젝트 (AI를 실제로 쓰는 곳)"]
-        S1["team-a-prod"]
-        S2["team-b-dev"]
-    end
-    S1 -- "로그 싱크" --> BQ
-    S2 -- "로그 싱크" --> BQ
-    ENF -- "IAM 거부 정책 (403 차단)" --> SPOKES
-    ACP["내부 대시보드: AI Control Plane"] -- "키 1 (acp 전용)" --> API
-    CON["고객용 콘솔: caps-console"] -- "키 2 (console 전용)" --> API
-    OWN["자체 포털 · 에이전트"] -- "키 3 (용도별)" --> API
-```
-
-전체 흐름은 네 단계입니다.
+![설치 4단계: 설치 전 점검, Caps API 설치, 기본 한도 정책, 대시보드 연결. 단계마다 담당자와 결과물](assets/quickstart/setup-flow.png)
 
 | 단계 | 하는 일 | 누가 | 결과물 |
 |---|---|---|---|
 | 1 | 설치 전 점검 | 클라우드 관리자 | 빠진 권한·API·정책 목록 |
 | 2 | Caps API 설치 (허브 1번) | 클라우드 관리자 (+ 조직 관리자 1회) | **API 주소**, **부트스트랩 관리자 키** |
-| 3 | 기본 한도 정책 | 거버넌스 담당 | 예: Antigravity 1인 월 $1, 자동 정지 |
+| 3 | 기본 한도 정책 | 거버넌스 담당 | 예: Antigravity 1인 월 US$1, 자동 정지 |
 | 4 | 대시보드 연결 (필요한 것만) | 대시보드 담당 | 대시보드마다 **전용 키 1개** |
+
+설치가 끝나면 아래 구조가 됩니다. 스포크 프로젝트의 AI 사용 로그(메타데이터와 토큰 수만)가 허브로 모이고, Caps API가
+사람별로 집계합니다. 한도를 넘은 사람은 집행 작업이 IAM 거부 정책으로 막습니다. 대시보드와 포털은 각자 받은 키로
+Caps API만 호출합니다.
+
+![Caps API 구성도: 허브 프로젝트(Caps API, BigQuery, Pub/Sub, Secret Manager, Cloud Storage, 집행 작업, 단가 동기화), 스포크 프로젝트(Cloud Logging, IAM 거부 정책), 대시보드와 포털(AI Control Plane, caps-console, 자체 포털)](assets/quickstart/architecture.png)
 
 > [!IMPORTANT]
 > **Caps API는 회사(고객사)마다 하나, 키는 대시보드마다 하나**입니다. 내부 대시보드와 고객용 콘솔이 같은 Caps API를
@@ -90,9 +78,16 @@ flowchart LR
 | 상황 | 허브로 쓸 프로젝트 | 스포크 |
 |---|---|---|
 | **일반적인 회사 (권장)** | AI 거버넌스 전용으로 **새로 만든 프로젝트** (예: `ai-governance-hub`). 빈 프로젝트여도 됩니다 | AI를 쓰는 프로젝트 전부 (`--managed-projects`) |
-| 프로젝트가 많고 폴더로 정리되어 있음 | 위와 같음 | 폴더 단위 (`--scope-type folder --scope-ids FOLDER_ID --aggregated-sink`). 나중에 생기는 프로젝트도 자동 포함 |
+| 프로젝트가 많고 폴더로 정리되어 있음 | 위와 같음 | 폴더 단위 (`--scope-type folder`). 나중에 생기는 프로젝트도 자동 포함 |
 | PoC, 프로젝트 1개만 씀 | 그 프로젝트 | 없음 (허브 하나로 끝) |
 | 이미 플랫폼팀 공용 관리 프로젝트가 있음 | 그 공용 관리 프로젝트 | AI를 쓰는 프로젝트 전부 |
+
+새로 만든다면 이렇게 합니다(조직 관리자 또는 프로젝트 생성 권한 필요, 값은 [3.1](#31-내-값-한-번에-저장하기)에서 저장).
+
+```bash
+gcloud projects create "$HUB" --organization="$ORG_ID"
+gcloud billing projects link "$HUB" --billing-account="$BILLING_ACCOUNT"
+```
 
 **허브는 이런 프로젝트가 좋습니다.**
 
@@ -126,18 +121,34 @@ flowchart LR
 
 ## 3. 사전 준비 체크리스트
 
-시작 전에 아래를 확인하고, 오른쪽 칸의 값을 메모해 두면 이후 명령에 그대로 넣을 수 있습니다.
+### 3.1 내 값 한 번에 저장하기
 
-### 3.1 메모할 값
+아래 블록에서 **오른쪽 값만 내 값으로 바꿔** Cloud Shell에 한 번 붙여 넣으세요. 값이 `~/caps-quickstart.env`에 저장되고,
+이 문서의 다른 명령은 모두 이 값을 그대로 씁니다. Cloud Shell이 끊겼다가 다시 열리면 `source ~/caps-quickstart.env`만 다시 실행합니다.
 
-| 항목 | 예 | 확인 방법 |
-|---|---|---|
-| 허브 프로젝트 ID | `ai-governance-hub` | `gcloud projects list` |
-| 스포크 프로젝트 ID 목록 | `team-a-prod,team-b-dev` | 위와 같음 |
-| 조직 ID | `123456789012` | `gcloud organizations list` |
-| 리전 | `asia-northeast3` | 회사 리소스 위치 정책 확인 |
-| 대시보드 관리자 이메일 | `cloud-admin@company.com` | |
-| 쿼터 요청 연락처 (선택) | `cloud-admin@company.com` | |
+```bash
+cat > ~/caps-quickstart.env <<'EOF'
+export HUB="ai-governance-hub"                 # 허브 프로젝트 ID
+export SPOKES="team-a-prod,team-b-dev"         # 스포크 프로젝트 ID (쉼표로 구분, 공백 없이)
+export ORG_ID="123456789012"                   # 조직 ID (gcloud organizations list)
+export REGION="asia-northeast3"                # 리전 (Caps API · 대시보드 공통)
+export ADMIN_EMAIL="cloud-admin@company.com"   # 대시보드 관리자 · 쿼터 요청 연락처
+export BILLING_ACCOUNT="000000-000000-000000"  # 결제 계정 ID (허브를 새로 만들 때만)
+export FOLDER_ID="987654321"                   # 폴더 ID (폴더 단위로 설치할 때만)
+export CAPS_REF="v1.4.11"                      # 설치할 Caps API 릴리스
+EOF
+source ~/caps-quickstart.env && gcloud config set project "$HUB"
+```
+
+값을 모르면 아래로 확인합니다.
+
+| 값 | 확인 방법 |
+|---|---|
+| `HUB`, `SPOKES` | `gcloud projects list --format="value(projectId)"` |
+| `ORG_ID` | `gcloud organizations list` |
+| `BILLING_ACCOUNT` | `gcloud billing accounts list` |
+| `FOLDER_ID` | `gcloud resource-manager folders list --organization="$ORG_ID"` |
+| `REGION` | 회사 리소스 위치 정책(`constraints/gcp.resourceLocations`)이 허용하는 리전 |
 
 ### 3.2 권한: 누가 무엇을 해야 하나
 
@@ -148,6 +159,13 @@ flowchart LR
 | **조직 관리자 (1회)** | 조직에 `roles/resourcemanager.organizationAdmin` | `--grant-org-roles`로 차단용 조직 역할(IAM Deny 관리자, 조직 정책 관리자) 부여. 설치하는 사람에게 이 권한이 없으면 `--grant-org-roles` 없이 설치하고, 완료 화면에 나오는 명령을 조직 관리자에게 전달합니다 |
 | **Gemini Enterprise 관리자** | Gemini Enterprise 관리 콘솔 | Antigravity **메타데이터 로깅** 켜기 (3.3) |
 | 대시보드 설치하는 사람 | 허브의 부트스트랩 키 시크릿 읽기 (`roles/secretmanager.secretAccessor`) | 대시보드 전용 키를 자동 발급할 때만 |
+
+내 계정이 허브에서 어떤 역할을 갖고 있는지는 이렇게 봅니다.
+
+```bash
+gcloud projects get-iam-policy "$HUB" --flatten="bindings[].members" \
+  --filter="bindings.members:user:$(gcloud config get-value account)" --format="value(bindings.role)"
+```
 
 > [!NOTE]
 > 결제 데이터 읽기 권한(Billing Export, 결제 계정 뷰어)은 **필요 없습니다.** 비용은 로그의 토큰 수 × 공식 SKU
@@ -163,18 +181,16 @@ flowchart LR
 ### 3.4 도구
 
 - **Cloud Shell 권장**: `gcloud`, `python3`, `curl`, `git`이 이미 있습니다.
-- 로컬에서 하려면 `gcloud auth login` 후 `gcloud config set project HUB_PROJECT`.
+- 로컬에서 하려면 `gcloud auth login`을 먼저 실행합니다.
 
 ---
 
 ## 4. 1단계: 설치 전 점검 (아무것도 만들지 않음)
 
 ```bash
-HUB=ai-governance-hub
-SPOKES=team-a-prod,team-b-dev
-
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
-  --preflight-only --project "$HUB" --managed-projects "$SPOKES"
+source ~/caps-quickstart.env
+CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
+  --preflight-only --project "$HUB" --managed-projects "$SPOKES" --region "$REGION"
 ```
 
 결과는 `ready`, `ready_with_warnings`, `blocked` 중 하나입니다.
@@ -188,32 +204,45 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 
 상황에 맞는 명령 **하나만** 실행합니다. 중간에 멈추면 원인을 고치고 **같은 명령을 다시 실행**하면 이어서 끝납니다.
 
+**A. 권장: 허브 + 스포크 여러 개 (조직 역할 포함)**
+
 ```bash
-# A. 권장: 허브 + 스포크 여러 개 (조직 역할 포함)
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
-  --project "$HUB" --managed-projects "$SPOKES" \
-  --org-id 123456789012 --grant-org-roles \
-  --quota-contact-email cloud-admin@company.com
-
-# B. 폴더 아래 모든 프로젝트 (나중에 생기는 프로젝트 자동 포함)
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
-  --project "$HUB" --scope-type folder --scope-ids 987654321 --aggregated-sink --grant-org-roles
-
-# C. PoC: 프로젝트 하나
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
-  --project "$HUB" --grant-org-roles
+source ~/caps-quickstart.env
+CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
+  --project "$HUB" --managed-projects "$SPOKES" --region "$REGION" \
+  --org-id "$ORG_ID" --grant-org-roles \
+  --quota-contact-email "$ADMIN_EMAIL"
 ```
 
-- 리전을 바꾸려면 `--region us-central1`(BigQuery 위치는 `--dataset-location US`)을 붙입니다.
-- 운영 환경은 릴리스를 고정하세요: `CAPS_API_REF=v1.4.11 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.11/scripts/install.sh) ...`
+**B. 폴더 아래 모든 프로젝트 (나중에 생기는 프로젝트 자동 포함)**
+
+```bash
+source ~/caps-quickstart.env
+CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
+  --project "$HUB" --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink --region "$REGION" \
+  --org-id "$ORG_ID" --grant-org-roles
+```
+
+**C. PoC: 프로젝트 하나**
+
+```bash
+source ~/caps-quickstart.env
+CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
+  --project "$HUB" --region "$REGION" --grant-org-roles
+```
+
 - 조직 관리자 권한이 없으면 `--grant-org-roles`를 빼고 설치합니다. 사용량·비용·한도·알림은 바로 동작하고, 차단은 조직 관리자가 출력된 명령을 실행한 뒤부터 동작합니다.
+- BigQuery 위치를 리전과 다르게 하려면 `--dataset-location US`처럼 붙입니다.
+- 설치 릴리스를 바꾸려면 3.1의 `CAPS_REF`만 바꾸면 됩니다.
 
 ### 설치가 끝나면 확인할 것
 
+아래 블록은 API 주소(`BASE`)를 찾아 3.1의 파일에 함께 저장합니다. 이후 단계는 이 값을 씁니다.
+
 ```bash
-REGION=asia-northeast3
+source ~/caps-quickstart.env
 BASE=$(gcloud run services describe gcp-ai-usage-caps-api --region "$REGION" --project "$HUB" --format 'value(status.url)')
-echo "$BASE"                                   # 이 주소를 대시보드에 넣습니다
+echo "export BASE=\"$BASE\"" >> ~/caps-quickstart.env && echo "$BASE"
 
 curl -s "$BASE/v1/health"                      # {"status":"ok","version":"1.4.11", ...}
 
@@ -223,7 +252,7 @@ curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN
 
 > [!CAUTION]
 > `$ADMIN`(부트스트랩 관리자 키)은 키 발급과 점검에만 쓰고, 대시보드·포털·스크립트 파일에 넣지 마세요.
-> 쓰고 나면 `unset ADMIN`.
+> 위 블록도 `ADMIN`은 파일에 저장하지 않습니다. 쓰고 나면 `unset ADMIN`.
 
 ---
 
@@ -234,6 +263,8 @@ curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN
 넘으면 자동 정지" 예입니다.
 
 ```bash
+source ~/caps-quickstart.env
+ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project="$HUB")
 curl -s -X PUT "$BASE/v1/caps/policy" -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" -d '{
   "metered_surfaces": ["antigravity"],
   "default_block_services": ["antigravity"],
@@ -246,6 +277,7 @@ curl -s -X PUT "$BASE/v1/caps/policy" -H "Authorization: Bearer $ADMIN" -H "Cont
   "reset_timezone": "Asia/Seoul",
   "enforcement_mode": "auto"
 }'
+unset ADMIN
 ```
 
 | 필드 | 의미 | 처음에 권장 |
@@ -266,18 +298,18 @@ curl -s -X PUT "$BASE/v1/caps/policy" -H "Authorization: Bearer $ADMIN" -H "Cont
 Model Armor, FinOps까지 보는 **운영자용 통합 콘솔**입니다. 사람별 사용량·한도·차단·집행은 이 Caps API에서 읽고 씁니다.
 
 ```bash
+source ~/caps-quickstart.env
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --project "$HUB" \
-  --caps-api-url "$BASE" \
-  --caps-api-project "$HUB" \
-  --admins cloud-admin@company.com \
+  --project "$HUB" --region "$REGION" \
+  --caps-api-url "$BASE" --caps-api-project "$HUB" \
+  --admins "$ADMIN_EMAIL" \
   --link-projects "$SPOKES"
 ```
 
 | 옵션 | 넣는 값 |
 |---|---|
 | `--project` | 대시보드를 띄울 프로젝트 (보통 허브) |
-| `--caps-api-url` | 5단계의 `$BASE` |
+| `--caps-api-url` | 5단계에서 저장한 `$BASE` |
 | `--caps-api-project` | Caps API가 설치된 **허브**. 설치가 부트스트랩 키로 **이 대시보드 전용 키**(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`)를 발급해 Secret Manager(`ai-control-plane-caps-api-key`)에 바로 저장합니다. 화면에 출력하지 않고, 다시 실행하면 재사용합니다 |
 | `--link-projects` | 같이 볼 프로젝트 (Caps API 스포크와 같게 맞추면 화면이 일치합니다) |
 
@@ -296,23 +328,21 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 가벼운 고객용 콘솔**입니다. Google Cloud API를 직접 부르지 않으므로 콘솔 서비스 계정에는 시크릿 읽기 권한만 있습니다.
 
 ```bash
+source ~/caps-quickstart.env
 git clone https://github.com/ldu1225/gcp-ai-usage-caps-console.git && cd gcp-ai-usage-caps-console
 
-# 1) 콘솔 로그인 비밀번호 해시 만들기 (12자 이상, 화면에 입력값이 보이지 않음)
+# 1) 콘솔 로그인 비밀번호 해시 만들기 (12자 이상, 입력값은 화면에 보이지 않음)
 export DASHBOARD_ADMIN_PASSWORD_HASH=$(python3 -c 'import getpass, sys; sys.path.insert(0, "."); from app.security import hash_password; print(hash_password(getpass.getpass("Admin password (12+ chars): ")))')
 
 # 2) 배포 (전용 키는 스크립트가 허브의 부트스트랩 키로 발급해 Secret Manager에 저장)
-PROJECT_ID="$HUB" \
-CAPS_API_BASE_URL="$BASE" \
-HUB_PROJECT="$HUB" SPOKE_PROJECTS="$SPOKES" \
-CAPS_API_PROJECT="$HUB" REGION="$REGION" \
-bash deploy.sh
+PROJECT_ID="$HUB" CAPS_API_BASE_URL="$BASE" HUB_PROJECT="$HUB" SPOKE_PROJECTS="$SPOKES" \
+CAPS_API_PROJECT="$HUB" REGION="$REGION" bash deploy.sh
 ```
 
 | 변수 | 넣는 값 |
 |---|---|
 | `PROJECT_ID` | 콘솔을 띄울 프로젝트 |
-| `CAPS_API_BASE_URL` | 5단계의 `$BASE` |
+| `CAPS_API_BASE_URL` | 5단계에서 저장한 `$BASE` |
 | `HUB_PROJECT`, `SPOKE_PROJECTS` | 화면의 프로젝트 필터에 보일 허브·스포크 (Caps API 설치 때와 같게) |
 | `CAPS_API_PROJECT` | Caps API가 설치된 허브. 콘솔 전용 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `models:write`)를 발급해 `caps-dashboard-api-key`에 저장합니다 |
 
@@ -332,17 +362,19 @@ bash deploy.sh
 ### 9.1 용도별 키 발급
 
 ```bash
+source ~/caps-quickstart.env
 git clone https://github.com/ldu1225/gcp-ai-usage-caps-api.git && cd gcp-ai-usage-caps-api
 
 # 조회만 하는 에이전트 (만료일 지정)
 bash scripts/issue_api_key.sh --project "$HUB" --region "$REGION" --name ge-agent \
   --scopes usage:read,caps:read --expires 2027-06-30T00:00:00Z
 
-# 출력하지 않고 다른 프로젝트의 Secret Manager에 바로 저장
+# 출력하지 않고 포털 프로젝트의 Secret Manager에 바로 저장 (PORTAL_PROJECT만 바꾸세요)
+PORTAL_PROJECT="$HUB"
 bash scripts/issue_api_key.sh --project "$HUB" --region "$REGION" --name ai-portal \
-  --store-secret PORTAL_PROJECT/ai-portal-caps-key
+  --store-secret "$PORTAL_PROJECT/ai-portal-caps-key"
 
-# 목록 / 즉시 폐기
+# 목록 / 즉시 폐기 (KEY_ID는 목록에서 확인)
 bash scripts/issue_api_key.sh --project "$HUB" --region "$REGION" --list
 bash scripts/issue_api_key.sh --project "$HUB" --region "$REGION" --revoke KEY_ID
 ```
@@ -360,18 +392,21 @@ bash scripts/issue_api_key.sh --project "$HUB" --region "$REGION" --revoke KEY_I
 ### 9.2 첫 호출
 
 ```bash
-KEY=gcpai_...    # 발급된 키 (한 번만 보입니다)
+source ~/caps-quickstart.env
+read -rsp "Caps API key (gcpai_...): " KEY; echo     # 발급된 키를 붙여 넣기 (화면에 보이지 않음)
 
 # 이번 달 Antigravity 사용자별 사용량
-curl -s "$BASE/v1/usage/users?surface=antigravity&start=2026-12-01&end=2026-12-31&limit=50" -H "Authorization: Bearer $KEY"
+curl -s "$BASE/v1/usage/users?surface=antigravity&start=$(date +%Y-%m-01)&end=$(date +%Y-%m-%d)&limit=50" \
+  -H "Authorization: Bearer $KEY"
 
 # 사람별 한도 상태 (active / over_cap / suspended / block)
 curl -s "$BASE/v1/caps/users" -H "Authorization: Bearer $KEY"
 
-# 즉시 차단 / 해제 (users:write)
-curl -s -X POST "$BASE/v1/users/alice%40company.com/block" -H "Authorization: Bearer $KEY" \
+# 즉시 차단 / 해제 (users:write) - TARGET만 바꾸세요
+TARGET="alice@company.com"
+curl -s -X POST "$BASE/v1/users/${TARGET/@/%40}/block" -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" -d '{"services":["antigravity"],"reason":"보안 점검"}'
-curl -s -X POST "$BASE/v1/users/alice%40company.com/unblock" -H "Authorization: Bearer $KEY"
+curl -s -X POST "$BASE/v1/users/${TARGET/@/%40}/unblock" -H "Authorization: Bearer $KEY"
 ```
 
 Python은 표준 라이브러리만 쓰는 [`examples/python/caps_client.py`](../examples/python/caps_client.py)를 복사해 씁니다.
@@ -385,16 +420,31 @@ Python은 표준 라이브러리만 쓰는 [`examples/python/caps_client.py`](..
 
 ## 10. 5분 동작 확인
 
-| # | 확인 | 방법 | 정상 |
-|---|---|---|---|
-| 1 | API 살아 있음 | `curl -s $BASE/v1/health` | `"status":"ok"` |
-| 2 | 환경 준비 | `GET /v1/admin/readiness?refresh=true` (부트스트랩 키) | `ready` 또는 `ready_with_warnings` |
-| 3 | 로그가 들어옴 | Antigravity를 한 번 쓰고 수 분 뒤 `GET /v1/usage/users?surface=antigravity` | 내 이메일과 토큰 수 |
-| 4 | 정책 적용 | `GET /v1/caps/policy` | 3단계에서 넣은 값 |
-| 5 | 집행이 돎 | `GET /v1/audit-logs?action=caps.enforce&limit=1` | 최근 5분 안의 기록 |
-| 6 | 시험 집행 | `POST /v1/caps/enforce` + `{"dryRun": true}` | `"mode":"dry_run"` (아무도 정지되지 않음) |
-| 7 | 내부 대시보드 | 데이터 소스 > Caps API | 연결됨, 버전 표시 |
-| 8 | 고객용 콘솔 | 로그인 후 개요 | 사용자 표에 실제 사용자 |
+아래 블록을 그대로 붙여 넣으면 1~6번을 한 번에 확인합니다(부트스트랩 키로 읽기만 하고, 6번은 시험 집행이라 아무도 정지되지 않습니다).
+
+```bash
+source ~/caps-quickstart.env
+ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project="$HUB")
+H="Authorization: Bearer $ADMIN"
+echo "1) health    : $(curl -s "$BASE/v1/health")"
+echo "2) readiness : $(curl -s "$BASE/v1/admin/readiness?refresh=true" -H "$H" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("overall"))')"
+echo "3) usage     : $(curl -s "$BASE/v1/usage/users?surface=antigravity&start=$(date +%Y-%m-01)&end=$(date +%Y-%m-%d)" -H "$H" | head -c 300)"
+echo "4) policy    : $(curl -s "$BASE/v1/caps/policy" -H "$H" | head -c 300)"
+echo "5) last run  : $(curl -s "$BASE/v1/audit-logs?action=caps.enforce&limit=1" -H "$H" | head -c 300)"
+echo "6) dry run   : $(curl -s -X POST "$BASE/v1/caps/enforce" -H "$H" -H 'Content-Type: application/json' -d '{"dryRun": true}' | head -c 300)"
+unset ADMIN H
+```
+
+| # | 확인 | 정상 |
+|---|---|---|
+| 1 | API 살아 있음 | `"status":"ok"` |
+| 2 | 환경 준비 | `ready` 또는 `ready_with_warnings` |
+| 3 | 로그가 들어옴 (Antigravity를 한 번 쓰고 수 분 뒤) | 내 이메일과 토큰 수 |
+| 4 | 정책 적용 | 3단계에서 넣은 값 |
+| 5 | 집행이 돎 | 최근 5분 안의 기록 |
+| 6 | 시험 집행 | `"mode":"dry_run"` |
+| 7 | 내부 대시보드 | 데이터 소스 > Caps API가 연결됨, 버전 표시 |
+| 8 | 고객용 콘솔 | 로그인 후 개요의 사용자 표에 실제 사용자 |
 
 실제 403 차단까지 확인하고 싶다면 사람 계정 대신 테스트 서비스 계정으로 검증하는 [실환경 E2E](live-e2e-test.md)를 쓰세요.
 
@@ -404,36 +454,38 @@ Python은 표준 라이브러리만 쓰는 [`examples/python/caps_client.py`](..
 
 ### 11.1 스포크 프로젝트 추가
 
-같은 설치 명령을 **기존 목록 + 새 프로젝트 전체 목록**으로 다시 실행합니다. 기존 프로젝트를 빼먹으면 그 프로젝트는
-관리 대상에서 빠집니다.
+3.1의 `SPOKES`에 새 프로젝트를 **덧붙인 전체 목록**으로 바꾸고, 2단계 설치 명령을 다시 실행합니다. 기존 프로젝트를
+빼먹으면 그 프로젝트는 관리 대상에서 빠집니다.
 
 ```bash
-bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh) \
-  --project "$HUB" --managed-projects team-a-prod,team-b-dev,team-new --org-id 123456789012
+sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
+source ~/caps-quickstart.env
+CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
+  --project "$HUB" --managed-projects "$SPOKES" --region "$REGION" --org-id "$ORG_ID"
 ```
 
 폴더 스코프로 설치했다면 새 프로젝트는 자동 포함됩니다(실시간 이벤트 싱크와 Gemini Platform 추론 로그를 켜려면 한 번 더 실행).
-대시보드 쪽도 `--link-projects`(AI Control Plane)와 `SPOKE_PROJECTS`(caps-console)를 같은 목록으로 맞춰 다시 배포합니다.
+대시보드 쪽도 7단계(`--link-projects`)와 8단계(`SPOKE_PROJECTS`) 명령을 같은 값으로 다시 실행합니다.
 
 ### 11.2 키 교체·폐기
 
 | 대상 | 방법 |
 |---|---|
-| AI Control Plane | 설치 명령에 `--rotate-caps-api-key` (이전 키는 Caps API에서 폐기) |
-| caps-console | `ROTATE_API_KEY=1 CAPS_API_PROJECT=$HUB ... bash deploy.sh` |
+| AI Control Plane | 7단계 명령에 `--rotate-caps-api-key`를 붙여 다시 실행 (이전 키는 Caps API에서 폐기) |
+| caps-console | 8단계 2) 명령 앞에 `ROTATE_API_KEY=1`을 붙여 다시 실행 |
 | 자체 포털 | `issue_api_key.sh --name ...`로 새 키 발급 → 교체 → `--revoke OLD_KEY_ID` |
 | 유출이 의심될 때 | 바로 `issue_api_key.sh --revoke KEY_ID` |
 
 ### 11.3 버전 올리기
 
-Caps API는 같은 설치 명령을 새 릴리스 태그로 다시 실행합니다(`CAPS_API_REF=vX.Y.Z`). 정책, 키, 기록은 그대로 남습니다.
+3.1의 `CAPS_REF`를 새 릴리스 태그로 바꾸고 2단계 설치 명령을 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
 릴리스 노트: [CHANGELOG.md](../CHANGELOG.md).
 
 ### 11.4 삭제
 
 | 대상 | 방법 |
 |---|---|
-| Caps API | `scripts/teardown.sh --project "$HUB" --managed-projects "$SPOKES"` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
+| Caps API | Caps API 저장소에서 `bash scripts/teardown.sh --project "$HUB" --managed-projects "$SPOKES"` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
 | AI Control Plane | 저장소 README의 [15. 삭제](https://github.com/ldu1225/ai-control-plane#15-삭제). Caps API와 그 안의 한도·차단은 지우지 않습니다 |
 | caps-console | `gcloud run services delete caps-dashboard --region "$REGION" --project "$HUB"` 후 시크릿 3개(`caps-dashboard-api-key`, `caps-dashboard-session-secret`, `caps-dashboard-admin-hash`) 삭제, 키는 `issue_api_key.sh --revoke`로 폐기 |
 
@@ -443,11 +495,12 @@ Caps API는 같은 설치 명령을 새 릴리스 태그로 다시 실행합니�
 
 | 증상 | 원인 | 해결 |
 |---|---|---|
+| 명령이 `HUB: unbound variable` 또는 빈 값으로 실패 | Cloud Shell이 다시 열려 3.1의 값이 사라짐 | `source ~/caps-quickstart.env` |
 | Antigravity 사용자가 0명 | 메타데이터 로깅이 꺼짐(특히 `global`), 또는 로그가 남는 프로젝트가 스포크에 없음 | 3.3대로 켜고, 그 프로젝트를 스포크에 추가 (11.1) |
 | 쓴 사람이 있는데 일부만 보임 | ADC·종량제로 로그인한 개발자 | 구독(라이선스) 로그인으로 안내 |
 | 한도를 넘었는데 정지되지 않음 | `enforcement_mode: manual`, 또는 조직 역할 미부여(`notify_only`) | 정책을 `auto`로, 조직 관리자가 출력된 역할 부여 명령 실행 |
 | 정지가 바로 안 됨 | IAM 거부 정책 전파 시간 | 보통 1~2분. 진행 중이던 요청은 끝까지 처리됩니다 |
-| 대시보드에 `caps_api_not_configured` (503) | Caps API 주소나 키가 없음 | AI Control Plane을 `--caps-api-url`, `--caps-api-project`로 다시 배포 |
+| 대시보드에 `caps_api_not_configured` (503) | Caps API 주소나 키가 없음 | 7단계 명령을 다시 실행 |
 | 대시보드 상태가 모두 `UNKNOWN` | 키 폐기·범위 부족(401/403) 또는 Caps API에 닿지 않음 | 키 재발급(11.2), Caps API `/v1/health` 확인 |
 | 키 발급 실패 `Cannot read ...-bootstrap-key` | 대시보드 설치자에게 허브 시크릿 읽기 권한 없음 | 허브에서 `roles/secretmanager.secretAccessor` 부여 또는 관리자가 키를 발급해 전달 |
 | 점검이 `blocked` (결제) | 허브에 결제 계정 미연결 | 출력된 `gcloud billing projects link ...` 실행 |
