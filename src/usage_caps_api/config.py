@@ -69,7 +69,7 @@ DEFAULTS = {
     "workspace": {
         "project_id": "your-gcp-project-id",
         "projects": [],
-        "scan_all_projects": False,
+        "scan_all_projects": True,
         "quota_project_id": "",
         "timezone": "UTC",
         "default_range_days": 14,

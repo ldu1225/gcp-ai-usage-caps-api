@@ -118,25 +118,27 @@ class GroupCapTests(_GroupBase):
     def test_per_member_cap_inherited_and_user_rule_wins(self):
         self.group("eng", ["a@company.com", "b@company.com"])
         self.spend("a@company.com", "b@company.com")
+        self.req("PUT", "/v1/caps/users/b%40company.com", {"type": "limit", "cost_cap": 100.0})
         st, r = self.req("PUT", "/v1/caps/groups/eng", {"type": "limit", "cost_cap": 1.0, "pool": "per_member"})
         self.assertEqual(st, 200, r)
-        self.req("PUT", "/v1/caps/users/b%40company.com", {"type": "limit", "cost_cap": 100.0})
+        # In auto mode, setting a group limit reconciles immediately.
+        self.assertEqual(r["enforcement"]["plan"]["suspend"], ["a@company.com"])
         st, a = self.req("GET", "/v1/caps/users/a%40company.com")
-        self.assertEqual((a["status"], a["rule_source"], a["limit"]["cost_cap"]), ("over_cap", "group:eng", 1.0))
+        self.assertEqual((a["status"], a["rule_source"], a["limit"]["cost_cap"]), ("suspended", "group:eng", 1.0))
         self.assertEqual(a["groups"], ["eng"])
+        self.assertEqual((a["effective_source"], a["matched_group_id"], a["compared_to_default"]),
+                         ("group", "eng", "lowered"))
         st, b = self.req("GET", "/v1/caps/users/b%40company.com")
         self.assertEqual((b["status"], b["rule_source"]), ("active", "user"))
-        st, run = self.req("POST", "/v1/caps/enforce", {"dryRun": False})
-        self.assertEqual(run["plan"]["suspend"], ["a@company.com"])
         self.assertTrue(self.is_denied("a@company.com"))
         self.assertFalse(self.is_denied("b@company.com"))
         st, gc = self.req("GET", "/v1/caps/groups/eng")
         self.assertEqual((gc["pool"], gc["member_status"]["suspended"], gc["member_status"]["active"]),
                          ("per_member", 1, 1))
-        # Deleting the group cap returns members to the global policy (no cap) -> restored on the next cycle.
-        st, _ = self.req("DELETE", "/v1/caps/groups/eng")
-        st, run = self.req("POST", "/v1/caps/enforce", {"dryRun": False})
-        self.assertIn("a@company.com", run["plan"]["restore"])
+        # Deleting the group cap returns members to the global policy (no cap) -> restored immediately in auto mode.
+        st, d = self.req("DELETE", "/v1/caps/groups/eng")
+        self.assertEqual(st, 200, d)
+        self.assertIn("a@company.com", d["enforcement"]["plan"]["restore"])
         self.assertFalse(self.is_denied("a@company.com"))
 
     def test_shared_pool_suspends_members_except_excluded_and_allowed(self):
@@ -146,12 +148,11 @@ class GroupCapTests(_GroupBase):
         self.req("PUT", "/v1/caps/users/d%40company.com", {"type": "allow", "note": "exec"})
         st, r = self.req("PUT", "/v1/caps/groups/team", {"type": "limit", "cost_cap": 2.0, "pool": "shared"})
         self.assertEqual(st, 200, r)
+        self.assertEqual(sorted(r["enforcement"]["plan"]["suspend"]), ["a@company.com", "b@company.com"])
         st, gc = self.req("GET", "/v1/caps/groups/team")
         self.assertEqual(gc["usage"]["estimated_cost"], 3.0)  # c is excluded from the pool
         self.assertTrue(gc["over_cap"])
         self.assertEqual(gc["utilization_pct"], 150.0)
-        st, run = self.req("POST", "/v1/caps/enforce", {"dryRun": False})
-        self.assertEqual(sorted(run["plan"]["suspend"]), ["a@company.com", "b@company.com"])
         self.assertTrue(self.is_denied("a@company.com") and self.is_denied("b@company.com"))
         self.assertTrue(self.is_denied("a@company.com", TEAM_B))
         self.assertFalse(self.is_denied("c@company.com"))
@@ -160,12 +161,15 @@ class GroupCapTests(_GroupBase):
         self.assertEqual(a["status"], "suspended")
         self.assertIn("group:team", a["over_cap_reasons"])
         self.assertTrue(self.events("group.cap_exceeded"))
-        # Removing b from the group lifts b's pool suspension immediately.
+        # Removing b drops the shared pool below $2.00 ($1.50 remaining) -> lifts b and restores a immediately.
         st, g = self.req("POST", "/v1/groups/team/members", {"remove": ["b@company.com"]})
         self.assertEqual(st, 200, g)
         self.assertFalse(self.is_denied("b@company.com"))
+        self.assertFalse(self.is_denied("a@company.com"))
+        # Lowering the pool cap to $1.00 immediately suspends a ($1.50); excluding a lifts a immediately as well.
+        st, _ = self.req("PUT", "/v1/caps/groups/team", {"type": "limit", "cost_cap": 1.0, "pool": "shared"})
+        self.assertEqual(st, 200)
         self.assertTrue(self.is_denied("a@company.com"))
-        # Excluding a lifts a immediately as well.
         self.req("POST", "/v1/groups/team/exclusions", {"add": ["a@company.com"]})
         self.assertFalse(self.is_denied("a@company.com"))
         st, a = self.req("GET", "/v1/caps/users/a%40company.com")
@@ -175,10 +179,11 @@ class GroupCapTests(_GroupBase):
         self.group("pp", ["a@company.com", "b@company.com"])
         self.spend("a@company.com", "b@company.com", project=TEAM_B)
         self.spend("a@company.com", project=HUB)
-        self.req("PUT", "/v1/caps/groups/pp", {"type": "limit", "pool": "shared",
-                                               "project_caps": {TEAM_B: {"cost_cap": 2.0}}})
-        st, run = self.req("POST", "/v1/caps/enforce", {"dryRun": False})
-        self.assertEqual(run["plan"]["suspend_projects"], {"a@company.com": [TEAM_B], "b@company.com": [TEAM_B]})
+        st, r = self.req("PUT", "/v1/caps/groups/pp", {"type": "limit", "pool": "shared",
+                                                       "project_caps": {TEAM_B: {"cost_cap": 2.0}}})
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r["enforcement"]["plan"]["suspend_projects"],
+                         {"a@company.com": [TEAM_B], "b@company.com": [TEAM_B]})
         self.assertTrue(self.is_denied("a@company.com", TEAM_B))
         self.assertFalse(self.is_denied("a@company.com", HUB))
 

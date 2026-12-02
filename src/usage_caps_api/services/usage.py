@@ -1987,12 +1987,16 @@ def get_user_usage(ctx) -> dict:
     if not email:
         raise ApiError("bad_request", "Path parameter 'email' must be a valid email or workforce principal.")
     rng = ctx.range or timeutil.parse_range(ctx.params, ctx.tz_name, ctx.ws.get("default_range_days", 14))
+    surface = config.normalize_service(ctx.params.get("surface") or "")
+    if surface and surface not in ("all", *config.VALID_SERVICES):
+        raise ApiError("bad_request", "Parameter 'surface' must be one of: all, %s." % ", ".join(config.VALID_SERVICES))
 
     from . import caps as caps_svc
     policy = caps_svc.effective_policy(ctx)
     pricing = pricing_svc.resolve_pricing(ctx, policy)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
-    usage = collect_usage(ctx, rng.start_ts(), rng.end_ts(), email=email, rng=rng, fresh=fresh)
+    usage = collect_usage(ctx, rng.start_ts(), rng.end_ts(), email=email, surface=surface or None,
+                          rng=rng, fresh=fresh)
     rec = usage.users.get(email) or dict(_new_counters(), by_model={}, by_surface={}, by_project={}, last_active=None)
     row = _format_user_row(email, rec, pricing)
     timeseries = []
@@ -2048,28 +2052,37 @@ def get_user_projects(ctx) -> dict:
     policy = caps_svc.effective_policy(ctx)
     pricing = pricing_svc.resolve_pricing(ctx, policy)
     usage = collect_usage(ctx, rng.start_ts(), rng.end_ts(), email=email)
-    rec = usage.users.get(email) or {"by_project": {}}
+    rec = usage.users.get(email) or dict(_new_counters(), by_model={}, by_project={})
     include = {s.strip() for s in (ctx.params.get("include") or "").split(",") if s.strip()}
     managed = list(ctx.all_projects)
-    iam = _iam_projects_for(ctx, email, managed[:int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)]) \
+    sel_project = ctx.selected_project
+    iam_targets = ([sel_project] if sel_project != "all" else managed)
+    iam = _iam_projects_for(ctx, email, iam_targets[:int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)]) \
         if "iam" in include else {}
     snapshot = caps_svc.get_user_cap_snapshot(ctx, email)
     proj_status = {p["project"]: p for p in snapshot.get("projects") or []}
     names = sorted(set((rec.get("by_project") or {}).keys()) | {p for p, v in iam.items() if v.get("roles")}
                    | set(proj_status.keys()))
+    if sel_project != "all":
+        names = [p for p in names if p == sel_project]
     rows = []
     for proj in names:
         prec = (rec.get("by_project") or {}).get(proj) or dict(_new_counters(), by_model={})
         cost, partial = pricing_svc.estimate_cost(prec, pricing)
         row = {"project": proj, "managed": proj in managed, "used": bool(prec.get("requests"))}
         row.update(_public_counts(prec))
-        row.update(estimated_cost=cost, cost_partial=partial, models=model_rows(prec.get("by_model"), pricing))
+        row.update(estimated_cost=cost, cost_partial=partial,
+                   quota_breakdown=pricing_svc.quota_breakdown(prec, pricing),
+                   models=model_rows(prec.get("by_model"), pricing))
         if proj in iam:
             row["iam"] = iam[proj]
         if proj in proj_status:
-            row["cap"] = {k: proj_status[proj].get(k) for k in ("status", "limit", "utilization_pct",
-                                                                  "blocked_services", "remaining")}
+            row["cap"] = {k: proj_status[proj].get(k) for k in ("status", "over_cap", "over_cap_reasons", "limit",
+                                                                  "utilization_pct", "blocked_services",
+                                                                  "enforcement_status", "remaining")}
         rows.append(row)
     return {"object": "user_projects", "email": email, "uid": identity.uid_for(email), "range": rng.meta(),
             "multi_project": sum(1 for r in rows if r["used"] or (r.get("iam") or {}).get("roles")) > 1,
-            "currency": pricing.currency, "data": rows, "telemetry": usage_meta(usage)}
+            "currency": pricing.currency,
+            "quota_breakdown": pricing_svc.quota_breakdown(rec, pricing),
+            "data": rows, "telemetry": usage_meta(usage)}

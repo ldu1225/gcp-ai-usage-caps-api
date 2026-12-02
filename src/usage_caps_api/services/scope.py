@@ -63,25 +63,40 @@ def is_live(ctx) -> bool:
 
 
 def crm_quick_search(ctx) -> list[str]:
-    """Lists up to 25 active projects visible to the service account (projects scope + scan_all_projects)."""
+    """Lists active projects visible to the service account (projects scope + scan_all_projects),
+    paginating up to `scope_max_projects` (default 300)."""
     if not is_live(ctx):
         return []
-    key = ("crm_quick_search", ctx.project)
+    limit = max_projects(ctx)
+    key = ("crm_quick_search", ctx.project, limit)
 
     def load():
+        out: list[str] = []
+        seen: set[str] = set()
+        token = ""
+        page_size = min(PAGE_SIZE, limit)
         try:
-            payload, _ = ctx.gcp.request("GET", "%s/projects:search?pageSize=25" % CRM,
-                                         quota_project=ctx.quota_project, timeout=10)
-            out = []
-            for item in (payload or {}).get("projects") or []:
-                if isinstance(item, dict) and item.get("state") == "ACTIVE":
-                    pid = str(item.get("projectId") or "").strip().lower()
-                    if config.valid_project(pid):
-                        out.append(pid)
+            for _ in range(25):
+                params = {"pageSize": str(page_size)}
+                if token:
+                    params["pageToken"] = token
+                payload, _ = ctx.gcp.request("GET", "%s/projects:search" % CRM,
+                                             params=params, quota_project=ctx.quota_project, timeout=15)
+                for item in (payload or {}).get("projects") or []:
+                    if isinstance(item, dict) and item.get("state") == "ACTIVE":
+                        pid = str(item.get("projectId") or "").strip().lower()
+                        if config.valid_project(pid) and pid not in seen:
+                            seen.add(pid)
+                            out.append(pid)
+                            if len(out) >= limit:
+                                return out
+                token = str((payload or {}).get("nextPageToken") or "").strip()
+                if not token:
+                    break
             return out
         except Exception as err:  # pylint: disable=broad-except
             LOG.debug("CRM quick search skipped: %s", type(err).__name__)
-            return []
+            return out
 
     val, _ = ctx.app.cache.get_or_compute(key, QUICK_SEARCH_TTL, load)
     return list(val or [])

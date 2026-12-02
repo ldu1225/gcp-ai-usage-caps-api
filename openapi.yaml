@@ -86,8 +86,14 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.0.0 }
+                  version: { type: string, example: 1.5.0 }
                   timestamp: { type: string, format: date-time }
+                  workspace_configured: { type: boolean, description: "Included when authenticated" }
+                  scan_all_projects: { type: boolean, description: "Included when authenticated" }
+                  managed_projects:
+                    type: array
+                    items: { type: string }
+                    description: "Effective managed project IDs covered by this Caps API instance (included when authenticated)"
 
   /v1/openapi.yaml:
     get:
@@ -199,6 +205,9 @@ paths:
         - name: project
           in: query
           schema: { type: string }
+        - name: surface
+          in: query
+          schema: { type: string, enum: [all, antigravity, gemini_platform, gemini_enterprise], default: all }
         - name: fresh
           in: query
           schema: { type: boolean, default: false, description: "Bypass usage cache and merge recent Cloud Logging tail entries" }
@@ -964,8 +973,10 @@ paths:
     delete:
       tags: [Groups, Spend Caps]
       summary: Remove the group spend cap (members fall back to their own rule or the global policy)
-      description: Requires `caps:write`.
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      description: Requires `caps:write`. Immediately reconciles IAM Deny in `auto` mode unless `reconcile=false`.
+      parameters:
+        - { $ref: "#/components/parameters/GroupId" }
+        - { name: reconcile, in: query, schema: { type: boolean, default: true }, description: "Set false to defer limit reconciliation until the next enforce cycle" }
       responses:
         "200": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
@@ -1005,10 +1016,31 @@ paths:
       description: |
         Requires `usage:read` or `caps:read`. Returns effective groups (priority order), groups the person is
         excluded from, and which subject currently drives the cap rule, block and model rule
-        (`user`, `group:<id>`, `policy` / `default`).
+        (`user`, `group:<id>`, `policy` / `default`), along with `effective_source`, `matched_group_*`, and
+        `compared_to_default`.
       parameters: [{ $ref: "#/components/parameters/Email" }]
       responses:
-        "200": { description: User groups }
+        "200":
+          description: User groups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [user_groups] }
+                  email: { type: string }
+                  groups: { type: array, items: { type: object } }
+                  excluded_from: { type: array, items: { type: string } }
+                  effective_cap_rule_source: { type: string }
+                  effective_block_source: { type: ["string", "null"] }
+                  effective_source: { type: string, enum: [user, group, policy] }
+                  matched_group_id: { type: ["string", "null"] }
+                  matched_group_name: { type: ["string", "null"] }
+                  matched_group_priority: { type: ["integer", "null"] }
+                  compared_to_default: { type: string, enum: [raised, lowered, same, exempt, blocked, mixed] }
+                  effective_model_rule_source: { type: string }
+                  effective_model_rule: { type: ["object", "null"] }
+                  shared_pools: { type: array, items: { type: string } }
 
   /v1/caps/projects:
     get:
@@ -1895,6 +1927,7 @@ paths:
         - { name: email, in: path, required: true, schema: { type: string } }
         - $ref: "#/components/parameters/Start"
         - $ref: "#/components/parameters/End"
+        - { name: project, in: query, schema: { type: string } }
         - { name: include, in: query, schema: { type: string, enum: [iam] } }
       responses:
         "200":
@@ -1909,6 +1942,7 @@ paths:
                   uid: { type: string }
                   multi_project: { type: boolean }
                   currency: { type: string }
+                  quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                   range: { $ref: "#/components/schemas/DateRangeMeta" }
                   data:
                     type: array
@@ -1921,6 +1955,7 @@ paths:
                         requests: { type: integer }
                         total_tokens: { type: integer }
                         estimated_cost: { type: ["number", "null"] }
+                        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                         models: { type: array, items: { type: object } }
                         cap: { type: object }
                         iam: { type: object, properties: { readable: { type: boolean }, roles: { type: array, items: { type: string } } } }
@@ -2137,6 +2172,14 @@ components:
         projects: { type: ["array", "null"], items: { type: string }, description: "type=block only" }
         until: { type: ["string", "null"], format: date-time }
         note: { type: string, maxLength: 200 }
+        reconcile:
+          type: boolean
+          default: true
+          description: "Request-only option on PUT /v1/caps/groups/{group_id}. Defaults to true (reconcile immediately in auto mode); set false to defer until the next enforce cycle."
+        apply:
+          type: boolean
+          default: true
+          description: "Alias for reconcile on PUT /v1/caps/groups/{group_id}."
 
     GroupCap:
       type: object
@@ -2157,12 +2200,24 @@ components:
             suspended: { type: integer }
             blocked: { type: integer }
         usage: { type: object, description: "Pooled usage of all effective members in the current cap window" }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         limit: { type: ["object", "null"] }
         remaining: { type: ["object", "null"] }
         utilization_pct: { type: ["number", "null"] }
         over_cap: { type: ["boolean", "null"] }
         over_projects: { type: array, items: { type: string } }
-        members: { type: array, items: { type: object } }
+        members:
+          type: array
+          items:
+            type: object
+            properties:
+              email: { type: string }
+              status: { type: string, enum: [active, over_cap, suspended, blocked] }
+              rule_source: { type: string }
+              effective_source: { type: string, enum: [user, group, policy] }
+              compared_to_default: { type: string, enum: [raised, lowered, same, exempt, blocked, mixed] }
+              utilization_pct: { type: ["number", "null"] }
+              estimated_cost: { type: ["number", "null"] }
         period: { type: object }
 
     DateRangeMeta:
@@ -2241,7 +2296,7 @@ components:
         over_cap: { type: ["boolean", "null"] }
         over_cap_reasons: { type: array, items: { type: string } }
         utilization_pct: { type: ["number", "null"] }
-        limit: { type: ["object", "null"], description: "source = user_project_cap | project_default | per_project_scope" }
+        limit: { type: ["object", "null"], description: "source = user_project_cap | group_project_cap | project_default | per_project_scope" }
         usage: { type: object }
         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         remaining: { type: ["object", "null"] }
@@ -2651,6 +2706,23 @@ components:
         rule_source:
           type: string
           description: "Subject that defines the effective cap rule: user, group:<id> or policy"
+        effective_source:
+          type: string
+          enum: [user, group, policy]
+          description: "Normalized policy source driving this user's active cap or block"
+        matched_group_id:
+          type: ["string", "null"]
+          description: "Winning group ID when effective_source is 'group'"
+        matched_group_name:
+          type: ["string", "null"]
+          description: "Winning group display name when effective_source is 'group'"
+        matched_group_priority:
+          type: ["integer", "null"]
+          description: "Winning group priority (lower number wins) when effective_source is 'group'"
+        compared_to_default:
+          type: string
+          enum: [raised, lowered, same, exempt, blocked, mixed]
+          description: "Comparison of the user's effective cap/override against the global default policy"
         groups: { type: array, items: { type: string }, description: "Effective groups in priority order" }
         group_pools: { type: array, items: { type: string }, description: "Shared-pool groups this user counts against" }
         block_source:

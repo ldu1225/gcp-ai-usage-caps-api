@@ -598,11 +598,225 @@ def _state_from_doc(doc: dict) -> dict:
 
 def _scoped_projects(state: dict) -> set[str]:
     out: set[str] = set()
-    for section in ("blocks", "rules", "suspensions"):
+    for section in ("blocks", "rules", "suspensions", "group_blocks", "group_rules"):
         for rec in (state.get(section) or {}).values():
             if isinstance(rec, dict) and isinstance(rec.get("projects"), list):
                 out.update(p for p in rec["projects"] if config.valid_project(p))
     return out
+
+
+def _cap_cmp(eff, base) -> int:
+    """Compares effective cap vs baseline cap (0 / None = unlimited). Returns +1 raised, -1 lowered, 0 same."""
+    e_inf = not eff or float(eff) <= 0.0
+    b_inf = not base or float(base) <= 0.0
+    if e_inf and b_inf:
+        return 0
+    if e_inf and not b_inf:
+        return 1
+    if not e_inf and b_inf:
+        return -1
+    if abs(float(eff) - float(base)) < 1e-9:
+        return 0
+    return 1 if float(eff) > float(base) else -1
+
+
+def resolve_effective_limits(email: str, state: dict, policy: dict, *,
+                             now: dt.datetime | None = None) -> dict:
+    """Resolves effective limits across the priority chain: active user rule -> active per-member group rules
+    in (priority, id) order (stopping at any allow/block) -> global policy defaults.
+    Explicit 0 overrides a finite lower-priority or global cap to unlimited."""
+    now = now or utcnow()
+    def_cost = float(policy.get("cost_cap") or 0.0)
+    def_tok = int(policy.get("token_cap") or 0)
+    def_req = int(policy.get("request_cap") or 0)
+    def_scope = policy.get("cap_scope") or "total"
+    proj_defaults = policy.get("project_defaults") or {}
+
+    if "_user_rules" in state:
+        urule = (state.get("_user_rules") or {}).get(email)
+    else:
+        raw_r = (state.get("rules") or {}).get(email)
+        urule = (raw_r if isinstance(raw_r, dict) and not _rule_expired(raw_r, now)
+                 and not str(raw_r.get("source") or "").startswith("group:") else None)
+    if isinstance(urule, dict) and _rule_expired(urule, now):
+        urule = None
+
+    grules = state.get("_group_rules_all")
+    if grules is None:
+        grules = {g: r for g, r in (state.get("group_rules") or {}).items()
+                  if isinstance(r, dict) and not _rule_expired(r, now)}
+    mem = (state.get("_membership") or {}).get(email, [])
+
+    chain: list[tuple[str, str | None, dict]] = []
+    if urule is not None:
+        chain.append(("user", None, urule))
+    for gid in mem:
+        gr = grules.get(gid)
+        if isinstance(gr, dict) and not _rule_expired(gr, now) and not groups_svc.is_shared_pool(gr):
+            chain.append(("group", gid, gr))
+
+    if not chain:
+        raw_r = (state.get("rules") or {}).get(email)
+        if isinstance(raw_r, dict) and not _rule_expired(raw_r, now):
+            src = str(raw_r.get("source") or "")
+            if src.startswith("group:"):
+                chain.append(("group", src[6:], raw_r))
+            else:
+                chain.append(("user", None, raw_r))
+
+    limit_chain: list[tuple[str, str | None, dict]] = []
+    if chain and chain[0][2].get("type") == "limit":
+        for item in chain:
+            if item[2].get("type") != "limit":
+                break
+            limit_chain.append(item)
+
+    c_cap: float | None = None
+    t_cap: int | None = None
+    r_cap: int | None = None
+    scope: str | None = None
+    services = None
+    pcap_origins: dict[str, str] = {}
+    pcap_dims: dict[str, dict[str, float | int | None]] = {}
+
+    for kind, _gid, r in limit_chain:
+        if c_cap is None and r.get("cost_cap") is not None:
+            c_cap = float(r["cost_cap"])
+        if t_cap is None and r.get("token_cap") is not None:
+            t_cap = int(r["token_cap"])
+        if r_cap is None and r.get("request_cap") is not None:
+            r_cap = int(r["request_cap"])
+        if scope is None and r.get("scope") is not None:
+            scope = r["scope"]
+        if services is None and r.get("services") is not None:
+            services = list(r["services"])
+        for p, plim in (r.get("project_caps") or {}).items():
+            if not isinstance(plim, dict):
+                continue
+            if p not in pcap_origins:
+                pcap_origins[p] = "user_project_cap" if kind == "user" else "group_project_cap"
+            cur = pcap_dims.setdefault(p, {"cost_cap": None, "token_cap": None, "request_cap": None})
+            if cur["cost_cap"] is None and plim.get("cost_cap") is not None:
+                cur["cost_cap"] = float(plim["cost_cap"])
+            if cur["token_cap"] is None and plim.get("token_cap") is not None:
+                cur["token_cap"] = int(plim["token_cap"])
+            if cur["request_cap"] is None and plim.get("request_cap") is not None:
+                cur["request_cap"] = int(plim["request_cap"])
+
+    eff_project_caps: dict[str, dict] = {}
+    for p, cur in pcap_dims.items():
+        pdef = proj_defaults.get(p) if isinstance(proj_defaults.get(p), dict) else {}
+        eff_project_caps[p] = {
+            "cost_cap": float(cur["cost_cap"]) if cur["cost_cap"] is not None else float(pdef.get("cost_cap") or 0.0),
+            "token_cap": int(cur["token_cap"]) if cur["token_cap"] is not None else int(pdef.get("token_cap") or 0),
+            "request_cap": int(cur["request_cap"]) if cur["request_cap"] is not None else int(pdef.get("request_cap") or 0),
+            "source": pcap_origins[p],
+        }
+
+    return {
+        "cost_cap": def_cost if c_cap is None else c_cap,
+        "token_cap": def_tok if t_cap is None else t_cap,
+        "request_cap": def_req if r_cap is None else r_cap,
+        "scope": def_scope if scope is None else scope,
+        "project_caps": eff_project_caps,
+        "services": services,
+        "is_limit": bool(limit_chain),
+    }
+
+
+def policy_source_metadata(email: str, rule: dict | None, mblock: dict | None,
+                           eff_limits: dict, policy: dict, state: dict) -> dict:
+    """Returns additive policy-source attribution and default-comparison metadata."""
+    groups_meta = state.get("_groups_meta") or {}
+
+    def _group_fields(gid: str) -> dict:
+        meta = groups_meta.get(gid) or {}
+        return {
+            "effective_source": "group",
+            "matched_group_id": gid,
+            "matched_group_name": meta.get("name") or gid,
+            "matched_group_priority": meta.get("priority"),
+        }
+
+    if isinstance(mblock, dict):
+        src = str(mblock.get("source") or "")
+        if src.startswith("group:"):
+            return dict(_group_fields(src[6:]), compared_to_default="blocked")
+        return {
+            "effective_source": "user",
+            "matched_group_id": None,
+            "matched_group_name": None,
+            "matched_group_priority": None,
+            "compared_to_default": "blocked",
+        }
+
+    if isinstance(rule, dict):
+        src = str(rule.get("source") or "")
+        if src.startswith("group:"):
+            base_meta = _group_fields(src[6:])
+        else:
+            base_meta = {
+                "effective_source": "user",
+                "matched_group_id": None,
+                "matched_group_name": None,
+                "matched_group_priority": None,
+            }
+        rtype = rule.get("type")
+        if rtype == "block":
+            return dict(base_meta, compared_to_default="blocked")
+        if rtype == "allow":
+            return dict(base_meta, compared_to_default="exempt")
+        def_cost = float(policy.get("cost_cap") or 0.0)
+        def_tok = int(policy.get("token_cap") or 0)
+        def_req = int(policy.get("request_cap") or 0)
+        def_scope = policy.get("cap_scope") or "total"
+        proj_defaults = policy.get("project_defaults") or {}
+        signs: set[int] = set()
+        for eff_v, def_v in (
+            (eff_limits["cost_cap"], def_cost),
+            (eff_limits["token_cap"], def_tok),
+            (eff_limits["request_cap"], def_req),
+        ):
+            c = _cap_cmp(eff_v, def_v)
+            if c != 0:
+                signs.add(c)
+        for p, plim in (eff_limits.get("project_caps") or {}).items():
+            pdef = proj_defaults.get(p) if isinstance(proj_defaults.get(p), dict) else None
+            if pdef is not None:
+                b_c = float(pdef.get("cost_cap") or 0.0)
+                b_t = int(pdef.get("token_cap") or 0)
+                b_r = int(pdef.get("request_cap") or 0)
+            elif def_scope == "per_project":
+                b_c, b_t, b_r = def_cost, def_tok, def_req
+            else:
+                b_c, b_t, b_r = 0.0, 0, 0
+            for eff_v, def_v in (
+                (plim.get("cost_cap"), b_c),
+                (plim.get("token_cap"), b_t),
+                (plim.get("request_cap"), b_r),
+            ):
+                c = _cap_cmp(eff_v, def_v)
+                if c != 0:
+                    signs.add(c)
+        if not signs and eff_limits["scope"] != def_scope and (def_cost > 0 or def_tok > 0 or def_req > 0):
+            signs.add(1 if eff_limits["scope"] == "per_project" else -1)
+        if not signs:
+            cmp_label = "same"
+        elif signs == {1}:
+            cmp_label = "raised"
+        elif signs == {-1}:
+            cmp_label = "lowered"
+        else:
+            cmp_label = "mixed"
+        return dict(base_meta, compared_to_default=cmp_label)
+
+    return {
+        "effective_source": "policy",
+        "matched_group_id": None,
+        "matched_group_name": None,
+        "matched_group_priority": None,
+        "compared_to_default": "same",
+    }
 
 
 def _limit_view(c_cap: float, t_cap: int, r_cap: int, currency: str) -> dict:
@@ -725,15 +939,13 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "cached_tokens": 0, "total_tokens": 0, "by_model": {}, "by_project": {}, "last_active": None,
         }
         est_cost, cost_partial = pricing_svc.estimate_cost(urec, pricing) if usage_res.ok else (None, False)
-        is_limit = bool(rule and rule.get("type") == "limit")
-        if is_limit:
-            c_cap = float(rule["cost_cap"]) if rule.get("cost_cap") is not None else def_cost
-            t_cap = int(rule["token_cap"]) if rule.get("token_cap") is not None else def_tok
-            r_cap = int(rule["request_cap"]) if rule.get("request_cap") is not None else def_req
-        else:
-            c_cap, t_cap, r_cap = def_cost, def_tok, def_req
-        scope = ((rule or {}).get("scope") if is_limit else None) or policy.get("cap_scope") or "total"
-        user_pcaps = ((rule or {}).get("project_caps") or {}) if is_limit else {}
+        eff_limits = resolve_effective_limits(email, state, policy, now=now)
+        c_cap = eff_limits["cost_cap"]
+        t_cap = eff_limits["token_cap"]
+        r_cap = eff_limits["request_cap"]
+        scope = eff_limits["scope"]
+        user_pcaps = eff_limits["project_caps"]
+        src_meta = policy_source_metadata(email, rule, mblock, eff_limits, policy, state)
 
         if usage_res.ok and scope == "total":
             over_t, ratio_t, reasons = cap_check(urec["total_tokens"], urec["requests"], t_cap, r_cap, est_cost, c_cap)
@@ -746,8 +958,29 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         blocked_projects_raw = {p: set(v) for p, v in (deny_projects.get(email) or {}).items()}
         blocked_projects = {p: sorted(v - blocked_global) for p, v in blocked_projects_raw.items() if v - blocked_global}
 
+        # Shared group pools: evaluate before per-project rows so exceeded shared-pool projects surface consistently.
+        pool_over_all: list[str] = []
+        pool_over_by_proj: dict[str, list[str]] = {}
+        pool_ratios: list[float] = []
+        if usage_res.ok and not (rule and rule.get("type") == "allow"):
+            for gid in member_of.get(email, []):
+                pool = pools.get(gid)
+                if not pool:
+                    continue
+                tag = "group:" + gid
+                if pool["over_all"]:
+                    pool_over_all.append(tag)
+                if pool["over_projects"]:
+                    for p in pool["over_projects"]:
+                        pool_over_by_proj.setdefault(p, [])
+                        if tag not in pool_over_by_proj[p]:
+                            pool_over_by_proj[p].append(tag)
+                if pool["utilization_pct"] is not None:
+                    pool_ratios.append(pool["utilization_pct"] / 100.0)
+
         # Per-project evaluation (a user can be assigned to / use several managed projects).
-        proj_names = set((urec.get("by_project") or {}).keys()) | set(user_pcaps.keys()) | set(blocked_projects.keys())
+        proj_names = (set((urec.get("by_project") or {}).keys()) | set(user_pcaps.keys())
+                      | set(blocked_projects.keys()) | set(pool_over_by_proj.keys()))
         for src in (mblock, rule if (rule or {}).get("type") == "block" else None, susp):
             if isinstance(src, dict) and isinstance(src.get("projects"), list):
                 proj_names |= set(src["projects"])
@@ -756,12 +989,18 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         for p in sorted(proj_names):
             prec = (urec.get("by_project") or {}).get(p) or {"requests": 0, "total_tokens": 0, "by_model": {}}
             p_cost, p_partial = pricing_svc.estimate_cost(prec, pricing) if usage_res.ok else (None, False)
-            lim_src = user_pcaps.get(p) or proj_defaults.get(p)
-            if lim_src:
+            if p in user_pcaps:
+                lim_src = user_pcaps[p]
+                pc = float(lim_src["cost_cap"])
+                pt = int(lim_src["token_cap"])
+                pr = int(lim_src["request_cap"])
+                lim_origin = lim_src["source"]
+            elif p in proj_defaults:
+                lim_src = proj_defaults[p]
                 pc = float(lim_src.get("cost_cap") or 0.0)
                 pt = int(lim_src.get("token_cap") or 0)
                 pr = int(lim_src.get("request_cap") or 0)
-                lim_origin = "user_project_cap" if p in user_pcaps else "project_default"
+                lim_origin = "project_default"
             elif scope == "per_project":
                 pc, pt, pr, lim_origin = c_cap, t_cap, r_cap, "per_project_scope"
             else:
@@ -772,6 +1011,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                                                        pt, pr, p_cost, pc)
             else:
                 p_over, p_ratio, p_reasons = (False if usage_res.ok else None), None, []
+            if usage_res.ok and p in pool_over_by_proj:
+                p_over = True
+                for tag in pool_over_by_proj[p]:
+                    if tag not in p_reasons:
+                        p_reasons.append(tag)
             if p_over:
                 over_projects.append(p)
             if p_ratio is not None:
@@ -806,23 +1050,15 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 "blocked_services": p_blocked,
             })
 
-        # Shared group pools: pooled usage of all effective members against the group cap.
         pool_tags: list[str] = []
-        if usage_res.ok and not (rule and rule.get("type") == "allow"):
-            for gid in member_of.get(email, []):
-                pool = pools.get(gid)
-                if not pool:
-                    continue
-                if pool["over_all"]:
-                    over_t = True
-                    pool_tags.append("group:" + gid)
-                elif pool["over_projects"]:
-                    for p in pool["over_projects"]:
-                        if p not in over_projects:
-                            over_projects.append(p)
-                    pool_tags.append("group:" + gid)
-                if pool["utilization_pct"] is not None:
-                    ratios.append(pool["utilization_pct"] / 100.0)
+        if pool_over_all:
+            over_t = True
+            pool_tags.extend(pool_over_all)
+        for p_tags in pool_over_by_proj.values():
+            for tag in p_tags:
+                if tag not in pool_tags:
+                    pool_tags.append(tag)
+        ratios.extend(pool_ratios)
 
         if not usage_res.ok:
             over = None
@@ -871,7 +1107,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 for bp in block_src["projects"]:
                     desired_projects.setdefault(bp, set()).update(b_svcs)
         if susp_active and not (rule and rule.get("type") == "allow"):
-            s_svcs = set((rule or {}).get("services") or def_svcs)
+            s_svcs = set(eff_limits["services"] or (rule or {}).get("services") or def_svcs)
             if susp.get("projects") is None:
                 desired_global |= s_svcs
             else:
@@ -885,6 +1121,12 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             restore_at = (block_src or {}).get("until")
 
         raw_block = state["blocks"].get(email) if isinstance(state["blocks"].get(email), dict) else None
+        base_reasons = (list(reasons) if over_t else sorted({r for pr_ in project_rows if pr_["over_cap"]
+                                                             for r in pr_["over_cap_reasons"]}))
+        all_reasons = list(base_reasons)
+        for tag in pool_tags:
+            if tag not in all_reasons:
+                all_reasons.append(tag)
         rows.append({
             "email": email,
             "uid": identity.uid_for(email),
@@ -903,9 +1145,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "_desired_blocked_projects": {p: sorted(v) for p, v in desired_projects.items()},
             "_enforcement_backend": backend,
             "over_cap": over,
-            "over_cap_reasons": (list(reasons) if over_t else sorted({r for pr_ in project_rows if pr_["over_cap"]
-                                                                      for r in pr_["over_cap_reasons"]})) +
-                                [t for t in pool_tags if t not in reasons],
+            "over_cap_reasons": all_reasons,
             "over_scope": over_scope,
             "utilization_pct": util_pct,
             "cap_scope": scope,
@@ -922,6 +1162,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "restore_at": restore_at,
             "rule": rule,
             "rule_source": (rule or {}).get("source") or ("user" if rule else "policy"),
+            "effective_source": src_meta["effective_source"],
+            "matched_group_id": src_meta["matched_group_id"],
+            "matched_group_name": src_meta["matched_group_name"],
+            "matched_group_priority": src_meta["matched_group_priority"],
+            "compared_to_default": src_meta["compared_to_default"],
             "groups": list(member_of.get(email, [])),
             "group_pools": [g for g in member_of.get(email, []) if g in pools],
             "manual_block": mblock,
@@ -982,7 +1227,7 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
     if now is not None or deny_client is not None or cache is None or ttl <= 0:
         return _compute_caps_status_uncached(ctx, fresh=fresh, now=now, deny_client=deny_client)
 
-    ckey = ("caps_status", ctx.version, tuple(ctx.projects))
+    ckey = ("caps_status", ctx.version, tuple(ctx.all_projects))
 
     def _is_cacheable(item) -> bool:
         pl, intr = item[0], item[1]
@@ -1107,16 +1352,32 @@ def list_user_caps(ctx) -> dict:
 
 
 def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
-    payload, _ = compute_caps_status(ctx, fresh=fresh)
+    payload, internal = compute_caps_status(ctx, fresh=fresh)
     for row in payload["users"]:
         if row["email"] == email:
             return dict(_public_user_cap(row), period=payload["period"])
     pol = payload["policy"]
+    cap_scope = pol.get("cap_scope") or "total"
+    mem = ((internal.get("state") or {}).get("_membership") or {}).get(email, [])
+    lim = {
+        "cost_cap": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
+        "token_cap": pol["token_cap"] if pol["token_cap"] > 0 else None,
+        "request_cap": pol["request_cap"] if pol["request_cap"] > 0 else None,
+        "currency": pol["currency"],
+    }
+    if cap_scope == "per_project":
+        lim["applies"] = "per_project"
+    rem = ({"cost": None, "tokens": None, "requests": None} if cap_scope == "per_project" else {
+        "cost": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
+        "tokens": pol["token_cap"] if pol["token_cap"] > 0 else None,
+        "requests": pol["request_cap"] if pol["request_cap"] > 0 else None,
+    })
     return {
         "email": email,
         "uid": identity.uid_for(email),
         "status": "active",
         "status_scope": None,
+        "block_source": None,
         "blocked_services": [],
         "blocked_projects": {},
         "enforcement_status": "none",
@@ -1124,17 +1385,12 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "pending_blocked_projects": {},
         "over_cap": False,
         "over_scope": None,
-        "cap_scope": pol.get("cap_scope") or "total",
+        "cap_scope": cap_scope,
         "projects": [],
         "multi_project": False,
         "over_cap_reasons": [],
         "utilization_pct": 0.0,
-        "limit": {
-            "cost_cap": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
-            "token_cap": pol["token_cap"] if pol["token_cap"] > 0 else None,
-            "request_cap": pol["request_cap"] if pol["request_cap"] > 0 else None,
-            "currency": pol["currency"],
-        },
+        "limit": lim,
         "usage": {
             "requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
             "total_tokens": 0, "estimated_cost": 0.0, "cost_partial": False,
@@ -1143,13 +1399,17 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "quota_breakdown": pricing_svc.empty_quota_breakdown(
             exclude_included_quota=bool(pol.get("exclude_included_quota", False)),
         ),
-        "remaining": {
-            "cost": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
-            "tokens": pol["token_cap"] if pol["token_cap"] > 0 else None,
-            "requests": pol["request_cap"] if pol["request_cap"] > 0 else None,
-        },
+        "remaining": rem,
         "restore_at": None,
         "rule": None,
+        "rule_source": "policy",
+        "effective_source": "policy",
+        "matched_group_id": None,
+        "matched_group_name": None,
+        "matched_group_priority": None,
+        "compared_to_default": "same",
+        "groups": list(mem),
+        "group_pools": [],
         "period": payload["period"],
     }
 
@@ -1296,11 +1556,13 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
             cur.pop(em, None)
             susp = own_suspension(em, set(lifted or ()))
             if susp is not None and applies(ap, susp.get("projects")):
-                cur[em] = set((rules.get(em) or {}).get("services") or def_svcs)
+                eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
+                cur[em] = set(eff_s or (rules.get(em) or {}).get("services") or def_svcs)
         for em in add_suspensions:
             if applies(ap, suspend_projects.get(em)):
                 rule = rules.get(em) or {}
-                cur[em] = set(cur.get(em) or ()) | set(rule.get("services") or def_svcs)
+                eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
+                cur[em] = set(cur.get(em) or ()) | set(eff_s or rule.get("services") or def_svcs)
         for em in add_blocks:
             src = blocks.get(em) or rules.get(em) or {}
             if applies(ap, src.get("projects")):
@@ -1532,10 +1794,10 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
 
 
 def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: dict | None = None,
-                      group_restores: dict | None = None) -> None:
+                      group_restores: dict | None = None, extra_projects: set[str] | None = None) -> None:
     """Durably records an explicit lift (unblock, project unblock, group unblock / member removal / exclusion) for the
     enforcer job. The job applies it unconditionally; it is not a usage-based restore, so G3 never withholds it."""
-    if not (force_unblock or restore_projects or group_restores):
+    if not (force_unblock or restore_projects or group_restores or extra_projects):
         return
 
     def _queue(doc):
@@ -1543,6 +1805,7 @@ def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: d
         bg_all = list(bg.get("all") or [])
         bg_proj = {k: list(v) for k, v in (bg.get("projects") or {}).items()}
         bg_groups = {k: list(v) for k, v in (bg.get("groups") or {}).items()}
+        bg_extra = list(bg.get("extra_projects") or [])
         if force_unblock and force_unblock not in bg_all:
             bg_all.append(force_unblock)
         for person, ps in (restore_projects or {}).items():
@@ -1553,19 +1816,24 @@ def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: d
             cur = list(bg_groups.get(person) or [])
             cur += [g for g in (gids or ()) if g not in cur]
             bg_groups[person] = cur
-        doc["pending_breakglass_restores"] = {"all": bg_all, "projects": bg_proj, "groups": bg_groups}
+        for p in sorted(extra_projects or ()):
+            if p not in bg_extra:
+                bg_extra.append(p)
+        doc["pending_breakglass_restores"] = {"all": bg_all, "projects": bg_proj, "groups": bg_groups,
+                                              "extra_projects": bg_extra}
         return doc
     ctx.store.mutate(USER_CAPS_DOC, _queue)
 
 
-def _pending_breakglass(ctx) -> tuple[list[str], dict, dict]:
+def _pending_breakglass(ctx) -> tuple[list[str], dict, dict, list[str]]:
     doc, _ = ctx.store.load(USER_CAPS_DOC)
     bg = doc.get("pending_breakglass_restores") or {}
     return (list(bg.get("all") or []), {k: list(v or ()) for k, v in (bg.get("projects") or {}).items()},
-            {k: list(v or ()) for k, v in (bg.get("groups") or {}).items()})
+            {k: list(v or ()) for k, v in (bg.get("groups") or {}).items()},
+            list(bg.get("extra_projects") or []))
 
 
-def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups) -> None:
+def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups, applied_extra=()) -> None:
     """Removes only the entries that were applied (a lift queued while the job ran stays for the next run)."""
     def _clear(doc):
         bg = dict(doc.get("pending_breakglass_restores") or {})
@@ -1574,10 +1842,12 @@ def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups) -> None:
                      for k, v in (bg.get("projects") or {}).items()}
         rest_groups = {k: [g for g in v if g not in set(applied_groups.get(k) or ())]
                        for k, v in (bg.get("groups") or {}).items()}
+        rest_extra = [p for p in (bg.get("extra_projects") or []) if p not in set(applied_extra)]
         rest_proj = {k: v for k, v in rest_proj.items() if v}
         rest_groups = {k: v for k, v in rest_groups.items() if v}
-        if rest_all or rest_proj or rest_groups:
-            doc["pending_breakglass_restores"] = {"all": rest_all, "projects": rest_proj, "groups": rest_groups}
+        if rest_all or rest_proj or rest_groups or rest_extra:
+            doc["pending_breakglass_restores"] = {"all": rest_all, "projects": rest_proj, "groups": rest_groups,
+                                                  "extra_projects": rest_extra}
         else:
             doc.pop("pending_breakglass_restores", None)
         return doc
@@ -1588,7 +1858,8 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
                              deny_client: enforcers.DenyPolicyClient | None = None,
                              force_unblock: str | None = None,
                              restore_projects: dict | None = None,
-                             group_restores: dict | None = None) -> dict:
+                             group_restores: dict | None = None,
+                             extra_projects: set[str] | None = None) -> dict:
     state_doc = groups_svc.expand_state(ctx, _state_from_doc(state_doc))
     backend = policy.get("enforcement_backend") or "iam_deny"
     breakglass = force_unblock or restore_projects
@@ -1650,7 +1921,7 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
     # Explicit lifts are queued first: the job's own cycle would otherwise treat them as usage-based restores and
     # withhold them while telemetry is unhealthy (G3), leaving an unblocked person denied.
     if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-        _queue_breakglass(ctx, force_unblock, restore_projects, group_restores)
+        _queue_breakglass(ctx, force_unblock, restore_projects, group_restores, extra_projects=extra_projects)
         try:
             job_res = _trigger_enforcer_job(ctx)
             if job_res:
@@ -1658,7 +1929,8 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
         except GcpError as err:
             return {"backend": "iam_deny", "applied": False, "error": err.kind}
     deny_state = enforcers.read_state(ctx, client=deny_client)
-    scoped = _scoped_projects(state_doc) | {p for ps in (restore_projects or {}).values() for p in ps}
+    scoped = (_scoped_projects(state_doc) | {p for ps in (restore_projects or {}).values() for p in ps}
+              | set(extra_projects or ()))
     deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
                                                           if enforcers.project_attachment(p)], client=deny_client)
     if not deny_state.readable:
@@ -1820,8 +2092,8 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                     }
         # Explicit lifts queued by unblock / project unblock / group lifts (iam_deny with an enforcer job). They are
         # applied even when telemetry is unhealthy (G3) or a gate aborted additions: lifting is never gated.
-        bg_all, bg_proj, bg_groups = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
-                                      else ([], {}, {}))
+        bg_all, bg_proj, bg_groups, bg_extra = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
+                                                else ([], {}, {}, []))
         delegate = bool(use_job_if_configured and deny_client is None
                         and (ctx.config.get("caps") or {}).get("enforcement_job"))
         if (bg_all or bg_proj or bg_groups) and plan["aborted"] and backend == "iam_deny" and not dry_run:
@@ -1834,8 +2106,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                         "executed": True, "result": "job_started", "job": job_res,
                         "gates": gates, "plan": plan, "changes": [],
                     }
+            bg_proj_list = list({p for ps in bg_proj.values() for p in ps} | set(bg_extra))
             bg_deny = enforcers.extend_state(ctx, internal["deny_state"],
-                                             [enforcers.project_attachment(p) for ps in bg_proj.values() for p in ps
+                                             [enforcers.project_attachment(p) for p in bg_proj_list
                                               if enforcers.project_attachment(p)], client=deny_client)
             if bg_deny.readable:
                 per_ap = _desired_by_attachment(ctx, policy, internal["state"], bg_deny, restores=bg_all,
@@ -1844,7 +2117,7 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 ok_bg = not apply_res["violations"] and all(
                     it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"])
                 if ok_bg:
-                    _clear_breakglass(ctx, bg_all, bg_proj, bg_groups)
+                    _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
                 _invalidate_caps_caches(ctx)
                 return {
                     "object": "enforcement_run", "trigger": trigger, "mode": "apply",
@@ -1891,7 +2164,7 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         # 4. Direct IAM Deny v2 apply
         deny_state = internal["deny_state"]
         scoped = {p for ps in (plan.get("suspend_projects") or {}).values() for p in ps}
-        scoped |= {p for ps in bg_proj.values() for p in ps}
+        scoped |= {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
         deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
                                                               if enforcers.project_attachment(p)], client=deny_client)
         per_ap = _desired_by_attachment(
@@ -1908,8 +2181,8 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         ok_apply = not apply_res["violations"] and all(
             it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"]
         )
-        if ok_apply and (bg_all or bg_proj or bg_groups):
-            _clear_breakglass(ctx, bg_all, bg_proj, bg_groups)
+        if ok_apply and (bg_all or bg_proj or bg_groups or bg_extra):
+            _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
             for em in bg_all:
                 if em not in set(plan["restore"]):
                     changes.append({"email": em, "action": "breakglass_restore", "status": "applied"})

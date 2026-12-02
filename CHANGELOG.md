@@ -11,6 +11,12 @@
   - DEF-01 Direct-to-Vertex PayGo 엣지 케이스 수정: `labels.client`가 `antigravity`로 시작하는 Vertex `inference_request` 로그는 BAIC 1P 중복 복사본으로 오인해 버리지 않습니다.
 - **`GET /v1/billing/users?surface=` 서피스 스코핑**: `surface=all|antigravity|gemini_platform|gemini_enterprise` 쿼리 파라미터를 추가해 `projects[]`, `by_project[]`, `totals`를 요청 서피스로 엄격히 스코핑하고, 각 프로젝트 항목에 `by_surface` 요약을 제공합니다.
 - **프로젝트 한도 (`spend_caps.py`) 결함 수정**: `current_period()`가 정책 키 `reset_timezone` / `reset_day`를 올바르게 읽도록 수정하고, `PUT /v1/caps/projects/{project_id}`에서 `services` 또는 `exceptions`를 생략(`null`)하면 기존 저장값을 보존하도록 개선했습니다(명시적 리스트 전달 시 갱신, `exceptions: []`로 명시적 초기화 가능).
+- **그룹 우선순위 및 멀티 프로젝트 한도 고도화 (Phase 2)**:
+  - 상위 우선순위 그룹 `allow`가 하위 우선순위 그룹 `POST /v1/groups/{id}/block` 차단을 방어하도록 수정(명시적 사용자 `block`은 그룹 `allow` 우선, 명시적 사용자 `allow`는 모든 그룹 차단·풀 우선).
+  - `PATCH /v1/groups/{id}` 우선순위 변경 및 `PUT/DELETE /v1/caps/groups/{id}` 그룹 한도 상향/하향/삭제 시 `auto` 모드에서 즉시 IAM Deny 집행/복구 및 캐시 무효화를 수행합니다(`reconcile: false`로 명시적 지연 가능). 프로젝트 범위 그룹 차단 해제·우선순위 변경 시 해당 프로젝트 IAM Deny 정책까지 누락 없이 정리합니다.
+  - 다중 그룹 `(priority, id)` 차원 캐스케이드 해석(`cost_cap`, `token_cap`, `request_cap`, `scope`, `project_caps`, 명시적 `0` = 무제한 상향)과 정책 출처 메타데이터(`effective_source`, `matched_group_id`, `matched_group_name`, `matched_group_priority`, `compared_to_default`: `raised|lowered|same|exempt|blocked|mixed`)를 `/v1/caps/users`, `/v1/caps/users/{email}`, `/v1/usage/users/{email}` (`current_cap`), `/v1/users/{email}/groups`에 추가했습니다.
+  - 실시간 Pub/Sub 경로(`/v1/internal/usage-event`)가 `scope=per_project` 및 `project_caps` 공유 그룹 풀을 즉시 평가·알림·집행하도록 확장하고, `/v1/usage/users/{email}`에 `?surface=` 필터, `/v1/users/{email}/projects`에 `quota_breakdown`·`?project=` 필터·상세 `cap` 상태를 추가했습니다.
+  - 멀티 프로젝트 자동 탐색 기본값(`workspace.scan_all_projects: true`)을 활성화하고 `crm_quick_search`를 `scope_max_projects`(기본 300)까지 페이지네이션 탐색하도록 확장했으며, 인증된 `GET /v1/health`에 `managed_projects`·`scan_all_projects`를 노출했습니다.
 
 ## [1.4.12] - 2026-12-02
 *존재하지 않는 계정 차단 시 조용히 누락되던 문제 가시화 + 설치 시 워크스페이스 시간대 지정*

@@ -282,7 +282,8 @@ class LiveDenyWithoutSuspensionRecordTest(unittest.TestCase):
         try:
             case.group("team", ["a@company.com", "b@company.com"])
             case.spend("a@company.com", "b@company.com")
-            st, _ = case.req("PUT", "/v1/caps/groups/team", {"type": "limit", "cost_cap": 1.0, "pool": "shared"})
+            st, _ = case.req("PUT", "/v1/caps/groups/team",
+                             {"type": "limit", "cost_cap": 1.0, "pool": "shared", "reconcile": False})
             self.assertEqual(st, 200)
             st, run = case.req("POST", "/v1/caps/enforce", {"dryRun": False})
             self.assertIn("a@company.com", run["plan"]["suspend"])

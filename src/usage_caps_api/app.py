@@ -50,6 +50,8 @@ def _health(ctx) -> dict:
     if ctx.caller is not None:
         base.update({
             "workspace_configured": config.workspace_configured(ctx.config),
+            "scan_all_projects": bool(ctx.ws.get("scan_all_projects", True)),
+            "managed_projects": list(ctx.all_projects),
             "storage": {"backend": ctx.store.kind, "durable": ctx.store.durable},
             "enforcement": {
                 "mode": pol.get("enforcement_mode"),

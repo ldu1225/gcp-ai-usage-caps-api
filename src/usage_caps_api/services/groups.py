@@ -94,8 +94,8 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None) -> dict:
 
     - A member without an active user rule inherits the first (by priority) group rule that is per-member
       (limit with pool=per_member, allow, or block). The derived rule carries `source: "group:<id>"`.
-    - A member without an active user-level block inherits the first group block, unless the member has a
-      user-level `allow` rule.
+    - A member without an active user-level block inherits the first group block in priority order, unless
+      shielded by a user-level `allow`/`block` rule or a higher-priority group's `allow`/`block` rule.
     - Shared-pool group limits are returned in `_group_pools` and evaluated by the caps engine.
     Idempotent: an already expanded state is returned unchanged."""
     if state.get("_groups_expanded"):
@@ -103,34 +103,40 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None) -> dict:
     now = now or utcnow()
     groups = load_groups(ctx)
     mem = membership(groups)
+    groups_meta = {gid: {"id": gid, "name": g.get("name") or gid, "priority": int(g.get("priority", DEFAULT_PRIORITY))}
+                   for gid, g in groups.items()}
     grules = {g: r for g, r in (state.get("group_rules") or {}).items()
               if isinstance(r, dict) and g in groups and not _expired(r, now)}
     gblocks = {g: b for g, b in (state.get("group_blocks") or {}).items()
                if isinstance(b, dict) and g in groups and not _expired(b, now)}
-    rules = dict(state.get("rules") or {})
+    raw_rules = dict(state.get("rules") or {})
+    user_rules = {em: r for em, r in raw_rules.items() if isinstance(r, dict) and not _expired(r, now)}
+    rules = dict(raw_rules)
     blocks = dict(state.get("blocks") or {})
     for person, gids in mem.items():
-        urule = rules.get(person)
-        if isinstance(urule, dict) and _expired(urule, now):
-            urule = None
+        urule = user_rules.get(person)
         if urule is None:
             for g in gids:
                 gr = grules.get(g)
                 if gr and not is_shared_pool(gr):
                     rules[person] = dict(copy.deepcopy(gr), email=person, source="group:" + g, group=g)
                     break
-        user_allow = isinstance(urule, dict) and urule.get("type") == "allow"
+        user_allow_or_block = isinstance(urule, dict) and urule.get("type") in ("allow", "block")
         ublock = blocks.get(person)
         if isinstance(ublock, dict) and _expired(ublock, now):
             ublock = None
-        if ublock is None and not user_allow:
+        if ublock is None and not user_allow_or_block:
             for g in gids:
                 if g in gblocks:
                     blocks[person] = dict(copy.deepcopy(gblocks[g]), email=person, source="group:" + g, group=g)
                     break
+                gr = grules.get(g)
+                if gr and gr.get("type") in ("allow", "block"):
+                    break
     pools = {g: r for g, r in grules.items() if is_shared_pool(r)}
     return dict(state, rules=rules, blocks=blocks, _groups_expanded=True, _membership=mem,
-                _group_members=members_by_group(groups), _group_pools=pools)
+                _group_members=members_by_group(groups), _group_pools=pools, _groups_meta=groups_meta,
+                _user_rules=user_rules, _group_rules_all=grules, _group_blocks_all=gblocks)
 
 
 
@@ -331,7 +337,9 @@ def patch_group(ctx) -> dict:
     if updates.get("google_group") and updates["google_group"] != before.get("google_group"):
         _sync_one(ctx, gid)
         after = load_groups(ctx)[gid]
-    enforcement = _after_membership_change(ctx, gid, before, after)
+    priority_changed = ("priority" in updates and
+                        int(updates["priority"]) != int(before.get("priority", DEFAULT_PRIORITY)))
+    enforcement = _after_membership_change(ctx, gid, before, after, priority_changed=priority_changed)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     audit.write_audit(ctx, "group.updated", target="group:" + gid, details={"fields": sorted(updates)})
     out = _group_view(ctx, gid, load_groups(ctx)[gid])
@@ -344,6 +352,7 @@ def delete_group(ctx) -> dict:
     from . import caps as caps_svc, user_model_rules
     gid = _gid(ctx)
     before = _require_group(ctx, gid)
+    members_before = effective_members(before)
 
     def drop(doc):
         groups = dict(doc.get("groups") or {})
@@ -351,15 +360,20 @@ def delete_group(ctx) -> dict:
         doc["groups"] = groups
         return doc
 
+    holder: dict = {"rule": None, "block": None, "had_susp": False}
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         ctx.store.mutate(GROUPS_DOC, drop)
 
         def drop_caps(doc):
-            for section in ("group_rules", "group_blocks"):
-                sec = dict(doc.get(section) or {})
-                sec.pop(gid, None)
-                doc[section] = sec
-            doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(before), gid)
+            gr = dict(doc.get("group_rules") or {})
+            holder["rule"] = gr.pop(gid, None)
+            doc["group_rules"] = gr
+            gb = dict(doc.get("group_blocks") or {})
+            holder["block"] = gb.pop(gid, None)
+            doc["group_blocks"] = gb
+            susps = doc.get("suspensions") or {}
+            holder["had_susp"] = any(p in susps for p in members_before)
+            doc["suspensions"] = _drop_group_suspensions(susps, members_before, gid)
             return doc
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, drop_caps)
 
@@ -369,10 +383,15 @@ def delete_group(ctx) -> dict:
             rdoc["group_rules"] = sec
             return rdoc
         ctx.store.mutate(user_model_rules.RULES_DOC, drop_rules)
-        enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(before)})
+        extra_projects = _record_projects(holder["block"], holder["rule"])
+        enforcement = _reconcile(ctx, doc, {p: {gid} for p in members_before}, extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    if (holder.get("rule") or {}).get("type") == "limit" or holder["had_susp"]:
+        lim_enf = _reconcile_limit_change(ctx, trigger="group.deleted")
+        if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
+            enforcement = lim_enf
     audit.write_audit(ctx, "group.deleted", target="group:" + gid,
-                      details={"members": len(effective_members(before)), "enforcement": enforcement})
+                      details={"members": len(members_before), "enforcement": enforcement})
     return {"object": "group", "id": gid, "deleted": True, "enforcement": enforcement}
 
 
@@ -447,8 +466,16 @@ def get_user_groups(ctx) -> dict:
                      "cap_rule": (raw_doc.get("group_rules") or {}).get(gid),
                      "block": (raw_doc.get("group_blocks") or {}).get(gid)})
     excluded_from = sorted(gid for gid, g in groups.items() if email in (g.get("excluded") or []))
+    now = utcnow()
     rule = state["rules"].get(email)
+    if isinstance(rule, dict) and _expired(rule, now):
+        rule = None
     blk = state["blocks"].get(email)
+    if isinstance(blk, dict) and _expired(blk, now):
+        blk = None
+    policy = caps_svc.effective_policy(ctx)
+    eff_limits = caps_svc.resolve_effective_limits(email, state, policy)
+    src_meta = caps_svc.policy_source_metadata(email, rule, blk, eff_limits, policy, state)
     return {
         "object": "user_groups",
         "email": email,
@@ -456,6 +483,11 @@ def get_user_groups(ctx) -> dict:
         "excluded_from": excluded_from,
         "effective_cap_rule_source": (rule or {}).get("source") or ("user" if rule else "policy"),
         "effective_block_source": ((blk or {}).get("source") or "manual") if blk else None,
+        "effective_source": src_meta["effective_source"],
+        "matched_group_id": src_meta["matched_group_id"],
+        "matched_group_name": src_meta["matched_group_name"],
+        "matched_group_priority": src_meta["matched_group_priority"],
+        "compared_to_default": src_meta["compared_to_default"],
         "effective_model_rule_source": m_source,
         "effective_model_rule": m_rule,
         "shared_pools": sorted(g for g in state.get("_group_pools") or {} if email in
@@ -597,6 +629,23 @@ def _drop_group_suspensions(susps: dict, people, gid: str) -> dict:
     return out
 
 
+def _record_projects(*recs) -> set[str]:
+    out: set[str] = set()
+    for rec in recs:
+        if isinstance(rec, dict) and isinstance(rec.get("projects"), list):
+            out.update(p for p in rec["projects"] if config.valid_project(p))
+    return out
+
+
+def _group_scoped_projects(doc: dict, gids) -> set[str]:
+    out: set[str] = set()
+    gblocks = doc.get("group_blocks") or {}
+    grules = doc.get("group_rules") or {}
+    for g in gids:
+        out |= _record_projects(gblocks.get(g), grules.get(g))
+    return out
+
+
 def _has_enforced_policy(ctx, gid: str) -> bool:
     from . import caps as caps_svc
     doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
@@ -604,34 +653,94 @@ def _has_enforced_policy(ctx, gid: str) -> bool:
     return gid in (doc.get("group_blocks") or {}) or rule.get("type") in ("block", "allow") or is_shared_pool(rule)
 
 
-def _reconcile(ctx, doc: dict, group_restores: dict, *, deny_client=None) -> dict | None:
+def _reconcile(ctx, doc: dict, group_restores: dict, *, deny_client=None,
+               extra_projects: set[str] | None = None) -> dict | None:
     from . import caps as caps_svc
     policy = caps_svc.effective_policy(ctx)
     try:
         return caps_svc._reconcile_direct_change(ctx, policy, doc, deny_client=deny_client,  # pylint: disable=protected-access
-                                                 group_restores=group_restores)
+                                                 group_restores=group_restores, extra_projects=extra_projects)
     except GcpError as err:
         return {"applied": False, "error": err.kind}
 
 
-def _after_membership_change(ctx, gid: str, before: dict, after: dict) -> dict | None:
-    """Applies membership changes to IAM Deny immediately when the group carries an enforced policy."""
+def _reconcile_limit_change(ctx, trigger: str, *, deny_client=None) -> dict | None:
+    """In `auto` mode, immediately reconciles group limit / priority changes (suspending newly over-cap members
+    and restoring members whose effective cap was raised or removed). Must be called OUTSIDE caps._WRITE_LOCK."""
     from . import caps as caps_svc
-    removed = sorted(set(effective_members(before)) - set(effective_members(after)))
-    added = sorted(set(effective_members(after)) - set(effective_members(before)))
-    if not (removed or added):
+    policy = caps_svc.effective_policy(ctx)
+    if (policy.get("enforcement_mode") or "manual") != "auto":
         return None
-    if not _has_enforced_policy(ctx, gid):
+    try:
+        payload, _ = caps_svc.compute_caps_status(ctx, fresh=True, deny_client=deny_client)
+    except (GcpError, ApiError) as err:
+        return {"applied": False, "error": getattr(err, "kind", "error")}
+    plan = payload.get("plan") or {}
+    if plan.get("aborted"):
+        return {
+            "backend": policy.get("enforcement_backend") or "iam_deny",
+            "applied": False,
+            "executed": False,
+            "result": "aborted",
+            "plan": plan,
+        }
+    if not (plan.get("suspend") or plan.get("block") or plan.get("restore")):
+        return None
+    try:
+        res = caps_svc.enforce_cycle(ctx, trigger=trigger, dry_run=False, deny_client=deny_client,
+                                     use_job_if_configured=True)
+    except GcpError as err:
+        return {"applied": False, "error": err.kind}
+    return dict(res, applied=bool(res.get("executed")))
+
+
+def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
+                             priority_changed: bool = False) -> dict | None:
+    """Applies membership or priority changes to IAM Deny immediately."""
+    from . import caps as caps_svc
+    before_eff = set(effective_members(before))
+    after_eff = set(effective_members(after))
+    removed = sorted(before_eff - after_eff)
+    added = sorted(after_eff - before_eff)
+    if not (removed or added or priority_changed):
+        return None
+    affected = sorted(before_eff | after_eff) if priority_changed else sorted(set(removed) | set(added))
+    groups = load_groups(ctx)
+    mem = membership(groups)
+    rel_gids = {gid} | {g for p in affected for g in mem.get(p, [])}
+    doc_cur, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+    gblocks = doc_cur.get("group_blocks") or {}
+    grules = doc_cur.get("group_rules") or {}
+    susps = doc_cur.get("suspensions") or {}
+    has_direct = any(
+        (g in gblocks or (grules.get(g) or {}).get("type") in ("block", "allow") or is_shared_pool(grules.get(g)))
+        for g in rel_gids
+    )
+    has_limit = any((grules.get(g) or {}).get("type") == "limit" for g in rel_gids)
+    has_susp = any(p in susps for p in affected)
+    if not (has_direct or has_limit or has_susp):
         caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
         return None
-    with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
-        def save(doc):
-            doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, removed, gid)
-            return doc
-        doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
-        res = _reconcile(ctx, doc, {p: {gid} for p in removed})
+    direct_res = None
+    if has_direct or removed:
+        with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+            def save(doc):
+                if removed:
+                    doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, removed, gid)
+                return doc
+            doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save) if removed else ctx.store.load(caps_svc.USER_CAPS_DOC)[0]
+            group_restores = ({p: (set(mem.get(p, [])) | {gid}) for p in affected}
+                              if priority_changed else {p: {gid} for p in removed})
+            extra_projects = _group_scoped_projects(doc, rel_gids)
+            direct_res = _reconcile(ctx, doc, group_restores, extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
-    return res
+    lim_res = None
+    if has_limit or has_susp or priority_changed:
+        trigger = "group.priority_changed" if priority_changed else "group.membership_changed"
+        lim_res = _reconcile_limit_change(ctx, trigger=trigger)
+    if lim_res is not None and (direct_res is None or lim_res.get("applied") or lim_res.get("executed")):
+        return lim_res
+    return direct_res
 
 
 def block_group(ctx, *, deny_client=None) -> dict:
@@ -680,21 +789,24 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
     gid = _gid(ctx)
     g = _require_group(ctx, gid)
     reason = str((ctx.body or {}).get("reason") or "")[:200]
-    holder = {"had_block": False, "had_rule_block": False}
+    holder = {"had_block": False, "had_rule_block": False, "block": None, "rule": None}
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
             sec = dict(doc.get("group_blocks") or {})
-            holder["had_block"] = sec.pop(gid, None) is not None
+            holder["block"] = sec.pop(gid, None)
+            holder["had_block"] = holder["block"] is not None
             doc["group_blocks"] = sec
             rules = dict(doc.get("group_rules") or {})
             if (rules.get(gid) or {}).get("type") == "block":
-                rules.pop(gid, None)
+                holder["rule"] = rules.pop(gid, None)
                 holder["had_rule_block"] = True
             doc["group_rules"] = rules
             doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)
             return doc
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
-        enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)}, deny_client=deny_client)
+        extra_projects = _record_projects(holder["block"], holder["rule"])
+        enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)}, deny_client=deny_client,
+                                 extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     if not (holder["had_block"] or holder["had_rule_block"]):
         LOG.info("group %s unblock: no active group block", gid)
@@ -755,6 +867,7 @@ def _pool_rows(payload: dict) -> dict:
 
 
 def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
+    from . import pricing as pricing_svc
     members = set(effective_members(g))
     rows = [u for u in payload["users"] if u["email"] in members]
     counts = {s: sum(1 for u in rows if u["status"] == s) for s in ("active", "over_cap", "suspended", "blocked")}
@@ -765,6 +878,11 @@ def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
               "estimated_cost": round(sum(cost_vals), 6) if cost_vals else (0.0 if not rows else None)}
     pool = _pool_rows(payload).get(gid)
     rule = (raw_doc.get("group_rules") or {}).get(gid)
+    excl_inc = bool((payload.get("policy") or {}).get("exclude_included_quota", False))
+    qb = pricing_svc.merge_quota_breakdowns(
+        [u["quota_breakdown"] for u in rows if isinstance(u.get("quota_breakdown"), dict)],
+        exclude_included_quota=excl_inc,
+    )
     return {
         "object": "group_cap",
         "group": gid,
@@ -776,12 +894,15 @@ def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
         "member_count": len(members),
         "member_status": counts,
         "usage": pool["usage"] if pool else pooled,
+        "quota_breakdown": qb,
         "limit": pool["limit"] if pool else None,
         "remaining": pool["remaining"] if pool else None,
         "utilization_pct": pool["utilization_pct"] if pool else None,
         "over_cap": pool["over_cap"] if pool else None,
         "over_projects": pool["over_projects"] if pool else [],
         "members": [{"email": u["email"], "status": u["status"], "rule_source": u.get("rule_source"),
+                     "effective_source": u.get("effective_source"),
+                     "compared_to_default": u.get("compared_to_default"),
                      "utilization_pct": u.get("utilization_pct"), "estimated_cost": u["usage"]["estimated_cost"]}
                     for u in rows],
         "period": payload["period"],
@@ -817,7 +938,16 @@ def put_group_cap(ctx) -> dict:
     from . import caps as caps_svc
     gid = _gid(ctx)
     g = _require_group(ctx, gid)
-    rule = validate_group_rule(ctx, gid, ctx.body or {})
+    body = ctx.body or {}
+    if "reconcile" in body:
+        reconcile = body["reconcile"]
+    elif "apply" in body:
+        reconcile = body["apply"]
+    else:
+        reconcile = True
+    if not isinstance(reconcile, bool):
+        raise ApiError("bad_request", "Field 'reconcile' must be a boolean.")
+    rule = validate_group_rule(ctx, gid, body)
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         prev = {}
 
@@ -830,8 +960,14 @@ def put_group_cap(ctx) -> dict:
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
         enforcement = None
         if rule["type"] in ("block", "allow") or (prev.get("rule") or {}).get("type") in ("block", "allow"):
-            enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)})
+            extra_projects = _record_projects(prev.get("rule"), rule)
+            enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)},
+                                     extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    if reconcile and (rule["type"] == "limit" or (prev.get("rule") or {}).get("type") == "limit"):
+        lim_enf = _reconcile_limit_change(ctx, trigger="group.cap.updated")
+        if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
+            enforcement = lim_enf
     audit.write_audit(ctx, "caps.group.updated", target="group:" + gid, details={"type": rule["type"], "rule": rule})
     return {"object": "group_cap_rule", "group": gid, "rule": rule, "enforcement": enforcement}
 
@@ -841,6 +977,8 @@ def delete_group_cap(ctx) -> dict:
     from . import caps as caps_svc
     gid = _gid(ctx)
     g = _require_group(ctx, gid)
+    reconcile_param = str(ctx.params.get("reconcile", "true")).strip().lower()
+    reconcile = reconcile_param not in ("0", "false", "no")
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         holder = {}
 
@@ -853,8 +991,14 @@ def delete_group_cap(ctx) -> dict:
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, remove)
         if holder["rule"] is None:
             raise ApiError("not_found", "No spend cap rule found for group '%s'." % gid)
-        enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)})
+        extra_projects = _record_projects(holder["rule"])
+        enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)},
+                                 extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    if reconcile and (holder.get("rule") or {}).get("type") == "limit":
+        lim_enf = _reconcile_limit_change(ctx, trigger="group.cap.deleted")
+        if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
+            enforcement = lim_enf
     audit.write_audit(ctx, "caps.group.deleted", target="group:" + gid)
     return {"object": "group_cap_rule", "group": gid, "deleted": True, "enforcement": enforcement}
 
@@ -1003,8 +1147,10 @@ def _group_usage_row(gid: str, g: dict, usage_res, pricing) -> dict:
     if rec is None:
         row = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
                "thoughts_tokens": 0, "total_tokens": 0, "estimated_cost": 0.0 if usage_res.ok else None,
-               "cost_partial": False, "currency": pricing.currency, "by_model": [], "by_surface": {},
-               "by_project": [], "last_active": None}
+               "cost_partial": False, "currency": pricing.currency,
+               "quota_breakdown": pricing_svc.empty_quota_breakdown(
+                   exclude_included_quota=bool(pricing.exclude_included_quota)),
+               "by_model": [], "by_surface": {}, "by_project": [], "last_active": None}
     else:
         full = usage_svc._format_user_row(gid, rec, pricing)  # pylint: disable=protected-access
         row = {k: v for k, v in full.items() if k not in ("email", "uid", "surfaces", "projects", "multi_project")}
