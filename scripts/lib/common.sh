@@ -106,6 +106,7 @@ init_defaults() {
   MODEL_PUBLISHERS="${MODEL_PUBLISHERS:-}"
   LONG_CONTEXT_THRESHOLD_TOKENS="${LONG_CONTEXT_THRESHOLD_TOKENS:-}"
   PROVISIONED_THROUGHPUT_COST="${PROVISIONED_THROUGHPUT_COST:-}"
+  WORKSPACE_TIMEZONE="${WORKSPACE_TIMEZONE:-}"
   PRICING_SYNC_SCHEDULE="${PRICING_SYNC_SCHEDULE:-17 3 * * *}"
   PRICING_SYNC_TIME_ZONE="${PRICING_SYNC_TIME_ZONE:-Etc/UTC}"
 }
@@ -117,6 +118,8 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
                                 Govern every project under folders / an organization (discovered by preflight)
   --aggregated-sink             With --scope-type: one folder/org-level sink (includeChildren) instead of per-project
   --region REGION               Hub region (default asia-northeast3)
+  --timezone TZ                 IANA time zone for usage days and reports, e.g. Asia/Seoul (default UTC;
+                                env WORKSPACE_TIMEZONE). Use the AI Control Plane workspace time zone
   --service-name NAME           Cloud Run service name (default gcp-ai-usage-caps-api)
   --dataset NAME                Audit dataset id (default ge_analytics)
   --dataset-location LOC        BigQuery location (default: --region)
@@ -162,6 +165,7 @@ parse_common_args() {
       --scope-ids) need_value "$@"; SCOPE_IDS="$2"; shift 2 ;;
       --aggregated-sink) AGGREGATED_SINK=1; shift ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
+      --timezone) need_value "$@"; WORKSPACE_TIMEZONE="$2"; shift 2 ;;
       --service-name) need_value "$@"; SERVICE_NAME="$2"; shift 2 ;;
       --dataset) need_value "$@"; DATASET="$2"; shift 2 ;;
       --dataset-location) need_value "$@"; DATASET_LOCATION="$2"; shift 2 ;;
@@ -235,6 +239,8 @@ finalize_args() {
   case "$CAP_SCOPE" in ""|total|per_project) ;; *) die "--cap-scope / CAP_SCOPE must be total or per_project" ;; esac
   case "$MODEL_VIOLATION_BLOCK_SCOPE" in ""|project|all) ;; *) die "--model-violation-block-scope must be project or all" ;; esac
   case "$PROVISIONED_THROUGHPUT_COST" in ""|on_demand|zero) ;; *) die "PROVISIONED_THROUGHPUT_COST must be on_demand or zero" ;; esac
+  [[ -z "$WORKSPACE_TIMEZONE" || "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] \
+    || die "--timezone / WORKSPACE_TIMEZONE must be an IANA time zone such as Asia/Seoul or UTC"
   [[ -z "$METERED_SURFACES" || "$METERED_SURFACES" =~ ^[a-z_,[:space:]]+$ ]] || die "invalid --metered-surfaces"
   [[ -z "$MODEL_PUBLISHERS" || "$MODEL_PUBLISHERS" =~ ^[a-z0-9,[:space:]-]+$ ]] || die "invalid MODEL_PUBLISHERS"
   [[ -z "$VERTEX_USER_HEADER_LABEL" || "$VERTEX_USER_HEADER_LABEL" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "invalid --vertex-user-header-label"

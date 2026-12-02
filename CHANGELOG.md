@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.12] - 2026-12-02
+*존재하지 않는 계정 차단 시 조용히 누락되던 문제 가시화 + 설치 시 워크스페이스 시간대 지정*
+*Unresolvable principals are reported instead of dropped silently; installer --timezone*
+
+- **존재하지 않는(삭제·오타) 계정 보고**: IAM Deny가 해석할 수 없는 주체는 기존처럼 정책에서 제외해 나머지 차단은 정상 반영하되, 이제 집행 결과(`changes[].status=principal_not_found`, 실행 요약 `unresolvable`·`unresolvable_principals`), 직접 변경 응답(`enforcement.unresolvable_principals`), 감사 로그(`caps.enforce.principal_not_found`, 목록이 바뀔 때만 1건)에 남깁니다. 기존 `result` 값과 Job 종료 코드는 바뀌지 않습니다.
+- **설치/배포 `--timezone TZ`**(env `WORKSPACE_TIMEZONE`): 사용량 날짜 경계 시간대를 Cloud Run 서비스와 Enforcer Job에 함께 설정합니다(예: `Asia/Seoul`). 생략하고 다시 실행하면 실행 중인 서비스의 값을 유지합니다. AI Control Plane의 시간대 불일치 경고 해소용.
+- 회귀 테스트 3건 추가.
+
 ## [1.4.11] - 2026-12-01
 *관리자 해제(unblock)가 Enforcer Job 경로에서 누락되던 결함 수정*
 *Explicit unblock no longer lost on the enforcer-job path*

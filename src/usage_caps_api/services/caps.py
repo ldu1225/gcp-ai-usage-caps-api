@@ -1639,13 +1639,44 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
         group_restores=group_restores,
     )
     res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
-    return {
+    out = {
         "backend": "iam_deny",
         "applied": bool(res.get("applied")),
         "violations": res.get("violations") or [],
         "items": res.get("items") or [],
         "note": "IAM Deny v2 changes propagate within ~1-2 minutes (eventually consistent).",
     }
+    unresolvable = _report_unresolvable(ctx, res, trigger="direct_change")
+    if unresolvable:
+        out["unresolvable_principals"] = unresolvable
+    return out
+
+
+def _report_unresolvable(ctx, apply_res: dict, *, trigger: str) -> list[str]:
+    """IAM rejects deny entries for principals it cannot resolve (deleted or mistyped accounts); the enforcer drops
+    them so the rest of the policy still lands. Returns their person keys and writes one audit entry so the drop is
+    visible to operators instead of silent."""
+    keys = sorted({identity.person_key(p) or p for p in (apply_res.get("missing") or ()) if p})
+    try:
+        prev_doc, _ = ctx.store.load(USER_CAPS_DOC)
+        prev = sorted(prev_doc.get("unresolvable_principals") or [])
+    except Exception:  # pylint: disable=broad-except
+        prev = None
+    if keys != prev:
+        if keys:
+            audit.write_audit(ctx, "caps.enforce.principal_not_found", target="global",
+                              details={"trigger": trigger, "principals": keys, "count": len(keys),
+                                       "detail": "IAM could not resolve these principals; no deny entry was written "
+                                                 "for them. Check that the accounts exist."})
+
+        def _remember(doc):
+            if keys:
+                doc["unresolvable_principals"] = keys
+            else:
+                doc.pop("unresolvable_principals", None)
+            return doc
+        ctx.store.mutate(USER_CAPS_DOC, _remember)
+    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -1851,10 +1882,14 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             for em in bg_all:
                 if em not in set(plan["restore"]):
                     changes.append({"email": em, "action": "breakglass_restore", "status": "applied"})
+        unresolvable = _report_unresolvable(ctx, apply_res, trigger=trigger)
+        unresolvable_set = set(unresolvable)
         action_status = "applied" if ok_apply else "failed"
         for action, emails in (("suspend", plan["suspend"]), ("block", plan["block"]), ("restore", plan["restore"])):
             for em in emails:
-                changes.append({"email": em, "action": action, "status": action_status})
+                st = ("principal_not_found" if (ok_apply and action != "restore" and em in unresolvable_set)
+                      else action_status)
+                changes.append({"email": em, "action": action, "status": st})
 
         # 5. Persist suspension records & run summary
         users_by_email = {u["email"]: u for u in payload["users"]}
@@ -1870,6 +1905,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             "review": len(plan["review"]),
             "failed": 0 if ok_apply else len(changes),
         }
+        if unresolvable:
+            run_summary["unresolvable"] = len(unresolvable)
+            run_summary["unresolvable_principals"] = unresolvable
 
         def persist(doc):
             susps = dict(doc.get("suspensions") or {})

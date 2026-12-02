@@ -237,6 +237,7 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `--service-name NAME` | Cloud Run 서비스 이름 (기본 `gcp-ai-usage-caps-api`) |
 | `--dataset NAME` | 감사 데이터세트 ID (기본 `ge_analytics`) |
 | `--dataset-location LOC` | BigQuery 위치 (기본 `--region`) |
+| `--timezone TZ` | 사용량 날짜 경계 IANA 시간대(기본 UTC, 예: `Asia/Seoul`). 다시 실행할 때 생략하면 현재 값 유지 |
 | `--central-dataset` | (기본) 허브에 데이터세트 1개 |
 | `--audit-project P` | 중앙 데이터세트 프로젝트 |
 | `--per-project-datasets` | 레거시: 프로젝트마다 데이터세트 |
