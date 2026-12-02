@@ -125,30 +125,72 @@ class Def01AntigravityDoubleCountTests(unittest.TestCase):
 class Def02IncludedQuotaTests(unittest.TestCase):
     def setUp(self):
         self.app, self.gcp = build_test_app(cfg=make_test_config())
+        self.app_excl, self.gcp_excl = build_test_app(
+            cfg=make_test_config(caps={"exclude_included_quota": True}))
         self.ts = dt.datetime.now(UTC) - dt.timedelta(hours=1)
 
-    def test_regular_quota_is_counted_but_not_priced(self):
+    def test_regular_quota_billed_by_default_with_full_visibility(self):
         self.gcp.log_entries = [_agy("alice@company.com", self.ts, quota="REGULAR_QUOTA", insert_id="a1")]
         users = usage.list_user_usage(_ctx(self.app))
+        row = users["data"][0]
+        self.assertEqual(row["total_tokens"], 120_000)
+        self.assertAlmostEqual(row["estimated_cost"], AGY_COST, places=6)
+        self.assertEqual(row["by_model"][0]["cost_basis"], "override")
+        self.assertIn("included_quota", row["by_model"][0]["by_traffic"])
+        qb = row["quota_breakdown"]
+        self.assertEqual(qb["mode"], "bill_all")
+        self.assertFalse(qb["exclude_included_quota"])
+        self.assertEqual(qb["included_quota"]["total_tokens"], 120_000)
+        self.assertAlmostEqual(qb["included_quota"]["list_cost"], AGY_COST, places=6)
+        self.assertAlmostEqual(qb["included_quota"]["billed_cost"], AGY_COST, places=6)
+        self.assertEqual(qb["included_quota"]["waived_cost"], 0.0)
+        self.assertEqual(qb["overage"]["total_tokens"], 0)
+        self.assertEqual(qb["overage"]["billed_cost"], 0.0)
+
+    def test_regular_quota_is_counted_but_not_priced_when_excluded(self):
+        self.gcp_excl.log_entries = [_agy("alice@company.com", self.ts, quota="REGULAR_QUOTA", insert_id="a1")]
+        users = usage.list_user_usage(_ctx(self.app_excl))
         row = users["data"][0]
         self.assertEqual(row["total_tokens"], 120_000)
         self.assertEqual(row["estimated_cost"], 0.0)
         self.assertEqual(row["by_model"][0]["cost_basis"], "included_quota")
         self.assertIn("included_quota", row["by_model"][0]["by_traffic"])
+        qb = row["quota_breakdown"]
+        self.assertEqual(qb["mode"], "overage_only")
+        self.assertTrue(qb["exclude_included_quota"])
+        self.assertAlmostEqual(qb["included_quota"]["list_cost"], AGY_COST, places=6)
+        self.assertEqual(qb["included_quota"]["billed_cost"], 0.0)
+        self.assertAlmostEqual(qb["included_quota"]["waived_cost"], AGY_COST, places=6)
 
     def test_only_overage_is_priced_when_mixed(self):
-        self.gcp.log_entries = [
+        entries = [
             _agy("alice@company.com", self.ts, quota="REGULAR_QUOTA", insert_id="a1"),
             _agy("alice@company.com", self.ts + dt.timedelta(minutes=1), quota="OVERAGE_QUOTA", insert_id="a2"),
         ]
-        users = usage.list_user_usage(_ctx(self.app))
+        # Default (bill_all): both REGULAR_QUOTA and OVERAGE_QUOTA are billed at list price, with exact breakdown.
+        self.gcp.log_entries = list(entries)
+        users_all = usage.list_user_usage(_ctx(self.app))
+        self.assertAlmostEqual(users_all["data"][0]["estimated_cost"], round(2 * AGY_COST, 6), places=6)
+        self.assertEqual(users_all["data"][0]["total_tokens"], 240_000)
+        qb_all = users_all["data"][0]["quota_breakdown"]
+        self.assertAlmostEqual(qb_all["included_quota"]["billed_cost"], AGY_COST, places=6)
+        self.assertAlmostEqual(qb_all["overage"]["billed_cost"], AGY_COST, places=6)
+
+        # exclude_included_quota=True (overage_only): only OVERAGE_QUOTA is billed.
+        self.gcp_excl.log_entries = list(entries)
+        users = usage.list_user_usage(_ctx(self.app_excl))
         self.assertAlmostEqual(users["data"][0]["estimated_cost"], AGY_COST, places=6)
         self.assertEqual(users["data"][0]["total_tokens"], 240_000)
-        facts = usage_facts.list_facts(_ctx(self.app, {"granularity": "day"}))
+        qb = users["data"][0]["quota_breakdown"]
+        self.assertEqual(qb["included_quota"]["billed_cost"], 0.0)
+        self.assertAlmostEqual(qb["included_quota"]["waived_cost"], AGY_COST, places=6)
+        self.assertAlmostEqual(qb["overage"]["billed_cost"], AGY_COST, places=6)
+        facts = usage_facts.list_facts(_ctx(self.app_excl, {"granularity": "day"}))
         self.assertAlmostEqual(facts["summary"]["total_list_cost"], AGY_COST, places=6)
 
     def test_marker_can_be_disabled(self):
-        app, gcp = build_test_app(cfg=make_test_config(caps={"antigravity_included_quota_values": []}))
+        app, gcp = build_test_app(cfg=make_test_config(caps={
+            "antigravity_included_quota_values": [], "exclude_included_quota": True}))
         gcp.log_entries = [_agy("alice@company.com", self.ts, quota="REGULAR_QUOTA", insert_id="a1")]
         users = usage.list_user_usage(_ctx(app))
         self.assertAlmostEqual(users["data"][0]["estimated_cost"], AGY_COST, places=6)
@@ -178,9 +220,14 @@ class Def02IncludedQuotaTests(unittest.TestCase):
         res.add_record("alice@company.com", surface="antigravity", project="p1", model="gemini-test-pro",
                        requests=1, total=120_000, prompt=100_000, cand=20_000, cached=0,
                        traffic=usage.INCLUDED_QUOTA_TRAFFIC)
-        pricing = pricing_svc.resolve_pricing(_ctx(self.app), {})
-        cost, _ = pricing_svc.estimate_cost(spend_caps._project_counters(res)["p1"], pricing)
-        self.assertEqual(cost, 0.0)
+        # Default (bill_all): included quota counts toward project spend.
+        pricing_all = pricing_svc.resolve_pricing(_ctx(self.app), {})
+        cost_all, _ = pricing_svc.estimate_cost(spend_caps._project_counters(res)["p1"], pricing_all)
+        self.assertAlmostEqual(cost_all, AGY_COST, places=6)
+        # When exclude_included_quota=True: included quota is $0.
+        pricing_excl = pricing_svc.resolve_pricing(_ctx(self.app_excl), {"exclude_included_quota": True})
+        cost_excl, _ = pricing_svc.estimate_cost(spend_caps._project_counters(res)["p1"], pricing_excl)
+        self.assertEqual(cost_excl, 0.0)
 
 
 class Def03SurfaceOrderTests(unittest.TestCase):

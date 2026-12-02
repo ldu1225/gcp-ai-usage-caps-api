@@ -53,8 +53,10 @@ WORD_RE = re.compile(r"[a-z0-9.]+")
 CREDIT_MODEL_PREFIXES = ("gemini",)
 _MODEL_PATH_RE = re.compile(r"^(?:publishers/[^/]+/models/|models/)")
 TRAFFIC_TO_TIER = {"flex": "flex", "priority": "priority", "batch": "batch"}
-# Usage served from a per-seat included quota (Antigravity REGULAR_QUOTA): counted, never priced at list price.
+# Usage served from a per-seat included quota (Antigravity REGULAR_QUOTA): always tracked in its own bucket;
+# billed at SKU list price by default (exclude_included_quota=False) or waived at $0 when exclude_included_quota=True.
 INCLUDED_QUOTA_TRAFFIC = "included_quota"
+OVERAGE_TRAFFIC = "overage"
 
 
 def credit_eligible(model: str, prefixes=CREDIT_MODEL_PREFIXES) -> bool:
@@ -201,6 +203,7 @@ class Pricing:
     source: str = "auto"
     table: PriceTable | None = None
     provisioned: str = "on_demand"   # on_demand (price PT tokens at on-demand SKU) | zero (prepaid commitment)
+    exclude_included_quota: bool = False  # False = bill_all (default); True = overage_only (waive included_quota at $0)
 
     @property
     def configured(self) -> bool:
@@ -322,10 +325,10 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
                 od[k] += v
     else:
         buckets = {"on_demand": {k: max(0, to_int(agg.get(k))) for k in bucket_keys}}
-    # Seat-included quota (Antigravity REGULAR_QUOTA) is usage without a per-token list price: never priced, and not
-    # reported as "unpriced" either (cost is known to be 0).
+    # Seat-included quota (Antigravity REGULAR_QUOTA): always tracked separately in `by_traffic.included_quota`;
+    # waived at $0 only when `pricing.exclude_included_quota` is True (otherwise billed at normal SKU list price).
     included_tokens = 0
-    if INCLUDED_QUOTA_TRAFFIC in buckets:
+    if INCLUDED_QUOTA_TRAFFIC in buckets and pricing.exclude_included_quota:
         buckets.pop(INCLUDED_QUOTA_TRAFFIC)
         included_tokens = to_int((traffic.get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
         tokens = max(0, tokens - included_tokens)
@@ -352,7 +355,9 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
             add(tier_name, tier_key, component, rate_key, qty[component], float(r.get(rate_key) or 0.0), used)
 
     long_c = {k: to_int(agg.get("long_" + k)) for k in ("input_tokens", "output_tokens", "cached_tokens")}
-    std_name = "on_demand" if "on_demand" in buckets else next(iter(buckets))
+    std_name = ("on_demand" if "on_demand" in buckets else
+                OVERAGE_TRAFFIC if OVERAGE_TRAFFIC in buckets else
+                next((k for k in buckets if k != INCLUDED_QUOTA_TRAFFIC), next(iter(buckets))))
     std = buckets[std_name]
     if any(long_c.values()):
         for k, v in long_c.items():
@@ -439,7 +444,7 @@ def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
     if agg.get("surface") == "gemini_enterprise" and tokens <= 0:
         return "license"
     included = to_int(((agg.get("by_traffic") or {}).get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
-    if tokens > 0 and included >= tokens:
+    if tokens > 0 and included >= tokens and bool(pricing and pricing.exclude_included_quota):
         return "included_quota"
     if model and mc.is_non_token_model(model):
         return "not_token_priced"
@@ -454,8 +459,183 @@ def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
     return "unpriced" if to_int((agg or {}).get("total_tokens")) > 0 else "no_tokens"
 
 
+_QB_COUNTER_KEYS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "total_tokens")
+
+
+def empty_quota_breakdown(*, exclude_included_quota: bool = False) -> dict:
+    excl = bool(exclude_included_quota)
+    return {
+        "mode": "overage_only" if excl else "bill_all",
+        "exclude_included_quota": excl,
+        "included_quota": {
+            "requests": 0, "input_tokens": 0, "output_tokens": 0,
+            "cached_tokens": 0, "total_tokens": 0,
+            "list_cost": 0.0, "billed_cost": 0.0, "waived_cost": 0.0,
+        },
+        "overage": {
+            "requests": 0, "input_tokens": 0, "output_tokens": 0,
+            "cached_tokens": 0, "total_tokens": 0,
+            "list_cost": 0.0, "billed_cost": 0.0,
+        },
+    }
+
+
+def _split_model_quota(agg: dict) -> tuple[dict | None, dict | None]:
+    """Splits one model aggregate into (included_quota_agg, overage_agg) for visibility & billing breakdown."""
+    agg = agg or {}
+    if agg.get("surface") == "gemini_enterprise" and to_int(agg.get("total_tokens")) <= 0:
+        return None, None
+    traffic = agg.get("by_traffic") or {}
+    inc_raw = traffic.get(INCLUDED_QUOTA_TRAFFIC)
+    inc_agg = None
+    if isinstance(inc_raw, dict):
+        ir = max(0, to_int(inc_raw.get("requests")))
+        ii = max(0, to_int(inc_raw.get("input_tokens")))
+        io = max(0, to_int(inc_raw.get("output_tokens")))
+        ic = max(0, to_int(inc_raw.get("cached_tokens")))
+        icw = max(0, to_int(inc_raw.get("cache_write_tokens")))
+        it = max(0, to_int(inc_raw.get("total_tokens")))
+        if it == 0 and (ii or io):
+            it = ii + io
+        if ir or it or ii or io:
+            inc_bucket = {"requests": ir, "input_tokens": ii, "output_tokens": io,
+                          "cached_tokens": ic, "cache_write_tokens": icw, "total_tokens": it}
+            inc_agg = dict(inc_bucket, by_traffic={INCLUDED_QUOTA_TRAFFIC: dict(inc_bucket)})
+
+    other_traffic = {t: dict(v) for t, v in traffic.items() if t != INCLUDED_QUOTA_TRAFFIC and isinstance(v, dict)}
+    bkeys = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "total_tokens")
+    all_sum = {k: sum(max(0, to_int(v.get(k))) for v in traffic.values() if isinstance(v, dict)) for k in bkeys}
+    rem = {k: max(0, to_int(agg.get(k)) - all_sum[k]) for k in bkeys}
+    if inc_agg is not None and not other_traffic and rem["total_tokens"] == 0 and rem["input_tokens"] == 0 and rem["output_tokens"] == 0:
+        rem["requests"] = 0
+    ov_counts = {k: sum(max(0, to_int(v.get(k))) for v in other_traffic.values()) + rem[k] for k in bkeys}
+    if ov_counts["total_tokens"] == 0 and (ov_counts["input_tokens"] or ov_counts["output_tokens"]):
+        ov_counts["total_tokens"] = ov_counts["input_tokens"] + ov_counts["output_tokens"]
+    ov_agg = None
+    if any(ov_counts.values()):
+        ov_agg = dict(ov_counts)
+        if other_traffic:
+            ov_agg["by_traffic"] = other_traffic
+        for lk in ("long_requests", "long_input_tokens", "long_output_tokens", "long_cached_tokens"):
+            if agg.get(lk):
+                ov_agg[lk] = to_int(agg.get(lk))
+        if agg.get("extra"):
+            ov_agg["extra"] = dict(agg["extra"])
+    return inc_agg, ov_agg
+
+
+def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
+    """Computes Regular Quota (`included_quota`) vs Overage (`overage`) usage & cost breakdown."""
+    exclude = bool(pricing.exclude_included_quota) if pricing is not None else False
+    if not rec:
+        return empty_quota_breakdown(exclude_included_quota=exclude)
+    bill_all_p = (Pricing(
+        currency=pricing.currency, input_per_million=pricing.input_per_million,
+        output_per_million=pricing.output_per_million, models=pricing.models,
+        cached_models=pricing.cached_models, source=pricing.source,
+        table=pricing.table, provisioned=pricing.provisioned, exclude_included_quota=False,
+    ) if pricing is not None else None)
+
+    inc_parts, ov_parts = {}, {}
+    inc_c = {k: 0 for k in _QB_COUNTER_KEYS}
+    ov_c = {k: 0 for k in _QB_COUNTER_KEYS}
+    parts = list((rec.get("by_model") or {}).items())
+    if not parts:
+        parts = [(None, rec)]
+    for model, agg in parts:
+        inc_agg, ov_agg = _split_model_quota(agg)
+        if inc_agg is not None:
+            for k in _QB_COUNTER_KEYS:
+                inc_c[k] += inc_agg[k]
+            inc_parts[model] = inc_agg
+        if ov_agg is not None:
+            for k in _QB_COUNTER_KEYS:
+                ov_c[k] += ov_agg[k]
+            ov_parts[model] = ov_agg
+
+    if inc_c["total_tokens"] == 0:
+        inc_list = 0.0
+    elif bill_all_p is not None and bill_all_p.configured:
+        inc_rec = {"by_model": inc_parts} if None not in inc_parts else inc_parts[None]
+        inc_list, _ = estimate_cost(inc_rec, bill_all_p)
+    else:
+        inc_list = None
+
+    if ov_c["total_tokens"] == 0:
+        ov_list = 0.0
+    elif bill_all_p is not None and bill_all_p.configured:
+        ov_rec = {"by_model": ov_parts} if None not in ov_parts else ov_parts[None]
+        ov_list, _ = estimate_cost(ov_rec, bill_all_p)
+    else:
+        ov_list = None
+
+    if exclude:
+        inc_billed = 0.0
+        inc_waived = round(float(inc_list), 6) if inc_list is not None else 0.0
+    else:
+        inc_billed = inc_list
+        inc_waived = 0.0
+
+    return {
+        "mode": "overage_only" if exclude else "bill_all",
+        "exclude_included_quota": exclude,
+        "included_quota": {
+            **inc_c,
+            "list_cost": inc_list,
+            "billed_cost": inc_billed,
+            "waived_cost": inc_waived,
+        },
+        "overage": {
+            **ov_c,
+            "list_cost": ov_list,
+            "billed_cost": ov_list,
+        },
+    }
+
+
+def merge_quota_breakdowns(items, *, exclude_included_quota: bool = False) -> dict:
+    """Aggregates multiple `quota_breakdown` dicts into one summary breakdown."""
+    out = empty_quota_breakdown(exclude_included_quota=exclude_included_quota)
+    inc_list_vals, inc_billed_vals, ov_list_vals = [], [], []
+    waived_sum = 0.0
+    for qb in items or ():
+        if not isinstance(qb, dict):
+            continue
+        inc = qb.get("included_quota") or {}
+        ov = qb.get("overage") or {}
+        for k in _QB_COUNTER_KEYS:
+            out["included_quota"][k] += to_int(inc.get(k))
+            out["overage"][k] += to_int(ov.get(k))
+        if inc.get("list_cost") is not None:
+            inc_list_vals.append(float(inc["list_cost"]))
+        if inc.get("billed_cost") is not None:
+            inc_billed_vals.append(float(inc["billed_cost"]))
+        waived_sum += float(inc.get("waived_cost") or 0.0)
+        if ov.get("list_cost") is not None:
+            ov_list_vals.append(float(ov["list_cost"]))
+    if out["included_quota"]["total_tokens"] == 0:
+        out["included_quota"]["list_cost"] = 0.0
+        out["included_quota"]["billed_cost"] = 0.0
+    else:
+        out["included_quota"]["list_cost"] = round(sum(inc_list_vals), 6) if inc_list_vals else None
+        out["included_quota"]["billed_cost"] = (
+            0.0 if out["exclude_included_quota"]
+            else (round(sum(inc_billed_vals), 6) if inc_billed_vals else None)
+        )
+    out["included_quota"]["waived_cost"] = round(waived_sum, 6)
+    if out["overage"]["total_tokens"] == 0:
+        out["overage"]["list_cost"] = 0.0
+        out["overage"]["billed_cost"] = 0.0
+    else:
+        ov_sum = round(sum(ov_list_vals), 6) if ov_list_vals else None
+        out["overage"]["list_cost"] = ov_sum
+        out["overage"]["billed_cost"] = ov_sum
+    return out
+
+
 def source_summary(pricing: Pricing | None) -> dict:
     table = pricing.table if pricing else None
+    excl = bool(pricing.exclude_included_quota) if pricing else False
     return {
         "method": "log_token_counts_x_official_sku_prices",
         "billing_export": "not_used",
@@ -464,6 +644,8 @@ def source_summary(pricing: Pricing | None) -> dict:
         "official_sku_models": (table.counts or {}).get("catalog", 0) if table else 0,
         "override_models": len(pricing.models) if pricing else 0,
         "provisioned_throughput": pricing.provisioned if pricing else None,
+        "exclude_included_quota": excl,
+        "included_quota_mode": "overage_only" if excl else "bill_all",
         "currency": pricing.currency if pricing else None,
     }
 
@@ -593,6 +775,11 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
         except GcpError:
             table = None
     prov = str(p_cfg.get("provisioned_throughput_cost") or "on_demand").lower()
+    caps_cfg = (ctx.config.get("caps") or {}) if ctx is not None else {}
+    if "exclude_included_quota" in pol and pol["exclude_included_quota"] is not None:
+        exclude_inc = bool(pol["exclude_included_quota"])
+    else:
+        exclude_inc = bool(caps_cfg.get("exclude_included_quota", False))
     return Pricing(
         currency=currency,
         input_per_million=float(p_cfg.get("input_price_per_million") or 0),
@@ -602,4 +789,5 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
         source=source,
         table=table,
         provisioned=prov if prov in ("on_demand", "zero") else "on_demand",
+        exclude_included_quota=exclude_inc,
     )

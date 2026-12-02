@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.0] - 2026-12-02
+*BigQuery `insertId` 중복 제거, Antigravity 기본 쿼터(`REGULAR_QUOTA`) vs 초과분(Overage) 런타임 과금 토글(기본=전체 과금) 및 가시성, Chargeback 서피스 스코핑, 프로젝트 한도 설정 보존*
+*BigQuery `insertId` deduplication, Antigravity Regular Quota vs Overage runtime billing toggle (default=bill_all) + `quota_breakdown`, `/v1/billing/users?surface=`, and project-cap preservation*
+
+- **BigQuery 로그 싱크 중복 제거 (`insertId`)**: 동일 BigQuery 데이터셋으로 여러 Cloud Logging 싱크가 동시에 내보낼 때 2~3배 중복 집계되던 문제를 방지합니다. `TableSource.cte()` / `MultiTableSource.cte()`가 테이블 스키마에 `insertId` 컬럼이 있을 때 `QUALIFY ... ROW_NUMBER() OVER (PARTITION BY insertId, timestamp[, logName] ORDER BY receiveTimestamp) = 1`을 적용해 모든 로그 쿼리(`/v1/usage/users`, `/v1/usage/facts`, `/v1/caps/*`, `/v1/billing/users`)를 자동 보호하며 `insertId IS NULL`/빈 문자열 행은 그대로 보존합니다.
+- **Regular Quota vs Overage 런타임 정책 토글 + 전면 가시성 (`quota_breakdown`)**:
+  - `GET/PUT /v1/caps/policy`에 `exclude_included_quota`(기본 `false` = `bill_all`, 모든 토큰을 SKU 정가로 산정; `true` = `overage_only`, `REGULAR_QUOTA`를 `$0` 면제) 및 `antigravity_included_quota_values`(기본 `["REGULAR_QUOTA"]`)를 노출·영속화하고 정책 변경 시 모든 사용량/한도 캐시를 즉시 무효화합니다. 환경 변수 `EXCLUDE_INCLUDED_QUOTA` 지원.
+  - Antigravity 사용량은 과금 모드와 무관하게 항상 `by_traffic.included_quota` vs `by_traffic.overage`로 분리 집계되며, `/v1/usage/users`, `/v1/usage/users/{email}`, `/v1/caps/users`, `/v1/caps/users/{email}`, `/v1/billing/users`, `/v1/usage/facts` 전역에 일관된 `quota_breakdown`(`mode`, `exclude_included_quota`, `included_quota`, `overage`)과 `/v1/usage/facts`의 `quota_type`을 반환합니다.
+  - DEF-01 Direct-to-Vertex PayGo 엣지 케이스 수정: `labels.client`가 `antigravity`로 시작하는 Vertex `inference_request` 로그는 BAIC 1P 중복 복사본으로 오인해 버리지 않습니다.
+- **`GET /v1/billing/users?surface=` 서피스 스코핑**: `surface=all|antigravity|gemini_platform|gemini_enterprise` 쿼리 파라미터를 추가해 `projects[]`, `by_project[]`, `totals`를 요청 서피스로 엄격히 스코핑하고, 각 프로젝트 항목에 `by_surface` 요약을 제공합니다.
+- **프로젝트 한도 (`spend_caps.py`) 결함 수정**: `current_period()`가 정책 키 `reset_timezone` / `reset_day`를 올바르게 읽도록 수정하고, `PUT /v1/caps/projects/{project_id}`에서 `services` 또는 `exceptions`를 생략(`null`)하면 기존 저장값을 보존하도록 개선했습니다(명시적 리스트 전달 시 갱신, `exceptions: []`로 명시적 초기화 가능).
+
 ## [1.4.12] - 2026-12-02
 *존재하지 않는 계정 차단 시 조용히 누락되던 문제 가시화 + 설치 시 워크스페이스 시간대 지정*
 *Unresolvable principals are reported instead of dropped silently; installer --timezone*

@@ -107,6 +107,8 @@ DEFAULTS = {
         "inference_log": "businessaicode.googleapis.com%2Finference_response",
         "vertex_inference_log": "aiplatform.googleapis.com%2Finference_request",
         "vertex_user_header_label": "user",
+        "antigravity_included_quota_values": ["REGULAR_QUOTA"],
+        "exclude_included_quota": False,
         "vertex_logging_endpoint": "https://aiplatform.googleapis.com/v1beta1",
         "cap_scope": "total",
         "project_defaults": {},
@@ -439,6 +441,13 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         caps["usage_events_subscription"] = get("USAGE_EVENTS_SUBSCRIPTION")
     if env.get("SPEND_CAPS_ENABLED") is not None and env.get("SPEND_CAPS_ENABLED") != "":
         caps["spend_caps_enabled"] = _parse_bool(env["SPEND_CAPS_ENABLED"])
+    if env.get("EXCLUDE_INCLUDED_QUOTA") is not None and env.get("EXCLUDE_INCLUDED_QUOTA") != "":
+        caps["exclude_included_quota"] = _parse_bool(env["EXCLUDE_INCLUDED_QUOTA"])
+    if env.get("ANTIGRAVITY_INCLUDED_QUOTA_VALUES") is not None:
+        raw_qv = env["ANTIGRAVITY_INCLUDED_QUOTA_VALUES"]
+        caps["antigravity_included_quota_values"] = [
+            v.upper() for v in _split_csv(raw_qv) if re.match(r"^[A-Z0-9_]{1,64}$", v.upper())
+        ]
     if get("CAP_SCOPE") in ("total", "per_project"):
         caps["cap_scope"] = get("CAP_SCOPE")
     if get("VERTEX_USER_HEADER_LABEL"):

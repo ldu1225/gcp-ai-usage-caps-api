@@ -179,6 +179,8 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
         "cap_scope": policy.get("cap_scope") or "total",
         "project_defaults": dict(policy.get("project_defaults") or {}),
         "metered_surfaces": list(policy.get("metered_surfaces") or config.VALID_SERVICES),
+        "exclude_included_quota": bool(policy.get("exclude_included_quota", False)),
+        "antigravity_included_quota_values": list(usage_svc.agy_included_quota_values_from_policy(policy)),
         "current_window": {
             "start": win["start_iso"],
             "end": win["period_end_iso"],
@@ -287,6 +289,24 @@ def update_policy(ctx) -> dict:
         updates["project_defaults"] = _validate_project_caps(ctx, body["project_defaults"], "project_defaults")
     if "metered_surfaces" in body:
         updates["metered_surfaces"] = _validate_services(body["metered_surfaces"])
+    if "exclude_included_quota" in body:
+        if not isinstance(body["exclude_included_quota"], bool):
+            raise ApiError("bad_request", "Field 'exclude_included_quota' must be a boolean.")
+        updates["exclude_included_quota"] = body["exclude_included_quota"]
+    if "antigravity_included_quota_values" in body:
+        raw_qv = body["antigravity_included_quota_values"]
+        if not isinstance(raw_qv, list) or len(raw_qv) > 20:
+            raise ApiError("bad_request",
+                           "Field 'antigravity_included_quota_values' must be a list of up to 20 quota markers.")
+        clean_qv = []
+        for item in raw_qv:
+            if not isinstance(item, str) or not usage_svc._QUOTA_VALUE_RE.match(item.strip().upper()):  # pylint: disable=protected-access
+                raise ApiError("bad_request",
+                               "Invalid quota marker '%s' in 'antigravity_included_quota_values'." % str(item)[:64])
+            val = item.strip().upper()
+            if val not in clean_qv:
+                clean_qv.append(val)
+        updates["antigravity_included_quota_values"] = clean_qv
 
     def save(doc):
         pol = dict(doc.get("policy") or {})
@@ -306,6 +326,8 @@ def _invalidate_caps_caches(ctx):
     if getattr(ctx.app, "cache", None) is not None:
         ctx.app.cache.clear("caps_status")
         ctx.app.cache.clear("deny_policy")
+        ctx.app.cache.clear("usage")
+        ctx.app.cache.clear("usage_facts_atoms")
     try:
         from . import usage_events
         usage_events.TRACKER.drop_snapshot()
@@ -777,6 +799,9 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 "utilization_pct": round(p_ratio * 100.0, 2) if p_ratio is not None else None,
                 "limit": dict(_limit_view(pc, pt, pr, currency), source=lim_origin) if lim_origin else None,
                 "usage": _usage_view(prec, p_cost, p_partial, currency),
+                "quota_breakdown": (pricing_svc.quota_breakdown(prec, pricing) if usage_res.ok
+                                    else pricing_svc.empty_quota_breakdown(
+                                        exclude_included_quota=bool(pricing.exclude_included_quota))),
                 "remaining": _remaining(pc, pt, pr, prec, p_cost) if lim_origin else None,
                 "blocked_services": p_blocked,
             })
@@ -887,6 +912,9 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "limit": _limit_view(c_cap, t_cap, r_cap, currency) if scope == "total" else
                      dict(_limit_view(c_cap, t_cap, r_cap, currency), applies="per_project"),
             "usage": _usage_view(urec, est_cost, cost_partial, currency),
+            "quota_breakdown": (pricing_svc.quota_breakdown(urec, pricing) if usage_res.ok
+                                else pricing_svc.empty_quota_breakdown(
+                                    exclude_included_quota=bool(pricing.exclude_included_quota))),
             "remaining": _remaining(c_cap, t_cap, r_cap, urec, est_cost) if scope == "total" else
                          {"cost": None, "tokens": None, "requests": None},
             "projects": project_rows,
@@ -1112,6 +1140,9 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
             "total_tokens": 0, "estimated_cost": 0.0, "cost_partial": False,
             "currency": pol["currency"], "last_active": None,
         },
+        "quota_breakdown": pricing_svc.empty_quota_breakdown(
+            exclude_included_quota=bool(pol.get("exclude_included_quota", False)),
+        ),
         "remaining": {
             "cost": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
             "tokens": pol["token_cap"] if pol["token_cap"] > 0 else None,

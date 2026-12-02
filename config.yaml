@@ -51,8 +51,12 @@ caps:
   # (Gemini 1P overage / pay-as-you-go) and are counted once, under antigravity (labels.goog-originating-*).
   antigravity_vertex_origin_product_ids: ["48c6cd67-05ce-4112-a170-ad8e0c7c136c"]
   antigravity_vertex_origin_service_ids: ["a153-a454-6272"]
-  # Antigravity requests served from the seat's included quota: counted as usage, priced at 0 ([] disables).
+  # Antigravity requests served from the seat's included quota (always tracked separately in by_traffic.included_quota
+  # and quota_breakdown; billed at list price by default unless exclude_included_quota is true).
   antigravity_included_quota_values: ["REGULAR_QUOTA"]
+  # false (default, bill_all): bill all Antigravity tokens (including REGULAR_QUOTA) at list/override price while
+  # preserving full Regular vs Overage breakdown; true (overage_only): exempt included_quota at $0 and bill overage only.
+  exclude_included_quota: false
   vertex_logging_endpoint: "https://aiplatform.googleapis.com/v1beta1"
   cap_scope: "total"              # total (one cap across all projects) | per_project (cap applies in each project)
   project_defaults: {}            # {project_id: {cost_cap, token_cap, request_cap}} per-user cap inside one project

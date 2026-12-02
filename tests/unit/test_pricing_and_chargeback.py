@@ -83,13 +83,15 @@ class PricingAndChargebackTests(unittest.TestCase):
         self.assertEqual(alice["credit_applied"], 7.5)
         self.assertEqual(alice["chargeable"], 9.0)
 
-    def _report(self, entries):
+    def _report(self, entries, *, caps=None, params=None):
         from tests.unit.support import make_test_config
-        app, fake_gcp = build_test_app(cfg=make_test_config(workspace={"projects": ["proj-a"]}))
+        cfg = make_test_config(workspace={"projects": ["proj-a"]}, caps=caps or {})
+        app, fake_gcp = build_test_app(cfg=cfg)
         fake_gcp.log_entries = entries
         caller = auth.Caller("test", "test", "api_key", frozenset(["usage:read"]), "test")
         month_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
-        return chargeback.billing_users_report(svc_base.Ctx(app, app.config, caller, params={"month": month_str}))
+        qparams = dict({"month": month_str}, **(params or {}))
+        return chargeback.billing_users_report(svc_base.Ctx(app, app.config, caller, params=qparams))
 
     def test_license_credit_never_applies_to_gemini_platform_api_usage(self):
         from tests.unit.support import make_vertex_entry
@@ -108,11 +110,29 @@ class PricingAndChargebackTests(unittest.TestCase):
         included["jsonPayload"]["metadata"]["quotaType"] = "REGULAR_QUOTA"
         overage = make_inference_entry("dan@company.com", project="proj-a", model="gemini-test-pro",
                                        prompt=2_000_000, cand=500_000, ts=now, insert_id="agy-over")
-        report = self._report([included, overage])
-        dan = next(u for u in report["data"] if u["email"] == "dan@company.com")
-        # Included quota is priced at 0; the $7.50 overage is real pay-as-you-go spend, not covered by credit again.
-        self.assertEqual(dan["credit_applied"], 0.0)
-        self.assertEqual(dan["chargeable"], 7.5)
+        # 1) exclude_included_quota=True (overage_only): included quota ($15) waived at source; $7.50 overage is NOT
+        #    discounted a second time by the $10 license credit.
+        report_excl = self._report([included, overage], caps={"exclude_included_quota": True})
+        dan_excl = next(u for u in report_excl["data"] if u["email"] == "dan@company.com")
+        self.assertEqual(dan_excl["cost"], 7.5)
+        self.assertEqual(dan_excl["credit_applied"], 0.0)
+        self.assertEqual(dan_excl["chargeable"], 7.5)
+        self.assertEqual(dan_excl["quota_breakdown"]["mode"], "overage_only")
+        self.assertEqual(dan_excl["quota_breakdown"]["included_quota"]["list_cost"], 15.0)
+        self.assertEqual(dan_excl["quota_breakdown"]["included_quota"]["billed_cost"], 0.0)
+        self.assertEqual(dan_excl["quota_breakdown"]["included_quota"]["waived_cost"], 15.0)
+        self.assertEqual(dan_excl["quota_breakdown"]["overage"]["billed_cost"], 7.5)
+
+        # 2) Default exclude_included_quota=False (bill_all): full $22.50 billed, single $10 license credit applied.
+        report_all = self._report([included, overage])
+        dan_all = next(u for u in report_all["data"] if u["email"] == "dan@company.com")
+        self.assertEqual(dan_all["cost"], 22.5)
+        self.assertEqual(dan_all["credit_applied"], 10.0)
+        self.assertEqual(dan_all["chargeable"], 12.5)
+        self.assertEqual(dan_all["quota_breakdown"]["mode"], "bill_all")
+        self.assertEqual(dan_all["quota_breakdown"]["included_quota"]["billed_cost"], 15.0)
+        self.assertEqual(dan_all["quota_breakdown"]["included_quota"]["waived_cost"], 0.0)
+        self.assertEqual(dan_all["quota_breakdown"]["overage"]["billed_cost"], 7.5)
 
 
 if __name__ == "__main__":

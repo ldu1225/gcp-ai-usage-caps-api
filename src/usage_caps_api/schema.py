@@ -188,6 +188,28 @@ def project_filter_sql(schema: TableSchema | None, projects: list[str] | tuple[s
     return "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/') IN (%s)" % (lname, quoted)
 
 
+def dedup_qualify_sql(schema: TableSchema | None, time_col: str, alias: str = "t") -> str:
+    """Deduplicates repeated Cloud Logging sink exports in BigQuery by (insertId, timestamp[, logName]).
+
+    Multiple sinks targeting the same BigQuery dataset write identical copies of each LogEntry.
+    Rows with NULL or empty `insertId` are preserved untouched; schemas lacking an `insertId`
+    column (e.g. minimal offline test tables) emit no QUALIFY clause."""
+    if schema is None or not COLUMN_SEGMENT_RE.match(alias or ""):
+        return ""
+    ins = expr(alias, schema, "insertId", cast="STRING")
+    if not ins:
+        return ""
+    ts_col = "%s.%s" % (alias, quote_ident(time_col))
+    part = [ins, ts_col]
+    lname = expr(alias, schema, "logName", cast="STRING")
+    if lname:
+        part.append(lname)
+    recv = expr(alias, schema, "receiveTimestamp", cast="TIMESTAMP")
+    order_col = recv or ts_col
+    return ("QUALIFY %s IS NULL OR %s = '' OR ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) = 1"
+            % (ins, ins, ", ".join(part), order_col))
+
+
 class TableSource:
     def __init__(self, project: str, dataset: str, table: str, schema: TableSchema,
                  *, sharded: bool = False, created=None, filter_projects=None, location: str | None = None,
@@ -216,10 +238,11 @@ class TableSource:
                 return node.name
         return self.schema.first_timestamp() or "timestamp"
 
-    def cte(self, name: str, *, start: str = "start_ts", end: str = "end_ts",
-            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
+    def _select_sql(self, *, start: str = "start_ts", end: str = "end_ts",
+                    sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
         ref = table_ref(self.project, self.dataset, self.table + "_*" if self.sharded else self.table)
-        ts = quote_ident(self.time_column())
+        time_col = self.time_column()
+        ts = quote_ident(time_col)
         clauses = ["t.%s >= @%s" % (ts, start), "t.%s < @%s" % (ts, end)]
         if self.sharded:
             clauses.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % (sfx_start, sfx_end))
@@ -228,7 +251,14 @@ class TableSource:
         pfilt = project_filter_sql(self.schema, self.filter_projects, alias="t")
         if pfilt:
             clauses.append(pfilt)
-        return "%s AS (SELECT * FROM %s t WHERE %s)" % (quote_ident(name), ref, " AND ".join(clauses))
+        qualify = dedup_qualify_sql(self.schema, time_col, alias="t")
+        q_clause = (" " + qualify) if qualify else ""
+        return "SELECT * FROM %s t WHERE %s%s" % (ref, " AND ".join(clauses), q_clause)
+
+    def cte(self, name: str, *, start: str = "start_ts", end: str = "end_ts",
+            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
+        return "%s AS (%s)" % (quote_ident(name), self._select_sql(
+            start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end))
 
 
 class MultiTableSource:
@@ -272,12 +302,8 @@ class MultiTableSource:
             return self.sources[0].cte(name, start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end)
         parts = []
         for src in self.sources:
-            ref = table_ref(src.project, src.dataset, src.table + "_*" if src.sharded else src.table)
-            ts = quote_ident(src.time_column())
-            clauses = ["t.%s >= @%s" % (ts, start), "t.%s < @%s" % (ts, end)]
-            if src.sharded:
-                clauses.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % (sfx_start, sfx_end))
-            parts.append("SELECT * FROM %s t WHERE %s" % (ref, " AND ".join(clauses)))
+            sel = src._select_sql(start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end)  # pylint: disable=protected-access
+            parts.append("(%s)" % sel if "QUALIFY " in sel else sel)
         return "%s AS (%s)" % (quote_ident(name), "\nUNION ALL ".join(parts))
 
 

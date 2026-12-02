@@ -63,10 +63,11 @@ AGY_ORIGIN_PRODUCT_LABEL = "goog-originating-logical-product-id"
 AGY_ORIGIN_SERVICE_LABEL = "goog-originating-service-id"
 DEFAULT_AGY_ORIGIN_PRODUCT_IDS = ("48c6cd67-05ce-4112-a170-ad8e0c7c136c",)
 DEFAULT_AGY_ORIGIN_SERVICE_IDS = ("a153-a454-6272",)
-# Antigravity requests served from the seat's included (free) quota are logged with this quota marker. They are
-# counted as usage (traffic `included_quota`) but carry no per-token list cost
-# (override: caps.antigravity_included_quota_values; an empty list disables the split).
+# Antigravity requests served from the seat's included quota are logged with this quota marker. They are ALWAYS
+# tracked in `by_traffic.included_quota` vs `by_traffic.overage` for full visibility; billed at SKU list price by
+# default (`exclude_included_quota: false`) or waived at $0 when `exclude_included_quota: true`.
 INCLUDED_QUOTA_TRAFFIC = pricing_svc.INCLUDED_QUOTA_TRAFFIC
+OVERAGE_TRAFFIC = pricing_svc.OVERAGE_TRAFFIC
 DEFAULT_AGY_INCLUDED_QUOTA_VALUES = ("REGULAR_QUOTA",)
 _ORIGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,99}$")
 _QUOTA_VALUE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
@@ -211,24 +212,44 @@ def agy_origin_ids(ctx=None) -> tuple[tuple[str, ...], tuple[str, ...]]:
                         _ORIGIN_ID_RE))
 
 
+def agy_included_quota_values_from_policy(policy: dict | None) -> tuple[str, ...]:
+    """Sanitizes `antigravity_included_quota_values` from a policy/caps dict (preserving an explicit empty list)."""
+    raw = policy.get("antigravity_included_quota_values") if isinstance(policy, dict) and "antigravity_included_quota_values" in policy else None
+    return _value_list(raw, DEFAULT_AGY_INCLUDED_QUOTA_VALUES, _QUOTA_VALUE_RE, upper=True)
+
+
 def agy_included_quota_values(ctx=None) -> tuple[str, ...]:
-    """Quota markers of Antigravity requests served from the seat's included (free) quota."""
-    return _value_list(_caps_cfg(ctx).get("antigravity_included_quota_values"), DEFAULT_AGY_INCLUDED_QUOTA_VALUES,
-                       _QUOTA_VALUE_RE, upper=True)
+    """Quota markers of Antigravity requests served from the seat's included quota (runtime policy > static config)."""
+    if ctx is not None and getattr(ctx, "store", None) is not None:
+        try:
+            from . import caps as caps_svc
+            pol = caps_svc.effective_policy(ctx)
+            if isinstance(pol, dict) and "antigravity_included_quota_values" in pol:
+                return agy_included_quota_values_from_policy(pol)
+        except Exception:  # pylint: disable=broad-except
+            pass
+    return agy_included_quota_values_from_policy(_caps_cfg(ctx))
 
 
 def is_agy_origin(labels, ids: tuple | None = None) -> bool:
-    """True when a Gemini Platform log entry's labels mark it as an Antigravity-originated request."""
+    """True when a Gemini Platform log entry's labels mark it as a BAIC 1P Antigravity-originated copy.
+
+    Direct-to-Vertex PayGo calls (`auth_method=adc`, which emit NO `businessaicode` log) carry
+    `labels.client` starting with `antigravity` and MUST NOT be dropped as duplicates."""
     if not isinstance(labels, dict):
         return False
     products, services = ids if ids is not None else (DEFAULT_AGY_ORIGIN_PRODUCT_IDS, DEFAULT_AGY_ORIGIN_SERVICE_IDS)
     norm = {str(k).strip().lower().replace("_", "-"): str(v).strip() for k, v in labels.items()
             if isinstance(v, (str, int)) and not isinstance(v, bool)}
+    if norm.get("client", "").lower().startswith("antigravity"):
+        return False
     return (norm.get(AGY_ORIGIN_PRODUCT_LABEL) in set(products)) or (norm.get(AGY_ORIGIN_SERVICE_LABEL) in set(services))
 
 
 def agy_origin_sql(schema, alias: str = "t", ids: tuple | None = None) -> str | None:
-    """BigQuery boolean for the same test (sink columns: `labels.goog_originating_*`), or None if absent."""
+    """BigQuery boolean for the same test (sink columns: `labels.goog_originating_*`), or None if absent.
+
+    Direct-to-Vertex PayGo calls carrying `labels.client` starting with `antigravity` are preserved."""
     products, services = ids if ids is not None else (DEFAULT_AGY_ORIGIN_PRODUCT_IDS, DEFAULT_AGY_ORIGIN_SERVICE_IDS)
     parts = []
     for label, vals in ((AGY_ORIGIN_PRODUCT_LABEL, products), (AGY_ORIGIN_SERVICE_LABEL, services)):
@@ -236,7 +257,13 @@ def agy_origin_sql(schema, alias: str = "t", ids: tuple | None = None) -> str | 
         clean = [v for v in vals if _ORIGIN_ID_RE.match(v)]
         if col and clean:
             parts.append("IFNULL(%s, '') IN (%s)" % (col, ", ".join("'%s'" % v for v in clean)))
-    return "(%s)" % " OR ".join(parts) if parts else None
+    if not parts:
+        return None
+    origin = "(%s)" % " OR ".join(parts)
+    client_col = expr(alias, schema, "labels.client", cast="STRING")
+    if client_col:
+        return "(%s AND NOT STARTS_WITH(LOWER(IFNULL(%s, '')), 'antigravity'))" % (origin, client_col)
+    return origin
 
 
 def _has_marker(obj, wanted: frozenset, depth: int = 0) -> bool:
@@ -657,7 +684,7 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
             thoughts=to_int(row.get("thoughts_tokens")),
             long={k: to_int(row.get(k)) for k in LONG_COUNTERS},
             ts=rl, raw_principal=row.get("principal"),
-            traffic=INCLUDED_QUOTA_TRAFFIC if row.get("included") is True else None,
+            traffic=INCLUDED_QUOTA_TRAFFIC if row.get("included") is True else OVERAGE_TRAFFIC,
         )
         if model and isinstance(row.get("first_ts"), dt.datetime):
             usage._see_model(model, pub, "antigravity", rp, person, 0, 0, row["first_ts"])  # pylint: disable=protected-access
@@ -780,7 +807,7 @@ def parse_agy_entry(entry: dict, long_ctx: int, included_values: tuple | None = 
         "long_requests": 1 if is_long else 0, "long_input_tokens": prompt if is_long else 0,
         "long_output_tokens": max(total - prompt, cand + thoughts, 0) if is_long else 0,
         "long_cached_tokens": cached if is_long else 0},
-        traffic=INCLUDED_QUOTA_TRAFFIC if included else None)
+        traffic=INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
     return {"raw_principal": raw_principal, "person": identity.person_key(raw_principal), "publisher": pub,
             "model": model or "unspecified", "counts": counts, "included_quota": included,
             "ts": timeutil.parse_rfc3339(entry.get("timestamp")),
@@ -1849,6 +1876,7 @@ def _format_user_row(email: str, rec: dict, pricing: pricing_svc.Pricing) -> dic
         row = {"project": proj}
         row.update(_public_counts(prec))
         row.update(estimated_cost=p_cost, cost_partial=p_partial,
+                   quota_breakdown=pricing_svc.quota_breakdown(prec, pricing),
                    models=sorted((prec.get("by_model") or {}).keys()))
         by_project_list.append(row)
     out = {
@@ -1865,6 +1893,7 @@ def _format_user_row(email: str, rec: dict, pricing: pricing_svc.Pricing) -> dic
         "estimated_cost": est_cost,
         "cost_partial": partial,
         "currency": pricing.currency if est_cost is not None else None,
+        "quota_breakdown": pricing_svc.quota_breakdown(rec, pricing),
         "by_model": model_rows(rec.get("by_model"), pricing),
         "by_surface": {s: _public_counts(v) for s, v in sorted((rec.get("by_surface") or {}).items())},
         "by_project": by_project_list,
@@ -1939,6 +1968,9 @@ def list_user_usage(ctx) -> dict:
         "total_requests": sum(r["requests"] for r in rows),
         "total_tokens": sum(r["total_tokens"] for r in rows),
         "total_estimated_cost": round(sum(total_cost), 6) if total_cost else None,
+        "quota_breakdown": pricing_svc.merge_quota_breakdowns(
+            [r["quota_breakdown"] for r in rows], exclude_included_quota=bool(pricing.exclude_included_quota),
+        ),
         "unattributed_requests": sum(int(p.get("requests") or 0) for p in usage.unattributed.values()),
         "unattributed_tokens": sum(int(p.get("total_tokens") or 0) for p in usage.unattributed.values()),
         "unattributed_estimated_cost": round(sum(c for c in un_cost if c), 6) if any(un_cost) else None,

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.4.12
+  version: 1.5.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -166,6 +166,7 @@ paths:
                       total_requests: { type: integer }
                       total_tokens: { type: integer }
                       total_estimated_cost: { type: ["number", "null"] }
+                      quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                       unattributed_requests: { type: integer }
                       unattributed_tokens: { type: integer }
                       unattributed_estimated_cost: { type: ["number", "null"] }
@@ -236,9 +237,8 @@ paths:
         allocation (largest remainder) so per-user, per-project, and grand totals always agree to the cent.
         Gemini Platform usage without a person is listed per project under `unattributed`.
         `credit_applied` (mode `credit_share`, USD): the per-user license credit (`caps.credit_per_user_month`) offsets
-        Gemini model cost in Antigravity only (never Gemini Platform API or Gemini Enterprise usage), and is 0 for a
-        user whose seat-included quota traffic (REGULAR_QUOTA) is in the logs, because Google already applied the
-        credit at the source and that usage is priced at 0.
+        Gemini model cost in Antigravity only (never Gemini Platform API or Gemini Enterprise usage), and is 0 when
+        `exclude_included_quota` is `true` and seat-included quota traffic (REGULAR_QUOTA) was already waived at source.
       parameters:
         - name: month
           in: query
@@ -246,6 +246,13 @@ paths:
         - name: project
           in: query
           schema: { type: string }
+        - name: surface
+          in: query
+          schema:
+            type: string
+            enum: [all, antigravity, gemini_platform, gemini_enterprise]
+            default: all
+          description: "Optional surface filter; strictly scopes user rows, projects[], by_project[], totals, and unattributed[] to the requested surface"
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
@@ -262,6 +269,7 @@ paths:
                 properties:
                   object: { type: string, enum: [list] }
                   month: { type: string }
+                  surface: { type: string, enum: [all, antigravity, gemini_platform, gemini_enterprise] }
                   currency: { type: string }
                   allocation_mode: { type: string, enum: [credit_share, list] }
                   complete: { type: boolean }
@@ -1055,11 +1063,11 @@ paths:
                 services:
                   type: array
                   items: { type: string, enum: [gemini_platform, antigravity, gemini_enterprise] }
-                  description: "AI surfaces blocked on breach in log_iam_deny mode (default: all 3)"
+                  description: "AI surfaces blocked on breach in log_iam_deny mode (default: all 3 on create; omitted/null preserves existing value on update)"
                 exceptions:
                   type: array
                   items: { type: string }
-                  description: "Extra principals exempted from `gcp-ai-caps-project-cap` (control-plane SAs are always exempt)"
+                  description: "Extra principals exempted from `gcp-ai-caps-project-cap` (control-plane SAs are always exempt; omitted/null preserves existing value on update, explicit [] clears)"
                 reset_lift: { type: boolean, default: false, description: "Clear an active current-month lift" }
                 apply: { type: boolean, default: true }
                 dryRun: { type: boolean, default: false }
@@ -2179,6 +2187,7 @@ components:
         estimated_cost: { type: ["number", "null"] }
         cost_partial: { type: boolean }
         currency: { type: ["string", "null"] }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         by_model:
           type: array
           items:
@@ -2223,6 +2232,7 @@ components:
         utilization_pct: { type: ["number", "null"] }
         limit: { type: ["object", "null"], description: "source = user_project_cap | project_default | per_project_scope" }
         usage: { type: object }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         remaining: { type: ["object", "null"] }
         blocked_services: { type: array, items: { type: string } }
         enforcement_status:
@@ -2240,6 +2250,8 @@ components:
         official_sku_models: { type: integer }
         override_models: { type: integer }
         provisioned_throughput: { type: ["string", "null"], enum: [on_demand, zero, null] }
+        exclude_included_quota: { type: boolean }
+        included_quota_mode: { type: string, enum: [bill_all, overage_only] }
         currency: { type: ["string", "null"] }
 
     PricingRow:
@@ -2333,7 +2345,7 @@ components:
       description: One list-price line (official Catalog SKU or contract override) x log token count
       properties:
         model: { type: string }
-        tier: { type: string, description: "on_demand | flex | priority | batch | provisioned | long_context" }
+        tier: { type: string, description: "on_demand | flex | priority | batch | provisioned | long_context | overage | included_quota" }
         component: { type: string, enum: [input, cached_input, cache_write, output, audio_input, image_input, video_input, audio_output, image_output] }
         sku_id: { type: ["string", "null"], description: "Cloud Billing Catalog SKU id; null for contract overrides" }
         sku: { type: ["string", "null"], description: "services/{service}/skus/{sku_id}" }
@@ -2405,6 +2417,8 @@ components:
         cost_partial: { type: boolean }
         currency: { type: ["string", "null"] }
         cost_basis: { type: string, description: "official_sku | override | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
+        quota_type: { type: ["string", "null"], enum: [included_quota, overage, mixed, null], description: "Antigravity quota classification for this fact (null for non-Antigravity rows)" }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         billing: { type: array, items: { $ref: "#/components/schemas/CostLine" } }
 
     UsageExport:
@@ -2430,6 +2444,43 @@ components:
         cache_write_tokens: { type: integer }
         total_tokens: { type: integer }
 
+    QuotaBreakdownBucket:
+      type: object
+      properties:
+        requests: { type: integer }
+        input_tokens: { type: integer }
+        output_tokens: { type: integer }
+        cached_tokens: { type: integer }
+        total_tokens: { type: integer }
+        list_cost: { type: ["number", "null"] }
+        billed_cost: { type: ["number", "null"] }
+        waived_cost: { type: number }
+
+    QuotaBreakdown:
+      type: object
+      description: "Regular Quota (included_quota / REGULAR_QUOTA) vs Overage usage and cost breakdown"
+      properties:
+        mode: { type: string, enum: [bill_all, overage_only] }
+        exclude_included_quota: { type: boolean }
+        included_quota: { $ref: "#/components/schemas/QuotaBreakdownBucket" }
+        overage:
+          type: object
+          properties:
+            requests: { type: integer }
+            input_tokens: { type: integer }
+            output_tokens: { type: integer }
+            cached_tokens: { type: integer }
+            total_tokens: { type: integer }
+            list_cost: { type: ["number", "null"] }
+            billed_cost: { type: ["number", "null"] }
+
+    SurfaceBillingSummary:
+      type: object
+      properties:
+        requests: { type: integer }
+        total_tokens: { type: integer }
+        cost: { type: ["number", "null"] }
+
     UserBillingRow:
       type: object
       properties:
@@ -2441,8 +2492,11 @@ components:
         cached_tokens: { type: integer }
         total_tokens: { type: integer }
         cost: { type: ["number", "null"] }
+        cost_partial: { type: boolean }
         credit_applied: { type: ["number", "null"] }
         chargeable: { type: ["number", "null"] }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
+        by_model: { type: array, items: { type: object } }
         projects: { type: array, items: { type: object } }
 
     ProjectBillingRow:
@@ -2455,6 +2509,9 @@ components:
         cost: { type: ["number", "null"] }
         credit_applied: { type: ["number", "null"] }
         chargeable: { type: ["number", "null"] }
+        by_surface:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/SurfaceBillingSummary" }
 
     CapPolicy:
       type: object
@@ -2483,6 +2540,15 @@ components:
         cap_scope: { type: string, enum: [total, per_project] }
         project_defaults: { type: object, additionalProperties: { $ref: "#/components/schemas/CapTriplet" } }
         metered_surfaces: { type: array, items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] } }
+        exclude_included_quota:
+          type: boolean
+          default: false
+          description: "false (default, bill_all) bills all Antigravity tokens including REGULAR_QUOTA at SKU list price; true (overage_only) waives included_quota at $0 and bills only overage"
+        antigravity_included_quota_values:
+          type: array
+          items: { type: string }
+          default: ["REGULAR_QUOTA"]
+          description: "Antigravity metadata.quotaType markers classified as included_quota for visibility and optional waiver"
         current_window: { type: object }
 
     CapPolicyUpdate:
@@ -2517,6 +2583,14 @@ components:
         metered_surfaces:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
+        exclude_included_quota:
+          type: boolean
+          description: "false (default, bill_all) bills all Antigravity tokens at list price; true (overage_only) waives REGULAR_QUOTA at $0"
+        antigravity_included_quota_values:
+          type: array
+          maxItems: 20
+          items: { type: string, pattern: "^[A-Z0-9_]{1,64}$" }
+          description: "Antigravity quotaType values classified as included_quota ([] disables classification)"
 
     UserCap:
       type: object
@@ -2574,6 +2648,7 @@ components:
         utilization_pct: { type: ["number", "null"] }
         limit: { type: object }
         usage: { type: object }
+        quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         remaining: { type: object }
         restore_at: { type: ["string", "null"], format: date-time }
         rule: { type: ["object", "null"] }

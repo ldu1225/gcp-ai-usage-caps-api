@@ -203,8 +203,8 @@ def _invalidate_live_caps(ctx) -> None:
 def current_period(ctx, policy: dict | None = None, now: dt.datetime | None = None) -> tuple[str, dt.datetime, dt.datetime]:
     """Current monthly settlement period (YYYY-MM, start_utc, end_utc) in the policy timezone."""
     pol = policy or {}
-    tz = str(pol.get("timezone") or ctx.tz_name or "UTC")
-    day = int(pol.get("reset_day_of_month") or 1)
+    tz = str(pol.get("reset_timezone") or pol.get("timezone") or ctx.tz_name or "UTC")
+    day = int(pol.get("reset_day") or pol.get("reset_day_of_month") or 1)
     at = str(pol.get("reset_time") or "00:00")
     win = timeutil.period_window("monthly", "calendar", now=now, tz=tz, day=day, at=at)
     period_key = win["start"].astimezone(timeutil.get_zone(tz)).strftime("%Y-%m")
@@ -967,22 +967,37 @@ def put_project_cap(ctx) -> dict:
     action = str(body.get("action") or "hard_cap").strip().lower()
     if action not in ("hard_cap", "notify"):
         raise ApiError("bad_request", "Field 'action' must be 'hard_cap' or 'notify'.")
-    services = _validate_cap_services(body.get("services"))
-    exceptions = _validate_cap_exceptions(body.get("exceptions"))
+    has_services = "services" in body and body.get("services") is not None
+    has_exceptions = "exceptions" in body and body.get("exceptions") is not None
+    explicit_services = _validate_cap_services(body.get("services")) if has_services else None
+    explicit_exceptions = _validate_cap_exceptions(body.get("exceptions")) if has_exceptions else None
     do_apply = body.get("apply", True)
     dry_run = body.get("dryRun", body.get("dry_run", False))
     reset_lift = bool(body.get("reset_lift", False))
     if not isinstance(do_apply, bool) or not isinstance(dry_run, bool):
         raise ApiError("bad_request", "Fields 'apply' and 'dryRun' must be booleans.")
 
-    record = {
+    def _resolve_preserved(prev: dict) -> tuple[list[str], list[str]]:
+        if explicit_services is not None:
+            svcs = explicit_services
+        elif isinstance(prev.get("services"), list) and prev.get("services"):
+            svcs = _validate_cap_services(prev.get("services"))
+        else:
+            svcs = list(config.VALID_SERVICES)
+        if explicit_exceptions is not None:
+            excs = explicit_exceptions
+        elif isinstance(prev.get("exceptions"), list):
+            excs = list(prev["exceptions"])
+        else:
+            excs = []
+        return svcs, excs
+
+    base_record = {
         "project_id": project,
         "monthly_usd": amount if currency == "USD" else None,
         "amount": amount,
         "currency": currency,
         "action": action,
-        "services": services,
-        "exceptions": exceptions,
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
     }
@@ -990,7 +1005,8 @@ def put_project_cap(ctx) -> dict:
         def save(doc):
             projs = dict(doc.get("projects") or {})
             prev = projs.get(project) if isinstance(projs.get(project), dict) else {}
-            merged = dict(record)
+            svcs, excs = _resolve_preserved(prev)
+            merged = dict(base_record, services=svcs, exceptions=excs)
             if prev.get("lifted_period") and not reset_lift:
                 merged["lifted_period"] = prev["lifted_period"]
             if prev.get("enforced_period"):
@@ -1000,6 +1016,14 @@ def put_project_cap(ctx) -> dict:
             doc["projects"] = projs
             return merged
         record = ctx.store.mutate(PROJECT_CAPS_DOC, save)
+        services = list(record["services"])
+        exceptions = list(record["exceptions"])
+    else:
+        existing_doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
+        prev = (existing_doc.get("projects") or {}).get(project)
+        prev = prev if isinstance(prev, dict) else {}
+        services, exceptions = _resolve_preserved(prev)
+        record = dict(base_record, services=services, exceptions=exceptions)
 
     use_billing = billing_budget_mode(ctx.config)
     apply_result = None

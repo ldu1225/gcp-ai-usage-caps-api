@@ -201,7 +201,7 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
                                     cached=to_int(r.get("cached_tokens")), total=to_int(r.get("tokens")),
                                     thoughts=to_int(r.get("thoughts_tokens")), requests=to_int(r.get("requests")),
                                     long={k: to_int(r.get(k)) for k in usage.LONG_COUNTERS},
-                                    traffic=usage.INCLUDED_QUOTA_TRAFFIC if r.get("included") is True else None)
+                                    traffic=usage.INCLUDED_QUOTA_TRAFFIC if r.get("included") is True else usage.OVERAGE_TRAFFIC)
         a = _atom(r.get("hour") or r.get("last_ts"), "antigravity", person, "log_identity", counts,
                   project=r.get("project") or src.project, model=model or "unspecified", publisher=pub,
                   location=r.get("location"), client=r.get("client"), client_version=r.get("client_version"),
@@ -565,6 +565,21 @@ def format_fact(f: dict, granularity: str, pricing, *, computed_at: str, include
     row["cost_partial"] = partial
     row["currency"] = pricing.currency if (pricing is not None and cost is not None) else None
     row["cost_basis"] = bases[0] if len(bases) == 1 else "mixed"
+    qb = pricing_svc.quota_breakdown({"by_model": f["by_model"]}, pricing)
+    has_inc = qb["included_quota"]["requests"] > 0 or qb["included_quota"]["total_tokens"] > 0
+    has_ov = qb["overage"]["requests"] > 0 or qb["overage"]["total_tokens"] > 0
+    is_agy = ("antigravity" in f["surfaces"] or usage.INCLUDED_QUOTA_TRAFFIC in row["by_traffic"]
+              or usage.OVERAGE_TRAFFIC in row["by_traffic"])
+    if has_inc and has_ov:
+        qtype = "mixed"
+    elif has_inc:
+        qtype = "included_quota"
+    elif has_ov and is_agy:
+        qtype = "overage"
+    else:
+        qtype = None
+    row["quota_type"] = qtype
+    row["quota_breakdown"] = qb
     lines = []
     for m, rec in sorted(priced_models.items()):
         for ln in pricing_svc.cost_lines(m, rec, pricing):
@@ -654,7 +669,11 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
         "data_complete_through": iso(min(end, _floor(computed_dt - SETTLE_DELAY, "hour"))),
         "summary": {"facts": len(rows), "total_requests": sum(r["requests"] for r in rows),
                     "total_tokens": sum(r["total_tokens"] for r in rows),
-                    "total_list_cost": round(sum(costs), 6) if costs else None},
+                    "total_list_cost": round(sum(costs), 6) if costs else None,
+                    "quota_breakdown": pricing_svc.merge_quota_breakdowns(
+                        [r["quota_breakdown"] for r in rows],
+                        exclude_included_quota=bool(pricing.exclude_included_quota),
+                    )},
         "telemetry": {"attribution": attribution, "token_sources": got["token_sources"],
                       "truncated": bool(got["truncated"]), "cache_hit": not ran,
                       "excluded_duplicate_requests": {
