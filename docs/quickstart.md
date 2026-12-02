@@ -4,13 +4,13 @@
 > connect every dashboard to that one API with **its own scoped key**: the internal operations dashboard
 > ([`ai-control-plane`](https://github.com/ldu1225/ai-control-plane)), the ready-made customer console
 > ([`gcp-ai-usage-caps-console`](https://github.com/ldu1225/gcp-ai-usage-caps-console)), or your own portal or agent.
-> Save your own values once (section 3.1) and every command below can be pasted as is.
+> Only the hub project ID is required; save it once (section 3.1) and every command below can be pasted as is.
 
 이 문서는 처음 설치하는 분을 위한 안내서입니다. 순서대로 따라 하면 **Caps API를 한 번 설치하고**, 그 API 하나에
 **내부 운영 대시보드**와 **고객용 콘솔**(또는 직접 만든 포털)을 연결할 수 있습니다.
 
-**값은 한 번만 넣습니다.** [3.1](#31-내-값-한-번에-저장하기)에서 내 프로젝트 ID, 조직 ID, 리전을 파일 하나에 저장하면,
-그 뒤의 명령은 모두 고치지 않고 Cloud Shell에 그대로 붙여 넣으면 됩니다.
+**꼭 넣을 값은 허브 프로젝트 ID 하나입니다.** [3.1](#31-내-값-한-번에-저장하기)에서 한 번 저장하면 그 뒤의 명령은 고치지 않고
+Cloud Shell에 그대로 붙여 넣으면 됩니다. 조직 ID는 설치가 허브 프로젝트에서 자동으로 찾고, 결제 계정이나 릴리스 번호는 넣을 필요가 없습니다.
 
 ---
 
@@ -82,12 +82,8 @@ Caps API만 호출합니다.
 | PoC, 프로젝트 1개만 씀 | 그 프로젝트 | 없음 (허브 하나로 끝) |
 | 이미 플랫폼팀 공용 관리 프로젝트가 있음 | 그 공용 관리 프로젝트 | AI를 쓰는 프로젝트 전부 |
 
-새로 만든다면 이렇게 합니다(조직 관리자 또는 프로젝트 생성 권한 필요, 값은 [3.1](#31-내-값-한-번에-저장하기)에서 저장).
-
-```bash
-gcloud projects create "$HUB" --organization="$ORG_ID"
-gcloud billing projects link "$HUB" --billing-account="$BILLING_ACCOUNT"
-```
+새로 만든다면 Google Cloud 콘솔의 **프로젝트 만들기**에서 조직을 고르고 만든 뒤, **결제**에서 결제 계정을 연결합니다.
+이미 결제가 연결된 프로젝트를 허브로 쓰면 이 단계는 필요 없습니다. 결제가 빠져 있으면 1단계 점검이 연결 명령을 알려 줍니다.
 
 **허브는 이런 프로젝트가 좋습니다.**
 
@@ -123,32 +119,31 @@ gcloud billing projects link "$HUB" --billing-account="$BILLING_ACCOUNT"
 
 ### 3.1 내 값 한 번에 저장하기
 
-아래 블록에서 **오른쪽 값만 내 값으로 바꿔** Cloud Shell에 한 번 붙여 넣으세요. 값이 `~/caps-quickstart.env`에 저장되고,
+아래 블록에서 **`HUB` 값만 내 허브 프로젝트 ID로 바꿔** Cloud Shell에 한 번 붙여 넣으세요. 나머지는 필요할 때만 채웁니다. 값이 `~/caps-quickstart.env`에 저장되고,
 이 문서의 다른 명령은 모두 이 값을 그대로 씁니다. Cloud Shell이 끊겼다가 다시 열리면 `source ~/caps-quickstart.env`만 다시 실행합니다.
 
 ```bash
 cat > ~/caps-quickstart.env <<'EOF'
-export HUB="ai-governance-hub"                 # 허브 프로젝트 ID
-export SPOKES="team-a-prod,team-b-dev"         # 스포크 프로젝트 ID (쉼표로 구분, 공백 없이)
-export ORG_ID="123456789012"                   # 조직 ID (gcloud organizations list)
-export REGION="asia-northeast3"                # 리전 (Caps API · 대시보드 공통)
-export ADMIN_EMAIL="cloud-admin@company.com"   # 대시보드 관리자 · 쿼터 요청 연락처
-export BILLING_ACCOUNT="000000-000000-000000"  # 결제 계정 ID (허브를 새로 만들 때만)
-export FOLDER_ID="987654321"                   # 폴더 ID (폴더 단위로 설치할 때만)
-export CAPS_REF="v1.4.11"                      # 설치할 Caps API 릴리스
+export HUB="ai-governance-hub"     # [필수] 허브 프로젝트 ID
+export REGION="asia-northeast3"    # [기본값] 리전 (asia-northeast3 = 서울)
+export SPOKES=""                   # [선택] AI를 쓰는 다른 프로젝트 ID, 쉼표로 구분 (예: team-a-prod,team-b-dev)
+export ADMIN_EMAIL=""              # [선택] 대시보드 관리자 이메일 (비우면 지금 로그인한 계정)
+export FOLDER_ID=""                # [선택] 폴더 단위로 설치할 때만 폴더 ID
 EOF
 source ~/caps-quickstart.env && gcloud config set project "$HUB"
 ```
 
 값을 모르면 아래로 확인합니다.
 
-| 값 | 확인 방법 |
-|---|---|
-| `HUB`, `SPOKES` | `gcloud projects list --format="value(projectId)"` |
-| `ORG_ID` | `gcloud organizations list` |
-| `BILLING_ACCOUNT` | `gcloud billing accounts list` |
-| `FOLDER_ID` | `gcloud resource-manager folders list --organization="$ORG_ID"` |
-| `REGION` | 회사 리소스 위치 정책(`constraints/gcp.resourceLocations`)이 허용하는 리전 |
+| 값 | 꼭 넣나요? | 확인 방법 |
+|---|---|---|
+| `HUB` | **필수** | `gcloud projects list --format="value(projectId)"` |
+| `REGION` | 기본값 `asia-northeast3`(서울) | 회사 리소스 위치 정책(`constraints/gcp.resourceLocations`)이 허용하는 리전 |
+| `SPOKES` | 선택. 비우면 허브만 관리 | 위와 같은 목록에서 AI를 쓰는 프로젝트 |
+| `ADMIN_EMAIL` | 선택. 비우면 지금 로그인한 계정 | `gcloud config get-value account` |
+| `FOLDER_ID` | 선택. 폴더 단위 설치(5단계 B)에만 | `gcloud resource-manager folders list --organization=$(gcloud organizations list --format="value(name)" --limit=1)` |
+
+값이 비어 있으면 그 값을 쓰는 옵션(`--managed-projects`, `--admins` 등)은 명령에서 자동으로 빠집니다.
 
 ### 3.2 권한: 누가 무엇을 해야 하나
 
@@ -189,8 +184,8 @@ gcloud projects get-iam-policy "$HUB" --flatten="bindings[].members" \
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
-  --preflight-only --project "$HUB" --managed-projects "$SPOKES" --region "$REGION"
+CAPS_API_REF=v1.4.11 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.11/scripts/install.sh) \
+  --preflight-only --project "$HUB" --region "$REGION" ${SPOKES:+--managed-projects "$SPOKES"}
 ```
 
 결과는 `ready`, `ready_with_warnings`, `blocked` 중 하나입니다.
@@ -204,36 +199,27 @@ CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-us
 
 상황에 맞는 명령 **하나만** 실행합니다. 중간에 멈추면 원인을 고치고 **같은 명령을 다시 실행**하면 이어서 끝납니다.
 
-**A. 권장: 허브 + 스포크 여러 개 (조직 역할 포함)**
+**A. 기본: 허브 (+ 스포크가 있으면 함께)**
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
-  --project "$HUB" --managed-projects "$SPOKES" --region "$REGION" \
-  --org-id "$ORG_ID" --grant-org-roles \
-  --quota-contact-email "$ADMIN_EMAIL"
+CAPS_API_REF=v1.4.11 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.11/scripts/install.sh) \
+  --project "$HUB" --region "$REGION" --grant-org-roles \
+  ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"}
 ```
 
 **B. 폴더 아래 모든 프로젝트 (나중에 생기는 프로젝트 자동 포함)**
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
-  --project "$HUB" --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink --region "$REGION" \
-  --org-id "$ORG_ID" --grant-org-roles
-```
-
-**C. PoC: 프로젝트 하나**
-
-```bash
-source ~/caps-quickstart.env
-CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
-  --project "$HUB" --region "$REGION" --grant-org-roles
+CAPS_API_REF=v1.4.11 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.11/scripts/install.sh) \
+  --project "$HUB" --region "$REGION" --grant-org-roles \
+  --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink
 ```
 
 - 조직 관리자 권한이 없으면 `--grant-org-roles`를 빼고 설치합니다. 사용량·비용·한도·알림은 바로 동작하고, 차단은 조직 관리자가 출력된 명령을 실행한 뒤부터 동작합니다.
 - BigQuery 위치를 리전과 다르게 하려면 `--dataset-location US`처럼 붙입니다.
-- 설치 릴리스를 바꾸려면 3.1의 `CAPS_REF`만 바꾸면 됩니다.
+- 조직 ID는 허브 프로젝트에서 자동으로 찾습니다. 설치 버전은 검증된 릴리스로 고정되어 있습니다.
 
 ### 설치가 끝나면 확인할 것
 
@@ -302,8 +288,7 @@ source ~/caps-quickstart.env
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
   --project "$HUB" --region "$REGION" \
   --caps-api-url "$BASE" --caps-api-project "$HUB" \
-  --admins "$ADMIN_EMAIL" \
-  --link-projects "$SPOKES"
+  ${ADMIN_EMAIL:+--admins "$ADMIN_EMAIL"} ${SPOKES:+--link-projects "$SPOKES"}
 ```
 
 | 옵션 | 넣는 값 |
@@ -460,8 +445,8 @@ unset ADMIN H
 ```bash
 sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
 source ~/caps-quickstart.env
-CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/$CAPS_REF/scripts/install.sh") \
-  --project "$HUB" --managed-projects "$SPOKES" --region "$REGION" --org-id "$ORG_ID"
+CAPS_API_REF=v1.4.11 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.11/scripts/install.sh) \
+  --project "$HUB" --region "$REGION" --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"}
 ```
 
 폴더 스코프로 설치했다면 새 프로젝트는 자동 포함됩니다(실시간 이벤트 싱크와 Gemini Platform 추론 로그를 켜려면 한 번 더 실행).
@@ -478,14 +463,14 @@ CAPS_API_REF="$CAPS_REF" bash <(curl -fsSL "https://github.com/ldu1225/gcp-ai-us
 
 ### 11.3 버전 올리기
 
-3.1의 `CAPS_REF`를 새 릴리스 태그로 바꾸고 2단계 설치 명령을 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
+2단계 설치 명령의 `v1.4.11`(두 군데)을 새 릴리스 번호로 바꿔 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
 릴리스 노트: [CHANGELOG.md](../CHANGELOG.md).
 
 ### 11.4 삭제
 
 | 대상 | 방법 |
 |---|---|
-| Caps API | Caps API 저장소에서 `bash scripts/teardown.sh --project "$HUB" --managed-projects "$SPOKES"` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
+| Caps API | Caps API 저장소에서 `bash scripts/teardown.sh --project "$HUB" ${SPOKES:+--managed-projects "$SPOKES"}` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
 | AI Control Plane | 저장소 README의 [15. 삭제](https://github.com/ldu1225/ai-control-plane#15-삭제). Caps API와 그 안의 한도·차단은 지우지 않습니다 |
 | caps-console | `gcloud run services delete caps-dashboard --region "$REGION" --project "$HUB"` 후 시크릿 3개(`caps-dashboard-api-key`, `caps-dashboard-session-secret`, `caps-dashboard-admin-hash`) 삭제, 키는 `issue_api_key.sh --revoke`로 폐기 |
 
