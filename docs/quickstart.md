@@ -129,6 +129,7 @@ export REGION="asia-northeast3"    # [기본값] 리전 (asia-northeast3 = 서�
 export SPOKES=""                   # [선택] AI를 쓰는 다른 프로젝트 ID, 쉼표로 구분 (예: team-a-prod,team-b-dev)
 export ADMIN_EMAIL=""              # [선택] 대시보드 관리자 이메일 (비우면 지금 로그인한 계정)
 export FOLDER_ID=""                # [선택] 폴더 단위로 설치할 때만 폴더 ID
+export WORKER_POOL=""              # [선택] Cloud Build 기본 풀이 막힌 조직만: projects/P/locations/REGION/workerPools/W
 EOF
 source ~/caps-quickstart.env && gcloud config set project "$HUB"
 ```
@@ -142,8 +143,9 @@ source ~/caps-quickstart.env && gcloud config set project "$HUB"
 | `SPOKES` | 선택. 비우면 허브만 관리 | 위와 같은 목록에서 AI를 쓰는 프로젝트 |
 | `ADMIN_EMAIL` | 선택. 비우면 지금 로그인한 계정 | `gcloud config get-value account` |
 | `FOLDER_ID` | 선택. 폴더 단위 설치(5단계 B)에만 | `gcloud resource-manager folders list --organization=$(gcloud organizations list --format="value(name)" --limit=1)` |
+| `WORKER_POOL` | 선택. 조직 정책 `cloudbuild.allowedWorkerPools`나 VPC-SC 때문에 Cloud Build 기본 풀을 못 쓸 때만. 풀 리전은 `REGION`과 같아야 하고, 풀에서 PyPI(`pip install`)로 나갈 수 있어야 합니다 | `gcloud builds worker-pools list --region "$REGION" --format="value(name)"` |
 
-값이 비어 있으면 그 값을 쓰는 옵션(`--managed-projects`, `--admins` 등)은 명령에서 자동으로 빠집니다.
+값이 비어 있으면 그 값을 쓰는 옵션(`--managed-projects`, `--admins`, `--worker-pool` 등)은 명령에서 자동으로 빠집니다.
 
 ### 3.2 권한: 누가 무엇을 해야 하나
 
@@ -190,7 +192,9 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 
 결과는 `ready`, `ready_with_warnings`, `blocked` 중 하나입니다.
 
-- `blocked`: 빠진 권한·결제·정책이 고칠 명령과 함께 나옵니다. 명령을 실행하거나 담당자에게 전달한 뒤 다시 점검합니다.
+- `blocked`: 요약 줄의 **`자동조치불가`** 숫자를 봅니다.
+  - **`자동조치불가 0`이면 그대로 2단계로 넘어갑니다.** 새 프로젝트에서는 API 미활성화, 아직 없는 서비스 계정 권한 같은 항목이 FAIL로 나오지만 설치가 모두 자동으로 처리합니다(항목 설명에 "prepare.sh / deploy.sh … automatically"로 표시). 설치 중에도 같은 "차단됨" 안내가 한 번 나온 뒤 정상 완료됩니다.
+  - `자동조치불가`가 1 이상이면 그 항목에 나온 명령을 실행하거나 담당자(조직 관리자 등)에게 전달한 뒤 다시 점검합니다.
 - `ready_with_warnings`: 설치는 됩니다. 경고(예: 메타데이터 로깅 꺼짐, 조직 역할 없음)는 설치 후에 고쳐도 됩니다.
 
 ---
@@ -205,7 +209,8 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --grant-org-roles \
-  ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"}
+  ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"} \
+  ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 **B. 폴더 아래 모든 프로젝트 (나중에 생기는 프로젝트 자동 포함)**
@@ -214,7 +219,7 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --grant-org-roles \
-  --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink
+  --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 - 조직 관리자 권한이 없으면 `--grant-org-roles`를 빼고 설치합니다. 사용량·비용·한도·알림은 바로 동작하고, 차단은 조직 관리자가 출력된 명령을 실행한 뒤부터 동작합니다.
@@ -231,10 +236,12 @@ source ~/caps-quickstart.env
 BASE=$(gcloud run services describe gcp-ai-usage-caps-api --region "$REGION" --project "$HUB" --format 'value(status.url)')
 echo "export BASE=\"$BASE\"" >> ~/caps-quickstart.env && echo "$BASE"
 
-curl -s "$BASE/v1/health"                      # {"status":"ok","version":"1.4.12", ...}
+curl -s "$BASE/v1/health"; echo                # {"status":"ok","version":"1.4.12", ...}
 
 ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project="$HUB")
-curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN" | python3 -m json.tool | head -40
+curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN" \
+  | python3 -c 'import json,sys; print("readiness:", json.load(sys.stdin).get("overall"))'   # ready 또는 ready_with_warnings
+unset ADMIN
 ```
 
 > [!CAUTION]
@@ -289,7 +296,8 @@ source ~/caps-quickstart.env
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
   --project "$HUB" --region "$REGION" \
   --caps-api-url "$BASE" --caps-api-project "$HUB" \
-  ${ADMIN_EMAIL:+--admins "$ADMIN_EMAIL"} ${SPOKES:+--link-projects "$SPOKES"}
+  ${ADMIN_EMAIL:+--admins "$ADMIN_EMAIL"} ${SPOKES:+--link-projects "$SPOKES"} \
+  ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 | 옵션 | 넣는 값 |
@@ -298,6 +306,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `--caps-api-url` | 5단계에서 저장한 `$BASE` |
 | `--caps-api-project` | Caps API가 설치된 **허브**. 설치가 부트스트랩 키로 **이 대시보드 전용 키**(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`)를 발급해 Secret Manager(`ai-control-plane-caps-api-key`)에 바로 저장합니다. 화면에 출력하지 않고, 다시 실행하면 재사용합니다 |
 | `--link-projects` | 같이 볼 프로젝트 (Caps API 스포크와 같게 맞추면 화면이 일치합니다) |
+
+다시 실행할 때(같은 Cloud Shell)는 `--project`만 줘도 저장된 설정(`~/ai-control-plane/deploy.<프로젝트>.env`)을 재사용합니다. 다른 PC나 다른 관리자가 실행할 때는 위 명령을 그대로 다시 붙여 넣습니다.
 
 설치는 배포 전에 `GET /v1/health`와, 발급한 키로 `GET /v1/caps/policy`가 되는지 먼저 확인합니다.
 
@@ -315,14 +325,15 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 ```bash
 source ~/caps-quickstart.env
-git clone https://github.com/ldu1225/gcp-ai-usage-caps-console.git && cd gcp-ai-usage-caps-console
+cd ~ && { git -C gcp-ai-usage-caps-console pull -q 2>/dev/null \
+  || git clone -q https://github.com/ldu1225/gcp-ai-usage-caps-console.git; } && cd gcp-ai-usage-caps-console
 
 # 1) 콘솔 로그인 비밀번호 해시 만들기 (12자 이상, 입력값은 화면에 보이지 않음)
 export DASHBOARD_ADMIN_PASSWORD_HASH=$(python3 -c 'import getpass, sys; sys.path.insert(0, "."); from app.security import hash_password; print(hash_password(getpass.getpass("Admin password (12+ chars): ")))')
 
 # 2) 배포 (전용 키는 스크립트가 허브의 부트스트랩 키로 발급해 Secret Manager에 저장)
 PROJECT_ID="$HUB" CAPS_API_BASE_URL="$BASE" HUB_PROJECT="$HUB" SPOKE_PROJECTS="$SPOKES" \
-CAPS_API_PROJECT="$HUB" REGION="$REGION" bash deploy.sh
+CAPS_API_PROJECT="$HUB" REGION="$REGION" WORKER_POOL="$WORKER_POOL" bash deploy.sh
 ```
 
 | 변수 | 넣는 값 |
@@ -330,6 +341,7 @@ CAPS_API_PROJECT="$HUB" REGION="$REGION" bash deploy.sh
 | `PROJECT_ID` | 콘솔을 띄울 프로젝트 |
 | `CAPS_API_BASE_URL` | 5단계에서 저장한 `$BASE` |
 | `HUB_PROJECT`, `SPOKE_PROJECTS` | 화면의 프로젝트 필터에 보일 허브·스포크 (Caps API 설치 때와 같게) |
+| `WORKER_POOL` | 3.1의 값(비어 있으면 기본 풀). 기본 풀이 막혀 있는데 비어 있으면 스크립트가 바로 멈추고 알려 줍니다 |
 | `CAPS_API_PROJECT` | Caps API가 설치된 허브. 콘솔 전용 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `models:write`)를 발급해 `caps-dashboard-api-key`에 저장합니다 |
 
 마지막 줄에 콘솔 주소가 출력됩니다. 접속해서 1)에서 정한 비밀번호로 로그인합니다. 헤더의 **API 호출 보기** 버튼을
@@ -447,7 +459,8 @@ unset ADMIN H
 sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
-  --project "$HUB" --region "$REGION" --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"}
+  --project "$HUB" --region "$REGION" --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"} \
+  ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 폴더 스코프로 설치했다면 새 프로젝트는 자동 포함됩니다(실시간 이벤트 싱크와 Gemini Platform 추론 로그를 켜려면 한 번 더 실행).
@@ -491,7 +504,9 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 | 키 발급 실패 `Cannot read ...-bootstrap-key` | 대시보드 설치자에게 허브 시크릿 읽기 권한 없음 | 허브에서 `roles/secretmanager.secretAccessor` 부여 또는 관리자가 키를 발급해 전달 |
 | 점검이 `blocked` (결제) | 허브에 결제 계정 미연결 | 출력된 `gcloud billing projects link ...` 실행 |
 | 점검이 `blocked` (VPC-SC) | 경계 밖에서 실행했거나 허브·스포크 경계가 다름 | 출력된 액세스 수준·ingress 규칙 적용, 또는 경계 안에서 실행 |
-| 화면마다 날짜 경계가 다름 | Caps 정책 시간대와 대시보드 시간대 불일치 | 둘 다 `Asia/Seoul`처럼 맞춤 |
+| 화면마다 날짜 경계가 다름, 대시보드에 "시간대 불일치" 경고 | Caps API 사용량 집계 시간대(기본 UTC)와 대시보드 시간대 불일치 | 2단계 명령에 `--timezone Asia/Seoul`을 붙여 다시 실행 |
+| 빌드가 `builds:submit 503`, `constraint ... allowedWorkerPools`, VPC-SC `403 SecurityPolicyViolated`로 실패 | 조직 정책이나 VPC-SC가 Cloud Build 기본 풀을 막음 | 3.1의 `WORKER_POOL`에 허용된 비공개 풀(리전 = `REGION`)을 넣고 같은 명령을 다시 실행. 풀이 인터넷(PyPI)에 못 나가면 미리 빌드한 이미지를 `--image`로 지정 |
+| 대시보드 재설치 시 `CAPS_API_BASE_URL is required` | 이 PC에 저장된 설정(`~/ai-control-plane/deploy.<프로젝트>.env`)이 없음 | 7단계 명령을 `--caps-api-url`, `--caps-api-project`까지 그대로 다시 붙여 넣기 |
 
 ---
 
