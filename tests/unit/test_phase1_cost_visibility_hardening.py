@@ -323,6 +323,58 @@ class QuotaToggleAndBreakdownTests(unittest.TestCase):
         res2 = usage_events.handle_usage_event(_ctx(app, body=push2))
         self.assertEqual(res2["action"], "over_cap_manual_mode")
 
+    def test_merge_quota_breakdowns_preserves_none_when_unpriced_mixed_with_zero_token_row(self):
+        from usage_caps_api.services import pricing as pricing_svc
+        unpriced = pricing_svc.Pricing(currency="USD", source="auto", table=None, exclude_included_quota=False)
+        row_unpriced = pricing_svc.quota_breakdown({
+            "by_model": {
+                "unknown-future-model": {
+                    "surface": "antigravity",
+                    "requests": 2, "input_tokens": 200_000, "output_tokens": 40_000,
+                    "cached_tokens": 0, "total_tokens": 240_000,
+                    "by_traffic": {
+                        "included_quota": {"requests": 1, "input_tokens": 100_000, "output_tokens": 20_000,
+                                           "cached_tokens": 0, "cache_write_tokens": 0, "total_tokens": 120_000},
+                        "overage": {"requests": 1, "input_tokens": 100_000, "output_tokens": 20_000,
+                                    "cached_tokens": 0, "cache_write_tokens": 0, "total_tokens": 120_000},
+                    },
+                }
+            }
+        }, unpriced)
+        row_zero = pricing_svc.empty_quota_breakdown(exclude_included_quota=False)
+
+        merged_all = pricing_svc.merge_quota_breakdowns([row_unpriced, row_zero], exclude_included_quota=False)
+        self.assertEqual(merged_all["included_quota"]["total_tokens"], 120_000)
+        self.assertIsNone(merged_all["included_quota"]["list_cost"])
+        self.assertIsNone(merged_all["included_quota"]["billed_cost"])
+        self.assertEqual(merged_all["overage"]["total_tokens"], 120_000)
+        self.assertIsNone(merged_all["overage"]["list_cost"])
+        self.assertIsNone(merged_all["overage"]["billed_cost"])
+
+        unpriced_excl = pricing_svc.Pricing(currency="USD", source="auto", table=None, exclude_included_quota=True)
+        row_unpriced_excl = pricing_svc.quota_breakdown({
+            "by_model": {
+                "unknown-future-model": {
+                    "surface": "antigravity",
+                    "requests": 2, "input_tokens": 200_000, "output_tokens": 40_000,
+                    "cached_tokens": 0, "total_tokens": 240_000,
+                    "by_traffic": {
+                        "included_quota": {"requests": 1, "input_tokens": 100_000, "output_tokens": 20_000,
+                                           "cached_tokens": 0, "cache_write_tokens": 0, "total_tokens": 120_000},
+                        "overage": {"requests": 1, "input_tokens": 100_000, "output_tokens": 20_000,
+                                    "cached_tokens": 0, "cache_write_tokens": 0, "total_tokens": 120_000},
+                    },
+                }
+            }
+        }, unpriced_excl)
+        row_zero_excl = pricing_svc.empty_quota_breakdown(exclude_included_quota=True)
+        merged_excl = pricing_svc.merge_quota_breakdowns([row_unpriced_excl, row_zero_excl],
+                                                         exclude_included_quota=True)
+        self.assertIsNone(merged_excl["included_quota"]["list_cost"])
+        self.assertEqual(merged_excl["included_quota"]["billed_cost"], 0.0)
+        self.assertIsNone(merged_excl["overage"]["list_cost"])
+        self.assertIsNone(merged_excl["overage"]["billed_cost"])
+
 
 class Def01DirectToVertexPreservationTests(unittest.TestCase):
     def setUp(self):

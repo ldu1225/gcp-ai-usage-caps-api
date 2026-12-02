@@ -603,15 +603,18 @@ def merge_quota_breakdowns(items, *, exclude_included_quota: bool = False) -> di
             continue
         inc = qb.get("included_quota") or {}
         ov = qb.get("overage") or {}
+        inc_toks = to_int(inc.get("total_tokens"))
+        ov_toks = to_int(ov.get("total_tokens"))
         for k in _QB_COUNTER_KEYS:
             out["included_quota"][k] += to_int(inc.get(k))
             out["overage"][k] += to_int(ov.get(k))
-        if inc.get("list_cost") is not None:
-            inc_list_vals.append(float(inc["list_cost"]))
-        if inc.get("billed_cost") is not None:
-            inc_billed_vals.append(float(inc["billed_cost"]))
+        if inc_toks > 0:
+            if inc.get("list_cost") is not None:
+                inc_list_vals.append(float(inc["list_cost"]))
+            if inc.get("billed_cost") is not None:
+                inc_billed_vals.append(float(inc["billed_cost"]))
         waived_sum += float(inc.get("waived_cost") or 0.0)
-        if ov.get("list_cost") is not None:
+        if ov_toks > 0 and ov.get("list_cost") is not None:
             ov_list_vals.append(float(ov["list_cost"]))
     if out["included_quota"]["total_tokens"] == 0:
         out["included_quota"]["list_cost"] = 0.0

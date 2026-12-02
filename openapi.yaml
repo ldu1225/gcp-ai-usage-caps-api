@@ -279,7 +279,17 @@ paths:
                   by_project:
                     type: array
                     items: { $ref: "#/components/schemas/ProjectBillingRow" }
-                  totals: { type: object }
+                  totals:
+                    type: object
+                    properties:
+                      users: { type: integer }
+                      projects: { type: integer }
+                      requests: { type: integer }
+                      total_tokens: { type: integer }
+                      cost: { type: ["number", "null"] }
+                      credit_applied: { type: ["number", "null"] }
+                      chargeable: { type: ["number", "null"] }
+                      quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                   unattributed: { type: array, items: { type: object } }
                   pricing_source: { $ref: "#/components/schemas/PricingSource" }
                   telemetry: { $ref: "#/components/schemas/Telemetry" }
@@ -378,6 +388,7 @@ paths:
                       total_requests: { type: integer }
                       total_tokens: { type: integer }
                       total_list_cost: { type: ["number", "null"] }
+                      quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                   telemetry:
                     type: object
                     properties:
