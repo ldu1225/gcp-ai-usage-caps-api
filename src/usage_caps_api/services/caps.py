@@ -1116,7 +1116,13 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
 
         restore_at = None
         if status == "suspended":
-            restore_at = (susp or {}).get("until") or win["next_reset_iso"]
+            raw_until = (susp or {}).get("until")
+            win_reset = win.get("next_reset_iso")
+            if raw_until and win_reset:
+                dt_u, dt_w = parse_rfc3339(raw_until), parse_rfc3339(win_reset)
+                restore_at = win_reset if (dt_u and dt_w and dt_u > dt_w) else raw_until
+            else:
+                restore_at = raw_until or win_reset
         elif status == "blocked":
             restore_at = (block_src or {}).get("until")
 
