@@ -256,6 +256,9 @@ finalize_args() {
     || die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
   [[ -z "$DATASET_KMS_KEY" || -n "$KMS_KEY" ]] || die "--dataset-kms-key needs --kms-key"
   HUB="$PROJECT_ID"
+  if [[ -n "$WORKER_POOL" && "$WORKER_POOL" != projects/* ]]; then
+    WORKER_POOL="projects/${HUB}/locations/${REGION}/workerPools/${WORKER_POOL}"
+  fi
   DATASET_LOCATION="${DATASET_LOCATION:-$REGION}"
   if [[ -n "$REUSE_DATASET" ]]; then
     [[ "$REUSE_DATASET" =~ ^([a-z][a-z0-9.:-]{4,99}):([A-Za-z0-9_]+)$ && ${#BASH_REMATCH[2]} -le 1024 ]] \
