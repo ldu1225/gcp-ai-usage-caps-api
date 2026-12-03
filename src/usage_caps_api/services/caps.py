@@ -1119,7 +1119,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             raw_until = (susp or {}).get("until")
             win_reset = win.get("next_reset_iso")
             if raw_until and win_reset:
-                dt_u, dt_w = parse_rfc3339(raw_until), parse_rfc3339(win_reset)
+                dt_u, dt_w = timeutil.parse_rfc3339(raw_until), timeutil.parse_rfc3339(win_reset)
                 restore_at = win_reset if (dt_u and dt_w and dt_u > dt_w) else raw_until
             else:
                 restore_at = raw_until or win_reset

@@ -246,8 +246,16 @@ finalize_args() {
   [[ -z "$VERTEX_USER_HEADER_LABEL" || "$VERTEX_USER_HEADER_LABEL" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "invalid --vertex-user-header-label"
   [[ -z "$LONG_CONTEXT_THRESHOLD_TOKENS" || "$LONG_CONTEXT_THRESHOLD_TOKENS" =~ ^[0-9]{1,9}$ ]] || die "LONG_CONTEXT_THRESHOLD_TOKENS must be an integer"
   [[ "$VERTEX_LOGGING_ENDPOINT" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/v1beta1$ ]] || die "VERTEX_LOGGING_ENDPOINT must be https://HOST/v1beta1"
+  if [[ "$VPC_NETWORK" == "none" || "$VPC_SUBNET" == "none" ]]; then
+    VPC_NETWORK=""
+    VPC_SUBNET=""
+    CLEAR_VPC_NETWORK=1
+    CAPS_VPCSC_AUTO_NETWORK="false"
+  elif [[ "${CAPS_VPCSC_AUTO_NETWORK:-true}" == "false" && -z "$VPC_NETWORK" ]]; then
+    CLEAR_VPC_NETWORK=1
+  fi
   if [[ -n "$VPC_NETWORK" && -z "$VPC_SUBNET" ]] || [[ -z "$VPC_NETWORK" && -n "$VPC_SUBNET" ]]; then
-    die "--vpc-network and --vpc-subnet go together"
+    die "--vpc-network and --vpc-subnet go together (or pass --vpc-network none to clear)"
   fi
   local kms_re='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$'
   [[ -z "$KMS_KEY" || "$KMS_KEY" == "auto" || "$KMS_KEY" =~ $kms_re ]] \

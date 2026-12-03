@@ -256,19 +256,51 @@ fi
 [[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && RUN_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
 RUN_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 VPC_FLAGS=()
+SERVICE_VPC_FLAGS=()
 if [[ -n "$VPC_NETWORK" ]]; then
   VPC_FLAGS=("--network=${VPC_NETWORK}" "--subnet=${VPC_SUBNET}" "--vpc-egress=${VPC_EGRESS:-all-traffic}")
+  SERVICE_VPC_FLAGS=("${VPC_FLAGS[@]}")
 elif [[ "${PREFLIGHT_VPC_EGRESS_REQUIRED:-0}" == "1" ]]; then
   die "organization policy run.allowedVPCEgress requires --vpc-network and --vpc-subnet"
+elif [[ "${CLEAR_VPC_NETWORK:-0}" == "1" ]] && probe gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION"; then
+  SERVICE_VPC_FLAGS=("--clear-network")
+  info "clearing Direct VPC egress on existing Cloud Run service ${SERVICE_NAME} (--clear-network)"
 fi
 
 log "7/9 Cloud Run API service & Enforcer Job"
-run gcloud run deploy "$SERVICE_NAME" \
-  --project="$HUB" --region="$REGION" --image="$IMAGE" \
-  --service-account="$API_SA" "${RUN_FLAGS[@]}" ${VPC_FLAGS[@]+"${VPC_FLAGS[@]}"} \
-  --set-env-vars="$ENV_VARS" \
-  --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
-  --cpu=1 --memory=512Mi --max-instances=5
+_deploy_caps_service() {
+  gcloud run deploy "$SERVICE_NAME" \
+    --project="$HUB" --region="$REGION" --image="$IMAGE" \
+    --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
+    --set-env-vars="$ENV_VARS" \
+    --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
+    --cpu=1 --memory=512Mi --max-instances=5
+}
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  run gcloud run deploy "$SERVICE_NAME" \
+    --project="$HUB" --region="$REGION" --image="$IMAGE" \
+    --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
+    --set-env-vars="$ENV_VARS" \
+    --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
+    --cpu=1 --memory=512Mi --max-instances=5
+else
+  _deploy_err="$(mktemp "${TMPDIR:-/tmp}/caps-deploy.XXXXXX")"
+  if ! _deploy_caps_service 2>"$_deploy_err"; then
+    if grep -qi "Failed to prepare network interface" "$_deploy_err"; then
+      warn "Cloud Run reported transient 'Failed to prepare network interface'; retrying once in 15s..."
+      sleep 15
+      if ! _deploy_caps_service; then
+        rm -f "$_deploy_err"
+        die "Cloud Run deploy failed preparing network interface. If using VPC-SC Ingress exceptions (no VPC egress), re-run with --vpc-network none (or CAPS_VPCSC_AUTO_NETWORK=false)."
+      fi
+    else
+      cat "$_deploy_err" >&2
+      rm -f "$_deploy_err"
+      exit 1
+    fi
+  fi
+  rm -f "$_deploy_err"
+fi
 # --allow-unauthenticated is only a request: when domain restricted sharing refuses the allUsers binding (or the
 # preflight could not read that policy), gcloud prints "Setting IAM policy failed" and the service answers 403 to
 # every caller. Verify the binding and fall back to --no-invoker-iam-check (the API still requires an API key or a
@@ -293,12 +325,17 @@ fi
 JOB_VERB="create"
 probe gcloud run jobs describe "$ENFORCER_JOB" --region="$REGION" --project="$HUB" && JOB_VERB="update"
 JOB_FLAGS=()
+JOB_VPC_FLAGS=(${VPC_FLAGS[@]+"${VPC_FLAGS[@]}"})
+if [[ -z "$VPC_NETWORK" && "${CLEAR_VPC_NETWORK:-0}" == "1" && "$JOB_VERB" == "update" ]]; then
+  JOB_VPC_FLAGS=("--clear-network")
+  info "clearing Direct VPC egress on existing Enforcer job ${ENFORCER_JOB} (--clear-network)"
+fi
 [[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && JOB_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
 JOB_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 run gcloud run jobs "$JOB_VERB" "$ENFORCER_JOB" \
   --project="$HUB" --region="$REGION" --image="$IMAGE" \
   --service-account="$ENFORCER_SA" --command="python3" --args="-m,usage_caps_api.enforce_job" \
-  ${VPC_FLAGS[@]+"${VPC_FLAGS[@]}"} ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
+  ${JOB_VPC_FLAGS[@]+"${JOB_VPC_FLAGS[@]}"} ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
   --set-env-vars="${ENV_VARS}|PYTHONPATH=/app/src" --max-retries=0 --task-timeout=600s
 for role in roles/run.jobsExecutor roles/run.viewer; do
   _retry_iam_grant gcloud run jobs add-iam-policy-binding "$ENFORCER_JOB" --region="$REGION" --project="$HUB" \
