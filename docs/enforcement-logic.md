@@ -163,8 +163,9 @@ sequenceDiagram
     Note over I: 1–2분 내 전파 → team-b-prod 호출만 403, 다른 프로젝트는 계속 사용
 ```
 
-* 기본 동작 `on_violation=block_service`; 위반이 발생한 **서비스만**, 기본적으로 **위반이 발생한 프로젝트에서만** 차단(`models.violation_block_scope=project`; `all`이면 모든 관리 프로젝트). `block_services`로 서비스 확장 가능.
-* 차단 기간: 허용되지 않은 모델 사용 → 관리자 해제 전까지(또는 `block_minutes`); RPM/TPM 초과 → 기본 15분; 일 한도 → 다음 날 0시(워크스페이스 타임존); 월 한도 → 캡 기간 리셋.
+* **기본 동작은 알림만(`notify`)** 입니다. `models.violation_action`(env `MODEL_VIOLATION_ACTION`)은 배포 전체의 **상한**으로, 명시적으로 `block_service`로 설정한 배포에서만 모델 규칙(기본/그룹/사용자, RPM/TPM 포함)이 IAM Deny 차단을 추가합니다. `notify`이면 저장된 규칙의 `on_violation=block_service`도 알림으로 낮춰지고, 이미 저장된 `source=model_policy` 차단은 다음 집행 사이클에서 자동 해제됩니다.
+* `block_service`가 허용된 배포에서는 위반이 발생한 **서비스만**, 기본적으로 **위반이 발생한 프로젝트에서만** 차단(`models.violation_block_scope=project`; `all`이면 모든 관리 프로젝트). `block_services`로 서비스 확장 가능.
+* 차단 기간(항상 만료됨): 허용되지 않은 모델 사용 → `block_minutes`(미지정/0이면 `models.violation_block_minutes`, 기본 60분); RPM/TPM 초과 → 기본 15분; 일 한도 → 다음 날 0시(워크스페이스 타임존); 월 한도 → 캡 기간 리셋. 이전 버전이 남긴 만료 없는 모델 차단은 `updated_at`+기본 분으로 만료가 부여됩니다.
 * `notify` 모드, `enforcement_backend=notify_only`, 보호 주체(`models.protected_principals`), 캡 규칙 `type=allow` 사용자는 **알림만** 보냅니다.
 * 관리자가 해제한 뒤 같은 날 **새로운** 위반 요청이 들어오면 다시 차단합니다(요청 수 기반 중복 제거).
 * G4 변경 예산이 모델 규칙 자동 차단에도 적용되어 대량 오차단을 방지합니다.

@@ -183,8 +183,11 @@ DEFAULTS = {
     },
     # Model governance (catalog, access policies, per-user model rules).
     "models": {
-        "violation_action": "block_service",
-        "violation_block_minutes": 0,
+        # Safe by default: model rules only notify. `block_service` must be opted into explicitly (it is the
+        # deployment-wide ceiling: with `notify` no default / group / user model rule can add an IAM Deny block).
+        "violation_action": "notify",
+        # Model-rule blocks always expire; 0 / unset falls back to 60 minutes (never "until manual unblock").
+        "violation_block_minutes": 60,
         "violation_notify": True,
         "violation_block_scope": "project",
         "policy_scopes": ["projects"],

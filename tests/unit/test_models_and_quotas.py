@@ -28,8 +28,10 @@ class GovernanceTestBase(unittest.TestCase):
             self.hooks.append(json.loads(raw.decode("utf-8")))
             return 200
 
+        # These tests exercise model-rule IAM Deny blocking, which is an explicit opt-in (safe default = notify).
         cfg = make_test_config(workspace={"projects": ["team-b-project"]},
-                               quotas={"contact_email": "cloud-admin@company.com"})
+                               quotas={"contact_email": "cloud-admin@company.com"},
+                               models={"violation_action": "block_service", "violation_block_minutes": 0})
         self.app, self.gcp = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp(), webhook_sender=sender)
         from usage_caps_api.services import webhooks as wh
 
@@ -240,7 +242,7 @@ class UserModelRuleTests(GovernanceTestBase):
             st, rule, _ = srv.request("PUT", "/v1/model-rules/default", token=ADMIN,
                                       body={"mode": "allow_list", "models": ["gemini-*"]})
             self.assertEqual(st, 200, rule)
-            self.assertEqual(rule["rule"]["on_violation"], "block_service")  # default = block first
+            self.assertEqual(rule["rule"]["on_violation"], "block_service")  # deployment opted in -> block first
 
             ok = make_inference_entry("dev@company.com", model="gemini-test-pro", insert_id="e1")
             st, ack, _ = srv.request("POST", "/v1/internal/usage-event", token=ADMIN, body=push(ok))

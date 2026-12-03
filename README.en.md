@@ -65,7 +65,7 @@
 | **Spend caps** | User caps, **group caps (shared pool or per member)**, global policy, project hard caps. Cost, tokens or requests; total or per project; automatic period reset | Automatic suspension on overspend (only in the over-cap project) |
 | **Block / unblock** | User and group blocks via IAM Deny v2, per service (`antigravity`, `gemini_platform`, `gemini_enterprise`) and per project, optional expiry | Immediate, non-bypassable blocking during incidents |
 | **Model governance** | Dynamic model catalog (Model Garden plus observed models), allow / deny per project, folder or organization (Org Policy `vertexai.allowedModels`), Gemini Enterprise app model settings | Policies such as "this team may only use Google models" |
-| **User and group model rules** | Allow / deny lists, per-model RPM, TPM, token and cost limits. **Block first, always notify** | Violations blocked in the affected project, plus a webhook |
+| **User and group model rules** | Allow / deny lists, per-model RPM, TPM, token and cost limits. **Notify-only by default** (`MODEL_VIOLATION_ACTION=notify`) | Webhook on violation; blocked in the affected project only when `block_service` is explicitly enabled |
 | **Rate limits and quotas** | RPM / TPM limits, usage and headroom per model and region, decreases, **quota increase requests submitted via API** with status tracking | Quota shortages handled from the portal |
 | **Environment preflight** | VPC-SC, Org Policy, enabled APIs, reuse of existing BigQuery datasets and log sinks, presence of Gemini Enterprise apps, IAM, Deny capacity and more | Safe installation in any customer environment |
 | **Multi-project hub** | One hub governs a project list, a folder or an organization; users and projects are N:M | Central operations with per-project limits |
@@ -180,7 +180,7 @@ curl -s -X POST "$BASE/v1/groups/interns/block" -H "Authorization: Bearer $KEY" 
 curl -s -X POST "$BASE/v1/groups/interns/unblock" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"reason":"review complete"}'
 
-# 7) Group model rule: interns may only use Google models (block + notify on violation)
+# 7) Group model rule: interns may only use Google models (notify on violation; block + notify when MODEL_VIOLATION_ACTION=block_service)
 curl -s -X PUT "$BASE/v1/groups/interns/model-rules" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"mode":"allow_list","models":["google/*"]}'
 
@@ -392,7 +392,7 @@ The header suffix can be changed with `VERTEX_USER_HEADER_LABEL` (default `user`
 | Project, folder, organization (Gemini Platform) | Org Policy `vertexai.allowedModels` (patterns expanded against the live catalog, 500-value check, hourly re-expansion) | `/v1/model-access/...` |
 | Gemini Enterprise apps | Merge-safe PATCH of app model settings (`not_applicable` when no app exists) | `/v1/gemini-enterprise/apps/...` |
 | Antigravity | Read authorized models (writes are console-only: `409 console_required`) | `/v1/antigravity/models` |
-| **Users and groups** | Allow / deny lists plus per-model RPM, TPM, daily / monthly token and cost limits. On violation: **immediate service block in the affected project plus a webhook** | `/v1/model-rules/...`, `/v1/users/{email}/model-rules`, `/v1/groups/{group_id}/model-rules` |
+| **Users and groups** | Allow / deny lists plus per-model RPM, TPM, daily / monthly token and cost limits. On violation: **webhook notification** (default); with `MODEL_VIOLATION_ACTION=block_service`, a service block in the affected project plus a webhook | `/v1/model-rules/...`, `/v1/users/{email}/model-rules`, `/v1/groups/{group_id}/model-rules` |
 
 Model rules resolve **user > group (by priority) > default rule**. Publishers are never guessed from names; policies use `<publisher>/<model-id>` or `<publisher>/*`. See [docs/model-governance.md](docs/model-governance.md).
 
@@ -524,6 +524,7 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 | `METERED_SURFACES` | all three | Services counted toward caps (`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform user header label suffix |
 | `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | Override of the inference-logging configuration endpoint (`https://host[:port]/v1beta1`) |
+| `MODEL_VIOLATION_ACTION` | `notify` | Violation-action ceiling for all model rules: `notify` (alert only) or `block_service` (IAM Deny blocks, explicit opt-in) |
 | `MODEL_VIOLATION_BLOCK_SCOPE` | `project` | Model-rule violation block scope: `project` or `all` |
 | `MODEL_PUBLISHERS` | `google` plus partner publishers | **Publisher list** queried in Model Garden (not a model list) |
 | `LONG_CONTEXT_THRESHOLD_TOKENS` | `200000` | Long-context tier threshold |

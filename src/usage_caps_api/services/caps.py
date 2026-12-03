@@ -316,10 +316,38 @@ def update_policy(ctx) -> dict:
         doc["updated_by"] = ctx.caller.id
         return pol
 
+    before = effective_policy(ctx)
     ctx.store.mutate(POLICY_DOC, save)
     _invalidate_caps_caches(ctx)
     audit.write_audit(ctx, "caps.policy.updated", target="global", details={"fields": sorted(updates.keys())})
-    return public_policy_view(ctx, effective_policy(ctx))
+    after = effective_policy(ctx)
+    out = public_policy_view(ctx, after)
+    enforcement = None
+    backend_after = after.get("enforcement_backend") or "iam_deny"
+    if "enforcement_backend" in updates and backend_after != (before.get("enforcement_backend") or "iam_deny"):
+        def _arm(doc):
+            doc.pop(NOTIFY_ONLY_RELEASE_KEY, None)
+            return doc
+        ctx.store.mutate(USER_CAPS_DOC, _arm)
+        if backend_after == "notify_only":
+            # notify_only never blocks: release the entries written while the backend was iam_deny now.
+            try:
+                enforcement = enforce_cycle(ctx, trigger="policy.updated", dry_run=False, use_job_if_configured=True)
+            except GcpError as err:
+                enforcement = {"applied": False, "error": err.kind}
+    elif set(updates) & _RELAX_FIELDS:
+        enforcement = _reconcile_after_relax(ctx, trigger="caps.policy.updated")
+    if enforcement is not None:
+        out["enforcement"] = enforcement
+    return out
+
+
+# Policy fields whose change can lift existing cap suspensions (cap raised / removed, scope or metering changed, period
+# shortened): an immediate restore-only reconcile runs after the update.
+_RELAX_FIELDS = frozenset(("cost_cap", "token_cap", "request_cap", "cap_scope", "project_defaults", "metered_surfaces",
+                           "exclude_included_quota", "antigravity_included_quota_values", "period", "window",
+                           "reset_timezone", "reset_day", "reset_weekday", "reset_time", "cycle_days", "cycle_start",
+                           "enforcement_mode"))
 
 
 def _invalidate_caps_caches(ctx):
@@ -462,8 +490,17 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
         elif mode == "manual" and over is True and currently_denied and susp is None:
             review_list.append(email)
             restore_list.append(email)
+        elif (u.get("stale_suspension") or (susp is not None and not _suspension_ended(susp, now))) \
+                and not currently_denied and over is not True and backend == "iam_deny":
+            # Stale suspension record: no IAM Deny entry exists at any attachment point read (the entry was removed,
+            # never written - e.g. IAM rejected the principal - or lost) and the person is not over cap. Showing
+            # "suspended / auto_cap" for a person who is neither denied nor over cap is wrong; the restore drops the
+            # record (no IAM change needed). Still over cap -> the `missing` branch above re-applies the suspension.
+            restore_list.append(email)
         elif currently_denied and over is not True:
-            if u.get("expired_block") or _suspension_ended(susp, now) or (susp is None and over is None) or (over is False and g3_ok):
+            if (u.get("expired_block") or _suspension_ended(susp, now) or (susp is None and over is None)
+                    or (over is False and g3_ok) or u.get("uncapped")
+                    or (u.get("suspension_period_ended") and over is False)):
                 restore_list.append(email)
             elif not g3_ok:
                 withheld_restores = True
@@ -868,6 +905,7 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
 
 
 CAPS_STATUS_CACHE_TTL = 60.0
+DEGRADED_CAPS_STATUS_TTL = 15.0
 
 
 def _caps_status_ttl(ctx) -> float:
@@ -878,7 +916,8 @@ def _caps_status_ttl(ctx) -> float:
 
 
 def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime | None = None,
-                                  deny_client: enforcers.DenyPolicyClient | None = None) -> tuple[dict, dict]:
+                                  deny_client: enforcers.DenyPolicyClient | None = None,
+                                  for_enforcement: bool = False) -> tuple[dict, dict]:
     """Computes full per-user (and per-user-per-project) cap status, safety gates, and the enforcement plan."""
     now = now or utcnow()
     if fresh and hasattr(ctx.store, "clear_cache"):
@@ -890,6 +929,9 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     win = _period_info(ctx, policy, now)
     state = _load_user_caps_state(ctx)
     backend = policy.get("enforcement_backend") or "iam_deny"
+    if deny_client is None and not for_enforcement:
+        # Status reads: short reuse + last-good on 429 (see enforcers.DENY_READ_REUSE). Enforcement keeps live reads.
+        deny_client = enforcers.DenyPolicyClient(ctx, read_only=True)
     metered = list(policy.get("metered_surfaces") or config.VALID_SERVICES)
 
     tasks = {
@@ -905,8 +947,21 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     pricing = res["pricing"][1] if res["pricing"][0] else pricing_svc.Pricing(currency=policy.get("currency") or "USD")
     deny_state = res["deny"][1] if ("deny" in res and res["deny"][0]) else enforcers.DenyState([])
     if backend == "iam_deny" and deny_state.attachments:
-        extra = [enforcers.project_attachment(p) for p in _scoped_projects(state)]
+        scoped_now = _scoped_projects(state)
+        extra = [enforcers.project_attachment(p) for p in scoped_now]
         deny_state = enforcers.extend_state(ctx, deny_state, [ap for ap in extra if ap], client=deny_client, fresh=fresh)
+        if (ctx.config.get("caps") or {}).get("deny_attachment") == "scope":
+            # Folder / org attachment: project-scoped entries live on `projects/{id}` points that are only read while a
+            # record references the project. Read every managed project too, so a project entry whose record is gone
+            # (orphan) is still seen and restored. These extra reads are best effort: an unreadable project point is
+            # dropped instead of failing gate G1 for the whole workspace.
+            more_aps = [enforcers.project_attachment(p) for p in (ctx.all_projects or ()) if p not in scoped_now]
+            more_aps = [ap for ap in more_aps if ap and ap not in {st.attachment for st in deny_state.attachments}]
+            if more_aps:
+                more = enforcers.read_state(ctx, attachments=more_aps, client=deny_client, fresh=fresh)
+                usable = [st for st in more.attachments if st.error is None and not st.foreign]
+                if usable:
+                    deny_state = enforcers.DenyState(list(deny_state.attachments) + usable)
 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
     deny_projects = deny_state.projects_by_person() if backend == "iam_deny" else {}
@@ -1077,6 +1132,17 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                     blocked_projects[p] = sorted(src_b.get("services") or def_svcs)
 
         block_src = mblock or (rule if (rule and rule.get("type") == "block") else None)
+        stale_susp = False
+        # A suspension record with no live IAM Deny entry anywhere while the person is not over cap is stale (see
+        # evaluate_gates_and_plan): never report such a person as suspended / auto_cap (live: zero-usage principals
+        # shown as suspended with no deny entry). The next enforce cycle drops the record.
+        if (backend == "iam_deny" and deny_state.readable and isinstance(susp, dict) and over is not True
+                and not blocked_global and not any(blocked_projects_raw.values())):
+            stale_susp = True
+            susp = None
+            for prow in project_rows:
+                if prow["status"] == "suspended" and not prow["blocked_services"]:
+                    prow["status"] = "over_cap" if prow["over_cap"] else "active"
         global_block = bool(block_src and block_src.get("projects") is None)
         susp_active = bool(susp and not _suspension_ended(susp, now))
         susp_global = susp_active and susp.get("projects") is None
@@ -1127,6 +1193,15 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             restore_at = (block_src or {}).get("until")
 
         raw_block = state["blocks"].get(email) if isinstance(state["blocks"].get(email), dict) else None
+        # No effective cap of any kind applies (cap removed / set to unlimited, no project cap, no shared pool): the
+        # person cannot be over cap whatever the telemetry says, so a leftover cap suspension must be restored even
+        # while telemetry is unhealthy (G3 only withholds *usage-based* restores).
+        uncapped = (float(c_cap or 0) <= 0 and int(t_cap or 0) <= 0 and int(r_cap or 0) <= 0
+                    and not any(float((v or {}).get(k) or 0) > 0 for v in user_pcaps.values()
+                                for k in ("cost_cap", "token_cap", "request_cap"))
+                    and not any(isinstance(v, dict) and float(v.get(k) or 0) > 0 for v in proj_defaults.values()
+                                for k in ("cost_cap", "token_cap", "request_cap"))
+                    and not any(g in pools for g in member_of.get(email, [])))
         base_reasons = (list(reasons) if over_t else sorted({r for pr_ in project_rows if pr_["over_cap"]
                                                              for r in pr_["over_cap_reasons"]}))
         all_reasons = list(base_reasons)
@@ -1142,6 +1217,14 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                             (((rule or {}).get("source") or "rule") if (rule and rule.get("type") == "block") else
                              ("auto_cap" if status == "suspended" else None)),
             "expired_block": bool(raw_block and _rule_expired(raw_block, now) and not mblock),
+            "uncapped": uncapped,
+            "stale_suspension": stale_susp,
+            # The calendar period in which the person was suspended is over (e.g. the admin shortened the period from
+            # monthly to daily; the stored `until` still points at the old month end): a period-end restore.
+            "suspension_period_ended": bool(
+                isinstance(susp, dict) and (policy.get("window") or "calendar") == "calendar"
+                and isinstance(win.get("start"), dt.datetime) and timeutil.parse_rfc3339(susp.get("since"))
+                and timeutil.parse_rfc3339(susp.get("since")) < win["start"]),
             "blocked_services": blocked_svcs,
             "blocked_projects": blocked_projects,
             "block_in_sync": (_block_in_sync(block_src, def_svcs, blocked_global, blocked_projects_raw,
@@ -1213,6 +1296,16 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         "last_run": state.get("last_run"),
         "telemetry": usage_svc.usage_meta(usage_res),
     }
+    stale_aps = sorted(set(getattr(deny_client, "stale_reads", None) or ()))
+    if stale_aps:
+        # IAM v2 read quota exhausted (429): block state comes from the last good read instead of a ~30 s backoff.
+        payload["deny_read"] = {"stale": True, "stale_attachments": stale_aps}
+        try:
+            ctx.warn("iam_deny", "deny_read_stale",
+                     "IAM Deny read rate limited (429); block state served from the last good read for %d attachment "
+                     "point(s)." % len(stale_aps))
+        except Exception:  # pylint: disable=broad-except
+            pass
     internal = {
         "policy": policy,
         "window": win,
@@ -1226,20 +1319,32 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
 
 
 def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = None,
-                        deny_client: enforcers.DenyPolicyClient | None = None) -> tuple[dict, dict]:
+                        deny_client: enforcers.DenyPolicyClient | None = None,
+                        for_enforcement: bool = False) -> tuple[dict, dict]:
     """Computes full per-user cap status with stampede-coalesced TTL caching (`caps_status`)."""
     cache = getattr(ctx.app, "cache", None)
     ttl = _caps_status_ttl(ctx)
-    if now is not None or deny_client is not None or cache is None or ttl <= 0:
-        return _compute_caps_status_uncached(ctx, fresh=fresh, now=now, deny_client=deny_client)
+    if now is not None or deny_client is not None or cache is None or ttl <= 0 or for_enforcement:
+        return _compute_caps_status_uncached(ctx, fresh=fresh, now=now, deny_client=deny_client,
+                                             for_enforcement=for_enforcement)
 
     ckey = ("caps_status", ctx.version, tuple(ctx.all_projects))
 
-    def _is_cacheable(item) -> bool:
+    def _ttl_for(item) -> float:
+        """Full TTL when telemetry and IAM are healthy; a short TTL when only telemetry is degraded (e.g. log views
+        403 'Permission denied for all log views' - the IAM block state is still exact and every status poll used to
+        recompute everything); never cached when IAM Deny could not be read."""
         pl, intr = item[0], item[1]
         backend = (intr.get("policy") or {}).get("enforcement_backend") or "iam_deny"
         deny_ok = backend == "notify_only" or bool(intr["deny_state"].readable)
-        return bool((pl.get("telemetry") or {}).get("telemetry_ok") and deny_ok)
+        if not deny_ok:
+            return 0.0
+        if (pl.get("telemetry") or {}).get("telemetry_ok") and not pl.get("deny_read"):
+            return ttl
+        return min(ttl, DEGRADED_CAPS_STATUS_TTL)
+
+    def _is_cacheable(item) -> bool:
+        return _ttl_for(item) > 0
 
     def _compute():
         sub = ctx.child()
@@ -1249,9 +1354,9 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
     if fresh:
         pl, intr, sources, warnings = _compute()
         if _is_cacheable((pl, intr, sources, warnings)):
-            cache.set(ckey, (pl, intr, sources, warnings), ttl)
+            cache.set(ckey, (pl, intr, sources, warnings), _ttl_for((pl, intr)))
     else:
-        (pl, intr, sources, warnings), _ = cache.get_or_compute(ckey, ttl, _compute, cacheable=_is_cacheable)
+        (pl, intr, sources, warnings), _ = cache.get_or_compute(ckey, _ttl_for, _compute, cacheable=_is_cacheable)
 
     for s in sources:
         ctx.add_source(s)
@@ -1270,6 +1375,9 @@ def _public_user_cap(row: dict) -> dict:
     out.pop("manual_block", None)
     out.pop("expired_block", None)
     out.pop("block_in_sync", None)
+    out.pop("uncapped", None)
+    out.pop("stale_suspension", None)
+    out.pop("suspension_period_ended", None)
     desired_global = set(out.pop("_desired_blocked_services", None) or ())
     desired_projects = {p: set(v or ()) for p, v in (out.pop("_desired_blocked_projects", None) or {}).items()}
     backend = out.pop("_enforcement_backend", "iam_deny")
@@ -1347,6 +1455,7 @@ def list_user_caps(ctx) -> dict:
         rows = [r for r in rows if r.get("multi_project")]
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     page["period"] = payload["period"]
+    page["deny_read"] = payload.get("deny_read") or {"stale": False, "stale_attachments": []}
     page["summary"] = {
         "total": len(payload["users"]),
         "active": sum(1 for r in payload["users"] if r["status"] == "active"),
@@ -1472,16 +1581,33 @@ def put_user_cap(ctx) -> dict:
         rule["services"] = _validate_services(body.get("services"), default=policy.get("default_block_services"))
         rule["projects"] = _validate_projects(ctx, body.get("projects"))
 
+    prev: dict = {}
+
     def save(doc):
         rules = dict(doc.get("rules") or {})
+        prev["rule"] = rules.get(email) if isinstance(rules.get(email), dict) else None
         rules[email] = rule
         doc["rules"] = rules
-        return rule
+        return doc
 
-    ctx.store.mutate(USER_CAPS_DOC, save)
+    enforcement = None
+    with _WRITE_LOCK:
+        doc = ctx.store.mutate(USER_CAPS_DOC, save)
+        prev_type = (prev.get("rule") or {}).get("type")
+        if rtype in ("block", "allow") or prev_type in ("block", "allow"):
+            # Explicit override changes apply immediately (like POST /v1/users/{email}/block|unblock). Replacing a
+            # block rule is an explicit lift: never withheld by telemetry, the person's own suspension stays.
+            lifted = prev_type == "block" and rtype != "block"
+            enforcement = _safe_direct_change(
+                ctx, policy, doc, group_restores={email: []} if lifted else None,
+                extra_projects=_record_projects_of(prev.get("rule"), rule) or None)
     _invalidate_caps_caches(ctx)
+    if rtype != "block":
+        relax = _reconcile_after_relax(ctx, trigger="caps.user.updated")
+        if relax is not None:
+            enforcement = relax if enforcement is None else dict(enforcement, restore_cycle=relax)
     audit.write_audit(ctx, "caps.user.updated", target=email, details={"type": rtype, "rule": rule})
-    return {"object": "user_cap_rule", "email": email, "rule": rule}
+    return {"object": "user_cap_rule", "email": email, "rule": rule, "enforcement": enforcement}
 
 
 def delete_user_cap(ctx) -> dict:
@@ -1490,19 +1616,70 @@ def delete_user_cap(ctx) -> dict:
     if not email:
         raise ApiError("bad_request", "Path parameter 'email' must be a valid email or workforce principal.")
 
+    holder: dict = {}
+
     def remove(doc):
         rules = dict(doc.get("rules") or {})
-        existed = email in rules
-        rules.pop(email, None)
+        holder["existed"] = email in rules
+        holder["rule"] = rules.pop(email, None)
         doc["rules"] = rules
-        return existed
+        return doc
 
-    existed = ctx.store.mutate(USER_CAPS_DOC, remove)
-    if not existed:
-        raise ApiError("not_found", "No individual spend cap rule found for '%s'." % email)
+    enforcement = None
+    with _WRITE_LOCK:
+        doc = ctx.store.mutate(USER_CAPS_DOC, remove)
+        if not holder.get("existed"):
+            raise ApiError("not_found", "No individual spend cap rule found for '%s'." % email)
+        old = holder.get("rule") if isinstance(holder.get("rule"), dict) else {}
+        if old.get("type") in ("block", "allow"):
+            # Deleting a block rule is an explicit lift (applied now, never withheld by telemetry); deleting an allow
+            # rule re-applies the person's own records.
+            enforcement = _safe_direct_change(
+                ctx, effective_policy(ctx), doc,
+                group_restores={email: []} if old.get("type") == "block" else None,
+                extra_projects=_record_projects_of(old) or None)
     _invalidate_caps_caches(ctx)
+    relax = _reconcile_after_relax(ctx, trigger="caps.user.deleted")
+    if relax is not None:
+        enforcement = relax if enforcement is None else dict(enforcement, restore_cycle=relax)
     audit.write_audit(ctx, "caps.user.deleted", target=email)
-    return {"email": email, "deleted": True}
+    return {"email": email, "deleted": True, "enforcement": enforcement}
+
+
+def _record_projects_of(*recs) -> set[str]:
+    out: set[str] = set()
+    for rec in recs:
+        if isinstance(rec, dict) and isinstance(rec.get("projects"), list):
+            out.update(p for p in rec["projects"] if config.valid_project(p))
+    return out
+
+
+def _safe_direct_change(ctx, policy: dict, doc: dict, **kwargs) -> dict:
+    try:
+        return _reconcile_direct_change(ctx, policy, doc, **kwargs)
+    except GcpError as err:
+        return {"applied": False, "error": err.kind}
+
+
+def _reconcile_after_relax(ctx, *, trigger: str, deny_client=None) -> dict | None:
+    """Immediately restores people that a relaxed / removed cap (policy, user or group limit) no longer holds, in any
+    enforcement mode, instead of waiting for the next scheduled cycle. Applies only the restores of the plan (new
+    suspensions stay with the scheduled cycle). Must be called OUTSIDE _WRITE_LOCK."""
+    try:
+        payload, _ = compute_caps_status(ctx, fresh=True, deny_client=deny_client)
+    except (GcpError, ApiError) as err:
+        return {"applied": False, "error": getattr(err, "kind", "error")}
+    plan = payload.get("plan") or {}
+    if plan.get("aborted") or not plan.get("restore"):
+        # The check itself must not leave a status snapshot computed mid-mutation in the read cache.
+        _invalidate_caps_caches(ctx)
+        return None
+    try:
+        res = enforce_cycle(ctx, trigger=trigger, dry_run=False, deny_client=deny_client,
+                            use_job_if_configured=True, restore_only=True)
+    except GcpError as err:
+        return {"applied": False, "error": err.kind}
+    return dict(res, applied=bool(res.get("executed")))
 
 
 # ---------------------------------------------------------------------------
@@ -1812,11 +1989,21 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     }
 
 
-def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: dict | None = None,
+def _lift_list(force_unblock) -> list[str]:
+    """`force_unblock` accepts one person key or an iterable of them (several released at once)."""
+    if not force_unblock:
+        return []
+    if isinstance(force_unblock, str):
+        return [force_unblock]
+    return [p for p in dict.fromkeys(force_unblock) if isinstance(p, str) and p]
+
+
+def _queue_breakglass(ctx, force_unblock=None, restore_projects: dict | None = None,
                       group_restores: dict | None = None, extra_projects: set[str] | None = None) -> None:
     """Durably records an explicit lift (unblock, project unblock, group unblock / member removal / exclusion) for the
     enforcer job. The job applies it unconditionally; it is not a usage-based restore, so G3 never withholds it."""
-    if not (force_unblock or restore_projects or group_restores or extra_projects):
+    lifts = _lift_list(force_unblock)
+    if not (lifts or restore_projects or group_restores or extra_projects):
         return
 
     def _queue(doc):
@@ -1825,8 +2012,9 @@ def _queue_breakglass(ctx, force_unblock: str | None = None, restore_projects: d
         bg_proj = {k: list(v) for k, v in (bg.get("projects") or {}).items()}
         bg_groups = {k: list(v) for k, v in (bg.get("groups") or {}).items()}
         bg_extra = list(bg.get("extra_projects") or [])
-        if force_unblock and force_unblock not in bg_all:
-            bg_all.append(force_unblock)
+        for person in lifts:
+            if person not in bg_all:
+                bg_all.append(person)
         for person, ps in (restore_projects or {}).items():
             cur = list(bg_proj.get(person) or [])
             cur += [p for p in ps if p not in cur]
@@ -1873,46 +2061,54 @@ def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups, applied_ex
     ctx.store.mutate(USER_CAPS_DOC, _clear)
 
 
+def _lift_state(ctx, deny_client, strict_projects, lift_projects) -> enforcers.DenyState:
+    """Scope attachment points + the project points of current records (strict: an unreadable one fails the change)
+    + the project points of records being lifted (best effort: an unreadable / deleted project point must not make
+    the whole unblock fail and leave the person denied everywhere else)."""
+    deny_state = enforcers.read_state(ctx, client=deny_client)
+    strict = [enforcers.project_attachment(p) for p in sorted(strict_projects or ()) if enforcers.project_attachment(p)]
+    deny_state = enforcers.extend_state(ctx, deny_state, strict, client=deny_client)
+    have = {st.attachment for st in deny_state.attachments}
+    allowed = set(enforcers.allowed_attachments(ctx))
+    loose = [ap for ap in (enforcers.project_attachment(p) for p in sorted(lift_projects or ()))
+             if ap and ap not in have and ap in allowed]
+    if loose:
+        more = enforcers.read_state(ctx, attachments=loose, client=deny_client)
+        deny_state = enforcers.DenyState(list(deny_state.attachments)
+                                         + [st for st in more.attachments if st.error is None and not st.foreign])
+    return deny_state
+
+
 def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
                              deny_client: enforcers.DenyPolicyClient | None = None,
-                             force_unblock: str | None = None,
+                             force_unblock=None,
                              restore_projects: dict | None = None,
                              group_restores: dict | None = None,
                              extra_projects: set[str] | None = None) -> dict:
+    """Applies a direct (non-cycle) change. `force_unblock` is one person key or a list of them: every listed person
+    is removed from every attachment point read. Explicit lifts are never gated by telemetry (G3)."""
     state_doc = groups_svc.expand_state(ctx, _state_from_doc(state_doc))
     backend = policy.get("enforcement_backend") or "iam_deny"
-    breakglass = force_unblock or restore_projects
-    if backend == "notify_only" and not breakglass:
-        return {"backend": "notify_only", "applied": False, "detail": "Notify-only mode; no IAM change applied."}
+    lifts = _lift_list(force_unblock)
+    lift_projects = ({p for ps in (restore_projects or {}).values() for p in ps} | set(extra_projects or ()))
     if backend == "notify_only":
-        # Break-glass: notify_only never adds principals, but an unblock still removes any existing deny entries.
+        # Break-glass: notify_only never adds principals, but an explicit lift (unblock, project unblock, group unblock /
+        # member removal, released model block, deleted block rule) still removes existing deny entries. notify_only
+        # maintains no deny entry at all, so a lifted person is removed completely (group lifts included).
+        full = set(lifts) | set((group_restores or {}).keys())
+        if not (full or restore_projects):
+            return {"backend": "notify_only", "applied": False, "detail": "Notify-only mode; no IAM change applied."}
         try:
-            deny_state = enforcers.read_state(ctx, client=deny_client)
-            deny_state = enforcers.extend_state(
-                ctx, deny_state, [enforcers.project_attachment(p) for ps in (restore_projects or {}).values()
-                                  for p in ps if enforcers.project_attachment(p)], client=deny_client)
+            deny_state = _lift_state(ctx, deny_client, (), lift_projects)
         except Exception:  # pylint: disable=broad-except
             return {"backend": "notify_only", "applied": False, "error": "deny_policy_unreadable"}
-        targets = {force_unblock} if force_unblock else set((restore_projects or {}).keys())
-        present = any(t in deny_state.services_at(st.attachment) for st in deny_state.attachments for t in targets)
-        if not deny_state.readable or not present:
+        targets = full | set((restore_projects or {}).keys())
+        usable = [st for st in deny_state.attachments if st.error is None and not st.foreign]
+        present = any(t in deny_state.services_at(st.attachment) for st in usable for t in targets)
+        if not usable or not present:
             return {"backend": "notify_only", "applied": False, "detail": "No IAM deny entry to remove."}
         if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-            def _queue_bg(doc):
-                bg = dict(doc.get("pending_breakglass_restores") or {})
-                bg_all = list(bg.get("all") or [])
-                bg_proj = {k: list(v) for k, v in (bg.get("projects") or {}).items()}
-                if force_unblock and force_unblock not in bg_all:
-                    bg_all.append(force_unblock)
-                for person, ps in (restore_projects or {}).items():
-                    cur = list(bg_proj.get(person) or [])
-                    for p in ps:
-                        if p not in cur:
-                            cur.append(p)
-                    bg_proj[person] = cur
-                doc["pending_breakglass_restores"] = {"all": bg_all, "projects": bg_proj}
-                return doc
-            ctx.store.mutate(USER_CAPS_DOC, _queue_bg)
+            _queue_breakglass(ctx, sorted(full), restore_projects, None, extra_projects=lift_projects or None)
             try:
                 job_res = _trigger_enforcer_job(ctx)
                 if job_res:
@@ -1921,42 +2117,40 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
             except GcpError as err:
                 return {"backend": "notify_only", "applied": False, "error": err.kind}
         per_ap = {}
-        for st in deny_state.attachments:
+        for st in usable:
             pid = enforcers.attachment_project(st.attachment)
             m = {}
-            for person, svcs in deny_state.services_at(st.attachment).items():
-                if person == force_unblock:
+            for uri, svcs in st.by_principal.items():
+                person = identity.person_key(uri)
+                if person in full:
                     continue
                 if restore_projects and person in restore_projects and pid in restore_projects[person]:
                     continue
-                uri = identity.deny_principal(person)
-                if uri and svcs:
+                if svcs:
                     m[uri] = frozenset(svcs)
             per_ap[st.attachment] = m
-        res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
+        res = enforcers.apply(ctx, enforcers.DenyState(usable), {}, dry_run=False, client=deny_client,
+                              per_attachment=per_ap)
         return {"backend": "notify_only", "applied": bool(res.get("applied")), "items": res.get("items") or [],
                 "note": "Existing IAM deny entry removed (break-glass unblock in notify_only mode)."}
     # If an external Cloud Run Enforcer Job is configured and no explicit direct client is injected, trigger it.
     # Explicit lifts are queued first: the job's own cycle would otherwise treat them as usage-based restores and
     # withhold them while telemetry is unhealthy (G3), leaving an unblocked person denied.
     if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-        _queue_breakglass(ctx, force_unblock, restore_projects, group_restores, extra_projects=extra_projects)
+        _queue_breakglass(ctx, lifts, restore_projects, group_restores, extra_projects=extra_projects)
         try:
             job_res = _trigger_enforcer_job(ctx)
             if job_res:
                 return {"backend": "iam_deny", "applied": True, "mode": "enforcer_job", **job_res}
         except GcpError as err:
             return {"backend": "iam_deny", "applied": False, "error": err.kind}
-    deny_state = enforcers.read_state(ctx, client=deny_client)
-    scoped = (_scoped_projects(state_doc) | {p for ps in (restore_projects or {}).values() for p in ps}
-              | set(extra_projects or ()))
-    deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
-                                                          if enforcers.project_attachment(p)], client=deny_client)
+    strict_projects = _scoped_projects(state_doc)
+    deny_state = _lift_state(ctx, deny_client, strict_projects, lift_projects - strict_projects)
     if not deny_state.readable:
         return {"backend": "iam_deny", "applied": False, "error": "deny_policy_unreadable"}
     per_ap = _desired_by_attachment(
         ctx, policy, state_doc, deny_state,
-        restores=[force_unblock] if force_unblock else (),
+        restores=lifts,
         restore_projects=restore_projects,
         group_restores=group_restores,
     )
@@ -2005,18 +2199,98 @@ def _report_unresolvable(ctx, apply_res: dict, *, trigger: str) -> list[str]:
 # Enforcement Cycle: POST /v1/caps/enforce & enforce_job.py
 # ---------------------------------------------------------------------------
 
+NOTIFY_ONLY_RELEASE_KEY = "notify_only_release"
+
+
+def _arm_notify_only_release(ctx) -> None:
+    """While the backend is iam_deny, a later switch to notify_only must release the managed deny entries once."""
+    doc, _ = ctx.store.load(USER_CAPS_DOC)
+    if doc.get(NOTIFY_ONLY_RELEASE_KEY):
+        def _arm(d):
+            d.pop(NOTIFY_ONLY_RELEASE_KEY, None)
+            return d
+        ctx.store.mutate(USER_CAPS_DOC, _arm)
+
+
+def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool = False) -> dict | None:
+    """notify_only never enforces, so every entry left in the managed user deny policy (written while the backend was
+    iam_deny) is stale and would silently keep people blocked while every status view says "notify only". Releases
+    them once after the switch, plus any queued explicit lift. Returns None when there is nothing to do."""
+    doc, _ = ctx.store.load(USER_CAPS_DOC)
+    bg_all, bg_proj, bg_groups, bg_extra = _pending_breakglass(ctx)
+    armed = doc.get(NOTIFY_ONLY_RELEASE_KEY) != "done"
+    if not (armed or bg_all or bg_proj or bg_groups or bg_extra):
+        return None
+    if use_job:
+        try:
+            job_res = _trigger_enforcer_job(ctx)
+        except GcpError:
+            job_res = None
+        if job_res:
+            return {"executed": True, "result": "job_started", "job": job_res, "changes": []}
+    projects = set(ctx.all_projects or ()) | {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
+    points = list(dict.fromkeys(list(enforcers.attachment_points(ctx)) +
+                                [ap for ap in (enforcers.project_attachment(p) for p in sorted(projects)) if ap]))
+    allowed = set(enforcers.allowed_attachments(ctx))
+    points = [ap for ap in points if ap in allowed]
+    state = enforcers.read_state(ctx, attachments=points, client=deny_client, fresh=True)
+    usable = [st for st in state.attachments if st.error is None and not st.foreign]
+    transient = any(st.error in enforcers.TRANSIENT_KINDS or st.error in ("rate_limited", "internal_error")
+                    for st in state.attachments if st.error)
+
+    def _done(d):
+        d[NOTIFY_ONLY_RELEASE_KEY] = "done"
+        return d
+
+    if not any(st.principals for st in usable):
+        if not transient:
+            ctx.store.mutate(USER_CAPS_DOC, _done)
+            if usable:
+                _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
+        return None
+    apply_res = enforcers.apply(ctx, enforcers.DenyState(usable), {}, dry_run=False, client=deny_client,
+                                per_attachment={st.attachment: {} for st in usable})
+    ok = not apply_res["violations"] and all(it.get("status") in ("applied", "pending", "skipped")
+                                             for it in apply_res["items"])
+    if ok:
+        if not transient:
+            ctx.store.mutate(USER_CAPS_DOC, _done)
+        _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
+    _invalidate_caps_caches(ctx)
+    released = sorted({identity.person_key(p) or p for st in usable for p in st.principals})
+    audit.write_audit(ctx, "caps.notify_only.released", target="global",
+                      details={"released": released, "count": len(released), "ok": ok})
+    return {"executed": bool(apply_res.get("applied")), "result": "breakglass_restored" if ok else "failed",
+            "released": released, "changes": apply_res.get("items") or []}
+
+
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                   deny_client: enforcers.DenyPolicyClient | None = None,
-                  use_job_if_configured: bool = False) -> dict:
-    """Evaluates policy, fires threshold webhooks, checks G1-G7 gates, and applies IAM Deny v2."""
+                  use_job_if_configured: bool = False, restore_only: bool = False) -> dict:
+    """Evaluates policy, fires threshold webhooks, checks G1-G7 gates, and applies IAM Deny v2.
+
+    `restore_only=True` (immediate reconcile after an admin relaxed / removed a cap) applies only the restores of the
+    plan; new suspensions / blocks are left to the scheduled cycle."""
     now = utcnow()
+    if not dry_run:
+        try:
+            from . import user_model_rules
+            user_model_rules.sanitize_model_policy_blocks(ctx, now=now)
+        except Exception:  # pylint: disable=broad-except
+            LOG.exception("model policy block sanitation failed")
     with _WRITE_LOCK:
-        payload, internal = compute_caps_status(ctx, fresh=True, now=now, deny_client=deny_client)
+        payload, internal = compute_caps_status(ctx, fresh=True, now=now, deny_client=deny_client,
+                                                for_enforcement=True)
         policy = internal["policy"]
         win = internal["window"]
         plan = payload["plan"]
+        if restore_only:
+            plan = dict(plan, suspend=[], suspend_projects={}, block=[])
+            payload = dict(payload, plan=plan)
         gates = payload["gates"]
         backend = policy.get("enforcement_backend") or "iam_deny"
+        if backend == "iam_deny" and not dry_run:
+            _arm_notify_only_release(ctx)
 
         # 1. Threshold webhooks (80%, 100%, ...) — evaluated even in manual mode!
         thresholds = sorted(int(t) for t in (policy.get("webhook_thresholds") or [80, 100]))
@@ -2068,54 +2342,20 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         # 2. If dry_run, aborted by safety gates, or notify_only: change nothing (except pending break-glass restores).
         changes = []
         if backend == "notify_only" and not dry_run and not plan["aborted"]:
-            raw_bg_doc, _ = ctx.store.load(USER_CAPS_DOC)
-            bg = raw_bg_doc.get("pending_breakglass_restores") or {}
-            bg_all = set(bg.get("all") or ())
-            bg_proj = {k: set(v or ()) for k, v in (bg.get("projects") or {}).items()}
-            if bg_all or bg_proj:
-                if use_job_if_configured and deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-                    job_res = _trigger_enforcer_job(ctx)
-                    if job_res:
-                        return {
-                            "object": "enforcement_run", "trigger": trigger, "mode": "apply",
-                            "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
-                            "executed": True, "result": "job_started", "job": job_res,
-                            "gates": gates, "plan": plan, "changes": [],
-                        }
-                bg_deny = enforcers.read_state(ctx, client=deny_client)
-                bg_extra = [enforcers.project_attachment(p) for ps in bg_proj.values()
-                            for p in ps if enforcers.project_attachment(p)]
-                bg_deny = enforcers.extend_state(ctx, bg_deny, bg_extra, client=deny_client)
-                if bg_deny.readable:
-                    per_ap = {}
-                    for st in bg_deny.attachments:
-                        pid = enforcers.attachment_project(st.attachment)
-                        m = {}
-                        for person, svcs in bg_deny.services_at(st.attachment).items():
-                            if person in bg_all:
-                                continue
-                            if person in bg_proj and pid in bg_proj[person]:
-                                continue
-                            uri = identity.deny_principal(person)
-                            if uri and svcs:
-                                m[uri] = frozenset(svcs)
-                        per_ap[st.attachment] = m
-                    apply_res = enforcers.apply(ctx, bg_deny, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
-                    ctx.store.mutate(USER_CAPS_DOC, lambda d: (d.pop("pending_breakglass_restores", None), d)[1])
-                    _invalidate_caps_caches(ctx)
-                    return {
-                        "object": "enforcement_run", "trigger": trigger, "mode": "apply",
-                        "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
-                        "executed": bool(apply_res.get("applied")), "result": "breakglass_restored",
-                        "gates": gates, "plan": plan, "changes": apply_res.get("items") or [],
-                    }
+            nres = _notify_only_release(ctx, policy, deny_client=deny_client,
+                                        use_job=bool(use_job_if_configured and deny_client is None
+                                                     and (ctx.config.get("caps") or {}).get("enforcement_job")))
+            if nres is not None:
+                return dict({"object": "enforcement_run", "trigger": trigger, "mode": "apply", "backend": backend,
+                             "enforcement_mode": policy.get("enforcement_mode"), "gates": gates, "plan": plan},
+                            **nres)
         # Explicit lifts queued by unblock / project unblock / group lifts (iam_deny with an enforcer job). They are
         # applied even when telemetry is unhealthy (G3) or a gate aborted additions: lifting is never gated.
         bg_all, bg_proj, bg_groups, bg_extra = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
                                                 else ([], {}, {}, []))
         delegate = bool(use_job_if_configured and deny_client is None
                         and (ctx.config.get("caps") or {}).get("enforcement_job"))
-        if (bg_all or bg_proj or bg_groups) and plan["aborted"] and backend == "iam_deny" and not dry_run:
+        if (bg_all or bg_proj or bg_groups or bg_extra) and plan["aborted"] and backend == "iam_deny" and not dry_run:
             if delegate:
                 job_res = _trigger_enforcer_job(ctx)
                 if job_res:
@@ -2242,6 +2482,8 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                         blocks.pop(em, None)
                 doc["blocks"] = blocks
                 for em in plan["suspend"]:
+                    if em in unresolvable_set:
+                        continue  # IAM could not resolve the principal: no deny entry -> no suspension record
                     u = users_by_email.get(em) or {}
                     new_projects = (plan.get("suspend_projects") or {}).get(em)
                     prev = susps.get(em) if isinstance(susps.get(em), dict) else None

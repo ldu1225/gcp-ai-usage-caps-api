@@ -72,6 +72,7 @@ def _make_app(gcp=None, cfg=None, store=None, webhook_sender=None, verifier=None
              "enforcer_service_account": "enforcer-sa@test-ai-project.iam.gserviceaccount.com",
              "service_account_subjects": True},
         quotas={"contact_email": "cloud-admin@company.com"},
+        models={"violation_action": "block_service"},  # model-rule blocking is an explicit opt-in
     )
     store = store if store is not None else DocStore(MemoryBackend())
     return App(

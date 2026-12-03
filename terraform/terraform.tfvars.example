@@ -47,7 +47,7 @@ grant_billing_roles = false # set true when the Terraform caller holds roles/bil
 enforcement_backend    = "iam_deny"
 enforcement_mode       = "manual"
 realtime_enforcement   = true
-model_violation_action = "block_service"
+model_violation_action = "notify"   # block_service = explicit opt-in to model-rule IAM Deny blocks
 quota_contact_email    = ""
 workspace_timezone     = "Asia/Seoul"
 cap_currency           = "USD"

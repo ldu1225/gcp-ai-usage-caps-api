@@ -1098,7 +1098,7 @@ class ScriptTests(unittest.TestCase):
             self.assertIn("--role=roles/iam.denyAdmin", out)
             self.assertIn("SCAN_PROJECTS=spoke-a,spoke-b", out)
             self.assertIn("AUDIT_PROJECT_ID=hub-proj", out)
-            self.assertIn("MODEL_VIOLATION_ACTION=block_service", out)
+            self.assertIn("MODEL_VIOLATION_ACTION=notify", out)  # safe default: model rules notify only
             self.assertIn("--allow-unauthenticated", out)
             # v1.2: no billing export wiring, combined real-time filter, pricing sync scheduler, Vertex reader role.
             for gone in ("BILLING_DATASET_ID", "BILLING_TABLE_ID", "BILLING_PROJECT_ID"):

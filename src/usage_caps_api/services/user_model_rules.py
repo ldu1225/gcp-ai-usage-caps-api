@@ -41,6 +41,9 @@ MODES = ("allow_list", "deny_list", "unrestricted", "inherit")
 LIMIT_METRICS = ("rpm", "tpm", "daily_requests", "daily_tokens", "monthly_requests", "monthly_tokens", "monthly_cost")
 REALTIME_METRICS = ("rpm", "tpm")
 DEFAULT_RATE_BLOCK_MINUTES = 15
+# Model-rule blocks always expire: a missing / 0 `block_minutes` (rule or `models.violation_block_minutes`) falls back
+# to this instead of "blocked until someone unblocks" (a leftover rule must never block a person indefinitely).
+DEFAULT_MODEL_BLOCK_MINUTES = 60
 MAX_VIOLATIONS = 2000
 MAX_ACTIONED = 5000
 MAX_RULE_MODELS = 200
@@ -125,7 +128,7 @@ def validate_rule(ctx, body: dict, *, is_default: bool = False) -> dict:
             raise ApiError("bad_request", "Limit for '%s' must set at least one of: %s." % (pattern, ", ".join(LIMIT_METRICS)))
         limits.append(lim)
     on_violation = str(body.get("on_violation") or (ctx.config.get("models") or {}).get("violation_action")
-                       or "block_service").strip().lower()
+                       or "notify").strip().lower()
     if on_violation not in config.MODEL_VIOLATION_ACTIONS:
         raise ApiError("bad_request", "Field 'on_violation' must be block_service or notify.")
     block_minutes = body.get("block_minutes")
@@ -301,23 +304,38 @@ def limit_violations(rule: dict, stats: dict, *, metrics=LIMIT_METRICS) -> list[
 # Actions
 # ---------------------------------------------------------------------------
 
-def _window_until(ctx, violation: dict, rule: dict, now: dt.datetime, period_win: dict | None) -> str | None:
-    minutes = rule.get("block_minutes")
-    if minutes is None:
-        minutes = int((ctx.config.get("models") or {}).get("violation_block_minutes") or 0)
+def blocking_enabled(ctx) -> bool:
+    """Deployment-wide ceiling for model-rule blocking. `models.violation_action` (env MODEL_VIOLATION_ACTION) must be
+    explicitly `block_service` for ANY model rule (default / group / user, rate limits included) to add an IAM Deny
+    block; with the default `notify` every violation is recorded + notified only, whatever a stored rule says."""
+    return str((ctx.config.get("models") or {}).get("violation_action") or "notify").strip().lower() == "block_service"
+
+
+def default_block_minutes(ctx) -> int:
+    val = int((ctx.config.get("models") or {}).get("violation_block_minutes") or 0)
+    return val if val > 0 else DEFAULT_MODEL_BLOCK_MINUTES
+
+
+def _window_until(ctx, violation: dict, rule: dict, now: dt.datetime, period_win: dict | None) -> str:
+    """Always a finite expiry (never None = indefinite)."""
+    minutes = int(rule.get("block_minutes") or 0)
+    if minutes <= 0:
+        minutes = default_block_minutes(ctx)
     if violation["type"] in ("model_not_allowed", "model_denied"):
-        return iso_z(now + dt.timedelta(minutes=minutes)) if minutes else None
+        return iso_z(now + dt.timedelta(minutes=minutes))
     metric = violation.get("metric")
     if metric in REALTIME_METRICS:
-        return iso_z(now + dt.timedelta(minutes=minutes or DEFAULT_RATE_BLOCK_MINUTES))
+        rate_min = int(rule.get("block_minutes") or 0) or int((ctx.config.get("models") or {}).get(
+            "violation_block_minutes") or 0) or DEFAULT_RATE_BLOCK_MINUTES
+        return iso_z(now + dt.timedelta(minutes=rate_min))
     if metric and metric.startswith("daily"):
         tz = timeutil.get_zone(ctx.tz_name) or dt.timezone.utc
         local = now.astimezone(tz)
         nxt = (local + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         return iso_z(nxt.astimezone(dt.timezone.utc))
-    if period_win:
+    if period_win and period_win.get("next_reset_iso"):
         return period_win.get("next_reset_iso")
-    return None
+    return iso_z(now + dt.timedelta(minutes=minutes))
 
 
 def _violation_key(email: str, v: dict, window_id: str) -> str:
@@ -375,10 +393,12 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
             count = int(v.get("requests") or v.get("observed") or 0)
             if seen and (v["type"] not in ("model_not_allowed", "model_denied") or count <= int(seen.get("count") or 0)):
                 continue
-            action = rule.get("on_violation") or "block_service"
+            action = rule.get("on_violation") or "notify"
             reason = None
             if action == "block_service":
-                if backend == "notify_only":
+                if not blocking_enabled(ctx):
+                    action, reason = "notify", "model-rule blocking disabled (models.violation_action=notify)"
+                elif backend == "notify_only":
                     action, reason = "notify", "enforcement_backend=notify_only"
                 elif _protected(ctx, email) or (caps_rules.get(email) or {}).get("type") == "allow":
                     action, reason = "notify", "protected principal / allow override"
@@ -738,19 +758,89 @@ def release_model_policy_blocks(ctx, *, emails: set[str] | None = None, deny_cli
 
         ctx.store.mutate(RULES_DOC, _clean_actioned)
 
-        # Queue every released global user into breakglass restores before triggering reconciliation.
-        if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-            for em in global_released[1:]:
-                caps_svc._queue_breakglass(ctx, em, None, None, extra_projects=extra_projects)  # pylint: disable=protected-access
-        enforcement = caps_svc._reconcile_direct_change(  # pylint: disable=protected-access
-            ctx, policy, doc, deny_client=deny_client,
-            force_unblock=global_released[0] if global_released else None,
-            restore_projects=restore_projects or None,
-            extra_projects=extra_projects or None,
-        )
+        # Every released person is lifted (all of them, not only the first: the rest used to stay denied in direct
+        # mode). Project-scoped blocks are lifted on their projects (other records of the person are re-applied).
+        try:
+            enforcement = caps_svc._reconcile_direct_change(  # pylint: disable=protected-access
+                ctx, policy, doc, deny_client=deny_client,
+                force_unblock=global_released or None,
+                restore_projects=restore_projects or None,
+                extra_projects=extra_projects or None,
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.exception("model policy block release failed")
+            # Durable fallback: the next enforce cycle applies queued lifts unconditionally.
+            caps_svc._queue_breakglass(ctx, global_released, restore_projects or None, None,  # pylint: disable=protected-access
+                                       extra_projects=extra_projects or None)
+            enforcement = {"applied": False, "error": type(err).__name__, "queued": True}
         caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
 
     return {"released": sorted(rel_set), "enforcement": enforcement}
+
+
+def sanitize_model_policy_blocks(ctx, *, now: dt.datetime | None = None) -> dict:
+    """Enforce-cycle safety net for model-policy blocks already stored (e.g. written by an older version or while
+    blocking was enabled):
+      * blocking disabled (`models.violation_action` != block_service): every `source=model_policy` block is dropped and
+        its lift queued, so the same cycle removes the IAM Deny entry unconditionally (never withheld by G3);
+      * blocking enabled: a model-policy block without `until` (legacy: blocked until manual unblock) gets a finite
+        expiry (`updated_at` + default block minutes) and is then lifted by the normal expiry restore.
+    Writes the store only; the caller (enforce cycle) applies IAM. Never raises for a missing document."""
+    from . import caps as caps_svc
+    now = now or utcnow()
+    doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+    blocks = doc.get("blocks") or {}
+    mp = {em: b for em, b in blocks.items() if isinstance(b, dict) and b.get("source") == "model_policy"}
+    if not mp:
+        return {"released": [], "expiry_set": []}
+    if not blocking_enabled(ctx):
+        released, globals_, projs, extra = [], [], {}, set()
+
+        def _drop(d):
+            bl = dict(d.get("blocks") or {})
+            for em in list(bl):
+                b = bl.get(em)
+                if not (isinstance(b, dict) and b.get("source") == "model_policy"):
+                    continue
+                bl.pop(em, None)
+                released.append(em)
+                ps = [str(p).strip().lower() for p in (b.get("projects") or []) if isinstance(p, str) and p.strip()] \
+                    if isinstance(b.get("projects"), list) else []
+                if ps:
+                    projs[em] = ps
+                    extra.update(ps)
+                else:
+                    globals_.append(em)
+            d["blocks"] = bl
+            return d
+        with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+            ctx.store.mutate(caps_svc.USER_CAPS_DOC, _drop)
+            if released:
+                caps_svc._queue_breakglass(ctx, globals_, projs or None, None,  # pylint: disable=protected-access
+                                           extra_projects=extra or None)
+        if released:
+            audit.write_audit(ctx, "user_model_rule.blocks_released", target="global",
+                              details={"released": sorted(released), "reason": "model-rule blocking disabled"})
+            caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+        return {"released": sorted(released), "expiry_set": []}
+    fixed = []
+    fallback = dt.timedelta(minutes=default_block_minutes(ctx))
+
+    def _expire(d):
+        bl = dict(d.get("blocks") or {})
+        for em, b in list(bl.items()):
+            if isinstance(b, dict) and b.get("source") == "model_policy" and not b.get("until"):
+                since = timeutil.parse_rfc3339(b.get("updated_at")) or now
+                bl[em] = dict(b, until=iso_z(since + fallback))
+                fixed.append(em)
+        d["blocks"] = bl
+        return d
+    if any(not b.get("until") for b in mp.values()):
+        with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+            ctx.store.mutate(caps_svc.USER_CAPS_DOC, _expire)
+        if fixed:
+            caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    return {"released": [], "expiry_set": sorted(fixed)}
 
 
 def put_default_rule(ctx) -> dict:

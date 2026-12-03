@@ -32,8 +32,18 @@ class MakeGcpIdentityTest(unittest.TestCase):
         client.subpool.shutdown(wait=False)
 
     def test_auto_falls_back_to_adc_without_gcloud_token(self):
+        import sys
+        import types
         fake = mock.Mock()
-        with mock.patch("usage_caps_api.tokengcp.StaticTokenGcp.credentials_ok", return_value=False), \
+        # Deterministic without google-auth / requests installed locally (the fallback imports them first).
+        google_pkg = types.ModuleType("google")
+        google_auth = types.ModuleType("google.auth")
+        google_pkg.auth = google_auth
+        mods = {"google": sys.modules.get("google", google_pkg),
+                "google.auth": sys.modules.get("google.auth", google_auth),
+                "requests": sys.modules.get("requests", types.ModuleType("requests"))}
+        with mock.patch.dict(sys.modules, mods), \
+                mock.patch("usage_caps_api.tokengcp.StaticTokenGcp.credentials_ok", return_value=False), \
                 mock.patch("usage_caps_api.gcp.Gcp", return_value=fake):
             client, label = preflight.make_gcp("auto", "hub")
         self.assertEqual(label, "adc")

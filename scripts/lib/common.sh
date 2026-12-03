@@ -74,6 +74,11 @@ init_defaults() {
   BILLING_ACCOUNT=""
   SPEND_CAPS="false"
   MODE="manual"
+  # *_EXPLICIT: the flag was given on this run (a re-run keeps the running service's value otherwise).
+  MODE_EXPLICIT=0
+  SCOPE_TYPE_EXPLICIT=0
+  DENY_ATTACHMENT_EXPLICIT=0
+  MANAGED_PROJECTS_CLEAR=0
   REALTIME=1
   VPC_NETWORK=""
   VPC_SUBNET=""
@@ -83,7 +88,7 @@ init_defaults() {
   KMS_KEY=""
   DATASET_KMS_KEY=""
   QUOTA_CONTACT_EMAIL=""
-  MODEL_VIOLATION_ACTION="block_service"
+  MODEL_VIOLATION_ACTION="notify"
   DENY_ATTACHMENT="projects"
   SKIP_PREFLIGHT=0
   SKIP_PREFLIGHT_BLOCKERS=0
@@ -113,7 +118,8 @@ init_defaults() {
 
 COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh, teardown.sh):
   --project HUB                 Hub (main) project hosting the API, Enforcer Job, state, Pub/Sub, Scheduler
-  --managed-projects A,B        Managed (spoke) projects governed by the hub (alias: --link-projects)
+  --managed-projects A,B        Managed (spoke) projects governed by the hub (alias: --link-projects). A re-run without
+                                it keeps the managed projects of the running service; "none" drops them
   --scope-type folder|organization --scope-ids ID[,ID]
                                 Govern every project under folders / an organization (discovered by preflight)
   --aggregated-sink             With --scope-type: one folder/org-level sink (includeChildren) instead of per-project
@@ -143,7 +149,7 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
                                 --dataset-location when it differs); the installer grants the service agents access
   --dataset-kms-key KEY         CMEK key for the BigQuery dataset when it must differ from --kms-key (other location)
   --quota-contact-email EMAIL   Contact for quota increase requests
-  --model-violation-action ACT  Default block_service
+  --model-violation-action ACT  Default notify (block_service = opt-in model-rule IAM Deny blocks)
   --no-vertex-inference-logging Do not enable Gemini Platform inference request metadata logging (default: enabled on
                                 every project; env ENABLE_VERTEX_INFERENCE_LOGGING=false)
   --enforcement-backend iam_deny|notify_only   (env ENFORCEMENT_BACKEND, default iam_deny)
@@ -161,7 +167,7 @@ parse_common_args() {
     case "$1" in
       --project) need_value "$@"; PROJECT_ID="$2"; shift 2 ;;
       --managed-projects|--link-projects) need_value "$@"; MANAGED_PROJECTS="$2"; shift 2 ;;
-      --scope-type) need_value "$@"; SCOPE_TYPE="$2"; shift 2 ;;
+      --scope-type) need_value "$@"; SCOPE_TYPE="$2"; SCOPE_TYPE_EXPLICIT=1; shift 2 ;;
       --scope-ids) need_value "$@"; SCOPE_IDS="$2"; shift 2 ;;
       --aggregated-sink) AGGREGATED_SINK=1; shift ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
@@ -177,10 +183,10 @@ parse_common_args() {
       --enable-data-access-logs) ENABLE_DATA_ACCESS_LOGS=1; shift ;;
       --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
       --grant-org-roles) GRANT_ORG_ROLES=1; shift ;;
-      --deny-attachment) need_value "$@"; DENY_ATTACHMENT="$2"; shift 2 ;;
+      --deny-attachment) need_value "$@"; DENY_ATTACHMENT="$2"; DENY_ATTACHMENT_EXPLICIT=1; shift 2 ;;
       --billing-account) need_value "$@"; BILLING_ACCOUNT="$2"; shift 2 ;;
       --spend-caps) SPEND_CAPS="true"; shift ;;
-      --mode) need_value "$@"; MODE="$2"; shift 2 ;;
+      --mode) need_value "$@"; MODE="$2"; MODE_EXPLICIT=1; shift 2 ;;
       --no-realtime) REALTIME=0; shift ;;
       --vpc-network) need_value "$@"; VPC_NETWORK="$2"; shift 2 ;;
       --vpc-subnet) need_value "$@"; VPC_SUBNET="$2"; shift 2 ;;
@@ -218,6 +224,11 @@ finalize_args() {
   [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] \
     || die "no hub project: pass --project HUB_PROJECT_ID (gcloud has no default project either; 'gcloud config set project HUB_PROJECT_ID' also works)"
   [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || die "invalid --project: $PROJECT_ID"
+  # --managed-projects none: drop the managed projects the running service has (a re-run keeps them otherwise).
+  if [[ "$(printf '%s' "$MANAGED_PROJECTS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" == "none" ]]; then
+    MANAGED_PROJECTS=""
+    MANAGED_PROJECTS_CLEAR=1
+  fi
   [[ "$PROJECT_ID" != *:* ]] \
     || die "domain-scoped project ids (${PROJECT_ID}) cannot host the API (bucket, image and service names); use a standard project as --project (it can still govern domain-scoped projects)"
   [[ "$SERVICE_NAME" =~ ^[a-z]([-a-z0-9]{0,47}[a-z0-9])?$ ]] \
@@ -326,6 +337,102 @@ load_project_arrays() {
   while IFS= read -r p; do
     SCOPE_ID_ARR+=("$p")
   done < <(split_csv "$SCOPE_IDS")
+}
+
+# ---------------------------------------------------------------------------
+# Upgrades / re-runs keep what the running service already has
+# ---------------------------------------------------------------------------
+# deploy.sh replaces EVERY environment variable of the service and the Enforcer job (--set-env-vars), so a re-run that
+# omits a flag of the first install would silently drop it (managed projects, --mode auto, spend caps, time zone,
+# Shared VPC egress, ...). load_current_service_env reads the plain env vars of the running service once (NAME=VALUE
+# lines; empty on a first install or when the service cannot be read) and inherit_service_settings applies every
+# setting this run does not give. Flags always win.
+CURRENT_SERVICE_ENV=""
+load_current_service_env() {
+  CURRENT_SERVICE_ENV="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+      --format=json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    svc = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+for env in (containers[0].get("env") or []) if containers else []:
+    if isinstance(env, dict) and isinstance(env.get("value"), str) and "\n" not in env["value"]:
+        print("%s=%s" % (env.get("name"), env["value"]))
+' 2>/dev/null || true)"
+}
+
+# current_service_env NAME: the value NAME has on the running service (empty when unset or unreadable).
+current_service_env() {
+  [[ -n "$CURRENT_SERVICE_ENV" ]] || return 0
+  printf '%s\n' "$CURRENT_SERVICE_ENV" | awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }'
+}
+
+inherit_service_settings() {
+  [[ -n "$CURRENT_SERVICE_ENV" ]] || return 0
+  local v var kept=()
+  # Values become part of the ^|^-delimited --set-env-vars list: never inherit one with the delimiter or a quote.
+  _inheritable() { [[ -n "$1" && "$1" != *"|"* && "$1" != *"'"* && "$1" != *'"'* ]]; }
+  v="$(current_service_env SCOPE_TYPE)"
+  if [[ "$SCOPE_TYPE_EXPLICIT" != "1" && ( "$v" == "folder" || "$v" == "organization" ) ]]; then
+    die "the running service ${SERVICE_NAME} governs ${v} $(current_service_env SCOPE_IDS). Re-run with the same scope
+  (--scope-type ${v} --scope-ids $(current_service_env SCOPE_IDS)) or with --scope-type projects to drop it."
+  fi
+  if [[ -z "$MANAGED_PROJECTS" && "$MANAGED_PROJECTS_CLEAR" != "1" && "$SCOPE_TYPE" == "projects" ]]; then
+    v="$(current_service_env SCAN_PROJECTS)"
+    if [[ "$v" =~ ^[a-z0-9.:,-]+$ ]]; then MANAGED_PROJECTS="$v"; kept+=("managed projects ${v}"); fi
+  fi
+  v="$(current_service_env ENFORCEMENT_MODE)"
+  if [[ "$MODE_EXPLICIT" != "1" && ( "$v" == "manual" || "$v" == "auto" ) && "$v" != "$MODE" ]]; then
+    MODE="$v"; kept+=("--mode ${v}")
+  fi
+  v="$(current_service_env ENFORCEMENT_BACKEND)"
+  if [[ "$ENFORCEMENT_BACKEND_EXPLICIT" != "1" && ( "$v" == "iam_deny" || "$v" == "notify_only" ) && "$v" != "$ENFORCEMENT_BACKEND" ]]; then
+    ENFORCEMENT_BACKEND="$v"; kept+=("--enforcement-backend ${v}")
+  fi
+  v="$(current_service_env DENY_ATTACHMENT)"
+  if [[ "$DENY_ATTACHMENT_EXPLICIT" != "1" && ( "$v" == "projects" || "$v" == "scope" ) && "$v" != "$DENY_ATTACHMENT" ]]; then
+    DENY_ATTACHMENT="$v"; kept+=("--deny-attachment ${v}")
+  fi
+  # MODEL_VIOLATION_ACTION is deliberately NOT inherited: an upgrade moves to the safe default (notify) unless this run
+  # passes --model-violation-action block_service explicitly.
+  v="$(current_service_env BILLING_ACCOUNT_ID)"
+  if [[ -z "$BILLING_ACCOUNT" && "$v" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]]; then
+    BILLING_ACCOUNT="$v"; kept+=("--billing-account ${v}")
+  fi
+  if [[ "$SPEND_CAPS" != "true" && "$(current_service_env SPEND_CAPS_ENABLED)" == "true" ]]; then
+    SPEND_CAPS="true"; kept+=("--spend-caps")
+  fi
+  v="$(current_service_env QUOTA_CONTACT_EMAIL)"
+  if [[ -z "$QUOTA_CONTACT_EMAIL" ]] && _inheritable "$v"; then QUOTA_CONTACT_EMAIL="$v"; kept+=("--quota-contact-email"); fi
+  # Shared VPC / Direct VPC egress of an earlier run (unless this run passes --vpc-network, or none to clear it).
+  if [[ -z "$VPC_NETWORK" && "${CLEAR_VPC_NETWORK:-0}" != "1" ]]; then
+    local net sub egress
+    net="$(current_service_env VPC_NETWORK)"; sub="$(current_service_env VPC_SUBNET)"; egress="$(current_service_env VPC_EGRESS)"
+    if _inheritable "$net" && _inheritable "$sub"; then
+      VPC_NETWORK="$net"; VPC_SUBNET="$sub"
+      [[ -z "$VPC_EGRESS" && ( "$egress" == "all-traffic" || "$egress" == "private-ranges-only" ) ]] && VPC_EGRESS="$egress"
+      kept+=("--vpc-network ${net} --vpc-subnet ${sub} (pass --vpc-network none to clear)")
+    fi
+  fi
+  for var in WORKSPACE_TIMEZONE CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE \
+             MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST SERVICE_ACCOUNT_SUBJECTS \
+             OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS; do
+    [[ -z "${!var:-}" ]] || continue
+    v="$(current_service_env "$var")"
+    _inheritable "$v" || continue
+    printf -v "$var" '%s' "$v"
+    kept+=("${var}=${v}")
+  done
+  if [[ "$WORKSPACE_TIMEZONE" != "" && ! "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]]; then
+    WORKSPACE_TIMEZONE=""
+  fi
+  if [[ ${#kept[@]} -gt 0 ]]; then
+    log "keeping the settings of the running service ${SERVICE_NAME} (flags on this run win):"
+    for v in "${kept[@]}"; do info "  ${v}"; done
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1104,7 +1211,13 @@ options:
 YAML
   local -a flags=(--config="$config" --gcs-source-staging-dir="gs://${build_bucket}/source" --project="$HUB"
                   --region="$REGION" --quiet)
-  [[ -n "$WORKER_POOL" ]] && flags+=(--worker-pool="$WORKER_POOL")
+  if [[ -n "$WORKER_POOL" ]]; then
+    # A build runs in the region of its private pool (which may differ from the hub region).
+    local pool_region="$REGION"
+    [[ "$WORKER_POOL" =~ ^projects/[^/]+/locations/([a-z0-9-]+)/workerPools/[^/]+$ ]] && pool_region="${BASH_REMATCH[1]}"
+    flags=(--config="$config" --gcs-source-staging-dir="gs://${build_bucket}/source" --project="$HUB"
+           --region="$pool_region" --quiet --worker-pool="$WORKER_POOL")
+  fi
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     run gcloud builds submit "$ROOT_DIR" "${flags[@]}"
     rm -f "$config"

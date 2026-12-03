@@ -384,20 +384,28 @@ def delete_group(ctx) -> dict:
 
         def drop_rules(rdoc):
             sec = dict(rdoc.get("group_rules") or {})
-            sec.pop(gid, None)
+            holder["model_rule"] = sec.pop(gid, None)
             rdoc["group_rules"] = sec
             return rdoc
         ctx.store.mutate(user_model_rules.RULES_DOC, drop_rules)
         extra_projects = _record_projects(holder["block"], holder["rule"])
         enforcement = _reconcile(ctx, doc, {p: {gid} for p in members_before}, extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    released = []
+    if holder.get("model_rule") and members_before:
+        # The group's model rule is gone with the group: model-policy blocks it caused must not outlive it.
+        released = user_model_rules.release_model_policy_blocks(ctx, emails=set(members_before)).get("released") or []
     if (holder.get("rule") or {}).get("type") == "limit" or holder["had_susp"]:
         lim_enf = _reconcile_limit_change(ctx, trigger="group.deleted")
         if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
             enforcement = lim_enf
     audit.write_audit(ctx, "group.deleted", target="group:" + gid,
-                      details={"members": len(members_before), "enforcement": enforcement})
-    return {"object": "group", "id": gid, "deleted": True, "enforcement": enforcement}
+                      details={"members": len(members_before), "enforcement": enforcement,
+                               "released_model_blocks": released})
+    out = {"object": "group", "id": gid, "deleted": True, "enforcement": enforcement}
+    if released:
+        out["released_blocks"] = released
+    return out
 
 
 def _edit_list(ctx, field: str, event: str) -> dict:
@@ -822,7 +830,9 @@ def _reconcile_limit_change(ctx, trigger: str, *, deny_client=None) -> dict | No
     from . import caps as caps_svc
     policy = caps_svc.effective_policy(ctx)
     if (policy.get("enforcement_mode") or "manual") != "auto":
-        return None
+        # manual mode never auto-suspends, but a removed / raised group cap must still restore its members now
+        # (restore-only cycle) instead of leaving them denied until the next scheduled run.
+        return caps_svc._reconcile_after_relax(ctx, trigger=trigger, deny_client=deny_client)  # pylint: disable=protected-access
     try:
         payload, _ = caps_svc.compute_caps_status(ctx, fresh=True, deny_client=deny_client)
     except (GcpError, ApiError) as err:
@@ -870,7 +880,9 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
     )
     has_limit = any((grules.get(g) or {}).get("type") == "limit" for g in rel_gids)
     has_susp = any(p in susps for p in affected)
-    if not (has_direct or has_limit or has_susp):
+    from . import user_model_rules as _umr
+    has_model_rule = bool(removed) and bool((_umr.load_rules(ctx).get("group_rules") or {}).get(gid))
+    if not (has_direct or has_limit or has_susp or has_model_rule):
         caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
         return None
     direct_res = None
@@ -886,6 +898,14 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
             extra_projects = _group_scoped_projects(doc, rel_gids)
             direct_res = _reconcile(ctx, doc, group_restores, extra_projects=extra_projects)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    if removed:
+        from . import user_model_rules
+        rdoc, _ = ctx.store.load(user_model_rules.RULES_DOC)
+        if (rdoc.get("group_rules") or {}).get(gid):
+            # A person who left the group is no longer bound by its model rule: release model-policy blocks.
+            rel = user_model_rules.release_model_policy_blocks(ctx, emails=set(removed))
+            if rel.get("released") and direct_res is None:
+                direct_res = rel.get("enforcement")
     lim_res = None
     if has_limit or has_susp or priority_changed:
         trigger = "group.priority_changed" if priority_changed else "group.membership_changed"

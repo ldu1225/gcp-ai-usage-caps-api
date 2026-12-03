@@ -298,6 +298,7 @@ class OfficialSkuPricingTests(_Base):
 
 class MultiProjectUserTests(_Base):
     cfg_overrides = {"caps": {"enforcement_mode": "auto", "change_budget_min": 5},
+                     "models": {"violation_action": "block_service"},  # model-rule blocking is an explicit opt-in
                      "pricing": {"model_overrides": [{"model": "gemini-test-pro", "input": 1.0, "output": 10.0}]}}
 
     def _usage(self):

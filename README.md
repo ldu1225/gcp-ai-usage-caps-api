@@ -65,7 +65,7 @@
 | **지출 캡** | 사용자 캡, **그룹 캡(공유 풀 / 멤버별)**, 전역 정책, 프로젝트 하드캡. 금액·토큰·요청 수, 합산 또는 프로젝트별, 기간 자동 리셋 | 예산 초과 시 자동 정지(초과한 프로젝트에서만) |
 | **차단 / 해제** | IAM Deny v2 기반 사용자·그룹 차단, 서비스(`antigravity`, `gemini_platform`, `gemini_enterprise`) x 프로젝트 단위, 만료 시각 | 보안 사고 시 즉시 차단, 우회 불가 |
 | **모델 거버넌스** | 동적 모델 카탈로그(Model Garden + 로그 관측), 프로젝트·폴더·조직 허용/차단(Org Policy `vertexai.allowedModels`), Gemini Enterprise 앱 모델 설정 | "이 팀은 Google 모델만" 같은 정책 |
-| **사용자 · 그룹 모델 규칙** | 허용/차단 목록, 모델별 RPM·TPM·토큰·비용 한도. **차단 우선, 항상 알림** | 위반 즉시 해당 프로젝트에서 차단 + Webhook |
+| **사용자 · 그룹 모델 규칙** | 허용/차단 목록, 모델별 RPM·TPM·토큰·비용 한도. **기본은 알림 전용**(`MODEL_VIOLATION_ACTION=notify`) | 위반 시 Webhook. `block_service`로 명시적으로 켠 경우에만 해당 프로젝트에서 차단 |
 | **Rate Limit · 쿼터** | 모델·리전별 RPM/TPM 한도·사용량·헤드룸, 하향 조정, **쿼터 상향 요청을 API로 직접 제출**하고 상태 추적 | 쿼터 부족을 포털에서 바로 처리 |
 | **환경 사전점검** | VPC-SC, Org Policy, API 활성화, 기존 BigQuery·로그 싱크 재사용, Gemini Enterprise 앱 유무, IAM, Deny 용량 등 전수 검사 | 어떤 고객 환경에도 안전하게 설치 |
 | **멀티 프로젝트 허브** | 허브 한 곳이 프로젝트 목록 / 폴더 / 조직 단위로 관할, 사용자-프로젝트 N:M | 중앙 운영, 프로젝트별 한도 |
@@ -180,7 +180,7 @@ curl -s -X POST "$BASE/v1/groups/interns/block" -H "Authorization: Bearer $KEY" 
 curl -s -X POST "$BASE/v1/groups/interns/unblock" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"reason":"점검 완료"}'
 
-# 7) 그룹 모델 규칙: interns는 Google 모델만 허용 (위반 시 차단 + 알림)
+# 7) 그룹 모델 규칙: interns는 Google 모델만 허용 (위반 시 알림, MODEL_VIOLATION_ACTION=block_service면 차단 + 알림)
 curl -s -X PUT "$BASE/v1/groups/interns/model-rules" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"mode":"allow_list","models":["google/*"]}'
 
@@ -385,7 +385,7 @@ def generate(user_email: str, prompt: str) -> dict:
 | 프로젝트 · 폴더 · 조직 (Gemini Platform) | Org Policy `vertexai.allowedModels`(패턴을 실시간 카탈로그로 확장, 500값 검사, 매시 재확장) | `/v1/model-access/...` |
 | Gemini Enterprise 앱 | 앱별 모델 설정 병합 PATCH(앱이 없으면 `not_applicable`) | `/v1/gemini-enterprise/apps/...` |
 | Antigravity | 허용 모델 조회(쓰기는 Console 전용, `409 console_required`) | `/v1/antigravity/models` |
-| **사용자 · 그룹** | 허용/차단 목록 + 모델별 RPM·TPM·일/월 토큰·비용 한도. 위반 시 **해당 프로젝트에서 즉시 서비스 차단 + Webhook** | `/v1/model-rules/...`, `/v1/users/{email}/model-rules`, `/v1/groups/{group_id}/model-rules` |
+| **사용자 · 그룹** | 허용/차단 목록 + 모델별 RPM·TPM·일/월 토큰·비용 한도. 위반 시 **Webhook 알림**(기본). `MODEL_VIOLATION_ACTION=block_service`면 해당 프로젝트에서 서비스 차단 + Webhook | `/v1/model-rules/...`, `/v1/users/{email}/model-rules`, `/v1/groups/{group_id}/model-rules` |
 
 모델 규칙 해석 순서는 **사용자 > 그룹(우선순위 순) > 기본 규칙**입니다. publisher는 이름으로 추측하지 않으며, 정책에는 `<publisher>/<model-id>` 또는 `<publisher>/*` 형식을 사용합니다. 자세한 내용은 [docs/model-governance.md](docs/model-governance.md)를 참고하세요.
 
@@ -516,6 +516,7 @@ terraform init && terraform apply
 | `METERED_SURFACES` | 3개 모두 | 캡 계산 대상 서비스(`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform 사용자 헤더 라벨 접미사 |
 | `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | 추론 로그 설정 API 엔드포인트 재정의(`https://host[:port]/v1beta1` 형식) |
+| `MODEL_VIOLATION_ACTION` | `notify` | 모든 모델 규칙의 위반 동작 상한. `notify`(알림만) 또는 `block_service`(IAM Deny 차단, 명시적 opt-in) |
 | `MODEL_VIOLATION_BLOCK_SCOPE` | `project` | 모델 규칙 위반 차단 범위 `project` 또는 `all` |
 | `MODEL_PUBLISHERS` | `google` 및 파트너 publisher | Model Garden 조회 대상 **publisher 목록**(모델 목록 아님) |
 | `LONG_CONTEXT_THRESHOLD_TOKENS` | `200000` | 장문 컨텍스트 티어 판정 임계값 |

@@ -133,7 +133,9 @@ curl -s "$BASE/v1/antigravity/models" -H "Authorization: Bearer $KEY"
 
 > GE 앱에서 쓸 수 있는 모델 ID는 `GET /v1/gemini-enterprise/apps/{app_id}/models` 응답에 나온 값을 그대로 사용하세요.
 
-## 4. 사용자별 모델 규칙 (차단 우선 · 알림 필수)
+## 4. 사용자별 모델 규칙 (기본 알림 전용 · 차단은 opt-in)
+
+> 기본값은 **알림 전용**입니다. 배포 전체 상한 `models.violation_action`(환경 변수 `MODEL_VIOLATION_ACTION`, 설치 플래그 `--model-violation-action`)이 `block_service`일 때만 규칙의 `on_violation: block_service`가 IAM Deny 차단을 추가합니다. 상한이 `notify`이면 모든 규칙은 알림(`user.model_violation`)만 보냅니다. 모델 규칙 차단은 항상 만료됩니다(`block_minutes` 미지정 시 기본 60분).
 
 ```bash
 # 전 직원 기본: Google·파트너 publisher 모델만 허용, 파트너 모델은 일 50만 토큰 · 분당 20회
@@ -158,12 +160,12 @@ curl -s -X POST "$BASE/v1/model-rules/evaluate" -H "Authorization: Bearer $KEY" 
 
 | 위반 유형 | 감지 | 기본 차단 기간 |
 |---|---|---|
-| `model_not_allowed` / `model_denied` | 실시간(Antigravity, 헤더 라벨이 있는 Gemini Platform) + 5분(모든 서비스) | 관리자 해제 전까지 (`block_minutes`로 자동 해제 가능) |
+| `model_not_allowed` / `model_denied` | 실시간(Antigravity, 헤더 라벨이 있는 Gemini Platform) + 5분(모든 서비스) | 60분 (또는 `block_minutes`) |
 | `limit_exceeded` rpm / tpm | 실시간 | 15분 (또는 `block_minutes`) |
 | `limit_exceeded` daily_* | 5분 | 다음 날 0시 (워크스페이스 TZ) |
 | `limit_exceeded` monthly_* | 5분 | 캡 기간 리셋 시각 |
 
-**멀티 프로젝트**: 위반 차단은 기본적으로 **위반 요청이 실행된 프로젝트에서만** 적용됩니다(`models.violation_block_scope: project`, 환경변수 `MODEL_VIOLATION_BLOCK_SCOPE`). `all`이면 모든 관리 프로젝트에서 차단합니다. 기본 동작은 여전히 **차단 + 항상 알림**(`user.model_violation` + `user.blocked{projects}`)입니다.
+**멀티 프로젝트**: 위반 차단은 기본적으로 **위반 요청이 실행된 프로젝트에서만** 적용됩니다(`models.violation_block_scope: project`, 환경변수 `MODEL_VIOLATION_BLOCK_SCOPE`). `all`이면 모든 관리 프로젝트에서 차단합니다. 기본 동작은 **알림 전용**(`user.model_violation`)이며, `MODEL_VIOLATION_ACTION=block_service`로 켠 경우에만 차단 + 알림(`user.model_violation` + `user.blocked{projects}`)입니다.
 
 > 데이터 소스: Antigravity는 추론 로그(토큰 포함·실시간), Gemini Platform은 추론 요청 로그(토큰 포함, 프로젝트별 활성화 필요; 미활성 시 Data Access 감사 로그 요청 수만), Gemini Enterprise는 사용자 활동 로그(요청 수)를 사용합니다. 모델 패턴은 로그에 기록된 모델 ID와 비교합니다.
 
@@ -196,7 +198,7 @@ curl -s "$BASE/v1/users/dave%40company.com/groups" -H "Authorization: Bearer $KE
 * `mode: inherit`인 그룹 규칙은 기본 규칙의 허용/차단 목록을 유지하고 `limits`·`on_violation`·`block_services`·`block_minutes`만 덮어씁니다(출처 `group:<id>+default`). 사용자 규칙이 `inherit`이면 그룹/기본 규칙 위에 다시 덮어씁니다(`user+group:<id>+default`).
 * 그룹의 예외(`excluded`)에 있는 사람에게는 그룹 모델 규칙이 적용되지 않습니다.
 * `GET /v1/users/{email}/groups`의 `effective_model_rule_source`(`user` · `group:<id>` · `default` · `none` 등)와 위반 레코드·웹훅의 `rule_source`로 출처를 확인합니다.
-* 그룹 규칙 위반도 동일한 엔진을 거치므로 기본 동작은 **차단 우선 + 항상 알림**(`user.model_violation` + `user.blocked{projects}`)이며, 차단 범위는 `models.violation_block_scope`를 따릅니다.
+* 그룹 규칙 위반도 동일한 엔진을 거치므로 기본 동작은 **알림 전용**이고, `MODEL_VIOLATION_ACTION=block_service`일 때만 차단 + 알림(`user.model_violation` + `user.blocked{projects}`)이며 차단 범위는 `models.violation_block_scope`를 따릅니다.
 
 ## 5. Rate Limit & 쿼터
 

@@ -533,13 +533,29 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         return {"mode": "dry_run", "backend": backend, "period": period, "evaluated": len(plans),
                 "applied": 0, "failed": 0, "result": "dry_run", "items": items}
 
-    # Notify-only mode (e.g. project without an organization): record breaches and fire webhooks, never touch IAM.
+    # Notify-only mode (e.g. project without an organization): record breaches and fire webhooks, never ADD IAM Deny.
+    # A project-cap policy left from an earlier iam_deny period (tracked in `active_deny_projects`) is stale: notify_only
+    # never enforces, so it would keep the whole project blocked while every status view says "notify only". It is
+    # released (deleted) - lifting is always allowed.
     if backend == "notify_only":
         items = []
         now_str = now_iso()
+        stale = [p["project"] for p in plans if p["project"] in set(doc.get("active_deny_projects") or ())]
+        released, release_failed = [], []
+        if stale and use_job_if_configured and deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
+            try:
+                caps_svc._trigger_enforcer_job(ctx)  # pylint: disable=protected-access
+            except GcpError:
+                pass
+        elif stale:
+            for pid in stale:
+                res = enforcers.apply_project_cap(ctx, pid, frozenset(), (), dry_run=False, client=deny_client)
+                (release_failed if res.get("status") == "failed" else released).append(pid)
 
         def save_notify(d):
             projs = dict(d.get("projects") or {})
+            if released:
+                d["active_deny_projects"] = sorted(set(d.get("active_deny_projects") or ()) - set(released))
             for p in plans:
                 rec = projs.get(p["project"])
                 if not isinstance(rec, dict):
@@ -565,9 +581,11 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 })
             items.append({"project": p["project"], "state": p["state"], "op": "none", "status": "notify_only",
                           "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
-                          "services": sorted(p["services"])})
+                          "services": sorted(p["services"]),
+                          **({"released_stale_deny": True} if p["project"] in released else {}),
+                          **({"release_error": True} if p["project"] in release_failed else {})})
         return {"mode": "apply", "backend": backend, "period": period, "evaluated": len(plans),
-                "applied": 0, "failed": 0, "result": "notify_only", "items": items}
+                "applied": len(released), "failed": len(release_failed), "result": "notify_only", "items": items}
 
     # Delegate IAM Deny writes to the privileged Cloud Run Enforcer Job when invoked from the API service.
     if needs_iam_write and use_job_if_configured and deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
@@ -900,7 +918,8 @@ def list_project_caps(ctx) -> dict:
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in ws_projects if stored.get(p)}
     spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
     iam_targets = [p for p in ws_projects if p in stored or p in set(doc.get("active_deny_projects") or ())]
-    live_iam = (enforcers.read_project_cap_state(ctx, iam_targets, fresh=fresh)
+    live_iam = (enforcers.read_project_cap_state(ctx, iam_targets, fresh=fresh,
+                                                   client=enforcers.DenyPolicyClient(ctx, read_only=True))
                 if (iam_targets and backend != "notify_only") else {})
 
     rows = []

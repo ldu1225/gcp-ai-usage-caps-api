@@ -71,6 +71,15 @@ DENY_CACHE_TTL = 45.0
 # point) must not burn the quota that POST /v1/caps/enforce (gate G1) needs. Without quota pressure fresh=True stays a
 # live read. Writes drop the cache entry, so a read after a write is always live.
 DENY_FRESH_FLOOR = 10.0
+# Read-only clients (status GETs such as GET /v1/caps/users?fresh=true): on a 429 they return the last good read
+# immediately instead of the ~30 s HTTP backoff (live: 6 attachment points x 429 backoff = 33 s responses), and while
+# the read quota is under pressure (a 429 within DENY_QUOTA_COOLDOWN) fresh=True reuses a read younger than
+# DENY_READ_REUSE seconds. Without quota pressure fresh=True stays a live read (documented contract: it shows a write
+# made by the separate Enforcer Job process). Writes in this process refresh the cache with their result and
+# _invalidate_caps_caches drops it, so a read right after a write is still current. Enforcement / write paths
+# (default clients) keep the 10 s floor and the full retry schedule.
+DENY_READ_REUSE = 15.0
+READ_ONLY_QUOTA_WAIT_SECONDS = (1, 2)
 DENY_QUOTA_COOLDOWN = 60.0
 _QUOTA_PRESSURE = {"at": None}   # monotonic time of the last 429; None = never (monotonic can be < cooldown on a fresh container)
 # Last successfully read policy, used only when a read stays rate limited after every retry (planning is still safe:
@@ -198,12 +207,17 @@ def by_service_map(desired_by_principal: dict[str, frozenset[str]]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 class DenyPolicyClient:
-    def __init__(self, ctx, *, sleep=time.sleep, polls: int = DEFAULT_POLLS, quota_waits=None):
+    def __init__(self, ctx, *, sleep=time.sleep, polls: int = DEFAULT_POLLS, quota_waits=None, read_only: bool = False):
         self.ctx = ctx
         self.sleep = sleep
         self.polls = max(0, int(polls))
+        self.read_only = bool(read_only)
+        self.stale_reads: list[str] = []   # attachment points served from the last good read (429)
         if quota_waits is None:
-            quota_waits = QUOTA_WAIT_SECONDS if getattr(ctx, "deny_quota_patience", False) is True else HTTP_QUOTA_WAIT_SECONDS
+            if self.read_only:
+                quota_waits = READ_ONLY_QUOTA_WAIT_SECONDS
+            else:
+                quota_waits = QUOTA_WAIT_SECONDS if getattr(ctx, "deny_quota_patience", False) is True else HTTP_QUOTA_WAIT_SECONDS
         self.quota_waits = tuple(quota_waits)
 
     def _cache(self):
@@ -252,7 +266,8 @@ class DenyPolicyClient:
             now = time.monotonic()
             at = _QUOTA_PRESSURE["at"]
             pressure = at is not None and now - at < DENY_QUOTA_COOLDOWN
-            if entry is not None and (not fresh or (pressure and now - entry["t"] < DENY_FRESH_FLOOR)):
+            floor = DENY_READ_REUSE if self.read_only else DENY_FRESH_FLOOR
+            if entry is not None and (not fresh or (pressure and now - entry["t"] < floor)):
                 return copy.deepcopy(entry["v"])
         url = _policy_url(ap, pid)
         quota_tries = transient_tries = 0
@@ -265,6 +280,13 @@ class DenyPolicyClient:
                     return None
                 if err.status == 429:
                     _QUOTA_PRESSURE["at"] = time.monotonic()
+                if err.status == 429 and self.read_only and cache is not None:
+                    last = self._entry(cache, self._lkey(ap, pid))
+                    if last is not None:
+                        LOG.info("deny policy read rate limited; status read served from the last good read (%.0fs old)",
+                                 time.monotonic() - last["t"])
+                        self.stale_reads.append(ap)
+                        return copy.deepcopy(last["v"])
                 if err.status == 429 and quota_tries < len(self.quota_waits):
                     self.sleep(self.quota_waits[quota_tries] + random.uniform(0, QUOTA_JITTER))
                     quota_tries += 1
@@ -274,6 +296,7 @@ class DenyPolicyClient:
                     if last is not None:
                         LOG.warning("deny policy read still rate limited after %d retries; using the last good read "
                                     "(%.0fs old)", quota_tries, time.monotonic() - last["t"])
+                        self.stale_reads.append(ap)
                         return copy.deepcopy(last["v"])
                 if err.kind in TRANSIENT_KINDS and transient_tries < READ_RETRIES:
                     transient_tries += 1
@@ -511,9 +534,14 @@ def build_policy(desired_by_principal: dict[str, frozenset[str]], etag: str | No
 
 def extend_state(ctx, state: DenyState, extra_points, *, client: DenyPolicyClient | None = None,
                  fresh: bool = False) -> DenyState:
-    """Reads additional attachment points (e.g. project points for project-scoped blocks in folder mode)."""
+    """Reads additional attachment points (e.g. project points for project-scoped blocks in folder mode).
+
+    Points outside the configured allowlist (a project that was removed from the managed projects but is still named
+    in an old block / suspension record) are skipped: they can never be written, and including them made the
+    invariant check refuse the WHOLE plan - every unblock and every enforce cycle failed for everyone."""
     have = {st.attachment for st in state.attachments}
-    missing = [ap for ap in dict.fromkeys(extra_points or ()) if ap not in have]
+    allowed = set(allowed_attachments(ctx))
+    missing = [ap for ap in dict.fromkeys(extra_points or ()) if ap not in have and ap in allowed]
     if not missing:
         return state
     more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
@@ -613,10 +641,36 @@ def _missing_principal(kind: str, op: str, message: str | None, desired: dict) -
     return m.group(1) if (m and m.group(1) in desired) else None
 
 
+def _delta(st: AttachmentState, desired: dict[str, frozenset[str]]) -> dict[str, frozenset[str] | None]:
+    """{principal: wanted services | None (= remove)} for every principal this write changes vs. `st`."""
+    out: dict[str, frozenset[str] | None] = {}
+    have_map = st.by_principal or {}
+    for p in set(have_map) | set(desired):
+        want = desired.get(p) or None
+        have = have_map.get(p) or None
+        if want != have:
+            out[p] = want
+    return out
+
+
+def _rebase(st: AttachmentState, changes: dict[str, frozenset[str] | None]) -> dict[str, frozenset[str]]:
+    """Re-applies only OUR changes on top of a freshly read policy. A concurrent writer (another Cloud Run instance,
+    the Enforcer Job) may have added or removed other principals in between; a 412 retry must not overwrite those
+    with the stale full map (that re-denied an unblocked person / dropped a fresh block)."""
+    out = dict(st.by_principal or {})
+    for p, want in changes.items():
+        if want:
+            out[p] = frozenset(want)
+        else:
+            out.pop(p, None)
+    return out
+
+
 def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState, item: dict,
              desired: dict[str, frozenset[str]], allowed: list[str]) -> dict:
     missing: list[str] = []
     attempt = 1
+    changes = _delta(st, desired)
     while True:
         op = item["op"]
         if op != "create" and not st.etag:
@@ -639,12 +693,15 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
         if gone is not None and len(missing) < MAX_MISSING_PRINCIPALS:
             missing.append(gone)
             desired = {k: v for k, v in desired.items() if k != gone}
+            changes.pop(gone, None)
             item = plan(DenyState([st]), desired)[0]
         elif attempt == 2 or not (kind in RETRY_KINDS or (kind == "not_found" and op != "create")):
             return _done(item, "failed", kind, missing)
         else:
             attempt += 1
-            st = _read_one(client, st.attachment, pid)
+            st = _read_one(client, st.attachment, pid, fresh=True)
+            if st.error is None and not st.foreign:
+                desired = _rebase(st, changes)
             item = plan(DenyState([st]), desired)[0]
         if check_invariants(cfg, [item], desired, allowed):
             return _done(item, "failed", "invariant_violation", missing)

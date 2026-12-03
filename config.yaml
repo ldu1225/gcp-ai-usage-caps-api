@@ -134,8 +134,8 @@ hub:
 
 # Model governance (Org Policy vertexai.allowedModels, Gemini Enterprise app models, per-user model rules)
 models:
-  violation_action: "block_service"   # block_service (default: block first, always notify) | notify
-  violation_block_minutes: 0          # 0 = model violations stay blocked until POST /v1/users/{email}/unblock
+  violation_action: "notify"          # notify (default, safe) | block_service (explicit opt-in; ceiling for ALL model rules)
+  violation_block_minutes: 60         # model-rule blocks always expire; 0 falls back to 60 (never indefinite)
   violation_notify: true
   violation_block_scope: "project"    # project (block only where the violation happened) | all (every managed project)
   policy_scopes: ["projects"]         # projects | folders | organizations (writes need org-level roles/orgpolicy.policyAdmin)

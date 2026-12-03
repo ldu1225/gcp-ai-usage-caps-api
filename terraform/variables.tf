@@ -271,8 +271,8 @@ variable "quota_contact_email" {
 
 variable "model_violation_action" {
   type        = string
-  default     = "block_service"
-  description = "Default action when a user calls a disallowed model."
+  default     = "notify"
+  description = "Model-rule violation action ceiling: notify (default, safe) or block_service (opt-in IAM Deny blocks)."
 }
 
 variable "realtime_enforcement" {

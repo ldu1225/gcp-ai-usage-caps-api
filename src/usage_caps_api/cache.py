@@ -73,5 +73,5 @@ class TTLCache:
                 return value, True
             value = fn()
             if cacheable is None or cacheable(value):
-                self.set(key, value, ttl)
+                self.set(key, value, ttl(value) if callable(ttl) else ttl)
             return value, False

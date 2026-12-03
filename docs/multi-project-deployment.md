@@ -255,7 +255,7 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `--kms-key auto\|projects/P/locations/L/keyRings/R/cryptoKeys/K` | CMEK(`gcp.restrictNonCmekServices`): 데이터세트·GCS 버킷·시크릿·Artifact Registry·Pub/Sub 토픽·Cloud Run 서비스/잡을 이 키로 암호화. `auto`는 허브 리전(과 다른 경우 `--dataset-location`)에 키 링 `ai-usage-caps`/키 `ai-usage-caps-cmek`(90일 순환)를 만들고 서비스 에이전트에 권한 부여 |
 | `--dataset-kms-key KEY` | 데이터세트 위치가 키 위치와 다를 때(예: 멀티 리전 `US`) 데이터세트 전용 키 |
 | `--quota-contact-email EMAIL` | 쿼터 증설 요청 연락처 |
-| `--model-violation-action ACT` | 기본 `block_service` |
+| `--model-violation-action ACT` | 기본 `notify`(안전). `block_service`는 모델 규칙 IAM Deny 차단을 명시적으로 허용할 때만 |
 | `--no-vertex-inference-logging` | (prepare/install) Gemini Platform 추론 요청 로그 활성화 생략 (`ENABLE_VERTEX_INFERENCE_LOGGING=false`). 생략하면 Gemini Platform 토큰·비용·캡을 측정할 수 없음 |
 | `--enforcement-backend iam_deny\|notify_only` | 집행 백엔드 (`ENFORCEMENT_BACKEND`) |
 | `--cap-scope total\|per_project` | 기본 캡 범위 (`CAP_SCOPE`) |

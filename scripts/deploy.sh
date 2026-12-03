@@ -39,6 +39,9 @@ parse_common_args "$@"
 finalize_args
 run_preflight
 check_build_path
+# Upgrade / re-run: keep the managed projects, mode, spend caps, time zone, VPC egress, ... of the running service.
+load_current_service_env
+inherit_service_settings
 load_project_arrays
 detect_org_id
 adapt_no_org
@@ -226,14 +229,7 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 [[ -n "$QUOTA_CONTACT_EMAIL" ]] && ENV_PAIRS+=("QUOTA_CONTACT_EMAIL=${QUOTA_CONTACT_EMAIL}")
 [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && ENV_PAIRS+=("BIGQUERY_KMS_KEY=${DATASET_KMS_KEY_EFFECTIVE}")
 [[ -n "$BILLING_ACCOUNT" ]] && ENV_PAIRS+=("BILLING_ACCOUNT_ID=${BILLING_ACCOUNT}")
-# A re-run without --timezone keeps the time zone the running service already has (--set-env-vars replaces all).
-if [[ -z "$WORKSPACE_TIMEZONE" ]]; then
-  WORKSPACE_TIMEZONE="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-    --format='value(spec.template.spec.containers[0].env)' 2>/dev/null \
-    | tr ';' '\n' | sed -n "s/.*'name': 'WORKSPACE_TIMEZONE', 'value': '\([^']*\)'.*/\1/p" | head -1 || true)"
-  [[ "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] || WORKSPACE_TIMEZONE=""
-  [[ -n "$WORKSPACE_TIMEZONE" ]] && log "keeping the current workspace time zone ${WORKSPACE_TIMEZONE} (pass --timezone to change it)"
-fi
+# A re-run without --timezone keeps the time zone the running service already has (inherit_service_settings).
 # Optional v1.2 runtime settings (costs = log token counts x Cloud Billing Catalog SKU prices; no billing export).
 for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS \
            LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT \

@@ -1,5 +1,32 @@
 # Changelog
 
+## [Unreleased]
+*업그레이드(재실행) 시 기존 설정 보존 + private pool 리전 빌드*
+*Installer re-runs (upgrades) keep the running service's settings; private-pool builds run in the pool's region*
+
+- **재실행 = 무손실 업그레이드**: `deploy.sh`는 서비스·Enforcer Job의 환경 변수를 통째로 교체(`--set-env-vars`)하므로, 최초 설치 때 준 플래그를 빠뜨리고 재실행하면 설정이 사라졌습니다. 이제 실행 중인 서비스의 값을 읽어(`load_current_service_env` / `inherit_service_settings`) 이번 실행에서 주지 않은 설정을 그대로 유지합니다: managed projects(`SCAN_PROJECTS`, 역할 부여도 재적용), `--mode`, `--enforcement-backend`, `--deny-attachment`, `--billing-account`/`--spend-caps`, `--quota-contact-email`, Shared VPC/Direct VPC egress(`VPC_NETWORK`/`VPC_SUBNET`/`VPC_EGRESS`), `--timezone` 및 선택 런타임 변수(`CAP_SCOPE`, `METERED_SURFACES`, `OIDC_*` 등). 플래그가 항상 우선합니다. `MODEL_VIOLATION_ACTION`은 의도적으로 상속하지 않습니다(업그레이드 시 안전 기본값 `notify`; 서비스 차단이 필요하면 `--model-violation-action block_service`를 명시). `--managed-projects none`은 기존 managed projects를 해제하고, `--vpc-network none`은 VPC egress를 해제(`--clear-network`)하며 자동 서브넷을 다시 붙이지 않습니다. 폴더/조직 범위(`--scope-type`)로 운영 중인 서비스는 같은 범위를 다시 지정하라는 안내와 함께 중단합니다(조용히 범위가 사라지지 않음).
+- **Private pool 리전 빌드**: `--worker-pool projects/P/locations/R/workerPools/W`가 허브 리전과 다른 리전 R에 있어도 `gcloud builds submit --region=R`로 빌드합니다.
+- Tests: `tests/unit/test_install_upgrade_rerun.py`.
+
+### IAM Deny 차단/해제 경로 전수 감사 (P0 후속) — *Every IAM Deny add/remove path audited (P0 follow-up)*
+*해제는 모든 부착점(허브 + 모든 스포크)에서 항상 완전히, 텔레메트리(G3)와 무관하게; 모델 규칙은 기본 알림 전용*
+
+- **모델 규칙 안전 기본값(동작 변경)**: `models.violation_action`(env `MODEL_VIOLATION_ACTION`, installer `--model-violation-action`, terraform `model_violation_action`) 기본값이 `block_service` → **`notify`** 로 바뀌었고, 이제 배포 전체의 **상한(ceiling)** 입니다. `notify`이면 기본/그룹/사용자 모델 규칙(RPM/TPM 등 limits 포함)의 `on_violation=block_service`도 알림으로 낮춰지며(`action_note`에 사유 기록) IAM Deny를 추가하지 않습니다. 새 규칙의 `on_violation` 기본값도 이 설정을 따릅니다. 모델 규칙 차단이 꼭 필요하면 배포 시 `--model-violation-action block_service`를 명시하세요.
+- **모델 규칙 차단은 항상 만료**: `models.violation_block_minutes` 기본값 `0`(=관리자 해제 전까지 무기한) → **`60`**. 규칙/설정의 `0`·미지정은 60분으로 대체되며 만료 없는(`until=None`) 모델 차단은 더 이상 만들어지지 않습니다(월 한도는 기간 리셋, 일 한도는 다음 날 0시, RPM/TPM은 15분).
+- **남아 있는 모델 차단 자동 정리**: 매 집행 사이클 시작 시 `sanitize_model_policy_blocks` 실행 — 차단이 비활성(`notify`)이면 저장된 `source=model_policy` 차단을 모두 제거하고 해제를 break-glass 큐에 넣어 같은 사이클에서 G3와 무관하게 IAM Deny를 제거합니다. 차단이 활성이면 이전 버전이 남긴 만료 없는 모델 차단에 `updated_at`+기본 분 만료를 부여합니다.
+- **여러 모델 차단 동시 해제 버그 수정**: 기본 모델 규칙 삭제 등으로 전역 모델 차단 여러 명을 한 번에 해제할 때 직접(Job 없는) 모드에서 **첫 번째 사람만** IAM Deny에서 제거되고 나머지는 계속 차단되던 문제(`release_model_policy_blocks`). `_reconcile_direct_change(force_unblock=...)`가 여러 명을 받습니다.
+- **그룹 삭제 / 그룹 탈퇴 시 모델 차단 해제**: 그룹 모델 규칙은 그룹 삭제와 함께 사라지는데 그 규칙이 만든 `model_policy` 차단은 남던 문제, 모델 규칙이 있는 그룹에서 제외된 멤버의 차단이 남던 문제 수정.
+- **한도 제거/상향 시 즉시 복구**: `PUT /v1/caps/policy`(cost/token/request cap, scope, project_defaults, period 등), `PUT/DELETE /v1/caps/users/{email}`, 그룹 한도 변경/삭제(manual 모드 포함) 직후 **복구 전용(restore-only)** 사이클을 즉시 실행합니다(새 정지는 정기 사이클에 맡김). 응답에 `enforcement` 포함.
+- **G3가 한도 없는 사용자의 복구를 막던 문제**: 한도가 완전히 제거되어(정책 0, 프로젝트 한도·공유 풀 없음) 초과가 불가능한 사용자는 텔레메트리가 비었거나 불완전해도 복구됩니다(`uncapped`). 정지된 달력 기간이 이미 끝난 경우(기간 단축 등)도 기간 리셋 복구로 처리합니다.
+- **블록 규칙(`PUT /v1/caps/users {type:block}`) 즉시 적용·해제**: 이전에는 다음 사이클까지 반영되지 않았고, 블록 규칙 삭제/교체는 G3에 의해 보류될 수 있었습니다. 이제 명시적 해제로 즉시 적용되며 사용자 자신의 한도 정지는 유지됩니다. `type:allow`도 즉시 반영.
+- **notify_only 전환 시 남은 차단 해제**: iam_deny 시절 써 둔 관리형 사용자 Deny 항목과 프로젝트 한도 정책(`gcp-ai-caps-project-cap`)이 notify_only 전환 후에도 남아, 화면은 "알림 전용"인데 실제로는 계속 403이던 문제. 전환 직후(API 또는 env 재배포 후 첫 사이클) 1회 해제합니다. notify_only 해제 경로가 그룹 해제·추가 프로젝트도 처리합니다.
+- **동시 쓰기(etag 충돌) 재시도 수정**: 412 재시도 시 오래된 전체 맵으로 덮어써 다른 인스턴스/Job이 방금 해제한 사람을 다시 차단하거나 방금 추가한 차단을 지우던 문제. 이제 우리 변경분(delta)만 새로 읽은 정책 위에 다시 적용합니다.
+- **관리 대상에서 빠진 프로젝트가 모든 쓰기를 막던 문제**: 오래된 차단/정지 기록이 더 이상 관리하지 않는 프로젝트를 가리키면 불변식 검사가 계획 전체를 거부해 모든 해제와 집행 사이클이 실패했습니다. 허용 목록 밖 부착점은 건너뜁니다. 해제 대상 프로젝트 부착점을 읽을 수 없어도 다른 부착점의 해제는 진행합니다.
+- **폴더/조직 부착 모드 고아 항목**: 기록이 없어진 프로젝트 부착점의 항목도 읽어서(최선 노력, 실패 시 G1에 영향 없음) 복구합니다.
+- **상태 조회 성능(P1, `GET /v1/caps/users?fresh=true` 33초)**: 상태 조회용(read-only) IAM Deny 클라이언트는 429(RESOURCE_EXHAUSTED) 시 ~30초 백오프 대신 즉시 last-good 결과를 반환하고(last-good이 없으면 1·2초 짧은 재시도 후 오류), 읽기 쿼터 압박 중(최근 60초 내 429)에는 `fresh=true`여도 15초 이내 읽은 정책을 재사용합니다. 쿼터 압박이 없으면 `fresh=true`는 기존 계약대로 live 읽기(별도 Enforcer Job 프로세스의 쓰기를 즉시 반영). 같은 프로세스의 쓰기는 결과로 캐시를 갱신하고 `_invalidate_caps_caches`가 캐시를 비우므로 쓰기 직후 조회는 항상 최신입니다. 집행/쓰기 경로(`enforce_cycle`, 직접 변경, etag 재시도)는 기존대로 live 읽기 + 전체 재시도. 로그 조회 403 등 텔레메트리만 저하된 경우 상태 스냅샷을 15초 단기 캐시합니다(IAM 읽기 실패 시는 캐시하지 않음). `GET /v1/caps/projects`도 read-only 클라이언트 사용.
+- **오래된 정지 기록(live: 사용량 0인 주체가 Deny 항목 없이 `suspended/auto_cap`으로 표시)**: IAM이 해석하지 못한 주체(삭제·오타 계정, 서비스 계정 등)는 정책에서 빠지는데도 정지 기록이 저장됐고, Deny 항목이 사라진 정지 기록은 복구 계획이 "현재 거부 중"인 사람만 대상으로 해서 영원히(`until`까지) 남았습니다. 이제 IAM이 거부한 주체에는 정지 기록을 남기지 않고, 어떤 부착점에도 Deny 항목이 없는데 한도 초과도 아닌 정지 기록은 상태에서 정지로 표시하지 않으며 다음 집행 사이클이 기록을 정리합니다(여전히 초과면 정지를 다시 적용). 429로 last-good 읽기를 쓴 상태 응답은 `deny_read: {stale: true, stale_attachments}`와 경고를 포함하고 단기(15초) 캐시합니다.
+- Tests: `tests/unit/test_deny_lifecycle_p0.py`(39건). 모델 규칙 차단을 검증하는 기존 테스트는 `models.violation_action=block_service`로 명시적 opt-in.
+
 ## [1.5.0] - 2026-12-02
 *BigQuery `insertId` 중복 제거, Antigravity 기본 쿼터(`REGULAR_QUOTA`) vs 초과분(Overage) 런타임 과금 토글(기본=전체 과금) 및 가시성, Chargeback 서피스 스코핑, 프로젝트 한도 설정 보존*
 *BigQuery `insertId` deduplication, Antigravity Regular Quota vs Overage runtime billing toggle (default=bill_all) + `quota_breakdown`, `/v1/billing/users?surface=`, and project-cap preservation*

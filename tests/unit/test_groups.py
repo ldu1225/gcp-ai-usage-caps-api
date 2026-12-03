@@ -232,6 +232,9 @@ class GroupBlockTests(_GroupBase):
 
 
 class GroupModelRuleTests(_GroupBase):
+    # model-rule IAM Deny blocking is an explicit deployment opt-in (safe default = notify)
+    cfg_overrides = config.deep_merge(_GroupBase.cfg_overrides, {"models": {"violation_action": "block_service"}})
+
     def _event(self, email, model, project=TEAM_B, iid="e1"):
         e = make_inference_entry(email, project=project, model=model, insert_id=iid)
         body = {"message": {"data": base64.b64encode(json.dumps(e).encode()).decode()}}
