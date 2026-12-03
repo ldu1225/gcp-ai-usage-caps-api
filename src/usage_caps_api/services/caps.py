@@ -186,6 +186,32 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
             "end": win["period_end_iso"],
             "next_reset": win["next_reset_iso"],
         },
+        # Worst case from "over cap" to "actually denied" for the UI ("실제 차단까지 최대 약 N분"): one scheduler interval
+        # (the installer schedules the Enforcer Job every 5 minutes; the Pub/Sub real-time path is usually faster)
+        # plus IAM Deny v2 propagation. Explicit unblocks apply immediately and only need the propagation time.
+        "enforcement_latency_hint_seconds": _latency_hint(ctx)["max_block_seconds"],
+        "enforcement_latency": _latency_hint(ctx),
+    }
+
+
+ENFORCE_SCHEDULE_SECONDS = 300      # deploy.sh: Cloud Scheduler "*/5 * * * *"
+IAM_PROPAGATION_SECONDS = 120       # IAM Deny v2 changes are eventually consistent (~1-2 min)
+
+
+def _latency_hint(ctx) -> dict:
+    caps_cfg = ctx.config.get("caps") or {}
+    try:
+        interval = int(caps_cfg.get("enforce_schedule_seconds") or ENFORCE_SCHEDULE_SECONDS)
+    except (TypeError, ValueError):
+        interval = ENFORCE_SCHEDULE_SECONDS
+    realtime = bool((ctx.config.get("hub") or {}).get("usage_events_topic"))
+    return {
+        "max_block_seconds": interval + IAM_PROPAGATION_SECONDS,
+        "scheduler_interval_seconds": interval,
+        "iam_propagation_seconds": IAM_PROPAGATION_SECONDS,
+        "realtime_events": realtime,
+        "typical_block_seconds": (60 + IAM_PROPAGATION_SECONDS) if realtime else interval // 2 + IAM_PROPAGATION_SECONDS,
+        "unblock_seconds": IAM_PROPAGATION_SECONDS,
     }
 
 
@@ -905,6 +931,18 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
 
 
 CAPS_STATUS_CACHE_TTL = 60.0
+# Documents the per-user status depends on (status cache key generations).
+_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps")
+
+
+def _doc_generation(ctx, name: str):
+    probe = getattr(ctx.store, "generation", None)
+    if probe is None:
+        return 0
+    try:
+        return probe(name)
+    except Exception:  # pylint: disable=broad-except
+        return None
 DEGRADED_CAPS_STATUS_TTL = 15.0
 
 
@@ -917,7 +955,7 @@ def _caps_status_ttl(ctx) -> float:
 
 def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime | None = None,
                                   deny_client: enforcers.DenyPolicyClient | None = None,
-                                  for_enforcement: bool = False) -> tuple[dict, dict]:
+                                  for_enforcement: bool = False, deny_fresh: bool = False) -> tuple[dict, dict]:
     """Computes full per-user (and per-user-per-project) cap status, safety gates, and the enforcement plan."""
     now = now or utcnow()
     if fresh and hasattr(ctx.store, "clear_cache"):
@@ -940,7 +978,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         "pricing": lambda: pricing_svc.resolve_pricing(ctx, policy),
     }
     if backend == "iam_deny":
-        tasks["deny"] = lambda: enforcers.read_state(ctx, client=deny_client, fresh=fresh)
+        tasks["deny"] = lambda: enforcers.read_state(ctx, client=deny_client, fresh=fresh or deny_fresh)
     res = ctx.run(tasks)
 
     usage_res = res["usage"][1] if res["usage"][0] else usage_svc.UsageResult("unavailable")
@@ -949,7 +987,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     if backend == "iam_deny" and deny_state.attachments:
         scoped_now = _scoped_projects(state)
         extra = [enforcers.project_attachment(p) for p in scoped_now]
-        deny_state = enforcers.extend_state(ctx, deny_state, [ap for ap in extra if ap], client=deny_client, fresh=fresh)
+        deny_state = enforcers.extend_state(ctx, deny_state, [ap for ap in extra if ap], client=deny_client,
+                                            fresh=fresh or deny_fresh)
         if (ctx.config.get("caps") or {}).get("deny_attachment") == "scope":
             # Folder / org attachment: project-scoped entries live on `projects/{id}` points that are only read while a
             # record references the project. Read every managed project too, so a project entry whose record is gone
@@ -958,7 +997,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             more_aps = [enforcers.project_attachment(p) for p in (ctx.all_projects or ()) if p not in scoped_now]
             more_aps = [ap for ap in more_aps if ap and ap not in {st.attachment for st in deny_state.attachments}]
             if more_aps:
-                more = enforcers.read_state(ctx, attachments=more_aps, client=deny_client, fresh=fresh)
+                more = enforcers.read_state(ctx, attachments=more_aps, client=deny_client, fresh=fresh or deny_fresh)
                 usable = [st for st in more.attachments if st.error is None and not st.foreign]
                 if usable:
                     deny_state = enforcers.DenyState(list(deny_state.attachments) + usable)
@@ -1328,7 +1367,22 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
         return _compute_caps_status_uncached(ctx, fresh=fresh, now=now, deny_client=deny_client,
                                              for_enforcement=for_enforcement)
 
-    ckey = ("caps_status", ctx.version, tuple(ctx.all_projects))
+    # Cross-instance invalidation: the key carries the generation of every document the status depends on, so a
+    # write on ANY Cloud Run instance changes the key here within store.GENERATION_TTL_SECONDS (cheap metadata probe).
+    gens = tuple(_doc_generation(ctx, name) for name in _STATUS_DOCS)
+    if any(g is None for g in gens):
+        return _compute_caps_status_uncached(ctx, fresh=fresh)
+    ckey = ("caps_status", ctx.version, tuple(ctx.all_projects), gens)
+    # The documents changed since the last snapshot on this instance (a write elsewhere, e.g. an unblock): re-read
+    # them and the IAM Deny state live, otherwise the new records would be combined with a cached pre-write deny read
+    # (shown as "suspended / auto_cap" with no record).
+    last_key = ("caps_status_gens", ctx.version, tuple(ctx.all_projects))
+    hit, last_gens = cache.get(last_key)
+    changed = bool(hit and last_gens != gens)
+    if changed and hasattr(ctx.store, "clear_cache"):
+        for name in _STATUS_DOCS:
+            ctx.store.clear_cache(name)
+    cache.set(last_key, gens, 3600)
 
     def _ttl_for(item) -> float:
         """Full TTL when telemetry and IAM are healthy; a short TTL when only telemetry is degraded (e.g. log views
@@ -1348,7 +1402,7 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
 
     def _compute():
         sub = ctx.child()
-        pl, intr = _compute_caps_status_uncached(sub, fresh=fresh)
+        pl, intr = _compute_caps_status_uncached(sub, fresh=fresh, deny_fresh=changed)
         return pl, intr, set(sub.sources), list(sub.warnings)
 
     if fresh:
@@ -2264,6 +2318,38 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
             "released": released, "changes": apply_res.get("items") or []}
 
 
+def _lift_blocks_removed_during_run(ctx, policy: dict, added: list[str], *, deny_client=None) -> dict | None:
+    """A cycle plans its block additions from the records it read at the start. If an admin removed the block in the
+    meantime (group unblock / delete, user unblock - possibly handled by a concurrent Enforcer Job execution that saw
+    nothing to lift yet), the cycle wrote a deny entry no record justifies; it stayed until the NEXT scheduled cycle
+    (live: zero-usage members shown "suspended / auto_cap" for ~10 min after group block -> unblock). Re-reads the
+    records now and immediately lifts every person added by this run whose block is gone (own suspension kept)."""
+    ctx.store.clear_cache(USER_CAPS_DOC)
+    ctx.store.clear_cache(groups_svc.GROUPS_DOC)
+    doc, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
+    now = utcnow()
+    state = groups_svc.expand_state(ctx, _state_from_doc(doc), now)
+    gone = []
+    for em in added:
+        blk = (state.get("blocks") or {}).get(em)
+        rule = (state.get("rules") or {}).get(em)
+        blocked = ((isinstance(blk, dict) and not _rule_expired(blk, now))
+                   or (isinstance(rule, dict) and rule.get("type") == "block" and not _rule_expired(rule, now)))
+        if not blocked:
+            gone.append(em)
+    if not gone:
+        return None
+    client = deny_client or enforcers.DenyPolicyClient(ctx)  # direct: this IS the enforcement run
+    try:
+        res = _reconcile_direct_change(ctx, policy, doc, deny_client=client, group_restores={em: [] for em in gone})
+    except GcpError as err:
+        res = {"applied": False, "error": err.kind}
+    _invalidate_caps_caches(ctx)
+    audit.write_audit(ctx, "caps.enforce.post_apply_lift", target="global",
+                      details={"lifted": gone, "applied": bool(res.get("applied"))})
+    return dict(res, lifted=gone)
+
+
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                   deny_client: enforcers.DenyPolicyClient | None = None,
                   use_job_if_configured: bool = False, restore_only: bool = False) -> dict:
@@ -2508,6 +2594,11 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
 
         ctx.store.mutate(USER_CAPS_DOC, persist)
         _invalidate_caps_caches(ctx)
+        if ok_apply and plan["block"]:
+            post = _lift_blocks_removed_during_run(ctx, policy, plan["block"], deny_client=deny_client)
+            if post is not None:
+                changes.append({"action": "post_apply_lift", "emails": post["lifted"],
+                                "status": "applied" if post.get("applied") else "failed"})
 
         # 6. Audit & outbound webhooks
         audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)

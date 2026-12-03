@@ -273,6 +273,17 @@ def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = 
     return frozenset(out)
 
 
+def _precise(value: float) -> float:
+    """Money for API output: never rounds a tiny amount to 0.0 (live: a 0.00001 cap / spend showed as 0.0). Keeps 6
+    decimals for normal amounts and at least 6 significant digits for sub-unit amounts."""
+    value = float(value or 0.0)
+    if value == 0.0:
+        return 0.0
+    if abs(value) >= 1.0:
+        return round(value, 6)
+    return float("%.6g" % value)
+
+
 def _cap_amount_currency(cfg_item: dict | None) -> tuple[float | None, str]:
     if not isinstance(cfg_item, dict):
         return None, "USD"
@@ -359,7 +370,7 @@ def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], cur
     pol_cur = str(policy.get("currency") or (ctx.config.get("pricing") or {}).get("currency") or "USD").upper()
     if cur == pol_cur:
         pricing = pricing_svc.resolve_pricing(ctx, policy)
-        return {pid: round(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0), 6) for pid, rec in counters.items()}
+        return {pid: _precise(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0)) for pid, rec in counters.items()}
 
     def _usd_to(code: str) -> float | None:
         if code == "USD":
@@ -377,10 +388,10 @@ def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], cur
     if r_from and r_to:
         pol_pricing = pricing_svc.resolve_pricing(ctx, policy)
         factor = r_to / r_from
-        return {pid: round(float(pricing_svc.estimate_cost(rec, pol_pricing)[0] or 0.0) * factor, 6)
+        return {pid: _precise(float(pricing_svc.estimate_cost(rec, pol_pricing)[0] or 0.0) * factor)
                 for pid, rec in counters.items()}
     pricing = pricing_svc.resolve_pricing(ctx, dict(policy, currency=cur))
-    return {pid: round(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0), 6) for pid, rec in counters.items()}
+    return {pid: _precise(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0)) for pid, rec in counters.items()}
 
 
 def _telemetry_degraded_for(usage_res: usage_svc.UsageResult, project: str) -> bool:

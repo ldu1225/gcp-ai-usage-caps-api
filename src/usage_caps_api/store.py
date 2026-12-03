@@ -29,6 +29,9 @@ LOG = logging.getLogger("usage_caps_api.store")
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
 READ_TTL_SECONDS = 15.0
+# Generation probes (cheap metadata reads) are reused this long; status caches key on them so a write on ANY
+# instance invalidates every instance's cached status within ~this many seconds.
+GENERATION_TTL_SECONDS = 2.0
 
 
 class StoreConflict(Exception):
@@ -55,6 +58,10 @@ class MemoryBackend:
         with self._lock:
             doc, gen = self._docs.get(name, ({}, 0))
             return copy.deepcopy(doc), gen
+
+    def generation(self, name: str) -> int:
+        with self._lock:
+            return self._docs.get(name, ({}, 0))[1]
 
     def save(self, name: str, doc: dict, generation: int) -> int:
         with self._lock:
@@ -100,6 +107,9 @@ class FileBackend:
         except (OSError, ValueError) as err:
             raise StoreError("store file unreadable: %s" % type(err).__name__)
         return (doc if isinstance(doc, dict) else {}), gen
+
+    def generation(self, name: str) -> int:
+        return self._generation(self._path(name))
 
     def save(self, name: str, doc: dict, generation: int) -> int:
         path = self._path(name)
@@ -187,6 +197,21 @@ class GcsBackend:
             raise StoreError("GCS object is not valid JSON")
         return (doc if isinstance(doc, dict) else {}), gen
 
+    def generation(self, name: str) -> int:
+        """Object generation from a metadata-only GET (no body download)."""
+        from .gcp import GcpError
+        obj = self._obj(name)
+        url = "https://storage.googleapis.com/storage/v1/b/%s/o/%s" % (
+            urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(obj, safe=""))
+        try:
+            meta, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
+                                       params={"fields": "generation"})
+        except GcpError as err:
+            if err.kind == "not_found":
+                return 0
+            raise StoreError("GCS object metadata unreadable (%s)" % err.kind)
+        return int((meta or {}).get("generation") or 0)
+
     def save(self, name: str, doc: dict, generation: int) -> int:
         from .gcp import GcpError
         obj = self._obj(name)
@@ -213,6 +238,7 @@ class DocStore:
         self.read_ttl = read_ttl
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[dict, int, float]] = {}
+        self._gens: dict[str, tuple[int, float]] = {}
 
     @property
     def kind(self) -> str:
@@ -233,6 +259,25 @@ class DocStore:
             else:
                 self._cache.pop(name, None)
 
+    def generation(self, name: str, max_age: float = GENERATION_TTL_SECONDS) -> int | None:
+        """Current generation of `name` across all instances (cheap probe, reused for `max_age` seconds; a write in
+        this process updates it immediately). None when it cannot be determined (callers must not cache then)."""
+        if not NAME_RE.match(name):
+            raise ValueError("invalid document name: %s" % name)
+        now = time.monotonic()
+        with self._lock:
+            hit = self._gens.get(name)
+        if hit and now - hit[1] < max_age:
+            return hit[0]
+        probe = getattr(self.backend, "generation", None)
+        try:
+            gen = int(probe(name)) if probe else int(self.backend.load(name)[1])
+        except Exception:  # pylint: disable=broad-except
+            return None
+        with self._lock:
+            self._gens[name] = (gen, now)
+        return gen
+
     def load(self, name: str, fresh: bool = False) -> tuple[dict, int]:
         if not NAME_RE.match(name):
             raise ValueError("invalid document name: %s" % name)
@@ -245,6 +290,7 @@ class DocStore:
         doc, gen = self.backend.load(name)
         with self._lock:
             self._cache[name] = (copy.deepcopy(doc), gen, now)
+            self._gens[name] = (gen, now)
         return copy.deepcopy(doc), gen
 
     def mutate(self, name: str, fn, attempts: int = 8):
@@ -256,6 +302,7 @@ class DocStore:
                 new_gen = self.backend.save(name, doc, gen)
                 with self._lock:
                     self._cache[name] = (copy.deepcopy(doc), new_gen, time.monotonic())
+                    self._gens[name] = (new_gen, time.monotonic())
                 return result
             except StoreConflict:
                 self.clear_cache(name)

@@ -25,7 +25,11 @@
 - **폴더/조직 부착 모드 고아 항목**: 기록이 없어진 프로젝트 부착점의 항목도 읽어서(최선 노력, 실패 시 G1에 영향 없음) 복구합니다.
 - **상태 조회 성능(P1, `GET /v1/caps/users?fresh=true` 33초)**: 상태 조회용(read-only) IAM Deny 클라이언트는 429(RESOURCE_EXHAUSTED) 시 ~30초 백오프 대신 즉시 last-good 결과를 반환하고(last-good이 없으면 1·2초 짧은 재시도 후 오류), 읽기 쿼터 압박 중(최근 60초 내 429)에는 `fresh=true`여도 15초 이내 읽은 정책을 재사용합니다. 쿼터 압박이 없으면 `fresh=true`는 기존 계약대로 live 읽기(별도 Enforcer Job 프로세스의 쓰기를 즉시 반영). 같은 프로세스의 쓰기는 결과로 캐시를 갱신하고 `_invalidate_caps_caches`가 캐시를 비우므로 쓰기 직후 조회는 항상 최신입니다. 집행/쓰기 경로(`enforce_cycle`, 직접 변경, etag 재시도)는 기존대로 live 읽기 + 전체 재시도. 로그 조회 403 등 텔레메트리만 저하된 경우 상태 스냅샷을 15초 단기 캐시합니다(IAM 읽기 실패 시는 캐시하지 않음). `GET /v1/caps/projects`도 read-only 클라이언트 사용.
 - **오래된 정지 기록(live: 사용량 0인 주체가 Deny 항목 없이 `suspended/auto_cap`으로 표시)**: IAM이 해석하지 못한 주체(삭제·오타 계정, 서비스 계정 등)는 정책에서 빠지는데도 정지 기록이 저장됐고, Deny 항목이 사라진 정지 기록은 복구 계획이 "현재 거부 중"인 사람만 대상으로 해서 영원히(`until`까지) 남았습니다. 이제 IAM이 거부한 주체에는 정지 기록을 남기지 않고, 어떤 부착점에도 Deny 항목이 없는데 한도 초과도 아닌 정지 기록은 상태에서 정지로 표시하지 않으며 다음 집행 사이클이 기록을 정리합니다(여전히 초과면 정지를 다시 적용). 429로 last-good 읽기를 쓴 상태 응답은 `deny_read: {stale: true, stale_attachments}`와 경고를 포함하고 단기(15초) 캐시합니다.
-- Tests: `tests/unit/test_deny_lifecycle_p0.py`(39건). 모델 규칙 차단을 검증하는 기존 테스트는 `models.violation_action=block_service`로 명시적 opt-in.
+- **인스턴스 간 상태 캐시 무효화(D-1)**: 상태 캐시 키에 `user_caps`·`policy`·`groups`·`project_caps` 문서 generation(GCS 메타데이터만 읽는 저비용 조회, 2초 재사용)을 넣어, 어느 Cloud Run 인스턴스에서 쓰기가 일어나도 다른 인스턴스의 60초 캐시가 약 2초 안에 무효화됩니다. generation이 바뀐 직후 재계산에서는 문서와 IAM Deny를 live로 다시 읽습니다(새 기록 + 쓰기 전 Deny 캐시 조합으로 "suspended/auto_cap"이 보이던 문제 방지).
+- **그룹 차단→해제 직후 일시적 suspended/auto_cap(D-6)**: 집행 사이클(Enforcer Job 실행 #1)이 시작 시점 기록으로 그룹 차단을 계획한 사이 관리자가 해제하고(실행 #2는 아직 해제할 것이 없음) #1이 그 뒤에 써서, 근거 없는 Deny 항목이 다음 정기 사이클(약 5~10분)까지 남았습니다. 이제 사이클은 자기 쓰기 직후 기록을 다시 읽어 차단 근거가 사라진 사람을 즉시 해제합니다(`caps.enforce.post_apply_lift` 감사).
+- **아주 작은 금액 정밀도(D-7)**: 프로젝트 한도 사용액이 소수 6자리 반올림으로 0.0이 되던 문제 — 1 미만 금액은 유효숫자 6자리 이상 유지합니다.
+- **`enforcement_latency_hint_seconds`**: `GET /v1/caps/policy`(및 상태 응답의 `policy`)에 "실제 차단까지 최대 약 N초"(스케줄러 5분 + IAM 전파 2분 = 420초)와 `enforcement_latency` 상세(typical/unblock)를 노출합니다. `caps.enforce_schedule_seconds`로 조정 가능.
+- Tests: `tests/unit/test_deny_lifecycle_p0.py`(45건). 모델 규칙 차단을 검증하는 기존 테스트는 `models.violation_action=block_service`로 명시적 opt-in.
 
 ## [1.5.0] - 2026-12-02
 *BigQuery `insertId` 중복 제거, Antigravity 기본 쿼터(`REGULAR_QUOTA`) vs 초과분(Overage) 런타임 과금 토글(기본=전체 과금) 및 가시성, Chargeback 서피스 스코핑, 프로젝트 한도 설정 보존*

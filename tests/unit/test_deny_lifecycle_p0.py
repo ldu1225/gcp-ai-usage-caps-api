@@ -18,7 +18,7 @@ import unittest
 import unittest.mock
 
 from tests.unit.governance_fakes import GovernanceFakeGcp
-from tests.unit.support import LiveTestServer, build_test_app, make_inference_entry, make_test_config
+from tests.unit.support import FakeOidcVerifier, LiveTestServer, build_test_app, make_inference_entry, make_test_config
 from usage_caps_api import auth, config
 from usage_caps_api.services import base as svc_base, caps, enforcers, usage_events, user_model_rules
 
@@ -436,7 +436,7 @@ class NotifyOnlySwitchTests(_Base):
         self.assertTrue(self.is_denied("a@company.com", SPOKE))
         # switch via config (env redeploy), not the API: the cycle still releases once
         self.app.config["caps"]["enforcement_backend"] = "notify_only"
-        self.app.store.mutate("caps_policy", lambda d: (d.setdefault("policy", {}).pop("enforcement_backend", None), d)[1])
+        self.app.store.mutate("policy", lambda d: (d.setdefault("policy", {}).pop("enforcement_backend", None), d)[1])
         caps._invalidate_caps_caches(self.ctx())  # pylint: disable=protected-access
         self.enforce()
         self.assertFalse(self.denied_anywhere("a@company.com"))
@@ -694,6 +694,98 @@ class StaleSuspensionTests(_Base):
         self.assertNotIn("idle@company.com", run["plan"]["suspend"])
         st, row = self.req("GET", "/v1/caps/users/idle%40company.com")
         self.assertEqual(row["status"], "active")
+
+
+# ---------------------------------------------------------------------------
+# Live E2E round 2: cross-instance cache (D-1), group sequence transient suspended (D-6), precision (D-7)
+# ---------------------------------------------------------------------------
+
+class CrossInstanceStatusCacheTests(_Base):
+    def test_write_on_another_instance_invalidates_cached_status(self):
+        from usage_caps_api.store import DocStore
+        from usage_caps_api.app import App
+        b_app = App(environ={"BOOTSTRAP_ADMIN_KEY": ADMIN}, cfg=self.app.config, gcp=self.gcp,
+                    store=DocStore(self.app.store.backend), verifier=FakeOidcVerifier())
+        b_ctx = svc_base.Ctx(b_app, b_app.config, auth.Caller(id="b", name="b", auth_type="job",
+                                                              scopes=frozenset(auth.ALL_SCOPES), rate_key="b"))
+        self.req("POST", "/v1/users/a%40company.com/block", {})
+        self.assertEqual(caps.get_user_cap_snapshot(b_ctx, "a@company.com")["status"], "blocked")  # B caches
+        self.req("POST", "/v1/users/a%40company.com/unblock", {})  # written by instance A only
+        b_app.store._gens.clear()  # pylint: disable=protected-access  # = the 2 s generation probe TTL elapsed
+        snap = caps.get_user_cap_snapshot(b_ctx, "a@company.com")
+        self.assertEqual(snap["status"], "active", snap)  # new key + live deny re-read, not B's stale caches
+
+    def test_unchanged_documents_keep_serving_the_cache(self):
+        self.req("GET", "/v1/caps/users")
+        n = sum(1 for _, u, _, _ in self.gcp.rest_calls if "entries:list" in u)
+        self.req("GET", "/v1/caps/users")
+        self.assertEqual(sum(1 for _, u, _, _ in self.gcp.rest_calls if "entries:list" in u), n)
+
+
+class GroupSequenceTransientSuspensionTests(_Base):
+    def _members_clean(self, *emails):
+        for em in emails:
+            st, row = self.req("GET", "/v1/caps/users/%s?fresh=true" % _q(em))
+            self.assertEqual(row["status"], "active", row)
+            self.assertEqual(row["blocked_projects"], {}, row)
+            self.assertFalse(self.denied_anywhere(em), em)
+
+    def test_create_cap_block_unblock_delete_leaves_zero_usage_members_active(self):
+        members = ["sa1@company.com", "sa2@company.com"]
+        self.req("POST", "/v1/groups", {"id": "e2e", "members": members})
+        self.req("PUT", "/v1/caps/groups/e2e", {"type": "limit", "cost_cap": 5.0})
+        st, _ = self.req("POST", "/v1/groups/e2e/block", {"projects": [SPOKE]})
+        self.assertEqual(st, 200)
+        self.assertTrue(all(self.is_denied(m, SPOKE) for m in members))
+        self.req("POST", "/v1/groups/e2e/unblock", {})
+        self._members_clean(*members)
+        self.enforce()
+        self._members_clean(*members)
+        self.req("DELETE", "/v1/groups/e2e")
+        self.enforce()
+        self._members_clean(*members)
+        self.assertEqual(self.app.store.load("user_caps")[0].get("suspensions") or {}, {})
+
+    def test_block_removed_while_a_cycle_is_running_is_lifted_by_that_cycle(self):
+        # Enforcer Job execution #1 planned "block e2e members" from the records it read; the admin unblocked (and
+        # execution #2 saw nothing to lift yet) before #1 wrote. #1 must lift right after its own write.
+        self.req("POST", "/v1/groups", {"id": "e2e", "members": ["sa1@company.com"]})
+        self.app.store.mutate("user_caps", lambda d: (d.setdefault("group_blocks", {}).update(
+            {"e2e": {"group": "e2e", "services": None, "projects": [SPOKE], "until": None}}), d)[1])
+        real_apply = enforcers.apply
+        calls = {"n": 0}
+
+        def racing_apply(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.app.store.mutate("user_caps", lambda d: (d.update(group_blocks={}), d)[1])
+            return real_apply(*a, **kw)
+        with unittest.mock.patch.object(enforcers, "apply", side_effect=racing_apply):
+            run = caps.enforce_cycle(self.ctx(), trigger="job", use_job_if_configured=False)
+        self.assertIn("sa1@company.com", run["plan"]["block"])
+        self.assertTrue(any(c.get("action") == "post_apply_lift" for c in run["changes"]), run["changes"])
+        self.assertFalse(self.denied_anywhere("sa1@company.com"))
+
+
+class PrecisionAndLatencyHintTests(_Base):
+    cfg_overrides = {"workspace": {"billing": {"account_id": ""}}, "caps": {"spend_caps_enabled": False}}
+
+    def test_tiny_project_cap_amount_and_spend_keep_precision(self):
+        from tests.unit.support import make_vertex_entry
+        self.gcp.log_entries.append(make_vertex_entry(user="alice@company.com", model="gemini-test-pro",
+                                                      prompt=3, cand=1, project=HUB))
+        st, body = self.req("PUT", "/v1/caps/projects/%s" % HUB, {"monthly_usd": 0.00001, "action": "notify"})
+        self.assertEqual(st, 200, body)
+        st, listed = self.req("GET", "/v1/caps/projects?fresh=true")
+        row = {r["project_id"]: r for r in listed["data"]}[HUB]
+        cap = row["iam_deny_cap"]
+        self.assertEqual(cap["amount"], 0.00001)
+        self.assertGreater(cap["current_spend"], 0.0)  # 1.3e-05 USD, not rounded to 0.0
+
+    def test_policy_exposes_enforcement_latency_hint(self):
+        st, pol = self.req("GET", "/v1/caps/policy")
+        self.assertEqual(pol["enforcement_latency_hint_seconds"], caps.ENFORCE_SCHEDULE_SECONDS + caps.IAM_PROPAGATION_SECONDS)
+        self.assertEqual(pol["enforcement_latency"]["unblock_seconds"], caps.IAM_PROPAGATION_SECONDS)
 
 
 # ---------------------------------------------------------------------------
