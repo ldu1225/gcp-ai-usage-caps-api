@@ -686,6 +686,73 @@ def get_default_rule(ctx) -> dict:
     return {"object": "model_rule", "scope": "default", "rule": _rule_view(state["default"])}
 
 
+def release_model_policy_blocks(ctx, *, emails: set[str] | None = None, deny_client=None) -> dict:
+    """Releases IAM Deny blocks created by `source == 'model_policy'` when a model rule is deleted or relaxed.
+
+    Without this cleanup, removing or disabling a model rule leaves previously blocked users permanently denied
+    in GCP IAM Deny v2 until manually unblocked one by one.
+    """
+    from . import caps as caps_svc
+    policy = caps_svc.effective_policy(ctx)
+    released: list[str] = []
+    global_released: list[str] = []
+    restore_projects: dict[str, list[str]] = {}
+    extra_projects: set[str] = set()
+
+    with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+        def _clean_caps(doc):
+            blocks = dict(doc.get("blocks") or {})
+            for em in list(blocks.keys()):
+                if emails is not None and em not in emails:
+                    continue
+                blk = blocks.get(em)
+                if not isinstance(blk, dict) or blk.get("source") != "model_policy":
+                    continue
+                blocks.pop(em, None)
+                released.append(em)
+                projs = blk.get("projects")
+                if isinstance(projs, list) and projs:
+                    clean_p = [str(p).strip().lower() for p in projs if isinstance(p, str) and p.strip()]
+                    if clean_p:
+                        restore_projects[em] = clean_p
+                        extra_projects.update(clean_p)
+                else:
+                    global_released.append(em)
+            doc["blocks"] = blocks
+            return doc
+
+        doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, _clean_caps)
+        if not released:
+            return {"released": [], "enforcement": None}
+
+        # Clear stale actioned violation counters for released principals so re-enabling starts clean.
+        rel_set = set(released)
+
+        def _clean_actioned(rdoc):
+            act = dict(rdoc.get("actioned") or {})
+            for k in list(act.keys()):
+                if k.split("|", 1)[0] in rel_set:
+                    act.pop(k, None)
+            rdoc["actioned"] = act
+            return rdoc
+
+        ctx.store.mutate(RULES_DOC, _clean_actioned)
+
+        # Queue every released global user into breakglass restores before triggering reconciliation.
+        if deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
+            for em in global_released[1:]:
+                caps_svc._queue_breakglass(ctx, em, None, None, extra_projects=extra_projects)  # pylint: disable=protected-access
+        enforcement = caps_svc._reconcile_direct_change(  # pylint: disable=protected-access
+            ctx, policy, doc, deny_client=deny_client,
+            force_unblock=global_released[0] if global_released else None,
+            restore_projects=restore_projects or None,
+            extra_projects=extra_projects or None,
+        )
+        caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+
+    return {"released": sorted(rel_set), "enforcement": enforcement}
+
+
 def put_default_rule(ctx) -> dict:
     """PUT /v1/model-rules/default"""
     rule = validate_rule(ctx, ctx.body or {}, is_default=True)
@@ -694,8 +761,16 @@ def put_default_rule(ctx) -> dict:
         doc["default"] = rule
         return doc
     ctx.store.mutate(RULES_DOC, save)
-    audit.write_audit(ctx, "user_model_rule.default_updated", target="default", details=rule)
-    return {"object": "model_rule", "scope": "default", "rule": rule}
+    cleanup = None
+    if rule.get("mode") == "unrestricted" or rule.get("on_violation") == "notify":
+        cleanup = release_model_policy_blocks(ctx)
+    audit.write_audit(ctx, "user_model_rule.default_updated", target="default",
+                      details=dict(rule, released_blocks=(cleanup or {}).get("released") or []))
+    out = {"object": "model_rule", "scope": "default", "rule": rule}
+    if cleanup and cleanup.get("released"):
+        out["released_blocks"] = cleanup["released"]
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 def delete_default_rule(ctx) -> dict:
@@ -707,8 +782,13 @@ def delete_default_rule(ctx) -> dict:
     existed = ctx.store.mutate(RULES_DOC, save)
     if not existed:
         raise ApiError("not_found", "No default model rule is configured.")
-    audit.write_audit(ctx, "user_model_rule.default_deleted", target="default")
-    return {"object": "model_rule", "scope": "default", "deleted": True}
+    cleanup = release_model_policy_blocks(ctx)
+    audit.write_audit(ctx, "user_model_rule.default_deleted", target="default",
+                      details={"released_blocks": cleanup["released"]})
+    out = {"object": "model_rule", "scope": "default", "deleted": True, "released_blocks": cleanup["released"]}
+    if cleanup.get("enforcement"):
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 def list_user_rules(ctx) -> dict:
@@ -759,8 +839,16 @@ def put_user_rule(ctx) -> dict:
         doc["rules"] = rules
         return doc
     ctx.store.mutate(RULES_DOC, save)
-    audit.write_audit(ctx, "user_model_rule.updated", target=email, details=rule)
-    return {"object": "model_rule", "scope": "user", "email": email, "rule": rule}
+    cleanup = None
+    if rule.get("mode") in ("unrestricted", "inherit") or rule.get("on_violation") == "notify":
+        cleanup = release_model_policy_blocks(ctx, emails={email})
+    audit.write_audit(ctx, "user_model_rule.updated", target=email,
+                      details=dict(rule, released_blocks=(cleanup or {}).get("released") or []))
+    out = {"object": "model_rule", "scope": "user", "email": email, "rule": rule}
+    if cleanup and cleanup.get("released"):
+        out["released_blocks"] = cleanup["released"]
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 def delete_user_rule(ctx) -> dict:
@@ -774,8 +862,14 @@ def delete_user_rule(ctx) -> dict:
         return existed
     if not ctx.store.mutate(RULES_DOC, save):
         raise ApiError("not_found", "No model rule found for '%s'." % email)
-    audit.write_audit(ctx, "user_model_rule.deleted", target=email)
-    return {"object": "model_rule", "scope": "user", "email": email, "deleted": True}
+    cleanup = release_model_policy_blocks(ctx, emails={email})
+    audit.write_audit(ctx, "user_model_rule.deleted", target=email,
+                      details={"released_blocks": cleanup["released"]})
+    out = {"object": "model_rule", "scope": "user", "email": email, "deleted": True,
+           "released_blocks": cleanup["released"]}
+    if cleanup.get("enforcement"):
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 def get_user_rate_limits(ctx) -> dict:

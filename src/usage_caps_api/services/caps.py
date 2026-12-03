@@ -1703,6 +1703,13 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
 
     with _WRITE_LOCK:
         remaining_holder: dict = {"services": [], "projects": None, "any": False}
+        removed_projects: set[str] = set()
+
+        def _collect_projects(rec):
+            if isinstance(rec, dict) and isinstance(rec.get("projects"), list):
+                for p in rec["projects"]:
+                    if isinstance(p, str) and p.strip():
+                        removed_projects.add(p.strip().lower())
 
         def save(doc):
             blocks = dict(doc.get("blocks") or {})
@@ -1710,6 +1717,10 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
             susps = dict(doc.get("suspensions") or {})
             existing_blk = blocks.get(email)
             existing_rule = rules.get(email)
+            _collect_projects(existing_blk)
+            _collect_projects(susps.get(email))
+            if existing_rule and existing_rule.get("type") == "block":
+                _collect_projects(existing_rule)
             if target_projects is not None:
                 for coll in (blocks, susps):
                     if email in coll:
@@ -1757,11 +1768,13 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
         doc = ctx.store.mutate(USER_CAPS_DOC, save)
         if target_projects is not None:
             enforcement = _reconcile_direct_change(ctx, policy, doc, deny_client=deny_client,
-                                                   restore_projects={email: target_projects})
+                                                   restore_projects={email: target_projects},
+                                                   extra_projects=removed_projects | set(target_projects))
         else:
             enforcement = _reconcile_direct_change(
                 ctx, policy, doc, deny_client=deny_client,
                 force_unblock=email if not remaining_holder["any"] else None,
+                extra_projects=removed_projects or None,
             )
         expanded = _load_user_caps_state(ctx)
         group_left = []

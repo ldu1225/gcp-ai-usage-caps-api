@@ -277,6 +277,35 @@ class UserModelRuleTests(GovernanceTestBase):
             st, vio, _ = srv.request("GET", "/v1/model-violations?email=dev@company.com", token=ADMIN)
             self.assertEqual(len(vio["data"]), 2)
 
+    def test_deleting_default_rule_automatically_releases_model_policy_blocks_and_clears_deny(self):
+        with LiveTestServer(self.app) as srv:
+            # 1. Manual block on another user must remain untouched when model rules are deleted
+            st, _, _ = srv.request("POST", "/v1/users/manual%40company.com/block", token=ADMIN,
+                                   body={"reason": "Manual security block"})
+            self.assertEqual(st, 200)
+
+            # 2. Default deny_list rule triggers a project-scoped model_policy block on dev@company.com
+            st, _, _ = srv.request("PUT", "/v1/model-rules/default", token=ADMIN,
+                                   body={"mode": "deny_list", "models": ["claude-*"]})
+            self.assertEqual(st, 200)
+            bad = make_inference_entry("dev@company.com", model="claude-test-sonnet", insert_id="del-e1")
+            st, ack, _ = srv.request("POST", "/v1/internal/usage-event", token=ADMIN, body=push(bad))
+            self.assertEqual(st, 200)
+            self.assertEqual(ack["action"], "model_violation_blocked")
+            self.assertTrue(any("dev@company.com" in p for p in self.denied_principals()))
+
+            # 3. Deleting the default rule MUST release dev@company.com and remove them from IAM Deny immediately
+            st, deleted, _ = srv.request("DELETE", "/v1/model-rules/default", token=ADMIN)
+            self.assertEqual(st, 200, deleted)
+            self.assertEqual(deleted.get("released_blocks"), ["dev@company.com"])
+            self.assertFalse(any("dev@company.com" in p for p in self.denied_principals()))
+            self.assertTrue(any("manual@company.com" in p for p in self.denied_principals()))
+
+            st, cap, _ = srv.request("GET", "/v1/caps/users/dev%40company.com", token=ADMIN)
+            self.assertEqual(st, 200)
+            self.assertEqual(cap["status"], "active")
+            self.assertEqual(cap["blocked_projects"], {})
+
     def test_user_override_notify_only_and_protected_principal(self):
         self.app.config["models"]["protected_principals"] = ["ceo@company.com"]
         with LiveTestServer(self.app) as srv:

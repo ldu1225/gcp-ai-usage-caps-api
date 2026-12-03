@@ -1246,7 +1246,7 @@ def get_group_model_rule(ctx) -> dict:
 def put_group_model_rule(ctx) -> dict:
     from . import user_model_rules
     gid = _gid(ctx)
-    _require_group(ctx, gid)
+    g = _require_group(ctx, gid)
     rule = user_model_rules.validate_rule(ctx, ctx.body or {})
 
     def save(doc):
@@ -1255,14 +1255,24 @@ def put_group_model_rule(ctx) -> dict:
         doc["group_rules"] = sec
         return doc
     ctx.store.mutate(user_model_rules.RULES_DOC, save)
-    audit.write_audit(ctx, "group_model_rule.updated", target="group:" + gid, details=rule)
-    return {"object": "model_rule", "scope": "group", "group": gid, "rule": rule}
+    cleanup = None
+    if rule.get("mode") in ("unrestricted", "inherit") or rule.get("on_violation") == "notify":
+        members = set(effective_members(g))
+        if members:
+            cleanup = user_model_rules.release_model_policy_blocks(ctx, emails=members)
+    audit.write_audit(ctx, "group_model_rule.updated", target="group:" + gid,
+                      details=dict(rule, released_blocks=(cleanup or {}).get("released") or []))
+    out = {"object": "model_rule", "scope": "group", "group": gid, "rule": rule}
+    if cleanup and cleanup.get("released"):
+        out["released_blocks"] = cleanup["released"]
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 def delete_group_model_rule(ctx) -> dict:
     from . import user_model_rules
     gid = _gid(ctx)
-    _require_group(ctx, gid)
+    g = _require_group(ctx, gid)
 
     def save(doc):
         sec = dict(doc.get("group_rules") or {})
@@ -1271,8 +1281,15 @@ def delete_group_model_rule(ctx) -> dict:
         return existed
     if not ctx.store.mutate(user_model_rules.RULES_DOC, save):
         raise ApiError("not_found", "No model rule found for group '%s'." % gid)
-    audit.write_audit(ctx, "group_model_rule.deleted", target="group:" + gid)
-    return {"object": "model_rule", "scope": "group", "group": gid, "deleted": True}
+    members = set(effective_members(g))
+    cleanup = user_model_rules.release_model_policy_blocks(ctx, emails=members) if members else {"released": [], "enforcement": None}
+    audit.write_audit(ctx, "group_model_rule.deleted", target="group:" + gid,
+                      details={"released_blocks": cleanup["released"]})
+    out = {"object": "model_rule", "scope": "group", "group": gid, "deleted": True,
+           "released_blocks": cleanup["released"]}
+    if cleanup.get("enforcement"):
+        out["enforcement"] = cleanup["enforcement"]
+    return out
 
 
 # ---------------------------------------------------------------------------
