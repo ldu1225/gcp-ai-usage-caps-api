@@ -336,7 +336,8 @@ class SchemaRegistry:
     def clear(self):
         self._cache.clear()
 
-    def list_tables(self, project: str, dataset: str, *, quota_project: str, max_bytes: int) -> dict:
+    def list_tables(self, project: str, dataset: str, *, quota_project: str, max_bytes: int,
+                    fresh: bool = False) -> dict:
         key = ("tables", project, dataset)
         def load():
             sql = ("SELECT table_name, creation_time FROM `%s.%s.INFORMATION_SCHEMA.TABLES`"
@@ -365,6 +366,10 @@ class SchemaRegistry:
                 else:
                     out[tname] = {"sharded": False, "sample": tname, "latest_suffix": "", "created": ctime}
             return out
+        if fresh:
+            val = load()
+            self._cache.set(key, val, TABLES_TTL)
+            return val
         val, _ = self._cache.get_or_compute(key, TABLES_TTL, load)
         return val
 
@@ -395,12 +400,13 @@ class SchemaRegistry:
         return schema
 
     def resolve(self, project: str, dataset: str, prefix: str, *, quota_project: str,
-                max_bytes: int, filter_projects=None) -> TableSource | None:
-        tables = self.list_tables(project, dataset, quota_project=quota_project, max_bytes=max_bytes)
+                max_bytes: int, filter_projects=None, fresh: bool = False) -> TableSource | None:
+        tables = self.list_tables(project, dataset, quota_project=quota_project, max_bytes=max_bytes, fresh=fresh)
         hit = tables.get(prefix)
         if not hit:
             return None
-        schema, loc = self.get_schema_and_location(project, dataset, hit["sample"], quota_project=quota_project)
+        schema, loc = self.get_schema_and_location(project, dataset, hit["sample"], quota_project=quota_project,
+                                                   fresh=fresh)
         return TableSource(project, dataset, prefix, schema, sharded=hit["sharded"],
                            created=hit.get("created"), filter_projects=filter_projects, location=loc,
                            sample_table=hit["sample"])

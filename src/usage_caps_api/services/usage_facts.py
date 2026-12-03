@@ -247,7 +247,7 @@ def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
 def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], bool, str]:
     """(atoms, truncated, token_source) - BigQuery sink first (with Cloud Logging tail when fresh), else Cloud Logging."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
-    src = ctx.audit_source(AGY_SINK, optional=True) if mode in ("auto", "bigquery") else None
+    src = ctx.audit_source(AGY_SINK, optional=True, fresh=fresh) if mode in ("auto", "bigquery") else None
     if src is not None:
         parts = usage._sources_of(src)  # pylint: disable=protected-access
         res = ctx.run({s.label: (lambda one=s: _agy_bq_one(ctx, one, start, end)) for s in parts})

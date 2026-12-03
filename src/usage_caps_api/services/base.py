@@ -272,7 +272,7 @@ class Ctx:
         return val
 
     # -- Log Router BigQuery table resolution --------------------------------------
-    def audit_source(self, prefix: str, *, optional: bool = False):
+    def audit_source(self, prefix: str, *, optional: bool = False, fresh: bool = False):
         """Resolves a Log Router BigQuery table across central or per-project audit datasets."""
         dataset = self.audit_dataset
         if not config.valid_dataset(dataset):
@@ -283,7 +283,7 @@ class Ctx:
             try:
                 src = self.registry.resolve(
                     central, dataset, prefix, quota_project=self.quota_project,
-                    max_bytes=self.max_bytes, filter_projects=projects,
+                    max_bytes=self.max_bytes, filter_projects=projects, fresh=fresh,
                 )
             except GcpError as err:
                 if not optional:
@@ -296,7 +296,7 @@ class Ctx:
                 continue
             try:
                 src = self.registry.resolve(pid, dataset, prefix, quota_project=self.quota_project,
-                                            max_bytes=self.max_bytes)
+                                            max_bytes=self.max_bytes, fresh=fresh)
                 if src is not None:
                     found.append(src)
             except GcpError as err:
