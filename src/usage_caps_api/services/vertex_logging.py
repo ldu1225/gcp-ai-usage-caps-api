@@ -41,6 +41,12 @@ def _state_of(payload) -> str | None:
     return None
 
 
+def _is_api_disabled(err: GcpError) -> bool:
+    msg = str(getattr(err, "message", "") or "").lower()
+    return ("service_disabled" in msg or "has not been used" in msg or "it is disabled" in msg
+            or "api has not been used" in msg)
+
+
 def status(ctx, project: str) -> dict:
     if not config.valid_project(project):
         raise ApiError("bad_request", "Invalid project id.")
@@ -52,6 +58,9 @@ def status(ctx, project: str) -> dict:
             # Fresh projects return 404 until setPublisherModelConfig is called for the first time.
             return {"project": project, "enabled": False, "state": "STATE_UNSPECIFIED",
                     "readable": True, "error": None}
+        if _is_api_disabled(err):
+            return {"project": project, "enabled": None, "state": "API_DISABLED",
+                    "readable": False, "api_disabled": True, "error": "api_disabled"}
         return {"project": project, "enabled": None, "state": None, "readable": False, "error": err.kind}
     state = _state_of(payload)
     return {"project": project, "enabled": state == "ENABLED", "state": state or "STATE_UNSPECIFIED",
@@ -62,6 +71,9 @@ def enable(ctx, project: str, *, dry_run: bool = False) -> dict:
     cur = status(ctx, project)
     if cur.get("enabled"):
         return dict(cur, action="none", detail="Inference request metadata logging already enabled.")
+    if cur.get("api_disabled"):
+        return dict(cur, action="failed", error="api_disabled",
+                    detail="aiplatform.googleapis.com is disabled on this project.")
     if dry_run:
         return dict(cur, action="would_enable")
     url = "%s/projects/%s:setPublisherModelConfig" % (_endpoint(ctx), urllib.parse.quote(project, safe=""))
@@ -71,9 +83,12 @@ def enable(ctx, project: str, *, dry_run: bool = False) -> dict:
     except GcpError as err:
         if err.kind == "conflict":   # 409 ALREADY_EXISTS on identical writes
             return dict(cur, enabled=True, state="ENABLED", action="none", detail="Already enabled (409).")
+        if _is_api_disabled(err):
+            return dict(cur, action="failed", api_disabled=True, error="api_disabled",
+                        detail="aiplatform.googleapis.com is disabled on this project.")
         return dict(cur, action="failed", error=err.kind)
     audit.write_audit(ctx, "vertex_logging.enabled", target=project, details={"at": now_iso()})
-    return dict(cur, enabled=True, state="ENABLED", action="enabled", error=None,
+    return dict(cur, enabled=True, state="ENABLED", readable=True, action="enabled", error=None,
                 note="Takes a few minutes to take effect; entries appear within ~12 s (up to 5 min) of a request.")
 
 

@@ -194,9 +194,10 @@ ROUTER.route("POST", "/v1/internal/pricing/sync", scope=(auth.INTERNAL_SCOPE, "a
 ROUTER.route("GET", "/v1/pricing", scope=("usage:read", "models:read"), rate="general")(pricing_sync.get_pricing)
 ROUTER.route("GET", "/v1/projects/{project_id}/vertex-logging", scope=("usage:read", "admin"),
              rate="general")(vertex_logging.get_handler)
-ROUTER.route("POST", "/v1/projects/{project_id}/vertex-logging/enable", scope="admin",
+ROUTER.route("POST", "/v1/projects/{project_id}/vertex-logging/enable", scope=("caps:write", "admin"),
              rate="write")(vertex_logging.enable_handler)
-ROUTER.route("POST", "/v1/vertex-logging/enable", scope="admin", rate="enforce")(vertex_logging.bulk_enable_handler)
+ROUTER.route("POST", "/v1/vertex-logging/enable", scope=("caps:write", "admin"),
+             rate="enforce")(vertex_logging.bulk_enable_handler)
 
 ROUTER.route("GET", "/v1/admin/api-keys", scope="admin", rate="general")(_admin_list_keys)
 ROUTER.route("POST", "/v1/admin/api-keys", scope="admin", rate="write")(_admin_create_key)
