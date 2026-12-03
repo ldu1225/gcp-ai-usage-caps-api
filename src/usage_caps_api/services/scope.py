@@ -102,6 +102,14 @@ def crm_quick_search(ctx) -> list[str]:
     return list(val or [])
 
 
+def invalidate_discovery(ctx) -> None:
+    """Clears cached CRM quick-search and folder/org scope discovery results so new IAM grants take effect immediately."""
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "clear"):
+        cache.clear("crm_quick_search")
+        cache.clear("scope_discovery")
+
+
 def discover(ctx) -> dict | None:
     """Breadth-first discovery of active projects under folder/organization scope."""
     spec = scope_spec(ctx)

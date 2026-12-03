@@ -16,8 +16,8 @@ from .httpkit import (ApiError, BaseHandler, RawResponse, Router, Server, now_is
                       parse_query)
 from .schema import SchemaRegistry
 from .services import (audit, base as svc_base, caps, chargeback, groups, model_access, model_registry, operations,
-                       pricing_sync, quotas, readiness, spend_caps, surface_models, usage, usage_events, usage_facts,
-                       user_model_rules, vertex_logging, webhooks)
+                       pricing_sync, quotas, readiness, scope as scope_svc, spend_caps, surface_models, usage,
+                       usage_events, usage_facts, user_model_rules, vertex_logging, webhooks)
 from .store import StoreConflict, StoreError, make_doc_store
 
 LOG = logging.getLogger("usage_caps_api.app")
@@ -48,10 +48,27 @@ def _health(ctx) -> dict:
         "timestamp": now_iso(),
     }
     if ctx.caller is not None:
+        if str(ctx.params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
+            scope_svc.invalidate_discovery(ctx)
+        hub_cfg = ctx.config.get("hub") or {}
+        runtime_sa = (hub_cfg.get("runtime_service_account") or "").strip() or (
+            "ai-usage-caps-api@%s.iam.gserviceaccount.com" % ctx.project if ctx.project else ""
+        )
+        enforcer_sa = (hub_cfg.get("enforcer_service_account") or "").strip() or (
+            "ai-usage-caps-enforcer@%s.iam.gserviceaccount.com" % ctx.project if ctx.project else ""
+        )
         base.update({
             "workspace_configured": config.workspace_configured(ctx.config),
             "scan_all_projects": bool(ctx.ws.get("scan_all_projects", True)),
             "managed_projects": list(ctx.all_projects),
+            "hub_project": ctx.project or None,
+            "hub_region": (hub_cfg.get("region") or "").strip() or None,
+            "service_name": (hub_cfg.get("service_name") or "").strip() or None,
+            "org_id": (hub_cfg.get("org_id") or "").strip() or None,
+            "runtime_service_account": runtime_sa or None,
+            "enforcer_service_account": enforcer_sa or None,
+            "audit_project": ctx.central_audit_project or ctx.project or None,
+            "audit_dataset": ctx.audit_dataset or None,
             "storage": {"backend": ctx.store.kind, "durable": ctx.store.durable},
             "enforcement": {
                 "mode": pol.get("enforcement_mode"),
@@ -144,6 +161,7 @@ ROUTER.route("GET", "/v1/users/{email}/projects", scope="usage:read", range=True
 # -- Groups (first-class policy subjects, same capabilities as users) ---------
 ROUTER.route("GET", "/v1/groups", scope=("caps:read", "users:write"), rate="general")(groups.list_groups)
 ROUTER.route("POST", "/v1/groups", scope="users:write", rate="write")(groups.create_group)
+ROUTER.route("GET", "/v1/groups/discover", scope=("caps:read", "users:write"), rate="general")(groups.discover_cloud_identity_groups)
 ROUTER.route("GET", "/v1/groups/{group_id}", scope=("caps:read", "users:write"), rate="general")(groups.get_group)
 ROUTER.route("PATCH", "/v1/groups/{group_id}", scope="users:write", rate="write")(groups.patch_group)
 ROUTER.route("DELETE", "/v1/groups/{group_id}", scope="users:write", rate="write")(groups.delete_group)

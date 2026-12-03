@@ -461,14 +461,28 @@ class Phase2GroupPriorityAndReconcileTests(test_groups._GroupBase):  # pylint: d
 
     def test_scan_all_projects_default_paginated_crm_and_health_managed_projects(self):
         self.assertTrue(config.DEFAULTS["workspace"]["scan_all_projects"])
-        # Unauthenticated /v1/health omits managed_projects; authenticated includes it.
+        # Unauthenticated /v1/health omits managed_projects & hub SA details; authenticated includes them.
         st_pub, h_pub, _ = self.srv.request("GET", "/v1/health")
         self.assertEqual(st_pub, 200)
         self.assertNotIn("managed_projects", h_pub)
+        self.assertNotIn("runtime_service_account", h_pub)
         st_auth, h_auth = self.req("GET", "/v1/health")
         self.assertEqual(st_auth, 200)
         self.assertEqual(h_auth["managed_projects"], [HUB, TEAM_B])
         self.assertIn("scan_all_projects", h_auth)
+        self.assertEqual(h_auth["hub_project"], HUB)
+        self.assertEqual(h_auth["runtime_service_account"], "ai-usage-caps-api@%s.iam.gserviceaccount.com" % HUB)
+        self.assertEqual(h_auth["enforcer_service_account"], "ai-usage-caps-enforcer@%s.iam.gserviceaccount.com" % HUB)
+        self.assertEqual(h_auth["audit_project"], HUB)
+        self.assertTrue(h_auth["audit_dataset"])
+
+        # Authenticated /v1/health?fresh=true clears cached CRM quick-search and scope discovery entries.
+        self.srv.app.cache.set(("crm_quick_search", HUB, 300), ["stale-proj"], 1800)
+        self.srv.app.cache.set(("scope_discovery", "organization", ("123",), 300), {"projects": []}, 1800)
+        st_f, _ = self.req("GET", "/v1/health?fresh=true")
+        self.assertEqual(st_f, 200)
+        self.assertEqual(self.srv.app.cache.get(("crm_quick_search", HUB, 300)), (False, None))
+        self.assertEqual(self.srv.app.cache.get(("scope_discovery", "organization", ("123",), 300)), (False, None))
 
         # crm_quick_search paginates beyond 25 projects up to scope_max_projects.
         class _Gcp:
@@ -512,6 +526,66 @@ class Phase2GroupPriorityAndReconcileTests(test_groups._GroupBase):  # pylint: d
         self.assertEqual(found[0], "proj-000")
         self.assertEqual(found[-1], "proj-039")
         self.assertEqual(len(_Ctx.app.gcp.calls), 2)
+
+    def test_discover_cloud_identity_groups_and_reserved_id(self):
+        # Group ID "discover" is reserved so it never collides with GET /v1/groups/discover.
+        st_bad, _ = self.req("POST", "/v1/groups", {"id": "discover", "name": "Bad"})
+        self.assertEqual(st_bad, 400)
+
+        # Create one managed group linked to a Google Group.
+        self.req("POST", "/v1/groups", {"id": "core-ai", "name": "Core AI", "google_group": "core-ai@company.com"})
+
+        # Mock Cloud Identity responses on FakeGcp.request.
+        orig_req = self.gcp.request
+
+        def fake_ci_request(method, url, *, quota_project="", params=None, json_body=None, data=None, headers=None,
+                            timeout=30, expect_json=True):
+            if "memberships:searchDirectGroups" in url:
+                return ({
+                    "memberships": [{
+                        "group": "groups/g111",
+                        "groupKey": {"id": "core-ai@company.com"},
+                        "displayName": "Core AI Team",
+                        "labels": {"cloudidentity.googleapis.com/groups.discussion_forum": ""},
+                    }],
+                }, {})
+            if url.endswith("/v1/groups") and (params or {}).get("parent") == "customers/C01234abc":
+                return ({
+                    "groups": [{
+                        "name": "groups/g222",
+                        "groupKey": {"id": "platform-eng@company.com"},
+                        "displayName": "Platform Engineering",
+                        "labels": {"cloudidentity.googleapis.com/groups.security": ""},
+                    }],
+                }, {})
+            if "/groups/g111/memberships:searchTransitiveMemberships" in url:
+                return ({"memberships": [{"preferredMemberKey": [{"id": "alice@company.com"}]}]}, {})
+            if "/groups/g222/memberships:searchTransitiveMemberships" in url:
+                return ({"memberships": [
+                    {"preferredMemberKey": [{"id": "bob@company.com"}]},
+                    {"preferredMemberKey": [{"id": "ai-usage-caps-api@%s.iam.gserviceaccount.com" % HUB}]},
+                ]}, {})
+            return orig_req(method, url, quota_project=quota_project, params=params, json_body=json_body,
+                            data=data, headers=headers, timeout=timeout, expect_json=expect_json)
+
+        self.gcp.request = fake_ci_request
+        try:
+            st, disc = self.req("GET", "/v1/groups/discover?customer_id=C01234abc")
+            self.assertEqual(st, 200, disc)
+            self.assertEqual(disc["total"], 2)
+            by_email = {g["email"]: g for g in disc["data"]}
+            self.assertTrue(by_email["core-ai@company.com"]["already_managed"])
+            self.assertEqual(by_email["core-ai@company.com"]["group_id"], "core-ai")
+            self.assertEqual(by_email["core-ai@company.com"]["members"], ["alice@company.com"])
+            self.assertFalse(by_email["platform-eng@company.com"]["already_managed"])
+            self.assertEqual(by_email["platform-eng@company.com"]["display_name"], "Platform Engineering")
+            self.assertEqual(by_email["platform-eng@company.com"]["members"], ["bob@company.com"])
+            self.assertEqual(by_email["platform-eng@company.com"]["member_count"], 1)
+
+            st_inv, _ = self.req("GET", "/v1/groups/discover?customer_id=invalid!!")
+            self.assertEqual(st_inv, 400)
+        finally:
+            self.gcp.request = orig_req
 
 
 if __name__ == "__main__":

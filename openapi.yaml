@@ -76,6 +76,11 @@ paths:
       summary: Health & readiness check
       description: Returns basic liveness without auth, and storage/enforcement details when authenticated.
       security: []
+      parameters:
+        - name: fresh
+          in: query
+          schema: { type: boolean }
+          description: "When authenticated and true, refreshes cached project discovery before computing managed_projects."
       responses:
         "200":
           description: Service is healthy
@@ -94,6 +99,14 @@ paths:
                     type: array
                     items: { type: string }
                     description: "Effective managed project IDs covered by this Caps API instance (included when authenticated)"
+                  hub_project: { type: ["string", "null"], description: "Hub GCP project ID (included when authenticated)" }
+                  hub_region: { type: ["string", "null"], description: "Hub deployment region (included when authenticated)" }
+                  service_name: { type: ["string", "null"], description: "Cloud Run service name (included when authenticated)" }
+                  org_id: { type: ["string", "null"], description: "Configured GCP Organization ID (included when authenticated)" }
+                  runtime_service_account: { type: ["string", "null"], description: "Caps API runtime service account email (included when authenticated)" }
+                  enforcer_service_account: { type: ["string", "null"], description: "Caps API enforcer service account email (included when authenticated)" }
+                  audit_project: { type: ["string", "null"], description: "BigQuery audit dataset project ID (included when authenticated)" }
+                  audit_dataset: { type: ["string", "null"], description: "BigQuery audit dataset ID (included when authenticated)" }
 
   /v1/openapi.yaml:
     get:
@@ -749,6 +762,46 @@ paths:
         "201": { description: Created group, content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+
+  /v1/groups/discover:
+    get:
+      tags: [Groups]
+      summary: Discover Cloud Identity / Google Groups visible to the Caps API service account
+      description: |
+        Requires `caps:read` or `users:write`. Queries Cloud Identity `memberships:searchDirectGroups` for groups the
+        runtime service account belongs to, plus `groups.list` when `customer_id` is passed or resolved from `org_id`.
+      parameters:
+        - { name: customer_id, in: query, schema: { type: string }, description: Optional Cloud Identity customer ID (e.g. C012345ab) }
+        - { name: include_members, in: query, schema: { type: boolean, default: true }, description: Include member count and preview list per group }
+      responses:
+        "200":
+          description: Discovered Cloud Identity groups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, example: discovered_groups }
+                  total: { type: integer }
+                  service_account: { type: ["string", "null"] }
+                  customer_id: { type: ["string", "null"] }
+                  sources_checked: { type: array, items: { type: string } }
+                  errors: { type: array, items: { type: string } }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        email: { type: string }
+                        display_name: { type: string }
+                        resource_name: { type: ["string", "null"] }
+                        labels: { type: array, items: { type: string } }
+                        discovered_via: { type: array, items: { type: string } }
+                        member_count: { type: ["integer", "null"] }
+                        members: { type: ["array", "null"], items: { type: string } }
+                        already_managed: { type: boolean }
+                        group_id: { type: ["string", "null"] }
+        "400": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}:
     get:

@@ -97,7 +97,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
                     openapi_ops.add((m.upper(), path))
         router_ops = set(ROUTER.routes()) | {("GET", "/v1/openapi.yaml")}
         self.assertEqual(router_ops, openapi_ops, "Router and openapi.yaml operation drift detected!")
-        self.assertEqual(len(router_ops), 100)
+        self.assertEqual(len(router_ops), 101)
 
         # Create one scoped key per non-admin scope
         scope_keys = {}
@@ -120,7 +120,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
             # Iterate every single route in ROUTER
             all_routes = list(ROUTER._exact.items()) + [((rt.method, rt.pattern), (rt.fn, rt.opts))
                                                         for rt in ROUTER._dynamic]
-            self.assertEqual(len(all_routes), 99)
+            self.assertEqual(len(all_routes), 100)
             for (method, pattern), (_fn, opts) in all_routes:
                 path = _sample_path(pattern)
                 if opts.get("public"):

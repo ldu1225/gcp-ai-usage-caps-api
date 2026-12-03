@@ -36,13 +36,18 @@ LOG = logging.getLogger("usage_caps_api.groups")
 
 GROUPS_DOC = "groups"
 GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_RESERVED_GROUP_IDS = frozenset({"discover"})
 _GROUP_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,253}\.[a-z]{2,63}$")
+_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}$")
 MAX_GROUPS = 500
 MAX_MEMBERS = 5000
 DEFAULT_PRIORITY = 100
 POOLS = ("per_member", "shared")
 CI_V1 = "https://cloudidentity.googleapis.com/v1"
+CRM_V3 = "https://cloudresourcemanager.googleapis.com/v3"
 SYNC_INTERVAL = dt.timedelta(hours=1)
+DISCOVER_MAX_MEMBER_PROBES = 30
+DISCOVER_SAMPLE_MEMBERS = 50
 
 
 def utcnow() -> dt.datetime:
@@ -251,8 +256,8 @@ def create_group(ctx) -> dict:
     """POST /v1/groups {id, name?, description?, priority?, members?, google_group?, excluded?}"""
     body = ctx.body or {}
     gid = str(body.get("id") or "").strip().lower()
-    if not GROUP_ID_RE.match(gid):
-        raise ApiError("bad_request", "Field 'id' is required and must match ^[a-z][a-z0-9-]{1,62}$.")
+    if not GROUP_ID_RE.match(gid) or gid in _RESERVED_GROUP_IDS:
+        raise ApiError("bad_request", "Field 'id' is required and must match ^[a-z][a-z0-9-]{1,62}$ (and not be reserved).")
     rec = {
         "id": gid,
         "name": str(body.get("name") or gid)[:120],
@@ -499,11 +504,7 @@ def get_user_groups(ctx) -> dict:
 # Google Group sync (Cloud Identity API)
 # ---------------------------------------------------------------------------
 
-def _ci_members(ctx, group_email: str) -> list[str]:
-    look = ctx.rest("GET", CI_V1 + "/groups:lookup", params={"groupKey.id": group_email}) or {}
-    name = look.get("name")
-    if not name or not str(name).startswith("groups/"):
-        raise GcpError("not_found", status=404, message="Google Group not found")
+def _ci_members_for_resource(ctx, name: str, group_email: str) -> list[str]:
     people: list[str] = []
     token = None
     try:
@@ -538,6 +539,157 @@ def _ci_members(ctx, group_email: str) -> list[str]:
         if key and not key.endswith(".gserviceaccount.com") and key != group_email and key not in out:
             out.append(key)
     return sorted(out)[:MAX_MEMBERS]
+
+
+def _ci_members(ctx, group_email: str) -> list[str]:
+    look = ctx.rest("GET", CI_V1 + "/groups:lookup", params={"groupKey.id": group_email}) or {}
+    name = look.get("name")
+    if not name or not str(name).startswith("groups/"):
+        raise GcpError("not_found", status=404, message="Google Group not found")
+    return _ci_members_for_resource(ctx, str(name), group_email)
+
+
+def _runtime_sa_email(ctx) -> str:
+    hub_cfg = ctx.config.get("hub") or {}
+    sa = (hub_cfg.get("runtime_service_account") or "").strip().lower()
+    if sa:
+        return sa
+    if ctx.project:
+        return "ai-usage-caps-api@%s.iam.gserviceaccount.com" % ctx.project
+    return ""
+
+
+def _resolve_customer_id(ctx) -> str:
+    raw = str(ctx.params.get("customer_id") or "").strip()
+    if raw:
+        if not _CUSTOMER_ID_RE.match(raw):
+            raise ApiError("bad_request", "Parameter 'customer_id' must be a Cloud Identity customer ID (e.g. C012345ab).")
+        return raw
+    org_id = str((ctx.config.get("hub") or {}).get("org_id") or "").strip()
+    if org_id and config.SCOPE_ID_RE.match(org_id):
+        try:
+            org = ctx.rest("GET", "%s/organizations/%s" % (CRM_V3, org_id), timeout=10) or {}
+            cid = str(org.get("directoryCustomerId") or "").strip()
+            if _CUSTOMER_ID_RE.match(cid):
+                return cid
+        except GcpError:
+            pass
+    return ""
+
+
+def discover_cloud_identity_groups(ctx) -> dict:
+    """GET /v1/groups/discover — discovers Google / Cloud Identity groups visible to this Caps API service account
+    via searchDirectGroups (zero org-admin permissions needed for groups the SA belongs to) and optional
+    groups.list(parent=customers/<customer_id>)."""
+    existing = load_groups(ctx)
+    managed_by_gg: dict[str, str] = {}
+    for gid, g in existing.items():
+        gg = str(g.get("google_group") or "").strip().lower()
+        if gg:
+            managed_by_gg.setdefault(gg, gid)
+
+    found: dict[str, dict] = {}
+    sources_checked: list[str] = []
+    errors: list[str] = []
+
+    def add_group(email_raw, display_name, resource_name, labels, via):
+        email = str(email_raw or "").strip().lower()
+        if not email or not _GROUP_EMAIL_RE.match(email):
+            return
+        cur = found.get(email)
+        if cur is None:
+            cur = {
+                "email": email,
+                "display_name": str(display_name or email)[:120],
+                "resource_name": str(resource_name or ""),
+                "labels": sorted(labels.keys()) if isinstance(labels, dict) else [],
+                "discovered_via": [],
+            }
+            found[email] = cur
+        else:
+            if display_name and (not cur["display_name"] or cur["display_name"] == email):
+                cur["display_name"] = str(display_name)[:120]
+            if resource_name and not cur["resource_name"]:
+                cur["resource_name"] = str(resource_name)
+        if via not in cur["discovered_via"]:
+            cur["discovered_via"].append(via)
+
+    # 1. Groups the Caps API runtime service account belongs to (works with zero org/Workspace admin grants).
+    sa = _runtime_sa_email(ctx)
+    if sa:
+        try:
+            token = None
+            for _ in range(5):
+                params = {"query": "member_key_id == '%s'" % sa, "pageSize": 100}
+                if token:
+                    params["pageToken"] = token
+                page = ctx.rest("GET", CI_V1 + "/groups/-/memberships:searchDirectGroups",
+                                params=params, timeout=15) or {}
+                for m in page.get("memberships") or []:
+                    gkey = (m.get("groupKey") or {}).get("id")
+                    add_group(gkey, m.get("displayName"), m.get("group"), m.get("labels"), "sa_membership")
+                token = page.get("nextPageToken")
+                if not token:
+                    break
+            sources_checked.append("sa_membership")
+        except GcpError as exc:
+            errors.append("sa_membership:%s" % exc.kind)
+
+    # 2. Organization/customer Cloud Identity groups visible to the SA (when customer_id is passed or resolved).
+    customer_id = _resolve_customer_id(ctx)
+    if customer_id:
+        try:
+            token = None
+            for _ in range(5):
+                params = {"parent": "customers/" + customer_id, "view": "BASIC", "pageSize": 100}
+                if token:
+                    params["pageToken"] = token
+                page = ctx.rest("GET", CI_V1 + "/groups", params=params, timeout=15) or {}
+                for g in page.get("groups") or []:
+                    gkey = (g.get("groupKey") or {}).get("id")
+                    add_group(gkey, g.get("displayName"), g.get("name"), g.get("labels"), "directory")
+                token = page.get("nextPageToken")
+                if not token:
+                    break
+            sources_checked.append("directory")
+        except GcpError as exc:
+            errors.append("directory:%s" % exc.kind)
+
+    include_members = str(ctx.params.get("include_members") or "true").strip().lower() not in ("0", "false", "no")
+    rows = []
+    for idx, email in enumerate(sorted(found)):
+        rec = found[email]
+        members: list[str] | None = None
+        member_count: int | None = None
+        if include_members and idx < DISCOVER_MAX_MEMBER_PROBES and rec["resource_name"].startswith("groups/"):
+            try:
+                all_m = _ci_members_for_resource(ctx, rec["resource_name"], email)
+                member_count = len(all_m)
+                members = all_m[:DISCOVER_SAMPLE_MEMBERS]
+            except GcpError:
+                members = None
+                member_count = None
+        gid = managed_by_gg.get(email)
+        rows.append({
+            "email": email,
+            "display_name": rec["display_name"],
+            "resource_name": rec["resource_name"] or None,
+            "labels": rec["labels"],
+            "discovered_via": rec["discovered_via"],
+            "member_count": member_count,
+            "members": members,
+            "already_managed": gid is not None,
+            "group_id": gid,
+        })
+    return {
+        "object": "discovered_groups",
+        "data": rows,
+        "total": len(rows),
+        "service_account": sa or None,
+        "customer_id": customer_id or None,
+        "sources_checked": sources_checked,
+        "errors": errors,
+    }
 
 
 def _sync_one(ctx, gid: str) -> dict:
