@@ -135,7 +135,7 @@ def matches(model_id: str, pattern: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _family(mid: str) -> str:
-    return (re.split(r"[-_.@]", mid, 1)[0] if mid else "other") or "other"
+    return (re.split(r"[-_.@]", mid, maxsplit=1)[0] if mid else "other") or "other"
 
 
 def parse_publisher_model(publisher: str, raw: dict) -> dict | None:

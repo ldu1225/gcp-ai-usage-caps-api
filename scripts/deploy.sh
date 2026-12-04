@@ -20,6 +20,7 @@
 #   VPC-SC perimeter (storage/AR/cloudbuild restricted) -> auto-created Cloud Build private pool (unless --worker-pool/--image)
 #   VPC-SC perimeter (any used service restricted)       -> auto subnet + Direct VPC egress all-traffic (unless --vpc-network)
 set -euo pipefail
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/common.sh
@@ -270,7 +271,7 @@ _deploy_caps_service() {
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
-    --cpu=1 --memory=512Mi --max-instances=5
+    --cpu=1 --memory=512Mi --max-instances=5 --quiet
 }
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   run gcloud run deploy "$SERVICE_NAME" \
@@ -278,7 +279,7 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
-    --cpu=1 --memory=512Mi --max-instances=5
+    --cpu=1 --memory=512Mi --max-instances=5 --quiet
 else
   _deploy_err="$(mktemp "${TMPDIR:-/tmp}/caps-deploy.XXXXXX")"
   if ! _deploy_caps_service 2>"$_deploy_err"; then
@@ -315,7 +316,7 @@ if [[ "${DRY_RUN:-0}" != "1" ]]; then
   if [[ -n "$ACTUAL_URL" && "${ACTUAL_URL%/}" != "${RUN_URL%/}" ]]; then
     info "Cloud Run reports secondary URL ${ACTUAL_URL}; allowing both in PUBLIC_BASE_URL for OIDC audience checks"
     run gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-      --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" >/dev/null
+      --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" --quiet >/dev/null
   fi
 fi
 JOB_VERB="create"
@@ -332,7 +333,7 @@ run gcloud run jobs "$JOB_VERB" "$ENFORCER_JOB" \
   --project="$HUB" --region="$REGION" --image="$IMAGE" \
   --service-account="$ENFORCER_SA" --command="python3" --args="-m,usage_caps_api.enforce_job" \
   ${JOB_VPC_FLAGS[@]+"${JOB_VPC_FLAGS[@]}"} ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
-  --set-env-vars="${ENV_VARS}|PYTHONPATH=/app/src" --max-retries=0 --task-timeout=600s
+  --set-env-vars="${ENV_VARS}|PYTHONPATH=/app/src" --max-retries=0 --task-timeout=600s --quiet
 for role in roles/run.jobsExecutor roles/run.viewer; do
   _retry_iam_grant gcloud run jobs add-iam-policy-binding "$ENFORCER_JOB" --region="$REGION" --project="$HUB" \
     --member="$API_MEMBER" --role="$role" || warn "could not grant ${role} on job ${ENFORCER_JOB} to ${API_MEMBER}"
