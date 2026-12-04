@@ -39,7 +39,8 @@ from .readiness_core import CATEGORIES, Run, check, loc_verdict
 LOG = logging.getLogger("usage_caps_api.readiness")
 
 DOC_NAME = "readiness"
-MAX_PROJECTS = 200
+MAX_PROJECTS = 25
+HARD_MAX_PROJECTS = 200
 DEFAULT_CACHE_TTL = 900
 LIGHT_CATEGORIES = ("apis", "orgpolicy", "surfaces", "iam", "quotas")
 STATUS_ORDER = {"fail": 0, "warn": 1, "skip": 2, "info": 3, "pass": 4}
@@ -178,9 +179,11 @@ def _config_checks(run, scope_info: dict) -> list[dict]:
                          "Using installer default service accounts (runtime %s, enforcer %s)." % (
                              run.runtime_sa, run.enforcer_sa),
                          data={"runtime": run.runtime_sa, "enforcer": run.enforcer_sa}))
-    if len(run.projects) >= MAX_PROJECTS:
+    limit = int(scope_info.get("project_limit") or MAX_PROJECTS)
+    if scope_info.get("project_limit_truncated"):
         out.append(check("config.project_limit", "config", "warn", "점검 프로젝트 수 제한", "Project limit",
-                         "Only the first %d projects were checked." % MAX_PROJECTS))
+                         "Only the first %d of %d projects were checked."
+                         % (limit, int(scope_info.get("total_projects") or len(run.projects)))))
     return out
 
 
@@ -331,7 +334,17 @@ def remediation_script(report: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, include_hub: bool = True) -> dict:
+def _max_projects(ctx, override: int | None = None) -> int:
+    raw = override if override is not None else (ctx.config.get("readiness") or {}).get("max_projects")
+    try:
+        val = int(raw) if raw is not None else MAX_PROJECTS
+    except (TypeError, ValueError):
+        val = MAX_PROJECTS
+    return max(1, min(HARD_MAX_PROJECTS, val))
+
+
+def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, include_hub: bool = True,
+             max_projects: int | None = None) -> dict:
     started = time.monotonic()
     cats = list(categories or CATEGORIES)
     bad = [c for c in cats if c not in CATEGORIES]
@@ -352,7 +365,10 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
         plist = ([ctx.project] if include_hub and ctx.project not in wanted else []) + wanted
     else:
         plist = all_projects
-    plist = plist[:MAX_PROJECTS]
+    limit = _max_projects(ctx, max_projects)
+    scope_info = dict(scope_info, project_limit=limit, total_projects=len(plist),
+                      project_limit_truncated=len(plist) > limit)
+    plist = plist[:limit]
     run = Run(ctx, plist, set(cats))
     if run.wants("surfaces"):
         vertex_models = _guard(run, surf_mod.vertex_models_check)
@@ -410,9 +426,10 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
     return report
 
 
-def run_readiness(ctx, *, projects: list[str] | None = None, categories: list[str] | None = None) -> dict:
+def run_readiness(ctx, *, projects: list[str] | None = None, categories: list[str] | None = None,
+                  max_projects: int | None = None) -> dict:
     """Runs the readiness checks and returns the report (does not persist it)."""
-    return _execute(ctx, projects, categories)
+    return _execute(ctx, projects, categories, max_projects=max_projects)
 
 
 # ---------------------------------------------------------------------------

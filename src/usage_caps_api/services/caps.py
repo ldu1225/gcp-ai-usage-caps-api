@@ -989,18 +989,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         extra = [enforcers.project_attachment(p) for p in scoped_now]
         deny_state = enforcers.extend_state(ctx, deny_state, [ap for ap in extra if ap], client=deny_client,
                                             fresh=fresh or deny_fresh)
-        if (ctx.config.get("caps") or {}).get("deny_attachment") == "scope":
-            # Folder / org attachment: project-scoped entries live on `projects/{id}` points that are only read while a
-            # record references the project. Read every managed project too, so a project entry whose record is gone
-            # (orphan) is still seen and restored. These extra reads are best effort: an unreadable project point is
-            # dropped instead of failing gate G1 for the whole workspace.
-            more_aps = [enforcers.project_attachment(p) for p in (ctx.all_projects or ()) if p not in scoped_now]
-            more_aps = [ap for ap in more_aps if ap and ap not in {st.attachment for st in deny_state.attachments}]
-            if more_aps:
-                more = enforcers.read_state(ctx, attachments=more_aps, client=deny_client, fresh=fresh or deny_fresh)
-                usable = [st for st in more.attachments if st.error is None and not st.foreign]
-                if usable:
-                    deny_state = enforcers.DenyState(list(deny_state.attachments) + usable)
+        # In deny_attachment == "scope" mode, scope attachment points + active project-scoped records (`scoped_now`)
+        # are already read above; never fan out IAM v2 GETs across all discovered org/folder projects (429 storm).
 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
     deny_projects = deny_state.projects_by_person() if backend == "iam_deny" else {}
@@ -1345,6 +1335,14 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                      "point(s)." % len(stale_aps))
         except Exception:  # pylint: disable=broad-except
             pass
+    elif backend == "iam_deny" and not deny_state.readable:
+        payload["deny_read"] = {"stale": False, "degraded": True, "stale_attachments": []}
+        try:
+            ctx.warn("iam_deny", "deny_read_degraded",
+                     "IAM Deny policy could not be read; enforcement gate G1 failed (status cached briefly to "
+                     "prevent retry storms).")
+        except Exception:  # pylint: disable=broad-except
+            pass
     internal = {
         "policy": policy,
         "window": win,
@@ -1385,14 +1383,13 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
     cache.set(last_key, gens, 3600)
 
     def _ttl_for(item) -> float:
-        """Full TTL when telemetry and IAM are healthy; a short TTL when only telemetry is degraded (e.g. log views
-        403 'Permission denied for all log views' - the IAM block state is still exact and every status poll used to
-        recompute everything); never cached when IAM Deny could not be read."""
+        """Full TTL when telemetry and IAM are healthy; a short degraded TTL (15s) when telemetry or IAM Deny is
+        degraded (still marks G1 fail / deny degraded, while preventing infinite self-DDoS loops on UI polls)."""
         pl, intr = item[0], item[1]
         backend = (intr.get("policy") or {}).get("enforcement_backend") or "iam_deny"
         deny_ok = backend == "notify_only" or bool(intr["deny_state"].readable)
         if not deny_ok:
-            return 0.0
+            return min(ttl, DEGRADED_CAPS_STATUS_TTL)
         if (pl.get("telemetry") or {}).get("telemetry_ok") and not pl.get("deny_read"):
             return ttl
         return min(ttl, DEGRADED_CAPS_STATUS_TTL)
@@ -2282,7 +2279,8 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
             job_res = None
         if job_res:
             return {"executed": True, "result": "job_started", "job": job_res, "changes": []}
-    projects = set(ctx.all_projects or ()) | {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
+    expanded = groups_svc.expand_state(ctx, _state_from_doc(doc))
+    projects = _scoped_projects(expanded) | {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
     points = list(dict.fromkeys(list(enforcers.attachment_points(ctx)) +
                                 [ap for ap in (enforcers.project_attachment(p) for p in sorted(projects)) if ap]))
     allowed = set(enforcers.allowed_attachments(ctx))

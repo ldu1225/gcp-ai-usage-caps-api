@@ -110,6 +110,77 @@ def policy_id(cfg: dict) -> str:
     return DEFAULT_POLICY_ID
 
 
+MAX_PROJECT_DENY_ATTACHMENTS = 25
+
+
+def _active_cap_rule_projects(ctx) -> set[str]:
+    """Projects targeted by active user/group cap rules, blocks, suspensions, policy defaults, or project caps."""
+    out: set[str] = set()
+    caps_cfg = (getattr(ctx, "config", None) or {}).get("caps") or {}
+    for p in (caps_cfg.get("project_defaults") or {}):
+        pid = str(p or "").strip().lower()
+        if config.valid_project(pid):
+            out.add(pid)
+    store = getattr(ctx, "store", None)
+    if store is None or not hasattr(store, "load"):
+        return out
+    try:
+        pdoc, _ = store.load("policy")
+        pol = pdoc.get("policy") if isinstance(pdoc, dict) else None
+        if isinstance(pol, dict):
+            for p in (pol.get("project_defaults") or {}):
+                pid = str(p or "").strip().lower()
+                if config.valid_project(pid):
+                    out.add(pid)
+    except Exception:  # pylint: disable=broad-except
+        pass
+    try:
+        udoc, _ = store.load("user_caps")
+        if isinstance(udoc, dict):
+            for section in ("blocks", "rules", "suspensions", "group_blocks", "group_rules"):
+                for rec in (udoc.get(section) or {}).values():
+                    if not isinstance(rec, dict):
+                        continue
+                    if isinstance(rec.get("projects"), list):
+                        for p in rec["projects"]:
+                            pid = str(p or "").strip().lower()
+                            if config.valid_project(pid):
+                                out.add(pid)
+                    if isinstance(rec.get("project_caps"), dict):
+                        for p in rec["project_caps"]:
+                            pid = str(p or "").strip().lower()
+                            if config.valid_project(pid):
+                                out.add(pid)
+            bg = udoc.get("pending_breakglass_restores") or {}
+            if isinstance(bg, dict):
+                for ps in (bg.get("projects") or {}).values():
+                    if isinstance(ps, list):
+                        for p in ps:
+                            pid = str(p or "").strip().lower()
+                            if config.valid_project(pid):
+                                out.add(pid)
+                for p in (bg.get("extra_projects") or ()):
+                    pid = str(p or "").strip().lower()
+                    if config.valid_project(pid):
+                        out.add(pid)
+    except Exception:  # pylint: disable=broad-except
+        pass
+    try:
+        cdoc, _ = store.load("project_caps")
+        if isinstance(cdoc, dict):
+            for p in (cdoc.get("projects") or {}):
+                pid = str(p or "").strip().lower()
+                if config.valid_project(pid):
+                    out.add(pid)
+            for p in (cdoc.get("active_deny_projects") or ()):
+                pid = str(p or "").strip().lower()
+                if config.valid_project(pid):
+                    out.add(pid)
+    except Exception:  # pylint: disable=broad-except
+        pass
+    return out
+
+
 def attachment_points(ctx) -> list[str]:
     cfg = ctx.config
     ws = cfg.get("workspace") or {}
@@ -120,10 +191,26 @@ def attachment_points(ctx) -> list[str]:
         ids = list(dict.fromkeys(str(v).strip() for v in raw if config.SCOPE_ID_RE.match(str(v).strip())))
         if ids:
             return ["%s/%s/%s" % (CRM_SERVICE, collection, sid) for sid in ids]
+    raw_projects = [p for p in dict.fromkeys(ctx.all_projects or ()) if config.valid_project(p)]
+    if len(raw_projects) > MAX_PROJECT_DENY_ATTACHMENTS:
+        allowed_set = set(raw_projects)
+        keep: set[str] = set()
+        hub = str(ws.get("project_id") or getattr(ctx, "project", "") or "").strip().lower()
+        if config.valid_project(hub) and hub in allowed_set:
+            keep.add(hub)
+        for p in ws.get("projects") or ():
+            pid = str(p or "").strip().lower()
+            if config.valid_project(pid) and pid in allowed_set:
+                keep.add(pid)
+        keep |= (_active_cap_rule_projects(ctx) & allowed_set)
+        selected = [p for p in raw_projects if p in keep]
+        if selected:
+            LOG.debug("deny_attachment=projects restricted %d workspace projects to %d explicit/active target(s); "
+                      "use DENY_ATTACHMENT=scope for organization/folder-wide enforcement",
+                      len(raw_projects), len(selected))
+            raw_projects = selected
     out, seen = [], set()
-    for pid in ctx.all_projects or ():
-        if not config.valid_project(pid):
-            continue
+    for pid in raw_projects:
         point = "%s/projects/%s" % (CRM_SERVICE, pid)
         if _ATTACHMENT_RE.fullmatch(point) and point not in seen:
             seen.add(point)

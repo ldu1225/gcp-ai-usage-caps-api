@@ -145,7 +145,7 @@ class RealtimeTracker:
     def snapshot(self, ctx, now: dt.datetime, force: bool = False):
         with self.snap_lock:
             if force or self.snap is None or (now - self.snap["at"]) >= SNAPSHOT_TTL:
-                payload, internal = caps_svc.compute_caps_status(ctx.child(), now=now)
+                payload, internal = caps_svc.compute_caps_status(ctx.child())
                 self.snap = {"at": now, "payload": payload, "internal": internal}
             return self.snap
 

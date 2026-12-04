@@ -33,6 +33,29 @@ command -v bq >/dev/null || die "bq CLI is required"
 run_preflight
 load_project_arrays
 
+# Under --aggregated-sink with folder/org scope, never mutate every auto-discovered org/folder project:
+# touch only $HUB plus projects explicitly passed via --managed-projects.
+PREP_MANAGED_ARR=()
+if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" ]]; then
+  if [[ -n "$MANAGED_PROJECTS" ]]; then
+    _prep_seen=" ${HUB} "
+    while IFS= read -r _p; do
+      _p="$(printf '%s' "$_p" | tr '[:upper:]' '[:lower:]')"
+      [[ "$_p" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || continue
+      if [[ "$_prep_seen" != *" ${_p} "* ]]; then
+        _prep_seen="${_prep_seen}${_p} "
+        PREP_MANAGED_ARR+=("$_p")
+      fi
+    done < <(split_csv "$MANAGED_PROJECTS")
+  fi
+  if [[ ${#MANAGED_ARR[@]} -gt ${#PREP_MANAGED_ARR[@]} ]]; then
+    info "aggregated ${SCOPE_TYPE} sink mode: skipping per-project API/logging mutations on $(( ${#MANAGED_ARR[@]} - ${#PREP_MANAGED_ARR[@]} )) auto-discovered scope project(s); touching hub ${HUB} + explicit --managed-projects only"
+  fi
+else
+  PREP_MANAGED_ARR=(${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"})
+fi
+PREP_ALL_ARR=("$HUB" ${PREP_MANAGED_ARR[@]+"${PREP_MANAGED_ARR[@]}"})
+
 HUB_PREP_REQUIRED="serviceusage.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com logging.googleapis.com bigquery.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com monitoring.googleapis.com aiplatform.googleapis.com"
 HUB_PREP_OPTIONAL="accesscontextmanager.googleapis.com cloudbilling.googleapis.com"
 MANAGED_REQUIRED="serviceusage.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com logging.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com"
@@ -41,7 +64,7 @@ MANAGED_OPTIONAL="monitoring.googleapis.com"
 
 log "1. Enabling APIs (hub ${HUB} + managed projects)"
 enable_apis "$HUB" "$HUB_PREP_REQUIRED" "$HUB_PREP_OPTIONAL"
-for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do
+for pid in ${PREP_MANAGED_ARR[@]+"${PREP_MANAGED_ARR[@]}"}; do
   enable_apis "$pid" "$MANAGED_REQUIRED" "$MANAGED_OPTIONAL"
 done
 
@@ -68,8 +91,7 @@ if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" && "$DATASET_MODE
   for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
     ensure_aggregated_bq_sink "$SCOPE_TYPE" "$sid" "$AUDIT_PROJECT" "$DATASET"
   done
-  # The hub may sit outside the folder/org scope: give it its own sink.
-  ensure_bq_sink "$HUB" "$AUDIT_PROJECT" "$DATASET"
+  info "skipping duplicate per-project sink on hub ${HUB} (already captured by ${SCOPE_TYPE} aggregated sink --include-children)"
 else
   for pid in "${ALL_ARR[@]}"; do
     if [[ "$DATASET_MODE" == "central" ]]; then
@@ -82,7 +104,7 @@ fi
 
 log "4. Gemini Platform Data Access audit logs"
 if [[ "$ENABLE_DATA_ACCESS_LOGS" == "1" ]]; then
-  for pid in "${ALL_ARR[@]}"; do
+  for pid in "${PREP_ALL_ARR[@]}"; do
     enable_data_access_logs "$pid"
   done
 else
@@ -92,7 +114,7 @@ fi
 log "5. Gemini Platform inference request metadata logging (aiplatform.googleapis.com/inference_request -> setPublisherModelConfig)"
 if [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "true" ]]; then
   vertex_logging_cost_note
-  for pid in "${ALL_ARR[@]}"; do
+  for pid in "${PREP_ALL_ARR[@]}"; do
     if _csv_has "${PREFLIGHT_VERTEX_LOGGING_ENABLED:-}" "$pid"; then
       info "${pid}: already ENABLED (preflight)"
       continue

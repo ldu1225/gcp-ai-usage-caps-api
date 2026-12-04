@@ -595,6 +595,22 @@ def _add_daily_ts(usage: UsageResult, person: str, ts, rng, tz, requests: int, t
 # ---------------------------------------------------------------------------
 
 DEFAULT_BQ_SETTLE_SECONDS = 900
+MAX_LOGGING_TAIL_PROJECTS = 15
+
+
+def _skip_logging_fanout(ctx) -> bool:
+    """True when per-project Cloud Logging `entries:list` tail/fallback must be skipped to prevent 60 QPM 429 storms.
+
+    Skipped whenever > 15 projects are in scope, OR a central BigQuery audit project is configured for a
+    multi-project / folder / organization workspace (single-project hubs keep the fresh settled-horizon tail)."""
+    projects = getattr(ctx, "projects", None) or ()
+    if len(projects) > MAX_LOGGING_TAIL_PROJECTS:
+        return True
+    if getattr(ctx, "central_audit_project", None):
+        st = ((getattr(ctx, "config", None) or {}).get("workspace") or {}).get("scope_type")
+        if len(projects) > 1 or st in ("folder", "organization"):
+            return True
+    return False
 
 
 def bq_settle_cutoff(ctx, start: dt.datetime, end: dt.datetime, now: dt.datetime | None = None) -> dt.datetime:
@@ -858,14 +874,16 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
                       rng=None, fresh: bool = False) -> UsageResult:
     """Reads Antigravity usage from BigQuery sink (with fresh Cloud Logging tail) or Cloud Logging."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
+    skip_log = _skip_logging_fanout(ctx)
     src = ctx.audit_source(AGY_SINK, optional=True) if mode in ("auto", "bigquery") else None
     if src is not None:
         try:
-            # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once.
-            bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto") else end
+            # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once
+            # (skipped at org/central multi-project scale to avoid crushing the 60 QPM Cloud Logging Read quota).
+            bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto" and not skip_log) else end
             usage = _bq_antigravity(ctx, src, start, bq_end, email=email, rng=rng)
             ctx.add_source(src.label)
-            if mode == "auto":
+            if mode == "auto" and not skip_log:
                 # Cloud Logging for (a) managed projects that have no per-project sink table yet (always) and
                 # (b) the fresh=True window after the settled horizon (entries not yet streamed to BigQuery).
                 covered = set(ctx.projects) if ctx.central_audit_project else {s.project for s in _sources_of(src)}
@@ -884,10 +902,10 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
                         pass
             return usage
         except GcpError as err:
-            if mode == "bigquery":
+            if mode == "bigquery" or skip_log:
                 ctx.warn_error(src.label, err, "Antigravity BigQuery usage")
                 return UsageResult("unavailable")
-    if mode in ("auto", "logging"):
+    if mode == "logging" or (mode == "auto" and not skip_log):
         try:
             usage = _logging_antigravity(ctx, start, end, email=email, rng=rng)
             ctx.add_source("api:logging.entries")
@@ -1474,12 +1492,14 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                       fresh: bool = False) -> tuple[list[dict] | None, list[dict] | None, bool]:
     """Fetches raw Gemini Platform inference request rows and Data Access audit rows (I/O only)."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
+    skip_log = _skip_logging_fanout(ctx)
     inf_rows = audit_rows = None
     truncated = False
     src = None
     bq_ok = False
-    # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once.
-    bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto") else end
+    # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once
+    # (skipped at org/central multi-project scale to avoid crushing the 60 QPM Cloud Logging Read quota).
+    bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto" and not skip_log) else end
     if mode in ("auto", "bigquery"):
         src = ctx.audit_source(VERTEX_INFERENCE_SINK, optional=True)
         dsrc = ctx.audit_source(AUDIT_DATA_ACCESS, optional=True)
@@ -1502,7 +1522,8 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 ctx.add_source(dsrc.label)
             elif not res["aud"][0]:
                 ctx.warn_error(dsrc.label, res["aud"][1], "Gemini Platform Data Access audit logs")
-    if (inf_rows is None or (bq_ok and not inf_rows and mode == "auto")) and mode in ("auto", "logging"):
+    # Never treat a valid empty BigQuery result (`inf_rows == []`) as "table missing" (prevents 600 Logging calls).
+    if inf_rows is None and (mode == "logging" or (mode == "auto" and not skip_log)):
         try:
             log_inf, log_audit, truncated = _logging_vertex(ctx, start, end, need_audit=(audit_rows is None))
             if log_inf or inf_rows is None:
@@ -1514,7 +1535,7 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 ctx.warn_error("api:logging.entries", err, "Gemini Platform inference request logs")
             if not bq_ok:
                 inf_rows = None
-    elif bq_ok and inf_rows and mode == "auto":
+    elif bq_ok and inf_rows is not None and mode == "auto" and not skip_log:
         # Merge Cloud Logging for (a) projects whose per-project BQ table doesn't exist yet (e.g. newly onboarded)
         # and (b) the fresh=True window after the settled horizon (entries not yet streamed to BigQuery; the
         # BigQuery queries above stop at the same horizon, so nothing is counted twice).

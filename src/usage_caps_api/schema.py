@@ -176,16 +176,24 @@ def expr(alias: str, schema: TableSchema | None, *candidates: str, cast: str | N
     return None
 
 
-def project_filter_sql(schema: TableSchema | None, projects: list[str] | tuple[str, ...] | None, alias: str = "t") -> str:
-    """Filters a central audit dataset table to the allowed workspace projects using logName."""
-    clean = sorted({p.lower() for p in (projects or ()) if isinstance(p, str) and FILTER_PROJECT_RE.match(p.lower())})
-    if not clean or schema is None:
+def project_filter_sql(schema: TableSchema | None, projects: list[str] | tuple[str, ...] | None,
+                       alias: str = "t", *, exclude_projects: list[str] | tuple[str, ...] | None = None) -> str:
+    """Filters a central audit dataset table to allowed (and/or non-excluded) workspace projects using logName."""
+    if schema is None:
         return ""
     lname = expr(alias, schema, "logName", cast="STRING")
     if not lname:
         return ""
-    quoted = ", ".join("'%s'" % p for p in clean)
-    return "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/') IN (%s)" % (lname, quoted)
+    parts = []
+    clean = sorted({p.lower() for p in (projects or ()) if isinstance(p, str) and FILTER_PROJECT_RE.match(p.lower())})
+    if clean:
+        quoted = ", ".join("'%s'" % p for p in clean)
+        parts.append("REGEXP_EXTRACT(%s, r'^projects/([^/]+)/') IN (%s)" % (lname, quoted))
+    excl = sorted({p.lower() for p in (exclude_projects or ()) if isinstance(p, str) and FILTER_PROJECT_RE.match(p.lower())})
+    if excl:
+        quoted = ", ".join("'%s'" % p for p in excl)
+        parts.append("IFNULL(REGEXP_EXTRACT(%s, r'^projects/([^/]+)/'), '') NOT IN (%s)" % (lname, quoted))
+    return " AND ".join(parts)
 
 
 def dedup_qualify_sql(schema: TableSchema | None, time_col: str, alias: str = "t") -> str:
@@ -212,8 +220,8 @@ def dedup_qualify_sql(schema: TableSchema | None, time_col: str, alias: str = "t
 
 class TableSource:
     def __init__(self, project: str, dataset: str, table: str, schema: TableSchema,
-                 *, sharded: bool = False, created=None, filter_projects=None, location: str | None = None,
-                 sample_table: str | None = None):
+                 *, sharded: bool = False, created=None, filter_projects=None, exclude_projects=None,
+                 location: str | None = None, sample_table: str | None = None):
         self.project = project
         self.dataset = dataset
         self.table = table
@@ -222,6 +230,7 @@ class TableSource:
         self.sharded = sharded
         self.created = created
         self.filter_projects = list(filter_projects) if filter_projects else None
+        self.exclude_projects = list(exclude_projects) if exclude_projects else None
         self.location = location
 
     def each(self) -> list["TableSource"]:
@@ -248,7 +257,9 @@ class TableSource:
             clauses.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % (sfx_start, sfx_end))
         elif self.schema.ingestion_partitioned:
             clauses.append("_PARTITIONTIME >= TIMESTAMP_TRUNC(@%s, DAY)" % start)
-        pfilt = project_filter_sql(self.schema, self.filter_projects, alias="t")
+            clauses.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
+        pfilt = project_filter_sql(self.schema, self.filter_projects, alias="t",
+                                   exclude_projects=self.exclude_projects)
         if pfilt:
             clauses.append(pfilt)
         qualify = dedup_qualify_sql(self.schema, time_col, alias="t")
@@ -359,10 +370,7 @@ class SchemaRegistry:
                         if suffix > cur["latest_suffix"]:
                             created = min(cur["created"], ctime) if (cur.get("created") and ctime) else ctime
                             out[prefix] = {"sharded": True, "sample": tname, "latest_suffix": suffix, "created": created}
-                    # If a non-sharded partitioned table already exists for the same prefix, keep it deterministically
-                    # unless the shard is strictly newer (e.g. legacy sharded sink still active).
-                    elif ctime and cur.get("created") and ctime > cur["created"]:
-                        out[prefix] = {"sharded": True, "sample": tname, "latest_suffix": suffix, "created": cur["created"]}
+                    # Plain partitioned tables always take precedence over legacy date-sharded tables (`*_YYYYMMDD`).
                 else:
                     out[tname] = {"sharded": False, "sample": tname, "latest_suffix": "", "created": ctime}
             return out
@@ -400,7 +408,7 @@ class SchemaRegistry:
         return schema
 
     def resolve(self, project: str, dataset: str, prefix: str, *, quota_project: str,
-                max_bytes: int, filter_projects=None, fresh: bool = False) -> TableSource | None:
+                max_bytes: int, filter_projects=None, exclude_projects=None, fresh: bool = False) -> TableSource | None:
         tables = self.list_tables(project, dataset, quota_project=quota_project, max_bytes=max_bytes, fresh=fresh)
         hit = tables.get(prefix)
         if not hit:
@@ -408,5 +416,5 @@ class SchemaRegistry:
         schema, loc = self.get_schema_and_location(project, dataset, hit["sample"], quota_project=quota_project,
                                                    fresh=fresh)
         return TableSource(project, dataset, prefix, schema, sharded=hit["sharded"],
-                           created=hit.get("created"), filter_projects=filter_projects, location=loc,
-                           sample_table=hit["sample"])
+                           created=hit.get("created"), filter_projects=filter_projects,
+                           exclude_projects=exclude_projects, location=loc, sample_table=hit["sample"])

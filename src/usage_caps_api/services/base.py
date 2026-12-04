@@ -280,10 +280,21 @@ class Ctx:
         central = self.central_audit_project
         projects = self.projects
         if central:
+            sel = self.selected_project
+            scope_type = (self.ws.get("scope_type") or "projects").strip().lower()
+            scan_all = bool(self.ws.get("scan_all_projects", True))
+            excluded = [str(p).strip().lower() for p in (self.ws.get("excluded_projects") or ())
+                        if config.valid_project(str(p).strip().lower())]
+            # Omit the truncated 300-ID IN(...) allowlist on central org-aggregated datasets when querying all
+            # projects so projects #301+ are never silently dropped (apply NOT IN(excluded) only when configured).
+            unbounded_central = (sel == "all" and (scope_type == "organization" or (scope_type == "projects" and scan_all)))
+            filter_projects = None if unbounded_central else projects
+            exclude_projects = excluded if (unbounded_central and excluded) else None
             try:
                 src = self.registry.resolve(
                     central, dataset, prefix, quota_project=self.quota_project,
-                    max_bytes=self.max_bytes, filter_projects=projects, fresh=fresh,
+                    max_bytes=self.max_bytes, filter_projects=filter_projects,
+                    exclude_projects=exclude_projects, fresh=fresh,
                 )
             except GcpError as err:
                 if not optional:

@@ -69,6 +69,7 @@ DEFAULTS = {
     "workspace": {
         "project_id": "your-gcp-project-id",
         "projects": [],
+        "excluded_projects": [],
         "scan_all_projects": True,
         "quota_project_id": "",
         "timezone": "UTC",
@@ -208,11 +209,13 @@ DEFAULTS = {
         "contact_email": "",
         "headroom_warn_pct": 80,
         "max_projects_per_call": 50,
+        "max_bulk_projects": 25,
     },
     # Environment readiness diagnostics (preflight).
     "readiness": {
         "cache_ttl_seconds": 900,
         "strict": True,
+        "max_projects": 25,
     },
 }
 
@@ -370,6 +373,8 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         ws["project_id"] = get("PROJECT_ID").lower()
     if get("SCAN_PROJECTS"):
         ws["projects"] = [p.lower() for p in _split_csv(get("SCAN_PROJECTS")) if valid_project(p.lower())]
+    if get("EXCLUDED_PROJECTS"):
+        ws["excluded_projects"] = [p.lower() for p in _split_csv(get("EXCLUDED_PROJECTS")) if valid_project(p.lower())]
     if env.get("SCAN_ALL_PROJECTS") is not None and env.get("SCAN_ALL_PROJECTS") != "":
         ws["scan_all_projects"] = _parse_bool(env["SCAN_ALL_PROJECTS"])
     if get("QUOTA_PROJECT_ID"):
@@ -511,6 +516,12 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     quotas = out["quotas"]
     if get("QUOTA_CONTACT_EMAIL") and valid_email(get("QUOTA_CONTACT_EMAIL")):
         quotas["contact_email"] = get("QUOTA_CONTACT_EMAIL")
+    if get("QUOTAS_MAX_BULK_PROJECTS"):
+        quotas["max_bulk_projects"] = max(1, min(200, _int_env(get("QUOTAS_MAX_BULK_PROJECTS"), quotas["max_bulk_projects"], "QUOTAS_MAX_BULK_PROJECTS")))
+
+    readiness_cfg = out["readiness"]
+    if get("READINESS_MAX_PROJECTS"):
+        readiness_cfg["max_projects"] = max(1, min(200, _int_env(get("READINESS_MAX_PROJECTS"), readiness_cfg["max_projects"], "READINESS_MAX_PROJECTS")))
 
     return out
 

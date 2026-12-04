@@ -247,6 +247,7 @@ def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
 def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], bool, str]:
     """(atoms, truncated, token_source) - BigQuery sink first (with Cloud Logging tail when fresh), else Cloud Logging."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
+    skip_log = usage._skip_logging_fanout(ctx)  # pylint: disable=protected-access
     src = ctx.audit_source(AGY_SINK, optional=True, fresh=fresh) if mode in ("auto", "bigquery") else None
     if src is not None:
         parts = usage._sources_of(src)  # pylint: disable=protected-access
@@ -261,7 +262,7 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
             else:
                 ctx.warn_error(s.label, val, "Antigravity BigQuery usage facts")
         if any_ok:
-            if mode == "auto":
+            if mode == "auto" and not skip_log:
                 last: dict[str, dt.datetime] = {}
                 for a in atoms:
                     if a["project"] and (a["project"] not in last or a["ts"] > last[a["project"]]):
@@ -295,7 +296,7 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
             return atoms, False, "logs"
         if mode == "bigquery":
             return [], False, "unavailable"
-    if mode in ("auto", "logging"):
+    if mode == "logging" or (mode == "auto" and not skip_log):
         try:
             atoms, truncated = _agy_logging(ctx, {p: (start, end) for p in ctx.projects})
             ctx.add_source("api:logging.entries")

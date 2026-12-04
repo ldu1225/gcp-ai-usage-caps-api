@@ -528,6 +528,24 @@ def _submit(ctx, row: dict, body: dict) -> dict:
     return dict(_public(rec), operation=op)
 
 
+DEFAULT_MAX_BULK_PROJECTS = 25
+
+
+def _max_bulk_projects(ctx) -> int:
+    qcfg = (ctx.config.get("quotas") or {})
+    raw = qcfg.get("max_bulk_projects")
+    if raw is None:
+        raw = qcfg.get("max_projects_per_call")
+        try:
+            return max(1, min(DEFAULT_MAX_BULK_PROJECTS, int(raw or DEFAULT_MAX_BULK_PROJECTS)))
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_BULK_PROJECTS
+    try:
+        return max(1, min(200, int(raw)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_BULK_PROJECTS
+
+
 def create_request(ctx) -> dict:
     """POST /v1/quota-requests {project_id | projects[], limit_id | quota_id+model+location, requested_value |
     increase_pct, justification, contact_email, dryRun?, force?}"""
@@ -539,7 +557,17 @@ def create_request(ctx) -> dict:
     if projects is not None:
         if not isinstance(projects, list) or not projects:
             raise ApiError("bad_request", "Field 'projects' must be a non-empty list (or ['*']).")
-        targets = ctx.all_projects if "*" in projects else [_require_managed(ctx, p) for p in projects]
+        cap = _max_bulk_projects(ctx)
+        wildcard = "*" in projects
+        all_targets = list(ctx.all_projects) if wildcard else [_require_managed(ctx, p) for p in projects]
+        if not wildcard and len(all_targets) > cap:
+            raise ApiError("bad_request", "At most %d projects may be submitted per bulk quota request." % cap)
+        truncated = max(0, len(all_targets) - cap) if wildcard else 0
+        targets = all_targets[:cap] if wildcard else all_targets
+        if truncated:
+            ctx.warn("quotas", "projects_truncated",
+                     "Bulk quota request capped at %d of %d workspace projects (configure quotas.max_bulk_projects "
+                     "or pass explicit project batches)." % (cap, len(all_targets)))
         if body.get("limit_id"):
             raise ApiError("bad_request", "Use 'quota_id' (+ model/location) with 'projects'; limit ids are per project.")
         results = []
@@ -549,11 +577,15 @@ def create_request(ctx) -> dict:
                 results.append(_submit(ctx, row, dict(body)))
             except ApiError as err:
                 results.append({"project_id": p, "status": "failed", "error": err.code, "message": err.message[:300]})
-        return {"object": "bulk_result", "dry_run": dry_run,
-                "planned": sum(1 for r in results if r.get("status") == "dry_run"),
-                "results": results,
-                "submitted": sum(1 for r in results if r.get("status") not in ("failed", "dry_run")),
-                "failed": sum(1 for r in results if r.get("status") == "failed")}
+        out = {"object": "bulk_result", "dry_run": dry_run,
+               "planned": sum(1 for r in results if r.get("status") == "dry_run"),
+               "results": results,
+               "submitted": sum(1 for r in results if r.get("status") not in ("failed", "dry_run")),
+               "failed": sum(1 for r in results if r.get("status") == "failed")}
+        if truncated:
+            out["truncated_projects"] = truncated
+            out["total_projects"] = len(all_targets)
+        return out
     project = _require_managed(ctx, body.get("project_id"))
     row = _resolve_target(ctx, project, body)
     return _submit(ctx, row, dict(body))
