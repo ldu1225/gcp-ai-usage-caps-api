@@ -349,8 +349,10 @@ load_project_arrays() {
 # setting this run does not give. Flags always win.
 CURRENT_SERVICE_ENV=""
 load_current_service_env() {
-  CURRENT_SERVICE_ENV="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-      --format=json 2>/dev/null | python3 -c '
+  # Never interactive: on a fresh project run.googleapis.com is not enabled yet and gcloud would otherwise wait on
+  # "enable and retry? (y/N)" forever (live rehearsal finding).
+  CURRENT_SERVICE_ENV="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" \
+      --region="$REGION" --format=json </dev/null 2>/dev/null | python3 -c '
 import json, sys
 try:
     svc = json.load(sys.stdin)

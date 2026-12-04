@@ -29,6 +29,10 @@ if args[:2] == ["projects", "describe"]:
     print("111111111111"); sys.exit(0)
 if args[:2] == ["auth", "list"]:
     print("deployer@example.com"); sys.exit(0)
+if args[:3] == ["run", "services", "describe"] and os.environ.get("CLOUDSDK_CORE_DISABLE_PROMPTS") != "1":
+    # A real gcloud may prompt "enable run.googleapis.com and retry?" on a fresh project and hang.
+    with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+        fh.write("INTERACTIVE_DESCRIBE\n")
 if args[:3] == ["run", "services", "describe"] and os.environ.get("FAKE_SERVICE"):
     print(open(os.environ["FAKE_SERVICE"], encoding="utf-8").read()); sys.exit(0)
 if "describe" in args or args[:2] == ["projects", "get-iam-policy"]:
@@ -132,6 +136,23 @@ class UpgradeRerunTests(unittest.TestCase):
         out = self._deploy([])
         self.assertNotIn("keeping the settings of the running service", out)
         self.assertIn("ENFORCEMENT_MODE=manual", self._deploy_line(out))
+
+    def test_service_env_lookup_never_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = _stub_env(tmp)
+            gcloud = os.path.join(tmp, "bin", "gcloud")
+            with open(gcloud, "w", encoding="utf-8") as fh:
+                fh.write(FAKE_GCLOUD_WITH_SERVICE)
+            os.chmod(gcloud, 0o755)
+            env.pop("CLOUDSDK_CORE_DISABLE_PROMPTS", None)
+            cmd = ('source scripts/lib/common.sh; init_defaults; parse_common_args --project %s; finalize_args; '
+                   'load_current_service_env' % HUB)
+            res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(log, encoding="utf-8") as fh:
+                calls = fh.read()
+        self.assertIn("gcloud run services describe", calls)
+        self.assertNotIn("INTERACTIVE_DESCRIBE", calls)
 
     def test_private_pool_build_runs_in_the_pool_region(self):
         pool = "projects/net-proj/locations/asia-northeast1/workerPools/pool-a"
