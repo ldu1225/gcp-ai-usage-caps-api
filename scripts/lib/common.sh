@@ -240,7 +240,7 @@ finalize_args() {
   [[ -z "$SCOPE_IDS" || "$SCOPE_IDS" =~ ^[0-9,[:space:]]+$ ]] || die "--scope-ids must be numeric ids"
   [[ "$DATASET" =~ ^[A-Za-z0-9_]+$ && ${#DATASET} -le 1024 ]] || die "invalid --dataset"
   [[ -z "$ORG_ID" || "$ORG_ID" =~ ^[0-9]+$ ]] || die "--org-id must be numeric"
-  case "$DENY_ATTACHMENT" in projects|scope) ;; *) die "--deny-attachment must be projects or scope" ;; esac
+  case "$DENY_ATTACHMENT" in projects|scope|auto) ;; *) die "--deny-attachment must be projects, scope, or auto" ;; esac
   case "$MODE" in manual|auto) ;; *) die "--mode must be manual or auto" ;; esac
   case "$VPC_EGRESS" in ""|all-traffic|private-ranges-only) ;; *) die "--vpc-egress must be all-traffic or private-ranges-only" ;; esac
   case "$ENFORCEMENT_BACKEND" in iam_deny|notify_only) ;; *) die "--enforcement-backend / ENFORCEMENT_BACKEND must be iam_deny or notify_only" ;; esac
@@ -397,7 +397,7 @@ inherit_service_settings() {
     ENFORCEMENT_BACKEND="$v"; kept+=("--enforcement-backend ${v}")
   fi
   v="$(current_service_env DENY_ATTACHMENT)"
-  if [[ "$DENY_ATTACHMENT_EXPLICIT" != "1" && ( "$v" == "projects" || "$v" == "scope" ) && "$v" != "$DENY_ATTACHMENT" ]]; then
+  if [[ "$DENY_ATTACHMENT_EXPLICIT" != "1" && ( "$v" == "projects" || "$v" == "scope" || "$v" == "auto" ) && "$v" != "$DENY_ATTACHMENT" ]]; then
     DENY_ATTACHMENT="$v"; kept+=("--deny-attachment ${v}")
   fi
   # MODEL_VIOLATION_ACTION is deliberately NOT inherited: an upgrade moves to the safe default (notify) unless this run

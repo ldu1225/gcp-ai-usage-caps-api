@@ -111,6 +111,80 @@ def policy_id(cfg: dict) -> str:
 
 
 MAX_PROJECT_DENY_ATTACHMENTS = 25
+ORG_DENY_PROBE_OK_TTL = 300.0
+ORG_DENY_PROBE_FAIL_TTL = 300.0
+_NO_PREFETCH = object()
+
+
+def configured_org_id(cfg: dict) -> str:
+    """Numeric organization ID from hub.org_id, workspace.org_id, or organization scope_ids ('' when unset)."""
+    hub = (cfg or {}).get("hub") or {}
+    ws = (cfg or {}).get("workspace") or {}
+    candidates = [hub.get("org_id"), ws.get("org_id")]
+    if str(ws.get("scope_type") or "").strip().lower() == "organization":
+        candidates.extend(ws.get("scope_ids") or ())
+    for raw in candidates:
+        sid = str(raw or "").strip().removeprefix("organizations/")
+        if sid and config.SCOPE_ID_RE.match(sid):
+            return sid
+    return ""
+
+
+def org_attachment(org_id: str) -> str | None:
+    sid = str(org_id or "").strip().removeprefix("organizations/")
+    if not (sid and config.SCOPE_ID_RE.match(sid)):
+        return None
+    point = "%s/organizations/%s" % (CRM_SERVICE, sid)
+    return point if _ATTACHMENT_RE.fullmatch(point) else None
+
+
+def _probe_org_deny(ctx, org_ap: str) -> tuple[bool, object]:
+    """Probes whether IAM Deny v2 is readable on `organizations/<ORG_ID>`.
+
+    - 200 OK or 404 NOT_FOUND -> readable (True), cached for 300s (returns prefetched policy/None for 0 duplicate GETs).
+    - 403/401 denied or 400 invalid -> not granted (False), negative-cached for 300s so callers fall back cleanly to
+      bounded project attachment points without spamming 403s.
+    - 429 / transient errors -> keep single org attachment active (True) rather than amplifying across 25 projects.
+    """
+    pid = policy_id(getattr(ctx, "config", None) or {})
+    app = getattr(ctx, "app", None)
+    cache = getattr(app, "cache", None) if app is not None else None
+    pkey = ("org_deny_probe", org_ap, pid)
+    if cache is not None:
+        hit, cached = cache.get(pkey)
+        if hit:
+            return bool(cached), _NO_PREFETCH
+        for ck in (("deny_policy", org_ap, pid), ("deny_policy_last_good", org_ap, pid)):
+            chit, _ = cache.get(ck)
+            if chit:
+                cache.set(pkey, True, ORG_DENY_PROBE_OK_TTL)
+                return True, _NO_PREFETCH
+    rest_fn = getattr(ctx, "rest", None)
+    if not callable(rest_fn):
+        return False, _NO_PREFETCH
+    url = _policy_url(org_ap, pid)
+    try:
+        payload = rest_fn("GET", url, timeout=REQUEST_TIMEOUT)
+    except GcpError as err:
+        if err.kind == "not_found":
+            if cache is not None:
+                cache.set(pkey, True, ORG_DENY_PROBE_OK_TTL)
+            return True, None
+        if err.kind in ("denied", "invalid"):
+            if cache is not None:
+                cache.set(pkey, False, ORG_DENY_PROBE_FAIL_TTL)
+            LOG.info("org IAM deny probe unavailable on %s (%s); falling back to bounded project attachments "
+                     "(cached %ds)", org_ap, err.kind, int(ORG_DENY_PROBE_FAIL_TTL))
+            return False, _NO_PREFETCH
+        if err.status == 429:
+            _QUOTA_PRESSURE["at"] = time.monotonic()
+        return True, _NO_PREFETCH
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.debug("org IAM deny probe skipped (%s)", type(err).__name__)
+        return False, _NO_PREFETCH
+    if cache is not None:
+        cache.set(pkey, True, ORG_DENY_PROBE_OK_TTL)
+    return True, (payload if isinstance(payload, dict) else {})
 
 
 def _active_cap_rule_projects(ctx) -> set[str]:
@@ -181,34 +255,55 @@ def _active_cap_rule_projects(ctx) -> set[str]:
     return out
 
 
-def attachment_points(ctx) -> list[str]:
+def resolve_attachment_points(ctx, *, prefetched: dict | None = None) -> list[str]:
     cfg = ctx.config
     ws = cfg.get("workspace") or {}
     caps = cfg.get("caps") or {}
+    mode = str(caps.get("deny_attachment") or "projects").strip().lower()
     collection = SCOPE_COLLECTIONS.get(ws.get("scope_type"))
-    if caps.get("deny_attachment") == "scope" and collection:
+    if mode == "scope" and collection:
         raw = ws.get("scope_ids") or ()
         ids = list(dict.fromkeys(str(v).strip() for v in raw if config.SCOPE_ID_RE.match(str(v).strip())))
         if ids:
             return ["%s/%s/%s" % (CRM_SERVICE, collection, sid) for sid in ids]
     raw_projects = [p for p in dict.fromkeys(ctx.all_projects or ()) if config.valid_project(p)]
+    org_id = configured_org_id(cfg)
+    want_org = bool(org_id) and (
+        mode == "auto"
+        or (mode == "projects" and len(raw_projects) > MAX_PROJECT_DENY_ATTACHMENTS)
+    )
+    if want_org:
+        org_ap = org_attachment(org_id)
+        if org_ap:
+            usable, val = _probe_org_deny(ctx, org_ap)
+            if usable:
+                if prefetched is not None and val is not _NO_PREFETCH:
+                    prefetched[org_ap] = val
+                return [org_ap]
     if len(raw_projects) > MAX_PROJECT_DENY_ATTACHMENTS:
         allowed_set = set(raw_projects)
-        keep: set[str] = set()
         hub = str(ws.get("project_id") or getattr(ctx, "project", "") or "").strip().lower()
-        if config.valid_project(hub) and hub in allowed_set:
-            keep.add(hub)
-        for p in ws.get("projects") or ():
-            pid = str(p or "").strip().lower()
-            if config.valid_project(pid) and pid in allowed_set:
-                keep.add(pid)
-        keep |= (_active_cap_rule_projects(ctx) & allowed_set)
-        selected = [p for p in raw_projects if p in keep]
-        if selected:
-            LOG.debug("deny_attachment=projects restricted %d workspace projects to %d explicit/active target(s); "
-                      "use DENY_ATTACHMENT=scope for organization/folder-wide enforcement",
-                      len(raw_projects), len(selected))
-            raw_projects = selected
+        active_projects = sorted(_active_cap_rule_projects(ctx) & allowed_set)
+        explicit_projects = [str(p or "").strip().lower() for p in (ws.get("projects") or ())]
+        keep: list[str] = []
+        seen_k: set[str] = set()
+
+        def _add_keep(pid: str):
+            if config.valid_project(pid) and pid in allowed_set and pid not in seen_k:
+                seen_k.add(pid)
+                keep.append(pid)
+
+        # Keep hub + active cap/rule projects + explicit managed projects, strictly capped <= 25.
+        _add_keep(hub)
+        for p in active_projects:
+            _add_keep(p)
+        for p in explicit_projects:
+            _add_keep(p)
+        selected = keep[:MAX_PROJECT_DENY_ATTACHMENTS] if keep else raw_projects[:MAX_PROJECT_DENY_ATTACHMENTS]
+        LOG.debug("deny_attachment=%s restricted %d workspace projects to %d explicit/active target(s); "
+                  "use DENY_ATTACHMENT=auto with org IAM Deny roles for organization-wide enforcement",
+                  mode, len(raw_projects), len(selected))
+        raw_projects = selected
     out, seen = [], set()
     for pid in raw_projects:
         point = "%s/projects/%s" % (CRM_SERVICE, pid)
@@ -216,6 +311,10 @@ def attachment_points(ctx) -> list[str]:
             seen.add(point)
             out.append(point)
     return out
+
+
+def attachment_points(ctx) -> list[str]:
+    return resolve_attachment_points(ctx)
 
 
 def project_attachment(pid: str) -> str | None:
@@ -470,19 +569,29 @@ class DenyState:
     def _usable(self) -> list[AttachmentState]:
         return [st for st in self.attachments if st.error is None and not st.foreign]
 
+    def _global_usable(self) -> list[AttachmentState]:
+        """Scope-level (organization/folder) attachments when present, else all usable project attachments.
+
+        In org/folder/auto mode, global blocks live on `organizations/<id>` (or `folders/<id>`) while project-scoped
+        rules attach to `projects/<pid>`. Intersecting across the extra `projects/<pid>` points would falsely erase
+        every global block from `services_by_person` whenever any project-scoped block coexists."""
+        usable = self._usable()
+        scope_level = [st for st in usable if attachment_project(st.attachment) is None]
+        return scope_level if scope_level else usable
+
     @property
     def readable(self) -> bool:
         return bool(self.attachments) and all(st.error is None and not st.foreign for st in self.attachments)
 
     @property
     def principals(self) -> frozenset[str]:
-        usable = self._usable()
+        usable = self._global_usable()
         return frozenset.intersection(*(st.principals for st in usable)) if usable else frozenset()
 
     @property
     def services_by_person(self) -> dict[str, frozenset[str]]:
-        """{person_key: frozenset(services denied across ALL usable attachment points)}."""
-        usable = self._usable()
+        """{person_key: frozenset(services denied across global attachment points)}."""
+        usable = self._global_usable()
         if not usable:
             return {}
         out: dict[str, frozenset[str]] = {}
@@ -574,20 +683,29 @@ def _read_one(client: DenyPolicyClient, ap: str, pid: str, *, fresh: bool = Fals
 
 
 def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None, fresh: bool = False) -> DenyState:
+    prefetched: dict = {}
     try:
-        points = list(dict.fromkeys(attachments if attachments is not None else attachment_points(ctx)))
+        points = list(dict.fromkeys(
+            attachments if attachments is not None else resolve_attachment_points(ctx, prefetched=prefetched)
+        ))
         client = client or DenyPolicyClient(ctx)
         pid = policy_id(ctx.config)
-        tasks = {ap: (lambda ap=ap: _read_one(client, ap, pid, fresh=fresh)) for ap in points}
+        to_fetch = [ap for ap in points if ap not in prefetched]
+        tasks = {ap: (lambda ap=ap: _read_one(client, ap, pid, fresh=fresh)) for ap in to_fetch}
         results = ctx.run(tasks) if tasks else {}
     except Exception:  # pylint: disable=broad-except
         LOG.exception("deny policy state read failed")
         return DenyState([])
     states = []
     for ap in points:
-        ok, val = results.get(ap, (False, None))
-        if not (ok and isinstance(val, AttachmentState)):
-            val = AttachmentState(ap, error=_error_kind(val))
+        if ap in prefetched:
+            pol = prefetched[ap]
+            client._cache_put(ap, pid, pol)  # pylint: disable=protected-access
+            val = AttachmentState(ap) if pol is None else _state_of(ap, pol)
+        else:
+            ok, val = results.get(ap, (False, None))
+            if not (ok and isinstance(val, AttachmentState)):
+                val = AttachmentState(ap, error=_error_kind(val))
         states.append(val)
     if any(st.error is None for st in states):
         ctx.add_source(SOURCE)

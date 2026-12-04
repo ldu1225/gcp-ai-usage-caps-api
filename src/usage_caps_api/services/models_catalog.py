@@ -111,7 +111,7 @@ def learn_families(model_ids) -> int:
     """Adds the leading word of each model id (e.g. `newbrand` from `newbrand-2-ultra`) to the SKU parser."""
     added = 0
     for mid in model_ids or ():
-        head = re.split(r"[-_.@/]", str(mid or "").strip().lower().rsplit("/", 1)[-1], 1)[0]
+        head = re.split(r"[-_.@/]", str(mid or "").strip().lower().rsplit("/", 1)[-1], maxsplit=1)[0]
         if head and head.isalpha() and 2 < len(head) <= 24 and head not in STOP_WORDS and head not in GENERIC_WORDS \
                 and head not in SKIP_WORDS and head not in families():
             _LEARNED_FAMILIES.add(head)

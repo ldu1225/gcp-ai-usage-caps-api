@@ -74,6 +74,7 @@ def _health(ctx) -> dict:
                 "mode": pol.get("enforcement_mode"),
                 "backend": pol.get("enforcement_backend"),
                 "deny_policy_id": pol.get("deny_policy_id"),
+                "deny_attachment": (ctx.config.get("caps") or {}).get("deny_attachment") or "projects",
                 "last_run": doc.get("last_run"),
             },
             "spend_caps_enabled": spend_caps.enabled(ctx.config),

@@ -24,6 +24,7 @@ GE_MESSAGE = "discoveryengine_googleapis_com_gen_ai_user_message"
 GE_ACTIVITY = "discoveryengine_googleapis_com_gemini_enterprise_user_activity"
 AGY_SINK = "businessaicode_googleapis_com_inference_response"
 VERTEX_INFERENCE_SINK = "aiplatform_googleapis_com_inference_request"
+DEFAULT_REST_FANOUT_LIMIT = 25
 
 
 def num(value, default=0):
@@ -226,6 +227,39 @@ class Ctx:
             return [sel]
         return all_p
 
+    def bounded_projects(self, limit: int = DEFAULT_REST_FANOUT_LIMIT, *, extra=(),
+                         candidates: list[str] | None = None) -> tuple[list[str], int, bool]:
+        """Prioritizes hub + `extra` + explicit `workspace.projects` + remaining projects, capped at `limit`.
+
+        Returns `(selected_projects, total_projects, truncated)` so heavy per-project REST fan-out never explodes on
+        50-500+ project orgs while explicit single-project queries remain completely unbounded."""
+        all_p = list(self.all_projects) if candidates is None else list(candidates)
+        total = len(all_p)
+        lim = max(1, int(limit or DEFAULT_REST_FANOUT_LIMIT))
+        if total <= lim:
+            return all_p, total, False
+        allowed = set(all_p)
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(pid):
+            p = str(pid or "").strip().lower()
+            if p and p in allowed and p not in seen:
+                seen.add(p)
+                out.append(p)
+
+        _add(self.project)
+        for p in extra or ():
+            _add(p)
+        for p in self.ws.get("projects") or ():
+            _add(p)
+        for p in all_p:
+            if len(out) >= lim:
+                break
+            _add(p)
+        selected = out[:lim]
+        return selected, total, total > len(selected)
+
     # -- Notices -----------------------------------------------------------------
     def add_source(self, label: str):
         with self._lock:
@@ -301,20 +335,29 @@ class Ctx:
                     self.warn_error("bigquery:%s.%s" % (central, dataset), err, "Audit dataset")
                 return None
             return src
+        scan_projects, total_p, truncated_p = self.bounded_projects(DEFAULT_REST_FANOUT_LIMIT, candidates=projects)
+        if truncated_p:
+            self.warn("bigquery", "per_project_datasets_truncated",
+                      "Per-project dataset scan capped at %d of %d projects; configure a central audit dataset "
+                      "(AUDIT_PROJECT_ID) for full org-wide coverage." % (len(scan_projects), total_p))
+        active = [pid for pid in scan_projects if not self._dataset_failed.get(pid)]
+        tasks = {
+            pid: (lambda p=pid: self.registry.resolve(p, dataset, prefix, quota_project=self.quota_project,
+                                                      max_bytes=self.max_bytes, fresh=fresh))
+            for pid in active
+        }
+        outcomes = self.run(tasks) if tasks else {}
         found = []
-        for pid in projects:
-            if self._dataset_failed.get(pid):
-                continue
-            try:
-                src = self.registry.resolve(pid, dataset, prefix, quota_project=self.quota_project,
-                                            max_bytes=self.max_bytes, fresh=fresh)
-                if src is not None:
-                    found.append(src)
-            except GcpError as err:
-                if err.kind in ("not_found", "denied"):
+        for pid in active:
+            ok, val = outcomes.get(pid, (False, None))
+            if ok:
+                if val is not None:
+                    found.append(val)
+            elif isinstance(val, GcpError):
+                if val.kind in ("not_found", "denied"):
                     self._dataset_failed[pid] = True
                 if not optional and pid == self.project:
-                    self.warn_error("bigquery:%s.%s" % (pid, dataset), err, "Audit dataset")
+                    self.warn_error("bigquery:%s.%s" % (pid, dataset), val, "Audit dataset")
         if not found:
             return None
         return found[0] if len(found) == 1 else MultiTableSource(found)

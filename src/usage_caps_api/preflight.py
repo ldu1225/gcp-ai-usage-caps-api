@@ -84,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--service-name", default=None)
     p.add_argument("--org-id", default=None)
     p.add_argument("--quota-project", default=None, help="project billed for API reads (default: hub)")
-    p.add_argument("--deny-attachment", choices=("projects", "scope"), default=None)
+    p.add_argument("--deny-attachment", choices=("projects", "scope", "auto"), default=None)
     p.add_argument("--enforcement-backend", choices=config.ENFORCEMENT_BACKENDS, default=None)
     p.add_argument("--discovery-locations", default="", help="extra Discovery Engine locations (comma-separated)")
     p.add_argument("--config", default=None, help="optional YAML config file merged over the defaults")

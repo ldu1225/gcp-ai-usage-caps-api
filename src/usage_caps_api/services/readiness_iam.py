@@ -583,6 +583,11 @@ def deny_state_checks(run) -> list[dict]:
         def __init__(self, r):
             self.config = r.cfg
             self.all_projects = r.projects
+            self.project = r.hub
+            self.app = getattr(r.ctx, "app", None)
+            self.store = getattr(r.ctx, "store", None)
+            self.gcp = getattr(r.ctx, "gcp", None)
+            self.rest = getattr(r.ctx, "rest", None)
     try:
         points = enforcers.attachment_points(_Ctx(run))
     except Exception:  # pylint: disable=broad-except

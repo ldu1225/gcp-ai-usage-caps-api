@@ -17,7 +17,7 @@ workspace:
   audit_project: ""
   scope_type: "projects"          # projects | folder | organization
   scope_ids: []
-  scope_max_projects: 300
+  scope_max_projects: 500
   scope_filter: "none"            # none | gemini_enterprise
   discovery_engine_locations:
     - "global"
@@ -66,7 +66,7 @@ caps:
   enforcement_mode: "manual"      # manual | auto
   enforcement_backend: "iam_deny" # iam_deny | notify_only
   deny_policy_id: "gcp-ai-caps-managed"
-  deny_attachment: "projects"     # projects | scope
+  deny_attachment: "projects"     # projects | scope | auto
   default_block_services:
     - "antigravity"
     - "gemini_platform"
@@ -156,7 +156,7 @@ quotas:
   service: "aiplatform.googleapis.com"
   contact_email: ""                   # default contact for quota increase requests
   headroom_warn_pct: 80
-  max_projects_per_call: 50
+  max_projects_per_call: 25
 
 readiness:
   cache_ttl_seconds: 900

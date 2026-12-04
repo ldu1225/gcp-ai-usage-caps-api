@@ -14,11 +14,12 @@ LOG = logging.getLogger("usage_caps_api.scope")
 
 CRM = "https://cloudresourcemanager.googleapis.com/v3"
 SCOPE_TYPES = ("folder", "organization")
-DEFAULT_MAX_PROJECTS = 300
+DEFAULT_MAX_PROJECTS = 500
 MAX_PROJECTS = 5000
 MAX_DEPTH = 10
 MAX_FOLDERS = 2000
 PAGE_SIZE = 300
+SEARCH_PAGE_SIZE = 1000
 WALK_BATCH = 10
 DISCOVERY_TTL = 1800
 QUICK_SEARCH_TTL = 1800
@@ -64,7 +65,7 @@ def is_live(ctx) -> bool:
 
 def crm_quick_search(ctx) -> list[str]:
     """Lists active projects visible to the service account (projects scope + scan_all_projects),
-    paginating up to `scope_max_projects` (default 300)."""
+    paginating up to `scope_max_projects` (default 500; `projects:search` pageSize up to 1000)."""
     if not is_live(ctx):
         return []
     limit = max_projects(ctx)
@@ -74,7 +75,7 @@ def crm_quick_search(ctx) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
         token = ""
-        page_size = min(PAGE_SIZE, limit)
+        page_size = min(SEARCH_PAGE_SIZE, limit)
         try:
             for _ in range(25):
                 params = {"pageSize": str(page_size)}
@@ -103,11 +104,12 @@ def crm_quick_search(ctx) -> list[str]:
 
 
 def invalidate_discovery(ctx) -> None:
-    """Clears cached CRM quick-search and folder/org scope discovery results so new IAM grants take effect immediately."""
+    """Clears cached CRM quick-search, scope discovery, and org-deny probe results so new IAM grants take effect immediately."""
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is not None and hasattr(cache, "clear"):
         cache.clear("crm_quick_search")
         cache.clear("scope_discovery")
+        cache.clear("org_deny_probe")
 
 
 def discover(ctx) -> dict | None:

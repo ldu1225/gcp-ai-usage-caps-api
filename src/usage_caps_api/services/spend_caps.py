@@ -501,7 +501,6 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         prev_enforced = bool(cfg_item and cfg_item.get("enforced_period") == period)
         action = (cfg_item.get("action") or "hard_cap") if cfg_item else None
         want_svcs = frozenset(cfg_item.get("services") or config.VALID_SERVICES) if cfg_item else frozenset()
-        exceptions = _protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid)
         degraded = _telemetry_degraded_for(usage_res, pid)
 
         if cfg_item is None:
@@ -523,6 +522,9 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             desired_state = CONFIGURED
             desired_svcs = frozenset()
 
+        exceptions = (_protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid)
+                      if desired_svcs else frozenset())
+
         if desired_svcs:
             iam_op = "none" if (live_exists and live_st.services == desired_svcs and live_st.exceptions == exceptions) else (
                 "update" if live_exists else "create"
@@ -534,7 +536,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         plans.append({
             "project": pid, "cfg": cfg_item, "amount": amount, "currency": cur, "spend": spend,
             "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
-            "iam_op": iam_op, "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs and (amount is None or spend < amount)),
+            "iam_op": iam_op, "live_st": live_st,
+            "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs and (amount is None or spend < amount)),
         })
 
     if dry_run:
@@ -559,9 +562,16 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             except GcpError:
                 pass
         elif stale:
-            for pid in stale:
-                res = enforcers.apply_project_cap(ctx, pid, frozenset(), (), dry_run=False, client=deny_client)
-                (release_failed if res.get("status") == "failed" else released).append(pid)
+            for start in range(0, len(stale), enforcers.APPLY_BATCH):
+                chunk = stale[start:start + enforcers.APPLY_BATCH]
+                outcomes = ctx.run({
+                    pid: (lambda pr=pid: enforcers.apply_project_cap(ctx, pr, frozenset(), (), dry_run=False, client=deny_client))
+                    for pid in chunk
+                })
+                for pid in chunk:
+                    ok, val = outcomes.get(pid, (False, None))
+                    res = val if (ok and isinstance(val, dict)) else {"status": "failed"}
+                    (release_failed if res.get("status") == "failed" else released).append(pid)
 
         def save_notify(d):
             projs = dict(d.get("projects") or {})
@@ -639,9 +649,40 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
     applied_cnt = failed_cnt = 0
     now_str = now_iso()
     enforced_now, cleared_now = set(), set()
+    apply_results: dict[str, dict] = {}
+    writes = [p for p in plans if p["iam_op"] != "none"]
+    for start in range(0, len(writes), enforcers.APPLY_BATCH):
+        chunk = writes[start:start + enforcers.APPLY_BATCH]
+        outcomes = ctx.run({
+            p["project"]: (lambda pl=p: enforcers.apply_project_cap(
+                ctx, pl["project"], pl["services"], pl["exceptions"], dry_run=False, client=deny_client
+            ))
+            for p in chunk
+        })
+        for p in chunk:
+            ok, val = outcomes.get(p["project"], (False, None))
+            apply_results[p["project"]] = (
+                val if (ok and isinstance(val, dict))
+                else {"project": p["project"], "attachment": enforcers.project_attachment(p["project"]),
+                      "policy_id": enforcers.PROJECT_CAP_POLICY_ID, "services": sorted(p["services"]),
+                      "exceptions": sorted(p["exceptions"]), "op": p["iam_op"], "status": "failed",
+                      "error": getattr(val, "kind", "internal_error")}
+            )
     for p in plans:
-        res = enforcers.apply_project_cap(ctx, p["project"], p["services"], p["exceptions"],
-                                          dry_run=False, client=deny_client)
+        pid = p["project"]
+        if pid in apply_results:
+            res = apply_results[pid]
+        else:
+            live_st = p.get("live_st")
+            ap = enforcers.project_attachment(pid)
+            err = (live_st.error or ("foreign_policy" if live_st.foreign else None)) if live_st else None
+            if err:
+                status = "failed"
+            else:
+                status = "unchanged" if (live_st and live_st.exists) else "skipped"
+            res = {"project": pid, "attachment": ap, "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
+                   "services": sorted(p["services"]), "exceptions": sorted(p["exceptions"]),
+                   "op": "none", "status": status, "error": err}
         st = res.get("status")
         if st in ("applied", "pending"):
             applied_cnt += 1
@@ -649,12 +690,12 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             failed_cnt += 1
         if st != "failed":
             if p["services"]:
-                enforced_now.add(p["project"])
+                enforced_now.add(pid)
             else:
-                cleared_now.add(p["project"])
+                cleared_now.add(pid)
         if p["state"] == ENFORCED and st in ("applied", "pending", "unchanged"):
-            webhooks.notify_once(ctx, "project_cap|%s|%s" % (p["project"], period), "project_cap.enforced", {
-                "project_id": p["project"], "mode": "log_iam_deny", "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
+            webhooks.notify_once(ctx, "project_cap|%s|%s" % (pid, period), "project_cap.enforced", {
+                "project_id": pid, "mode": "log_iam_deny", "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
                 "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
                 "services": sorted(p["services"]), "period": period,
             })

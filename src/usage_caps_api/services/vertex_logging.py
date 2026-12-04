@@ -47,9 +47,7 @@ def _is_api_disabled(err: GcpError) -> bool:
             or "api has not been used" in msg)
 
 
-def status(ctx, project: str) -> dict:
-    if not config.valid_project(project):
-        raise ApiError("bad_request", "Invalid project id.")
+def _status_live(ctx, project: str) -> dict:
     url = "%s/projects/%s:fetchPublisherModelConfig" % (_endpoint(ctx), urllib.parse.quote(project, safe=""))
     try:
         payload = ctx.rest("GET", url, timeout=20)
@@ -67,8 +65,16 @@ def status(ctx, project: str) -> dict:
             "readable": True, "error": None}
 
 
+def status(ctx, project: str, *, fresh: bool = False) -> dict:
+    if not config.valid_project(project):
+        raise ApiError("bad_request", "Invalid project id.")
+    if fresh:
+        return _status_live(ctx, project)
+    return dict(ctx.memo("vertex_logging_status", project, lambda c: _status_live(c, project), ttl=60))
+
+
 def enable(ctx, project: str, *, dry_run: bool = False) -> dict:
-    cur = status(ctx, project)
+    cur = status(ctx, project, fresh=True)
     if cur.get("enabled"):
         return dict(cur, action="none", detail="Inference request metadata logging already enabled.")
     if cur.get("api_disabled"):
@@ -82,11 +88,15 @@ def enable(ctx, project: str, *, dry_run: bool = False) -> dict:
         ctx.rest("POST", url, json_body=body, timeout=30)
     except GcpError as err:
         if err.kind == "conflict":   # 409 ALREADY_EXISTS on identical writes
+            if getattr(ctx.app, "cache", None) is not None:
+                ctx.app.cache.clear("vertex_logging_status")
             return dict(cur, enabled=True, state="ENABLED", action="none", detail="Already enabled (409).")
         if _is_api_disabled(err):
             return dict(cur, action="failed", api_disabled=True, error="api_disabled",
                         detail="aiplatform.googleapis.com is disabled on this project.")
         return dict(cur, action="failed", error=err.kind)
+    if getattr(ctx.app, "cache", None) is not None:
+        ctx.app.cache.clear("vertex_logging_status")
     audit.write_audit(ctx, "vertex_logging.enabled", target=project, details={"at": now_iso()})
     return dict(cur, enabled=True, state="ENABLED", readable=True, action="enabled", error=None,
                 note="Takes a few minutes to take effect; entries appear within ~12 s (up to 5 min) of a request.")
@@ -97,7 +107,8 @@ def get_handler(ctx) -> dict:
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if project not in ctx.all_projects:
         raise ApiError("not_found", "Project '%s' is not a managed project of this hub." % project)
-    return dict({"object": "vertex_inference_logging"}, **status(ctx, project))
+    fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
+    return dict({"object": "vertex_inference_logging"}, **status(ctx, project, fresh=fresh))
 
 
 def enable_handler(ctx) -> dict:
@@ -126,13 +137,21 @@ def bulk_enable_handler(ctx) -> dict:
             raise ApiError("bad_request", "Field 'projects' must be a non-empty list.")
         raw = raw_in
     managed = list(ctx.all_projects)
-    targets = managed if "*" in raw else [p for p in (str(x).strip().lower() for x in raw) if p in managed]
-    unknown = [] if "*" in raw else [x for x in raw if str(x).strip().lower() not in managed]
-    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)
+    qcfg = (ctx.config.get("quotas") or {})
+    cap = max(1, min(100, int(qcfg.get("max_bulk_projects") or qcfg.get("max_projects_per_call") or 25)))
+    if "*" in raw:
+        batch, _, _ = ctx.bounded_projects(cap, candidates=managed)
+        batch_set = set(batch)
+        skipped = [p for p in managed if p not in batch_set]
+        unknown = []
+    else:
+        targets = [p for p in dict.fromkeys(str(x).strip().lower() for x in raw) if p in managed]
+        unknown = [x for x in raw if str(x).strip().lower() not in managed]
+        batch, skipped = targets[:cap], targets[cap:]
     results = {}
-    tasks = {p: (lambda pr=p: enable(ctx, pr, dry_run=dry_run)) for p in targets[:cap]}
+    tasks = {p: (lambda pr=p: enable(ctx, pr, dry_run=dry_run)) for p in batch}
     for p, (ok, val) in (ctx.run(tasks) if tasks else {}).items():
         results[p] = val if ok else {"project": p, "action": "failed", "error": getattr(val, "kind", "error")}
     return {"object": "vertex_inference_logging_bulk", "dry_run": dry_run,
-            "data": [results[p] for p in targets[:cap] if p in results],
-            "skipped_over_limit": targets[cap:], "unknown_projects": unknown}
+            "data": [results[p] for p in batch if p in results],
+            "skipped_over_limit": skipped, "unknown_projects": unknown}

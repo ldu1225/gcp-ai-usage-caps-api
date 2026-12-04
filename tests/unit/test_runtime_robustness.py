@@ -245,7 +245,7 @@ class ConfigEnvRobustnessTests(unittest.TestCase):
         cfg = config.load_config(env, config_path="/nonexistent.yaml")
         self.assertEqual(cfg["bigquery"]["max_bytes_billed"], 20_000_000_000)
         self.assertEqual(cfg["server"]["cache_ttl_seconds"], 1)
-        self.assertEqual(cfg["workspace"]["scope_max_projects"], 300)
+        self.assertEqual(cfg["workspace"]["scope_max_projects"], 500)
         self.assertEqual(cfg["hub"]["org_id"], "123456789012")
         self.assertEqual(cfg["workspace"]["scope_type"], "folder")
 

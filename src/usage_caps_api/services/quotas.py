@@ -257,12 +257,15 @@ def list_all_limits(ctx) -> dict:
     """GET /v1/rate-limits?project=&model=&location=&metric=&near_limit=&all=&include_usage="""
     with_usage, ai_only = _flags(ctx)
     project = (ctx.params.get("project") or "").strip().lower()
-    projects = [_require_managed(ctx, project)] if project else ctx.all_projects
-    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)
-    tasks = {p: (lambda p=p: project_limits(ctx, p, with_usage=with_usage, ai_only=ai_only)) for p in projects[:cap]}
+    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 25)
+    if project:
+        scan_projects, total_p, truncated = [_require_managed(ctx, project)], 1, False
+    else:
+        scan_projects, total_p, truncated = ctx.bounded_projects(cap)
+    tasks = {p: (lambda p=p: project_limits(ctx, p, with_usage=with_usage, ai_only=ai_only)) for p in scan_projects}
     outcomes = ctx.run(tasks) if tasks else {}
     rows, errors = [], {}
-    for p in projects[:cap]:
+    for p in scan_projects:
         ok, val = outcomes.get(p, (False, None))
         if ok:
             rows.extend(val[0])
@@ -275,8 +278,9 @@ def list_all_limits(ctx) -> dict:
                              r["quota_id"], r.get("model") or "", r.get("location") or ""))
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=1000)
     page["errors"] = errors
-    if len(projects) > cap:
-        page["truncated_projects"] = len(projects) - cap
+    if truncated:
+        page["truncated_projects"] = total_p - len(scan_projects)
+        page["total_projects"] = total_p
     return page
 
 
@@ -591,14 +595,7 @@ def create_request(ctx) -> dict:
     return _submit(ctx, row, dict(body))
 
 
-def refresh_request(ctx, rec: dict) -> dict:
-    if rec.get("status") in TERMINAL or not rec.get("preference_name"):
-        return rec
-    try:
-        pref = ctx.rest("GET", "%s/%s" % (CLOUDQUOTAS, rec["preference_name"]), timeout=30) or {}
-    except GcpError as err:
-        LOG.warning("quota preference read failed kind=%s", err.kind)
-        return rec
+def _apply_pref_refresh(ctx, rec: dict, pref: dict) -> dict:
     status, granted, detail = _status_from_pref(rec, pref)
     if status != rec.get("status") or granted != rec.get("granted_value"):
         now = now_iso()
@@ -615,14 +612,45 @@ def refresh_request(ctx, rec: dict) -> dict:
     return rec
 
 
+def refresh_request(ctx, rec: dict) -> dict:
+    if rec.get("status") in TERMINAL or not rec.get("preference_name"):
+        return rec
+    try:
+        pref = ctx.rest("GET", "%s/%s" % (CLOUDQUOTAS, rec["preference_name"]), timeout=30) or {}
+    except GcpError as err:
+        LOG.warning("quota preference read failed kind=%s", err.kind)
+        return rec
+    return _apply_pref_refresh(ctx, rec, pref)
+
+
+def _refresh_batch(ctx, recs: list[dict]) -> list[dict]:
+    """Fetches non-terminal quota preferences in parallel, then applies state transitions sequentially."""
+    tasks = {
+        rec["id"]: (lambda pn=rec["preference_name"]: ctx.rest("GET", "%s/%s" % (CLOUDQUOTAS, pn), timeout=30) or {})
+        for rec in recs
+        if rec.get("status") not in TERMINAL and rec.get("preference_name")
+    }
+    outcomes = ctx.run(tasks) if tasks else {}
+    out = []
+    for rec in recs:
+        rid = rec.get("id")
+        if rid not in outcomes:
+            out.append(rec)
+            continue
+        ok, val = outcomes[rid]
+        if not ok:
+            LOG.warning("quota preference read failed kind=%s", getattr(val, "kind", type(val).__name__))
+            out.append(rec)
+        else:
+            out.append(_apply_pref_refresh(ctx, rec, val if isinstance(val, dict) else {}))
+    return out
+
+
 def refresh_pending(ctx, limit: int = 50) -> dict:
-    """Refreshes pending quota requests (called by the scheduled enforcer job)."""
+    """Refreshes pending quota requests in parallel (called by the scheduled enforcer job)."""
     pending = [r for r in _load_requests(ctx) if r.get("status") not in TERMINAL][:limit]
-    changed = 0
-    for rec in pending:
-        new = refresh_request(ctx, rec)
-        if new.get("status") != rec.get("status"):
-            changed += 1
+    refreshed = _refresh_batch(ctx, pending)
+    changed = sum(1 for old, new in zip(pending, refreshed) if new.get("status") != old.get("status"))
     return {"checked": len(pending), "changed": changed}
 
 
@@ -634,7 +662,7 @@ def list_requests(ctx) -> dict:
     if project:
         recs = [r for r in recs if r.get("project_id") == project]
     if str(ctx.params.get("refresh") or "").lower() in ("1", "true"):
-        recs = [refresh_request(ctx, r) for r in recs[:50]] + recs[50:]
+        recs = _refresh_batch(ctx, recs[:50]) + recs[50:]
     if status:
         if status not in STATUSES:
             raise ApiError("bad_request", "Parameter 'status' must be one of: %s." % ", ".join(STATUSES))
@@ -708,15 +736,21 @@ def check_thresholds(ctx, *, min_interval_minutes: int = 60) -> dict:
         return {"skipped": "interval"}
     warn = float((ctx.config.get("quotas") or {}).get("headroom_warn_pct") or 80)
     hits = 0
-    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)
-    for p in ctx.all_projects[:cap]:
-        try:
-            rows, _ = project_limits(ctx, p, with_usage=True, ai_only=True)
-        except ApiError:
+    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 25)
+    scan_projects, _, _ = ctx.bounded_projects(min(cap, DEFAULT_MAX_BULK_PROJECTS))
+    outcomes = ctx.run({
+        p: (lambda pr=p: project_limits(ctx, pr, with_usage=True, ai_only=True))
+        for p in scan_projects
+    }) if scan_projects else {}
+    today_s = utcnow().strftime("%Y-%m-%d")
+    for p in scan_projects:
+        ok, val = outcomes.get(p, (False, None))
+        if not ok:
             continue
+        rows, _ = val
         for r in rows:
             if r.get("utilization_pct") is not None and r["utilization_pct"] >= warn:
-                if webhooks.notify_once(ctx, "%s|%s" % (r["id"], utcnow().strftime("%Y-%m-%d")),
+                if webhooks.notify_once(ctx, "%s|%s" % (r["id"], today_s),
                                         "rate_limit.threshold_reached", r):
                     hits += 1
 

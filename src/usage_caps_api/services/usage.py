@@ -2040,24 +2040,34 @@ def get_user_usage(ctx) -> dict:
     }
 
 
+def _project_iam_policy(ctx, project: str) -> dict:
+    def load(c):
+        try:
+            pol = c.rest(
+                "POST", "https://cloudresourcemanager.googleapis.com/v3/projects/%s:getIamPolicy" % project,
+                json_body={"options": {"requestedPolicyVersion": 3}}, timeout=20,
+            ) or {}
+            return {"readable": True, "bindings": pol.get("bindings") or []}
+        except GcpError as err:
+            return {"readable": False, "error": err.kind, "bindings": []}
+    return ctx.memo("crm_iam_policy", project, load, ttl=120)
+
+
 def _iam_projects_for(ctx, email: str, projects: list[str]) -> dict:
     """Optional IAM scan: which managed projects grant this person a role directly (user:EMAIL binding)."""
     member = identity.allow_member(email)
     out = {}
     if not member:
         return out
-    tasks = {}
-    for p in projects:
-        tasks[p] = (lambda pr=p: ctx.rest(
-            "POST", "https://cloudresourcemanager.googleapis.com/v3/projects/%s:getIamPolicy" % pr,
-            json_body={"options": {"requestedPolicyVersion": 3}}, timeout=20))
+    tasks = {p: (lambda pr=p: _project_iam_policy(ctx, pr)) for p in projects}
     res = ctx.run(tasks) if tasks else {}
     for p in projects:
         ok, val = res.get(p, (False, None))
-        if not ok:
-            out[p] = {"readable": False, "error": getattr(val, "kind", "error"), "roles": []}
+        if not ok or not isinstance(val, dict) or not val.get("readable"):
+            err = (val.get("error") if isinstance(val, dict) else getattr(val, "kind", "error")) or "error"
+            out[p] = {"readable": False, "error": err, "roles": []}
             continue
-        roles = sorted({b.get("role") for b in (val or {}).get("bindings") or []
+        roles = sorted({b.get("role") for b in (val.get("bindings") or [])
                         if member in (b.get("members") or []) and b.get("role")})
         out[p] = {"readable": True, "roles": roles}
     return out
@@ -2077,9 +2087,13 @@ def get_user_projects(ctx) -> dict:
     include = {s.strip() for s in (ctx.params.get("include") or "").split(",") if s.strip()}
     managed = list(ctx.all_projects)
     sel_project = ctx.selected_project
-    iam_targets = ([sel_project] if sel_project != "all" else managed)
-    iam = _iam_projects_for(ctx, email, iam_targets[:int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 50)]) \
-        if "iam" in include else {}
+    cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 25)
+    if sel_project != "all":
+        iam_targets = [sel_project]
+    else:
+        iam_targets, _, _ = ctx.bounded_projects(cap, extra=sorted((rec.get("by_project") or {}).keys()),
+                                                 candidates=managed)
+    iam = _iam_projects_for(ctx, email, iam_targets) if "iam" in include else {}
     snapshot = caps_svc.get_user_cap_snapshot(ctx, email)
     proj_status = {p["project"]: p for p in snapshot.get("projects") or []}
     names = sorted(set((rec.get("by_project") or {}).keys()) | {p for p, v in iam.items() if v.get("roles")}

@@ -1,8 +1,12 @@
 # Changelog
 
-## [Unreleased]
-*업그레이드(재실행) 시 기존 설정 보존 + private pool 리전 빌드*
-*Installer re-runs (upgrades) keep the running service's settings; private-pool builds run in the pool's region*
+## [1.5.1] - 2026-12-04
+*엔터프라이즈 조직 규모(50~500+ 프로젝트) 하드닝: `DENY_ATTACHMENT=auto`, 단일 조직 IAM Deny 자동 전환, 500 프로젝트 탐색 및 전 서비스 REST 팬아웃 상한*
+*Enterprise org-scale (50–500+ projects) hardening: `DENY_ATTACHMENT=auto`, automatic single-org IAM Deny attachment, 500-project discovery, and bounded REST fan-out across all services*
+
+- **Smart `DENY_ATTACHMENT=auto` + 25개 초과 시 단일 조직 IAM Deny 자동 전환**: `DENY_ATTACHMENT=auto`(또는 25개 초과 프로젝트 + 유효한 `ORG_ID` 설정 시 `projects` 모드)에서 `cloudresourcemanager.googleapis.com/organizations/<ORG_ID>` IAM Deny 가독성을 1회 프로브(prefetched 재사용으로 중복 GET 없음)하고, 권한이 있으면 **단일 조직 Deny 정책(API 1회 호출)** 으로 50~500+ 프로젝트 전체의 전역 차단/한도를 집행합니다(`SCOPE_TYPE=organization`·`roles/resourcemanager.folderViewer` 불필요). 권한 미부여(403) 시 300초 부정 캐시 후 bounded `projects/<pid>`(허브+활성 규칙+명시 프로젝트, 최대 25개)로 안전 폴백하며, `GET /v1/health?fresh=true`로 즉시 재프로브할 수 있습니다. 프로젝트별 규칙(`scoped_now`)은 계속 `projects/<pid>`에 부착되며 `DenyState._global_usable()` 수정으로 조직 전역 차단과 프로젝트별 차단이 충돌 없이 공존합니다.
+- **500+ 프로젝트 탐색 및 전 서비스 O(N) REST 팬아웃 제거**: `SCOPE_MAX_PROJECTS` 기본값 300 → **500**, `projects:search` `pageSize` 최대 1000(500개 프로젝트 = 단일 REST 호출). `Ctx.bounded_projects(limit=25)` 도입 및 `surface_models`(`list_ge_apps`, `agy_models_handler`), `model_registry`(`get_model`, `get_model_access`), `model_access`(`bulk_apply`, `reconcile`, `access_evaluator`), `quotas`(`list_all_limits`, `check_thresholds`, `refresh_pending`, `list_requests`), `spend_caps`(`enforce_project_caps` 미변경 `iam_op==none` 중복 IAM GET 제거 및 병렬 적용), `vertex_logging`(`status` 60초 캐시 및 `bulk_enable_handler` 상한 25), `groups`(`discover_cloud_identity_groups`·`sync_all` 병렬화 및 org customerId 캐시), `usage`(`get_user_projects?include=iam` 캐시 및 상한 25), `base.Ctx.audit_source`(비중앙 모드 병렬·상한 25) 전수 하드닝.
+- **업그레이드(재실행) 시 기존 설정 보존 + private pool 리전 빌드** *(기존 Unreleased 변경 포함)*:
 
 - **재실행 = 무손실 업그레이드**: `deploy.sh`는 서비스·Enforcer Job의 환경 변수를 통째로 교체(`--set-env-vars`)하므로, 최초 설치 때 준 플래그를 빠뜨리고 재실행하면 설정이 사라졌습니다. 이제 실행 중인 서비스의 값을 읽어(`load_current_service_env` / `inherit_service_settings`) 이번 실행에서 주지 않은 설정을 그대로 유지합니다: managed projects(`SCAN_PROJECTS`, 역할 부여도 재적용), `--mode`, `--enforcement-backend`, `--deny-attachment`, `--billing-account`/`--spend-caps`, `--quota-contact-email`, Shared VPC/Direct VPC egress(`VPC_NETWORK`/`VPC_SUBNET`/`VPC_EGRESS`), `--timezone` 및 선택 런타임 변수(`CAP_SCOPE`, `METERED_SURFACES`, `OIDC_*` 등). 플래그가 항상 우선합니다. `MODEL_VIOLATION_ACTION`은 의도적으로 상속하지 않습니다(업그레이드 시 안전 기본값 `notify`; 서비스 차단이 필요하면 `--model-violation-action block_service`를 명시). `--managed-projects none`은 기존 managed projects를 해제하고, `--vpc-network none`은 VPC egress를 해제(`--clear-network`)하며 자동 서브넷을 다시 붙이지 않습니다. 폴더/조직 범위(`--scope-type`)로 운영 중인 서비스는 같은 범위를 다시 지정하라는 안내와 함께 중단합니다(조용히 범위가 사라지지 않음).
 - **Private pool 리전 빌드**: `--worker-pool projects/P/locations/R/workerPools/W`가 허브 리전과 다른 리전 R에 있어도 `gcloud builds submit --region=R`로 빌드합니다.

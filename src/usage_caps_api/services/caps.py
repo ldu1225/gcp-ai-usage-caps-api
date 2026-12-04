@@ -989,7 +989,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         extra = [enforcers.project_attachment(p) for p in scoped_now]
         deny_state = enforcers.extend_state(ctx, deny_state, [ap for ap in extra if ap], client=deny_client,
                                             fresh=fresh or deny_fresh)
-        # In deny_attachment == "scope" mode, scope attachment points + active project-scoped records (`scoped_now`)
+        # In org/folder/auto scope attachment mode, scope attachment points + active project-scoped records (`scoped_now`)
         # are already read above; never fan out IAM v2 GETs across all discovered org/folder projects (429 storm).
 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
@@ -2281,8 +2281,14 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
             return {"executed": True, "result": "job_started", "job": job_res, "changes": []}
     expanded = groups_svc.expand_state(ctx, _state_from_doc(doc))
     projects = _scoped_projects(expanded) | {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
-    points = list(dict.fromkeys(list(enforcers.attachment_points(ctx)) +
-                                [ap for ap in (enforcers.project_attachment(p) for p in sorted(projects)) if ap]))
+    scope_points = list(enforcers.attachment_points(ctx))
+    extra_pts = [ap for ap in (enforcers.project_attachment(p) for p in sorted(projects)) if ap]
+    if any(enforcers.attachment_project(ap) is None for ap in scope_points):
+        # Also release any stale fallback policy left on the hub project before org-level attachment became active.
+        hub_ap = enforcers.project_attachment(ctx.project)
+        if hub_ap:
+            extra_pts.append(hub_ap)
+    points = list(dict.fromkeys(scope_points + extra_pts))
     allowed = set(enforcers.allowed_attachments(ctx))
     points = [ap for ap in points if ap in allowed]
     state = enforcers.read_state(ctx, attachments=points, client=deny_client, fresh=True)

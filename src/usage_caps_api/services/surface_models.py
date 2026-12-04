@@ -37,6 +37,7 @@ ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,62}\Z")
 INTRANET = "APP_TYPE_INTRANET"
 DEV_TOOLS_LOCATIONS = ("global", "us", "eu")
 MAX_MODELS_PER_PATCH = 64
+MAX_SURFACE_SCAN_PROJECTS = 25
 CONSOLE_DEVTOOLS_URL = "https://console.cloud.google.com/gemini-enterprise?project=%s"
 
 
@@ -80,33 +81,68 @@ def _app_view(engine: dict, project: str, location: str) -> dict | None:
     }
 
 
+def _ge_apps_for_project(ctx, project: str, locs: tuple[str, ...]) -> tuple[list[dict], dict]:
+    """Cached per-project Discovery Engine app listing across `locs` (negatively caches empty/403/404)."""
+    def load(c):
+        tasks = {}
+        for loc in locs:
+            url = "%s/v1/projects/%s/locations/%s/collections/%s/engines" % (discovery_host(loc), project, loc, COLLECTION)
+            tasks[loc] = (lambda u=url: c.gcp.paginate(u, quota_project=c.quota_project, items_key="engines",
+                                                       max_pages=5))
+        outcomes = c.run(tasks) if tasks else {}
+        apps, st = [], {"apps": 0, "errors": {}}
+        for loc, (ok, val) in outcomes.items():
+            if not ok:
+                kind = getattr(val, "kind", "error")
+                if kind != "not_found":
+                    st["errors"][loc] = kind
+                continue
+            items = val[0] if isinstance(val, tuple) else val
+            for eng in items or []:
+                if _is_ge_app(eng):
+                    view = _app_view(eng, project, loc)
+                    if view:
+                        apps.append(view)
+                        st["apps"] += 1
+        st["available"] = st["apps"] > 0 if not st["errors"] or st["apps"] else None
+        return apps, st
+
+    return ctx.memo("ge_apps_proj", (project, locs), load, ttl=120)
+
+
+def _scan_limit(ctx) -> int:
+    qcfg = (ctx.config.get("quotas") or {})
+    try:
+        return max(1, min(100, int(qcfg.get("max_projects_per_call") or MAX_SURFACE_SCAN_PROJECTS)))
+    except (TypeError, ValueError):
+        return MAX_SURFACE_SCAN_PROJECTS
+
+
 def list_ge_apps(ctx, projects: list[str] | None = None) -> tuple[list[dict], dict]:
-    """Lists Gemini Enterprise apps across projects/locations. Returns (apps, per-project status)."""
-    projects = projects or ctx.all_projects
-    tasks = {}
-    for p in projects:
-        for loc in ge_locations(ctx):
-            url = "%s/v1/projects/%s/locations/%s/collections/%s/engines" % (discovery_host(loc), p, loc, COLLECTION)
-            tasks[(p, loc)] = (lambda u=url: ctx.gcp.paginate(u, quota_project=ctx.quota_project, items_key="engines",
-                                                              max_pages=5))
+    """Lists Gemini Enterprise apps across projects/locations. Returns (apps, per-project status).
+
+    When `projects` is omitted on large orgs (>25 projects), caps the REST scan to prioritized projects
+    (hub + explicit workspace projects) to prevent O(N * locations) REST storms."""
+    if projects is None:
+        scan_projects, total_p, truncated = ctx.bounded_projects(_scan_limit(ctx))
+        if truncated:
+            ctx.warn("gemini_enterprise", "projects_truncated",
+                     "Gemini Enterprise app scan capped at %d of %d projects; pass ?project=<id> for a specific project."
+                     % (len(scan_projects), total_p))
+    else:
+        scan_projects = list(projects)
+    locs = tuple(ge_locations(ctx))
+    tasks = {p: (lambda pr=p: _ge_apps_for_project(ctx, pr, locs)) for p in scan_projects}
     outcomes = ctx.run(tasks) if tasks else {}
     apps, status = [], {}
-    for (p, loc), (ok, val) in outcomes.items():
-        st = status.setdefault(p, {"apps": 0, "errors": {}})
+    for p in scan_projects:
+        ok, val = outcomes.get(p, (False, None))
         if not ok:
-            kind = getattr(val, "kind", "error")
-            if kind != "not_found":
-                st["errors"][loc] = kind
+            status[p] = {"apps": 0, "errors": {"all": getattr(val, "kind", "error")}, "available": None}
             continue
-        items = val[0] if isinstance(val, tuple) else val
-        for eng in items or []:
-            if _is_ge_app(eng):
-                view = _app_view(eng, p, loc)
-                if view:
-                    apps.append(view)
-                    st["apps"] += 1
-    for p, st in status.items():
-        st["available"] = st["apps"] > 0 if not st["errors"] or st["apps"] else None
+        p_apps, p_st = val
+        apps.extend(p_apps)
+        status[p] = dict(p_st)
     apps.sort(key=lambda a: a["id"])
     return apps, status
 
@@ -137,15 +173,23 @@ def _require_managed(ctx, project: str):
 def list_apps_handler(ctx) -> dict:
     """GET /v1/gemini-enterprise/apps?project="""
     project = (ctx.params.get("project") or "").strip().lower()
-    projects = [project] if project else None
     if project:
         _require_managed(ctx, project)
-    apps, status = list_ge_apps(ctx, projects)
+        scan_projects, total_p, truncated = [project], 1, False
+    else:
+        scan_projects, total_p, truncated = ctx.bounded_projects(_scan_limit(ctx))
+    apps, status = list_ge_apps(ctx, scan_projects)
     page = paginate_list(apps, ctx.params, default_limit=100, max_limit=500)
     page["projects"] = {p: {"available": s.get("available"), "apps": s["apps"], "errors": s["errors"],
                             "status": "available" if s.get("available") else
                             ("not_applicable" if s.get("available") is False else "unknown")}
                         for p, s in status.items()}
+    if truncated:
+        page["truncated_projects"] = total_p - len(scan_projects)
+        page["total_projects"] = total_p
+        ctx.warn("gemini_enterprise", "projects_truncated",
+                 "Gemini Enterprise app scan capped at %d of %d projects; pass ?project=<id> for a specific project."
+                 % (len(scan_projects), total_p))
     return page
 
 
@@ -244,6 +288,7 @@ def patch_app_models(ctx) -> dict:
     if res["status"] == "updated":
         if getattr(ctx.app, "cache", None) is not None:
             ctx.app.cache.clear("ge_models")
+            ctx.app.cache.clear("ge_apps_proj")
         op = operations.create(ctx, "ge_models.update", target=res["app_id"],
                                detail="Gemini Enterprise app model selection updated.", result={"after": res["after"]})
         res["operation"] = op
@@ -289,6 +334,7 @@ def bulk_patch_app_models(ctx) -> dict:
     if counts["updated"]:
         if getattr(ctx.app, "cache", None) is not None:
             ctx.app.cache.clear("ge_models")
+            ctx.app.cache.clear("ge_apps_proj")
         audit.write_audit(ctx, "ge_models.bulk_updated", target="*",
                           details={"changes": updates, "dry_run": dry_run, "planned": planned, **counts})
         webhooks.dispatch_event(ctx, "model.access_changed", {
@@ -337,12 +383,16 @@ def agy_config(ctx, project: str) -> dict:
 def agy_models_handler(ctx) -> dict:
     """GET /v1/antigravity/models?project="""
     project = (ctx.params.get("project") or "").strip().lower()
-    projects = [project] if project else ctx.all_projects
     if project:
         _require_managed(ctx, project)
+        scan_projects, total_p, truncated = [project], 1, False
+    else:
+        scan_projects, total_p, truncated = ctx.bounded_projects(_scan_limit(ctx))
+    outcomes = ctx.run({p: (lambda pr=p: agy_config(ctx, pr)) for p in scan_projects}) if scan_projects else {}
     data = []
-    for p in projects[:100]:
-        cfg = agy_config(ctx, p)
+    for p in scan_projects:
+        ok, val = outcomes.get(p, (False, None))
+        cfg = val if (ok and isinstance(val, dict)) else {}
         for loc, entry in sorted(cfg.items()):
             if entry.get("available") is False:
                 continue
@@ -360,6 +410,12 @@ def agy_models_handler(ctx) -> dict:
                 "error": entry.get("error"),
             })
     page = paginate_list(data, ctx.params, default_limit=100, max_limit=500)
+    if truncated:
+        page["truncated_projects"] = total_p - len(scan_projects)
+        page["total_projects"] = total_p
+        ctx.warn("antigravity", "projects_truncated",
+                 "Antigravity model config scan capped at %d of %d projects; pass ?project=<id> for a specific project."
+                 % (len(scan_projects), total_p))
     page["note"] = ("Antigravity authorized models are read-only via API (Google Cloud restricts UpdateDevToolsConfig "
                     "to the Cloud Console). Use per-user model rules (PUT /v1/users/{email}/model-rules) for API-driven "
                     "enforcement, which detects disallowed model use and blocks the user's Antigravity access.")

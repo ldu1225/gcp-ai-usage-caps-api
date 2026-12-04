@@ -55,6 +55,7 @@ def normalize_services(values) -> list:
     return out
 ENFORCEMENT_MODES = ("manual", "auto")
 ENFORCEMENT_BACKENDS = ("iam_deny", "notify_only")
+DENY_ATTACHMENTS = ("projects", "scope", "auto")
 MODEL_VIOLATION_ACTIONS = ("block_service", "notify")
 MODEL_POLICY_SCOPE_TYPES = ("projects", "folders", "organizations")
 MANDATORY_EXCLUDED_SKU_PATTERNS = ("code assist", "duet ai")
@@ -78,7 +79,7 @@ DEFAULTS = {
         "audit_project": "",
         "scope_type": "projects",
         "scope_ids": [],
-        "scope_max_projects": 300,
+        "scope_max_projects": 500,
         "scope_filter": "none",
         "discovery_engine_locations": ["global"],
         # Only the billing *account id* is used (project hard spend caps via the Budget API). Costs are never read
@@ -208,7 +209,7 @@ DEFAULTS = {
         "service": "aiplatform.googleapis.com",
         "contact_email": "",
         "headroom_warn_pct": 80,
-        "max_projects_per_call": 50,
+        "max_projects_per_call": 25,
         "max_bulk_projects": 25,
     },
     # Environment readiness diagnostics (preflight).
@@ -441,7 +442,7 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         caps["enforcement_backend"] = get("ENFORCEMENT_BACKEND")
     if get("DENY_POLICY_ID") and DENY_POLICY_ID_RE.match(get("DENY_POLICY_ID")):
         caps["deny_policy_id"] = get("DENY_POLICY_ID")
-    if get("DENY_ATTACHMENT") in ("projects", "scope"):
+    if get("DENY_ATTACHMENT") in DENY_ATTACHMENTS:
         caps["deny_attachment"] = get("DENY_ATTACHMENT")
     if get("ENFORCEMENT_JOB") and ENFORCEMENT_JOB_RE.match(get("ENFORCEMENT_JOB")):
         caps["enforcement_job"] = get("ENFORCEMENT_JOB")
@@ -539,6 +540,8 @@ def finalize(cfg: dict) -> dict:
         out["caps"]["period"] = "monthly"
     if out["caps"].get("window") not in WINDOWS:
         out["caps"]["window"] = "calendar"
+    if out["caps"].get("deny_attachment") not in DENY_ATTACHMENTS:
+        out["caps"]["deny_attachment"] = "projects"
     if not RESET_TIME_RE.match(str(out["caps"].get("reset_time") or "")):
         out["caps"]["reset_time"] = "00:00"
     return out

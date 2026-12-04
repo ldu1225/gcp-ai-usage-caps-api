@@ -228,15 +228,14 @@ def effective_for(ctx, scope: str) -> dict:
 def access_evaluator(ctx, project: str, catalog: dict | None = None):
     """Returns fn(model_entry) -> per-surface access decision for one project."""
     from . import surface_models, user_model_rules  # noqa: F401
-    eff = effective_for(ctx, "projects/%s" % project)
-    try:
-        ge_states = surface_models.ge_model_states(ctx, project)
-    except Exception:  # pylint: disable=broad-except
-        ge_states = None
-    try:
-        agy = surface_models.agy_config(ctx, project)
-    except Exception:  # pylint: disable=broad-except
-        agy = {}
+    probes = ctx.run({
+        "eff": lambda: effective_for(ctx, "projects/%s" % project),
+        "ge": lambda: surface_models.ge_model_states(ctx, project),
+        "agy": lambda: surface_models.agy_config(ctx, project),
+    })
+    eff = probes["eff"][1] if probes["eff"][0] else {"ok": False, "error": "error"}
+    ge_states = probes["ge"][1] if probes["ge"][0] else None
+    agy = probes["agy"][1] if probes["agy"][0] else {}
 
     def evaluate(entry: dict) -> dict:
         pub, mid = entry.get("publisher") or reg.guess_publisher(entry["id"]), entry["id"]
@@ -743,6 +742,14 @@ def restrict_model(ctx) -> dict:
     return _model_toggle(ctx, False)
 
 
+def _max_bulk_projects(ctx) -> int:
+    qcfg = (ctx.config.get("quotas") or {})
+    try:
+        return max(1, min(MAX_BULK_SCOPES, int(qcfg.get("max_bulk_projects") or 25)))
+    except (TypeError, ValueError):
+        return 25
+
+
 def bulk_apply(ctx) -> dict:
     """POST /v1/model-access/bulk-apply {scopes: ["projects/*"] | [...], mode, models, actions?, dryRun?, force?}"""
     body = ctx.body or {}
@@ -754,10 +761,20 @@ def bulk_apply(ctx) -> dict:
             raise ApiError("bad_request", "Field 'scopes' must be a non-empty list (max %d)." % MAX_BULK_SCOPES)
         raw_scopes = raw_in
     scopes = []
+    truncated_projects = 0
+    total_projects = 0
     for s in raw_scopes:
         s = str(s or "").strip().lower()
         if s == "projects/*":
-            scopes += ["projects/%s" % p for p in ctx.all_projects]
+            cap = _max_bulk_projects(ctx)
+            selected, total_p, trunc = ctx.bounded_projects(cap)
+            if trunc:
+                truncated_projects = total_p - len(selected)
+                total_projects = total_p
+                ctx.warn("model_access", "projects_truncated",
+                         "Bulk model-access apply capped at %d of %d projects (set quotas.max_bulk_projects or "
+                         "apply at organization/folder scope)." % (len(selected), total_p))
+            scopes += ["projects/%s" % p for p in selected]
             continue
         if "/" not in s:
             raise ApiError("bad_request", "Scope '%s' must look like projects/ID, folders/ID or organizations/ID." % s)
@@ -785,25 +802,47 @@ def bulk_apply(ctx) -> dict:
     audit.write_audit(ctx, "model_policy.bulk_applied", target="bulk",
                       details={"scopes": len(scopes), "mode": req["mode"], "models": req["models"],
                                "dry_run": dry_run, "planned": planned, **counts})
-    return {"object": "bulk_result", "dry_run": dry_run, "planned": planned, "results": results, **counts}
+    out = {"object": "bulk_result", "dry_run": dry_run, "planned": planned, "results": results, **counts}
+    if truncated_projects:
+        out["truncated_projects"] = truncated_projects
+        out["total_projects"] = total_projects
+    return out
+
+
+RECONCILE_BATCH = 10
 
 
 def reconcile(ctx, *, dry_run: bool = False) -> dict:
     """Re-expands stored intents (new model versions) and applies drift. Used by API and the scheduled enforcer."""
     doc, _ = ctx.store.load(INTENT_DOC)
     catalog = reg.load_catalog(ctx)
+    pending = [
+        (scope, intent)
+        for scope, intent in sorted((doc.get("scopes") or {}).items())
+        if isinstance(intent, dict) and intent.get("mode") in ("allow_list", "deny_list")
+    ]
     results = []
-    for scope, intent in sorted((doc.get("scopes") or {}).items()):
-        if not isinstance(intent, dict) or intent.get("mode") not in ("allow_list", "deny_list"):
-            continue
-        try:
-            req = {"mode": intent["mode"], "models": intent.get("models") or [], "actions": intent.get("actions") or
-                   ["predict"], "inherit_from_parent": bool(intent.get("inherit_from_parent")), "force": True,
-                   "reason": "reconcile"}
-            res = apply_policy(ctx, scope, req, dry_run=dry_run, catalog=catalog, preview=False)
-            results.append({"scope": scope, "status": res["status"], "operation": res.get("operation")})
-        except ApiError as err:
-            results.append({"scope": scope, "status": "failed", "error": err.code, "message": err.message[:200]})
+    for start in range(0, len(pending), RECONCILE_BATCH):
+        chunk = pending[start:start + RECONCILE_BATCH]
+        tasks = {}
+        for scope, intent in chunk:
+            req = {
+                "mode": intent["mode"], "models": intent.get("models") or [],
+                "actions": intent.get("actions") or ["predict"],
+                "inherit_from_parent": bool(intent.get("inherit_from_parent")),
+                "force": True, "reason": "reconcile",
+            }
+            tasks[scope] = (lambda s=scope, r=req: apply_policy(ctx, s, r, dry_run=dry_run, catalog=catalog, preview=False))
+        outcomes = ctx.run(tasks) if tasks else {}
+        for scope, _ in chunk:
+            ok, val = outcomes.get(scope, (False, None))
+            if ok:
+                results.append({"scope": scope, "status": val["status"], "operation": val.get("operation")})
+            elif isinstance(val, ApiError):
+                results.append({"scope": scope, "status": "failed", "error": val.code, "message": val.message[:200]})
+            else:
+                results.append({"scope": scope, "status": "failed", "error": getattr(val, "kind", "error"),
+                                "message": str(val)[:200]})
     return {"object": "model_access_reconcile", "dry_run": dry_run, "results": results,
             "applied": sum(1 for r in results if r["status"] == "applied")}
 

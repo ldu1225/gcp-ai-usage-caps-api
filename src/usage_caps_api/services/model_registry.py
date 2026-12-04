@@ -567,10 +567,33 @@ def list_models(ctx) -> dict:
     return page
 
 
+def _access_by_projects(ctx, catalog: dict, entry: dict) -> tuple[dict, int, int]:
+    from . import model_access
+    req_proj = (ctx.params.get("project") or "").strip().lower()
+    if req_proj and req_proj != "all":
+        if not config.valid_project(req_proj):
+            raise ApiError("bad_request", "Invalid project id '%s'." % req_proj)
+        if req_proj not in ctx.all_projects:
+            raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % req_proj)
+        scan_projects, total_p, truncated = [req_proj], 1, False
+    else:
+        cap = int((ctx.config.get("quotas") or {}).get("max_projects_per_call") or 25)
+        scan_projects, total_p, truncated = ctx.bounded_projects(cap)
+    outcomes = ctx.run({
+        p: (lambda pr=p: model_access.access_evaluator(ctx, pr, catalog)(entry))
+        for p in scan_projects
+    }) if scan_projects else {}
+    access = {}
+    for p in scan_projects:
+        ok, val = outcomes.get(p, (False, None))
+        if ok and isinstance(val, dict):
+            access[p] = val
+    return access, (total_p - len(scan_projects)) if truncated else 0, total_p
+
+
 def get_model(ctx) -> dict:
     """GET /v1/models/{model_id} (also accepts `publisher:model` via ?publisher=)."""
     from . import caps as caps_svc
-    from . import model_access
     raw = ctx.path_params.get("model_id") or ""
     if ctx.params.get("publisher"):
         raw = "%s/%s" % (ctx.params["publisher"], raw)
@@ -584,23 +607,28 @@ def get_model(ctx) -> dict:
         raise ApiError("not_found", "Model '%s' was not found in Model Garden or in any usage log. Run "
                                     "POST /v1/models/sync to refresh." % mid)
     pricing = pricing_svc.resolve_pricing(ctx, caps_svc.effective_policy(ctx))
-    access = {}
-    for project in ctx.all_projects[:50]:
-        access[project] = model_access.access_evaluator(ctx, project, catalog)(entry)
+    access, truncated, total_p = _access_by_projects(ctx, catalog, entry)
     view = model_view(entry, pricing, access=None)
     view["access_by_project"] = access
+    if truncated:
+        view["truncated_projects"] = truncated
+        view["total_projects"] = total_p
     return view
 
 
 def get_model_access(ctx) -> dict:
     """GET /v1/models/{model_id}/access: decision trace per managed project, GE app and per-user rules."""
-    from . import model_access, user_model_rules
+    from . import user_model_rules
     catalog = load_catalog(ctx)
     pub, mid, _ = resolve(catalog, ctx.path_params.get("model_id") or "")
     entry = catalog.get(mid) or {"id": mid, "publisher": pub, "surfaces": ["gemini_platform"], "supported_actions": ["predict"]}
-    projects = {p: model_access.access_evaluator(ctx, p, catalog)(entry) for p in ctx.all_projects[:50]}
+    projects, truncated, total_p = _access_by_projects(ctx, catalog, entry)
     users = user_model_rules.users_affected_by_model(ctx, mid, publisher=pub)
-    return {"object": "model_access", "model": mid, "publisher": pub, "projects": projects, "user_rules": users}
+    out = {"object": "model_access", "model": mid, "publisher": pub, "projects": projects, "user_rules": users}
+    if truncated:
+        out["truncated_projects"] = truncated
+        out["total_projects"] = total_p
+    return out
 
 
 def sync_models(ctx) -> dict:

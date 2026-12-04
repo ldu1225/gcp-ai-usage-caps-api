@@ -575,13 +575,14 @@ def _resolve_customer_id(ctx) -> str:
         return raw
     org_id = str((ctx.config.get("hub") or {}).get("org_id") or "").strip()
     if org_id and config.SCOPE_ID_RE.match(org_id):
-        try:
-            org = ctx.rest("GET", "%s/organizations/%s" % (CRM_V3, org_id), timeout=10) or {}
-            cid = str(org.get("directoryCustomerId") or "").strip()
-            if _CUSTOMER_ID_RE.match(cid):
-                return cid
-        except GcpError:
-            pass
+        def _load(c):
+            try:
+                org = c.rest("GET", "%s/organizations/%s" % (CRM_V3, org_id), timeout=10) or {}
+                cid = str(org.get("directoryCustomerId") or "").strip()
+                return cid if _CUSTOMER_ID_RE.match(cid) else ""
+            except GcpError:
+                return ""
+        return str(ctx.memo("crm_customer_id", org_id, _load, ttl=3600) or "")
     return ""
 
 
@@ -664,19 +665,24 @@ def discover_cloud_identity_groups(ctx) -> dict:
             errors.append("directory:%s" % exc.kind)
 
     include_members = str(ctx.params.get("include_members") or "true").strip().lower() not in ("0", "false", "no")
+    ordered = sorted(found)
+    member_tasks = {}
+    if include_members:
+        for email in ordered[:DISCOVER_MAX_MEMBER_PROBES]:
+            rname = found[email]["resource_name"]
+            if rname.startswith("groups/"):
+                member_tasks[email] = (lambda rn=rname, em=email: _ci_members_for_resource(ctx, rn, em))
+    member_outcomes = ctx.run(member_tasks) if member_tasks else {}
     rows = []
-    for idx, email in enumerate(sorted(found)):
+    for email in ordered:
         rec = found[email]
         members: list[str] | None = None
         member_count: int | None = None
-        if include_members and idx < DISCOVER_MAX_MEMBER_PROBES and rec["resource_name"].startswith("groups/"):
-            try:
-                all_m = _ci_members_for_resource(ctx, rec["resource_name"], email)
-                member_count = len(all_m)
-                members = all_m[:DISCOVER_SAMPLE_MEMBERS]
-            except GcpError:
-                members = None
-                member_count = None
+        if email in member_outcomes:
+            ok, val = member_outcomes[email]
+            if ok and isinstance(val, list):
+                member_count = len(val)
+                members = val[:DISCOVER_SAMPLE_MEMBERS]
         gid = managed_by_gg.get(email)
         rows.append({
             "email": email,
@@ -700,17 +706,20 @@ def discover_cloud_identity_groups(ctx) -> dict:
     }
 
 
-def _sync_one(ctx, gid: str) -> dict:
+def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] | None = None) -> dict:
     groups = load_groups(ctx)
     g = groups.get(gid)
     if not g or not g.get("google_group"):
         return {"group": gid, "synced": False, "reason": "no_google_group"}
     before = dict(g)
-    try:
-        synced = _ci_members(ctx, g["google_group"])
-        err = None
-    except GcpError as exc:
-        synced, err = None, exc.kind
+    if prefetched is not None:
+        synced, err = prefetched
+    else:
+        try:
+            synced = _ci_members(ctx, g["google_group"])
+            err = None
+        except GcpError as exc:
+            synced, err = None, exc.kind
 
     def save(doc):
         gs = dict(doc.get("groups") or {})
@@ -752,18 +761,29 @@ def sync_group(ctx) -> dict:
     return dict(_sync_one(ctx, gid), object="group_sync")
 
 
+SYNC_BATCH_LIMIT = 25
+
+
 def sync_all(ctx, *, force: bool = False) -> dict:
-    """Hourly Google Group sync (governance cycle)."""
+    """Hourly Google Group sync (governance cycle) with parallel Cloud Identity reads."""
     now = utcnow()
-    out = {"checked": 0, "changed": 0, "failed": 0}
-    for gid, g in load_groups(ctx).items():
-        if not g.get("google_group"):
+    due: list[tuple[str, str]] = []
+    for gid, g in sorted(load_groups(ctx).items()):
+        gg = g.get("google_group")
+        if not gg:
             continue
         last = timeutil.parse_rfc3339(g.get("synced_at")) if g.get("synced_at") else None
         if not force and last is not None and now - last < SYNC_INTERVAL:
             continue
+        due.append((gid, gg))
+    due = due[:SYNC_BATCH_LIMIT]
+    fetched = ctx.run({gid: (lambda em=gg: _ci_members(ctx, em)) for gid, gg in due}) if due else {}
+    out = {"checked": 0, "changed": 0, "failed": 0}
+    for gid, _ in due:
         out["checked"] += 1
-        res = _sync_one(ctx, gid)
+        ok, val = fetched.get(gid, (False, None))
+        pref = (val, None) if ok else (None, getattr(val, "kind", type(val).__name__))
+        res = _sync_one(ctx, gid, prefetched=pref)
         if not res.get("synced"):
             out["failed"] += 1
         elif res.get("added") or res.get("removed"):

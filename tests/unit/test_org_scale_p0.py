@@ -29,9 +29,12 @@ from unittest import mock
 from tests.unit.governance_fakes import GovernanceFakeGcp
 from tests.unit.support import FakeGcp, LiveTestServer, build_test_app, make_test_config
 from tests.unit.test_readiness import FakeCloud, _stub_env, green_project
-from usage_caps_api import auth, config, schema
+from usage_caps_api import __version__, auth, config, enforce_job, schema
 from usage_caps_api.gcp import GcpError, QueryResult
-from usage_caps_api.services import base as svc_base, caps, enforcers, quotas, readiness, usage, usage_events, usage_facts
+from usage_caps_api.services import (
+    base as svc_base, caps, enforcers, model_access, model_registry, quotas, readiness, scope as scope_svc,
+    spend_caps, surface_models, usage, usage_events, usage_facts, vertex_logging,
+)
 
 UTC = dt.timezone.utc
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -479,6 +482,372 @@ class BulkQuotasAndReadinessCapTests(unittest.TestCase):
         app.config["readiness"]["max_projects"] = 8
         rep2 = readiness.run_readiness(_admin_ctx(app), categories=["config"])
         self.assertEqual(len(rep2["projects"]), 8)
+
+
+# ---------------------------------------------------------------------------
+# v1.5.1: Version, DENY_ATTACHMENT=auto, Org Auto-Deny >25, 403 Fallback,
+#         500-Project Scope Discovery, Service Fan-out Bounds & Enforcer Job
+# ---------------------------------------------------------------------------
+
+class VersionAndSmartOrgDenyTests(unittest.TestCase):
+    def setUp(self):
+        usage_events.reset()
+        enforcers._QUOTA_PRESSURE["at"] = None  # pylint: disable=protected-access
+        self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=None))  # pylint: disable=protected-access
+
+    def test_version_is_1_5_1_and_config_accepts_deny_attachment_auto(self):
+        self.assertEqual(__version__, "1.5.1")
+        cfg = config.load_config(
+            {"PROJECT_ID": HUB, "DENY_ATTACHMENT": "auto", "ORG_ID": "123456789012"},
+            config_path="/nonexistent.yaml",
+        )
+        self.assertEqual(cfg["caps"]["deny_attachment"], "auto")
+        self.assertEqual(cfg["workspace"]["scope_max_projects"], 500)
+        cfg_bad = config.load_config({"PROJECT_ID": HUB, "DENY_ATTACHMENT": "bogus"}, config_path="/nonexistent.yaml")
+        self.assertEqual(cfg_bad["caps"]["deny_attachment"], "projects")
+
+        app, _ = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp())
+        with LiveTestServer(app) as srv:
+            st, body, _ = srv.request("GET", "/v1/health", token=ADMIN)
+            self.assertEqual(st, 200, body)
+            self.assertEqual(body["version"], "1.5.1")
+            self.assertEqual(body["enforcement"]["deny_attachment"], "auto")
+
+    def test_deny_attachment_auto_uses_single_org_policy_for_300_projects_and_coexists_with_scoped_rules(self):
+        spokes = ["spoke-%03d" % i for i in range(299)]
+        all_300 = [HUB] + spokes
+        cfg = make_test_config(
+            workspace={"project_id": HUB, "audit_project": HUB, "scope_type": "projects", "scan_all_projects": True},
+            hub={"org_id": "123456789012"},
+            caps={"deny_attachment": "auto", "enforcement_mode": "auto"},
+        )
+        app, gcp = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp())
+        org_ap = "cloudresourcemanager.googleapis.com/organizations/123456789012"
+
+        with mock.patch.object(svc_base.Ctx, "all_projects", new_callable=mock.PropertyMock, return_value=all_300):
+            # 1) Cold status read -> EXACTLY 1 IAM Deny GET on organizations/<ORG_ID> (0 duplicate probe GETs!)
+            pl0, _ = caps.compute_caps_status(_admin_ctx(app), fresh=True)
+            gets0 = _deny_gets(gcp)
+            self.assertEqual(len(gets0), 1, gets0)
+            self.assertIn("organizations%2F123456789012", gets0[0])
+            g1 = next(g for g in pl0["gates"] if g["id"] == "G1_POLICY_READABLE")
+            self.assertEqual(g1["status"], "pass")
+
+            # allowed_attachments includes org + every managed project (including spoke-250)
+            allowed = enforcers.allowed_attachments(_admin_ctx(app))
+            self.assertEqual(allowed[0], org_ap)
+            self.assertIn("cloudresourcemanager.googleapis.com/projects/spoke-250", allowed)
+
+            # 2) Global user block writes 1 single org deny policy covering all 300 projects
+            gcp.rest_calls.clear()
+            blk_res = caps.block_user(
+                _admin_ctx(app, path_params={"email": "alice@company.com"}, body={"reason": "global cap"}),
+            )
+            self.assertEqual(blk_res["status"], "blocked")
+            self.assertTrue(blk_res["enforcement"]["applied"])
+            written = [u for m, u, _, _ in gcp.rest_calls if m in ("POST", "PUT") and "denypolicies" in u]
+            self.assertEqual(len(written), 1, written)
+            self.assertIn("organizations%2F123456789012", written[0])
+
+            # 3) Project-scoped block on spoke-250 attaches cleanly to projects/spoke-250 AND coexists with Alice's
+            #    global org block without erasing Alice from services_by_person!
+            gcp.rest_calls.clear()
+            blk_scoped = caps.block_user(
+                _admin_ctx(app, path_params={"email": "bob@company.com"},
+                           body={"projects": ["spoke-250"], "services": ["antigravity"], "reason": "spoke block"}),
+            )
+            self.assertTrue(blk_scoped["enforcement"]["applied"])
+            written2 = [u for m, u, _, _ in gcp.rest_calls if m in ("POST", "PUT") and "denypolicies" in u]
+            self.assertTrue(any("projects%2Fspoke-250" in u for u in written2), written2)
+
+            app.cache.clear()
+            pl1, intr1 = caps.compute_caps_status(_admin_ctx(app), fresh=True)
+            by_email = {u["email"]: u for u in pl1["users"]}
+            self.assertEqual(by_email["alice@company.com"]["status"], "blocked")
+            self.assertEqual(by_email["alice@company.com"]["status_scope"], "all")
+            self.assertEqual(set(by_email["alice@company.com"]["blocked_services"]),
+                             set(config.VALID_SERVICES))
+            self.assertEqual(by_email["bob@company.com"]["status"], "blocked")
+            self.assertEqual(by_email["bob@company.com"]["status_scope"], "projects")
+            self.assertEqual(by_email["bob@company.com"]["blocked_projects"], {"spoke-250": ["antigravity"]})
+            self.assertIn("alice@company.com", intr1["deny_state"].services_by_person)
+            self.assertNotIn("bob@company.com", intr1["deny_state"].services_by_person)
+
+            # 4) Explicit unblock_user + break-glass restore on org attachment point (even when plan is aborted!)
+            unblk = caps.unblock_user(_admin_ctx(app, path_params={"email": "alice@company.com"}, body={"reason": "lift"}))
+            self.assertEqual(unblk["status"], "active")
+            self.assertTrue(unblk["enforcement"]["applied"])
+            st_after_unblk = enforcers.read_state(_admin_ctx(app), fresh=True)
+            self.assertNotIn("alice@company.com", st_after_unblk.services_by_person)
+
+            # Re-block Alice on org, queue break-glass restore, and force an aborted plan -> still lifts on org!
+            caps.block_user(_admin_ctx(app, path_params={"email": "alice@company.com"}, body={"reason": "re-block"}))
+            app.store.mutate("user_caps", lambda d: (d.get("blocks", {}).pop("alice@company.com", None), d)[1])
+            caps._queue_breakglass(_admin_ctx(app), force_unblock="alice@company.com")  # pylint: disable=protected-access
+            orig_eval = caps.evaluate_gates_and_plan
+
+            def _force_aborted(*args, **kwargs):
+                g, pl = orig_eval(*args, **kwargs)
+                return g, dict(pl, aborted=True, abort_reason="simulated_gate_abort")
+
+            with mock.patch.object(caps, "evaluate_gates_and_plan", side_effect=_force_aborted):
+                enf_bg = caps.enforce_cycle(_admin_ctx(app), trigger="scheduler", dry_run=False, use_job_if_configured=False)
+            self.assertEqual(enf_bg["result"], "breakglass_restored", enf_bg)
+            st_after_bg = enforcers.read_state(_admin_ctx(app), fresh=True)
+            self.assertNotIn("alice@company.com", st_after_bg.services_by_person)
+
+            # 5) Switching to notify_only cleanly releases remaining policies (org + project-scoped)
+            app.store.mutate("policy", lambda d: (d.setdefault("policy", {}).update({"enforcement_backend": "notify_only"}), d)[1])
+            rel = caps._notify_only_release(_admin_ctx(app), caps.effective_policy(_admin_ctx(app)))  # pylint: disable=protected-access
+            self.assertIsNotNone(rel)
+            self.assertEqual(rel["result"], "breakglass_restored")
+            st_bob = enforcers.read_state(_admin_ctx(app),
+                                          attachments=[org_ap, enforcers.project_attachment("spoke-250")], fresh=True)
+            self.assertEqual(st_bob.services_by_person, {})
+            self.assertEqual(st_bob.projects_by_person(), {})
+
+    def test_projects_mode_auto_upgrades_to_org_over_25_and_stays_projects_under_25(self):
+        # <= 25 projects with deny_attachment="projects" stays project-scoped
+        small = [HUB, "spoke-01", "spoke-02"]
+        cfg_small = make_test_config(
+            workspace={"project_id": HUB, "projects": small[1:], "org_id": "123456789012"},
+            caps={"deny_attachment": "projects"},
+        )
+        app_s, _ = build_test_app(cfg=cfg_small, gcp=GovernanceFakeGcp())
+        aps_s = enforcers.attachment_points(_admin_ctx(app_s))
+        self.assertEqual(len(aps_s), 3)
+        self.assertTrue(all("/projects/" in ap for ap in aps_s))
+
+        # > 25 projects with deny_attachment="projects" + valid org_id upgrades to 1 org attachment point
+        many = [HUB] + ["spoke-%03d" % i for i in range(40)]
+        cfg_big = make_test_config(
+            workspace={"project_id": HUB, "org_id": "123456789012", "scan_all_projects": True},
+            caps={"deny_attachment": "projects"},
+        )
+        app_b, _ = build_test_app(cfg=cfg_big, gcp=GovernanceFakeGcp())
+        with mock.patch.object(svc_base.Ctx, "all_projects", new_callable=mock.PropertyMock, return_value=many):
+            aps_b = enforcers.attachment_points(_admin_ctx(app_b))
+            self.assertEqual(aps_b, ["cloudresourcemanager.googleapis.com/organizations/123456789012"])
+
+    def test_org_deny_403_falls_back_to_bounded_projects_and_negative_caches_300s(self):
+        explicit = ["managed-%02d" % i for i in range(30)]  # 30 explicit (> 25) to verify strict <= 25 cap too!
+        discovered = [HUB] + explicit + ["spoke-%03d" % i for i in range(270)]
+        cfg = make_test_config(
+            workspace={"project_id": HUB, "projects": explicit, "scan_all_projects": True},
+            hub={"org_id": "123456789012"},
+            caps={"deny_attachment": "auto", "enforcement_mode": "auto"},
+        )
+        app, gcp = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp())
+        org_probes = []
+        allow_org = {"ok": False}
+
+        def org_gate(m, u, p, b):
+            if "organizations%2F123456789012" in u:
+                org_probes.append(u)
+                if not allow_org["ok"]:
+                    raise GcpError("denied", status=403, message="Permission iam.denypolicies.get denied on org")
+                raise GcpError("not_found", status=404, message="policy not created yet")
+            return None
+
+        gcp.rest_handlers.append((lambda m, u, p, b: "organizations%2F123456789012" in u, org_gate))
+        app.store.mutate("user_caps", lambda d: (d.setdefault("rules", {}).update({
+            "carol@company.com": {"email": "carol@company.com", "type": "limit",
+                                  "project_caps": {"spoke-200": {"cost_cap": 5.0}}},
+        }), d)[1])
+
+        with mock.patch.object(svc_base.Ctx, "all_projects", new_callable=mock.PropertyMock, return_value=discovered):
+            ctx = _admin_ctx(app)
+            aps1 = enforcers.attachment_points(ctx)
+            # Fell back cleanly to <= 25 projects, including hub and active rule project spoke-200
+            self.assertEqual(len(aps1), enforcers.MAX_PROJECT_DENY_ATTACHMENTS)
+            self.assertTrue(all("/projects/" in ap for ap in aps1))
+            pids = {enforcers.attachment_project(ap) for ap in aps1}
+            self.assertIn(HUB, pids)
+            self.assertIn("spoke-200", pids)
+            self.assertEqual(len(org_probes), 1)
+
+            # Subsequent calls hit 300s negative cache -> ZERO new 403 probes!
+            aps2 = enforcers.attachment_points(ctx)
+            self.assertEqual(aps2, aps1)
+            self.assertEqual(len(org_probes), 1)
+
+            # Once Org Admin runs grant + /v1/health?fresh=true invalidates discovery -> immediately switches to org!
+            allow_org["ok"] = True
+            scope_svc.invalidate_discovery(ctx)
+            aps3 = enforcers.attachment_points(ctx)
+            self.assertEqual(aps3, ["cloudresourcemanager.googleapis.com/organizations/123456789012"])
+            self.assertEqual(len(org_probes), 2)
+
+
+class Scale500ProjectsAuditTests(unittest.TestCase):
+    def setUp(self):
+        usage_events.reset()
+        enforcers._QUOTA_PRESSURE["at"] = None  # pylint: disable=protected-access
+        self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=None))  # pylint: disable=protected-access
+
+    def test_scope_crm_quick_search_discovers_500_projects_in_one_call_and_paginates_above_1000(self):
+        class _SearchGcp:
+            def __init__(self, total):
+                self.total = total
+                self.calls = []
+
+            def request(self, method, url, *, params=None, quota_project="", timeout=15):
+                self.calls.append((method, url, dict(params or {})))
+                page_size = int((params or {}).get("pageSize") or 100)
+                start = int((params or {}).get("pageToken") or "0")
+                end = min(self.total, start + page_size)
+                items = [{"projectId": "org-p-%04d" % i, "state": "ACTIVE"} for i in range(start, end)]
+                payload = {"projects": items}
+                if end < self.total:
+                    payload["nextPageToken"] = str(end)
+                return payload, {}
+
+        GcpCls = type("Gcp", (_SearchGcp,), {})
+
+        class _Cache:
+            def get_or_compute(self, key, ttl, fn):
+                return fn(), False
+
+        # 1) Default 500 projects -> 1 single projects:search REST call with pageSize=500
+        cfg500 = config.deep_merge(config.DEFAULTS, {"workspace": {"project_id": HUB}})
+        gcp500 = GcpCls(500)
+        ctx500 = mock.Mock(app=mock.Mock(gcp=gcp500, cache=_Cache()), gcp=gcp500,
+                           config=cfg500, ws=cfg500["workspace"], project=HUB, quota_project=HUB)
+        found500 = scope_svc.crm_quick_search(ctx500)
+        self.assertEqual(len(found500), 500)
+        self.assertEqual(len(gcp500.calls), 1)
+        self.assertEqual(gcp500.calls[0][2]["pageSize"], "500")
+
+        # 2) 1200 projects with scope_max_projects=1200 -> 2 paginated calls (1000 + 200)
+        cfg1200 = config.deep_merge(config.DEFAULTS, {"workspace": {"project_id": HUB, "scope_max_projects": 1200}})
+        gcp1200 = GcpCls(1200)
+        ctx1200 = mock.Mock(app=mock.Mock(gcp=gcp1200, cache=_Cache()), gcp=gcp1200,
+                            config=cfg1200, ws=cfg1200["workspace"], project=HUB, quota_project=HUB)
+        found1200 = scope_svc.crm_quick_search(ctx1200)
+        self.assertEqual(len(found1200), 1200)
+        self.assertEqual(len(gcp1200.calls), 2)
+        self.assertEqual(gcp1200.calls[0][2]["pageSize"], "1000")
+
+    def test_services_bound_rest_fanout_at_300_projects_and_allow_explicit_single_spoke(self):
+        spokes = ["spoke-%03d" % i for i in range(299)]
+        all_300 = [HUB] + spokes
+        cfg = make_test_config(
+            workspace={"project_id": HUB, "projects": ["spoke-001", "spoke-002"], "audit_project": HUB,
+                       "scan_all_projects": True},
+            hub={"org_id": "123456789012"},
+            caps={"deny_attachment": "auto", "enforcement_mode": "auto"},
+        )
+        app, gcp = build_test_app(cfg=cfg, gcp=GovernanceFakeGcp())
+        # Seed one model in catalog so model_registry.get_model / get_model_access work without live discovery.
+        app.store.mutate("model_catalog", lambda d: (d.update({
+            "fetched_at": "2099-01-01T00:00:00Z",
+            "models": {"gemini-2.5-pro": {"id": "gemini-2.5-pro", "publisher": "google", "family": "gemini",
+                                          "source": "model_garden", "available_surfaces": ["gemini_platform"],
+                                          "supported_actions": ["predict"]}},
+        }), d)[1])
+
+        with mock.patch.object(svc_base.Ctx, "all_projects", new_callable=mock.PropertyMock, return_value=all_300):
+            # 1) surface_models.list_apps_handler: capped at 25 projects (not 300!), hub+explicit first
+            gcp.rest_calls.clear()
+            ge_res = surface_models.list_apps_handler(_admin_ctx(app))
+            self.assertEqual(len(ge_res["projects"]), 25)
+            self.assertEqual(ge_res["truncated_projects"], 275)
+            self.assertEqual(ge_res["total_projects"], 300)
+            self.assertIn(HUB, ge_res["projects"])
+            self.assertIn("spoke-001", ge_res["projects"])
+            # Explicit single spoke-250 still scanned cleanly!
+            gcp.rest_calls.clear()
+            ge_one = surface_models.list_apps_handler(_admin_ctx(app, params={"project": "spoke-250"}))
+            self.assertEqual(list(ge_one["projects"].keys()), ["spoke-250"])
+            self.assertNotIn("truncated_projects", ge_one)
+
+            # 2) surface_models.agy_models_handler: capped at 25 projects in parallel
+            gcp.rest_calls.clear()
+            app.cache.clear()
+            agy_res = surface_models.agy_models_handler(_admin_ctx(app))
+            self.assertEqual(agy_res["truncated_projects"], 275)
+            dev_calls = [u for _, u, _, _ in gcp.rest_calls if "devToolsConfig" in u]
+            self.assertEqual(len(dev_calls), 25 * 3)  # 25 projects * 3 locations (not 300*3 or 100*3!)
+
+            # 3) model_registry.get_model & get_model_access: capped at 25 projects in parallel + ?project=spoke-250
+            m_res = model_registry.get_model(_admin_ctx(app, path_params={"model_id": "gemini-2.5-pro"}))
+            self.assertEqual(len(m_res["access_by_project"]), 25)
+            self.assertEqual(m_res["truncated_projects"], 275)
+            ma_one = model_registry.get_model_access(
+                _admin_ctx(app, path_params={"model_id": "gemini-2.5-pro"}, params={"project": "spoke-250"}),
+            )
+            self.assertEqual(list(ma_one["projects"].keys()), ["spoke-250"])
+
+            # 4) model_access.bulk_apply("projects/*"): capped at 25 projects
+            ba = model_access.bulk_apply(_admin_ctx(app, body={
+                "scopes": ["projects/*"], "mode": "deny_list", "models": ["google/gemini-2.5-pro"], "dryRun": True,
+            }))
+            self.assertEqual(len(ba["results"]), 25)
+            self.assertEqual(ba["truncated_projects"], 275)
+
+            # 5) quotas.list_all_limits & check_thresholds: bounded to 25 projects
+            gcp.rest_calls.clear()
+            ql = quotas.list_all_limits(_admin_ctx(app))
+            self.assertEqual(ql["truncated_projects"], 275)
+            q_info_calls = [u for _, u, _, _ in gcp.rest_calls if "quotaInfos" in u]
+            self.assertEqual(len(q_info_calls), 25)
+
+            # 6) vertex_logging.bulk_enable_handler & status caching
+            gcp.rest_calls.clear()
+            vl = vertex_logging.bulk_enable_handler(_admin_ctx(app, body={"projects": ["*"], "dryRun": True}))
+            self.assertEqual(len(vl["data"]), 25)
+            self.assertEqual(len(vl["skipped_over_limit"]), 275)
+            gcp.rest_calls.clear()
+            vertex_logging.status(_admin_ctx(app), HUB)
+            vertex_logging.status(_admin_ctx(app), HUB)
+            vl_gets = [u for _, u, _, _ in gcp.rest_calls if "fetchPublisherModelConfig" in u]
+            self.assertEqual(len(vl_gets), 1)
+
+            # 7) spend_caps.enforce_project_caps skips redundant IAM Deny GET when iam_op == "none"
+            app.store.mutate("project_caps", lambda d: (d.setdefault("projects", {}).update({
+                HUB: {"monthly_usd": 1000.0, "action": "hard_cap"},
+                "spoke-001": {"monthly_usd": 1000.0, "action": "hard_cap"},
+            }), d)[1])
+            gcp.rest_calls.clear()
+            enf_pc = spend_caps.enforce_project_caps(_admin_ctx(app), dry_run=False)
+            self.assertEqual(enf_pc["result"], "noop")
+            pc_gets = [u for m, u, _, _ in gcp.rest_calls if m == "GET" and "gcp-ai-caps-project-cap" in u]
+            # 1 GET per configured project (read_project_cap_state only; never a duplicate apply_project_cap GET!)
+            self.assertEqual(len(pc_gets), 2, pc_gets)
+            crm_gets = [u for m, u, _, _ in gcp.rest_calls if m == "GET" and "cloudresourcemanager.googleapis.com/v3/projects/" in u]
+            self.assertEqual(crm_gets, [])
+
+            # 8) base.Ctx.audit_source in non-central mode caps per-project schema scans at 25 (in parallel)
+            cfg_noncentral = make_test_config(workspace={"project_id": HUB, "audit_project": "", "scan_all_projects": True})
+            app_nc, _ = build_test_app(cfg=cfg_noncentral, gcp=GovernanceFakeGcp())
+            resolved_projects = []
+            app_nc.registry.resolve = lambda proj, ds, prefix, **kw: (resolved_projects.append(proj), None)[1]
+            ctx_nc = _admin_ctx(app_nc)
+            ctx_nc.audit_source(svc_base.VERTEX_INFERENCE_SINK, optional=True)
+            self.assertEqual(len(resolved_projects), svc_base.DEFAULT_REST_FANOUT_LIMIT)
+            self.assertTrue(any(w["code"] == "per_project_datasets_truncated" for w in ctx_nc.warnings))
+
+            # 9) usage.get_user_projects(?include=iam) caps CRM getIamPolicy calls at 25 and caches per project
+            gcp.rest_calls.clear()
+            app.cache.clear()
+            usage.get_user_projects(_admin_ctx(app, path_params={"email": "alice@company.com"},
+                                               params={"include": "iam"}))
+            iam_posts1 = [u for m, u, _, _ in gcp.rest_calls if m == "POST" and ":getIamPolicy" in u]
+            self.assertEqual(len(iam_posts1), 25)
+            # Second call reuses 120s crm_iam_policy cache -> 0 new getIamPolicy calls!
+            usage.get_user_projects(_admin_ctx(app, path_params={"email": "alice@company.com"},
+                                               params={"include": "iam"}))
+            iam_posts2 = [u for m, u, _, _ in gcp.rest_calls if m == "POST" and ":getIamPolicy" in u]
+            self.assertEqual(len(iam_posts2), 25)
+
+            # 10) enforce_job.main completes cleanly & fast at 300 projects with 1 org IAM Deny GET (no 300-project storm)
+            gcp.rest_calls.clear()
+            app.cache.clear()
+            code = enforce_job.main(["--trigger", "scheduler"], app=app, environ={})
+            self.assertEqual(code, 0)
+            deny_gets = [u for u in _deny_gets(gcp) if "gcp-ai-caps-managed" in u]
+            self.assertEqual(len(deny_gets), 1, deny_gets)
+            self.assertIn("organizations%2F123456789012", deny_gets[0])
 
 
 if __name__ == "__main__":
