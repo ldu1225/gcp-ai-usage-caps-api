@@ -348,7 +348,13 @@ class Authenticator:
         if parsed is None:
             raise ApiError("unauthenticated", "Invalid API key format.")
         key_id, secret = parsed
-        doc, _ = self.store.load(API_KEYS_DOC)
+        doc, cached_gen = self.store.load(API_KEYS_DOC)
+        # Lightweight cross-instance generation check (2s TTL) so revoked or newly issued keys
+        # propagate promptly across Cloud Run instances instead of waiting up to READ_TTL_SECONDS.
+        gen_fn = getattr(self.store, "generation", None)
+        live_gen = gen_fn(API_KEYS_DOC) if callable(gen_fn) else None
+        if live_gen is not None and live_gen != cached_gen:
+            doc, _ = self.store.load(API_KEYS_DOC, fresh=True)
         hit = None
         for rec in doc.get("keys") or []:
             if isinstance(rec, dict) and rec.get("id") == key_id:

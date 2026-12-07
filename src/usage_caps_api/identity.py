@@ -95,13 +95,17 @@ def parse(value) -> Principal | None:
         return found if found is not None else Principal(OTHER, raw, raw)
     if _SA_PREFIX_RE.match(raw):
         email = raw.split(":", 1)[1].strip().lower()
-        return Principal(SERVICE_ACCOUNT, email, email)
+        if _SA_EMAIL_RE.match(email):
+            return Principal(SERVICE_ACCOUNT, email, email)
+        return Principal(OTHER, raw, raw)
     candidate = _USER_PREFIX_RE.sub("", raw).strip()
     if ":" in candidate.partition("@")[0]:
         return Principal(OTHER, raw, raw)
     email = candidate.lower()
     if email.endswith(".gserviceaccount.com") and "@" in email:
-        return Principal(SERVICE_ACCOUNT, email, email)
+        if _SA_EMAIL_RE.match(email):
+            return Principal(SERVICE_ACCOUNT, email, email)
+        return Principal(OTHER, raw, raw)
     if EMAIL_RE.match(email):
         return Principal(GOOGLE_USER, email, email)
     return Principal(OTHER, raw, raw)

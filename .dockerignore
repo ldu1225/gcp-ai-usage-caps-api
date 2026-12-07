@@ -1,0 +1,24 @@
+# Exclude everything by default; allowlist only what Dockerfile copies.
+*
+!Dockerfile
+!requirements.txt
+!config.yaml
+!openapi.yaml
+!src/
+!src/**
+
+# Never ship bytecode caches, local configs, secrets or test artifacts inside src/
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store
+config.local.yaml
+.env
+.env.*
+deploy*.env
+terraform/
+*.tfstate*
+e2e-report-*.md
+tests/
+data/
+.venv/
+.git/

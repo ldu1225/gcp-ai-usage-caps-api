@@ -1,0 +1,22 @@
+# Exclude local configs, secrets, Terraform state, VCS history, and tests from Cloud Build source uploads.
+.git/
+.gitignore
+.github/
+.venv/
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store
+config.local.yaml
+.env
+.env.*
+deploy*.env
+terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+e2e-report-*.md
+tests/
+docs/
+examples/
+data/
+~/
