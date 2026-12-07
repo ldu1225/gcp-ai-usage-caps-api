@@ -493,7 +493,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
+CAPS_API_REF=v1.5.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.5.1/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 

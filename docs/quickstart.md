@@ -186,7 +186,7 @@ gcloud projects get-iam-policy "$HUB" --flatten="bindings[].members" \
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
+CAPS_API_REF=v1.5.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.5.1/scripts/install.sh) \
   --preflight-only --project "$HUB" --region "$REGION" ${SPOKES:+--managed-projects "$SPOKES"}
 ```
 
@@ -207,7 +207,7 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
+CAPS_API_REF=v1.5.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.5.1/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --grant-org-roles \
   ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
@@ -217,7 +217,7 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
+CAPS_API_REF=v1.5.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.5.1/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --grant-org-roles \
   --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
@@ -236,7 +236,7 @@ source ~/caps-quickstart.env
 BASE=$(gcloud run services describe gcp-ai-usage-caps-api --region "$REGION" --project "$HUB" --format 'value(status.url)')
 echo "export BASE=\"$BASE\"" >> ~/caps-quickstart.env && echo "$BASE"
 
-curl -s "$BASE/v1/health"; echo                # {"status":"ok","version":"1.4.12", ...}
+curl -s "$BASE/v1/health"; echo                # {"status":"ok","version":"1.5.1", ...}
 
 ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project="$HUB")
 curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN" \
@@ -311,7 +311,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 설치는 배포 전에 `GET /v1/health`와, 발급한 키로 `GET /v1/caps/policy`가 되는지 먼저 확인합니다.
 
-**연결 확인**: 대시보드 상단 바의 **데이터 소스** 아이콘 > **Caps API** 항목이 `연결됨 · 버전 1.4.12`이면 성공입니다.
+**연결 확인**: 대시보드 상단 바의 **데이터 소스** 아이콘 > **Caps API** 항목이 `연결됨 · 버전 1.5.1`이면 성공입니다.
 **Antigravity 통제** 화면에 정책(예: `US$1 · 월별 · Asia/Seoul`)과 `마지막 실행: N분 전 · 성공`이 보이면 집행까지 연결된 것입니다.
 
 키를 새로 바꾸려면 같은 명령에 `--rotate-caps-api-key`를 붙여 다시 실행합니다.
@@ -458,7 +458,7 @@ unset ADMIN H
 ```bash
 sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.4.12/scripts/install.sh) \
+CAPS_API_REF=v1.5.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.5.1/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
@@ -477,7 +477,7 @@ CAPS_API_REF=v1.4.12 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-c
 
 ### 11.3 버전 올리기
 
-2단계 설치 명령의 `v1.4.12`(두 군데)을 새 릴리스 번호로 바꿔 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
+2단계 설치 명령의 `v1.5.1`(두 군데)을 새 릴리스 번호로 바꿔 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
 릴리스 노트: [CHANGELOG.md](../CHANGELOG.md).
 
 ### 11.4 삭제
