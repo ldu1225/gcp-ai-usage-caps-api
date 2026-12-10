@@ -180,6 +180,7 @@ CATALOG = {
             "cat > installer-ingress.yaml <<'YAML'\n- ingressFrom:\n    identities:\n    - {member}\n    sources:\n"
             "    - accessLevel: \"*\"\n  ingressTo:\n    operations:\n{services_yaml}    resources:\n"
             "    - projects/{project_number}\nYAML",
+            "# 최소 권한: 가능하면 accessLevel 을 사내 액세스 수준으로, method 를 필요한 것으로 좁히세요(설치 후 규칙 제거 가능)",
             "# 주의: --set-ingress-policies 는 기존 인그레스 규칙을 대체합니다. 기존 규칙과 합친 파일로 적용하세요.",
             "gcloud access-context-manager perimeters describe {perimeter} --policy={policy_id} --format=yaml",
             "gcloud access-context-manager perimeters update {perimeter} --policy={policy_id} "
@@ -1081,6 +1082,21 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
     return mask("\n".join(out)) + "\n"
 
 
+def _short(text: str, width: int = 110) -> str:
+    """First sentence (up to the first '. ' / ': ' / '다. ') of TEXT, ending with '…' when it is longer than WIDTH."""
+    text = " ".join(str(text or "").split())
+    m = re.search(r"(다\.|\.|:)(\s|$)", text)
+    if m and m.end() >= 20:
+        first = text[:m.start() + len(m.group(1))].rstrip(":")
+        text = first if len(first) < len(text) else text
+    if len(text) > width:
+        cut = text[:width - 1]
+        if " " in cut[width // 2:]:
+            cut = cut[:cut.rindex(" ")]
+        text = cut.rstrip(" ,·(") + "…"
+    return text
+
+
 def render_box(m: dict, path: str, lang: str = "ko") -> str:
     ko = lang == "ko"
     T = (lambda k, e: k if ko else e)
@@ -1090,18 +1106,18 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
     if m["auto"]:
         out.append("  %s (%d)" % (T("자동으로 처리한 것", "Handled automatically"), len(m["auto"])))
         for a in m["auto"][:6]:
-            out.append("   · %s" % a[:150])
+            out.append("   · %s" % _short(a))
         if len(m["auto"]) > 6:
             out.append("   · ... %s" % T("리포트 2장 참고", "see the report"))
     if m["warnings"]:
         out.append("  %s (%d)" % (T("경고", "Warnings"), len(m["warnings"])))
         for w in m["warnings"][:4]:
-            out.append("   · %s" % w[:150])
+            out.append("   · %s" % _short(w))
     if m["blockers"]:
         out.append("  %s (%d)" % (T("조치가 필요한 항목", "Action required"), len(m["blockers"])))
         for i, it in enumerate(m["blockers"], 1):
             out.append("   %d. [%s] %s" % (i, it["owner_label"], it["title"]))
-            out.append("      %s" % it["cause"][:200])
+            out.append("      %s" % _short(it["cause"], 160))
         if m["mails"]:
             out.append("  %s: %s" % (T("담당자별 요청 메일 초안", "Mail drafts"),
                                      ", ".join(x["owner_label"] for x in m["mails"])))
