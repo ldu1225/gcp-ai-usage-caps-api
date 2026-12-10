@@ -16,6 +16,15 @@ SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+# Every installer run ends with an install report (install-report-*.md in the starting directory); script tests write
+# theirs to a temporary directory instead of the checkout.
+if not os.environ.get("INSTALL_GUIDE_REPORT_DIR"):
+    import atexit
+    import shutil
+    import tempfile
+    os.environ["INSTALL_GUIDE_REPORT_DIR"] = tempfile.mkdtemp(prefix="caps-test-reports-")
+    atexit.register(shutil.rmtree, os.environ["INSTALL_GUIDE_REPORT_DIR"], True)
+
 from usage_caps_api import config  # noqa: E402
 from usage_caps_api.app import App  # noqa: E402
 from usage_caps_api.gcp import GcpError, QueryResult  # noqa: E402

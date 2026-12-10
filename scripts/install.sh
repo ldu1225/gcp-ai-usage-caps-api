@@ -14,12 +14,14 @@
 #   3) Every project under a folder:
 #      ... --project HUB_PROJECT --scope-type folder --scope-ids 123456789 --aggregated-sink --grant-org-roles
 #
-#   4) Readiness check only (creates nothing):
+#   4) Readiness check only (creates nothing; exit 0 ready, 1 warnings, 2 blocked, 3 could not run):
 #      ... --preflight-only --project HUB_PROJECT --managed-projects PROJECT_B
 #
 #   5) Log collection setup only (datasets + sinks + Data Access logs):
 #      ... --prepare-only --project HUB_PROJECT --managed-projects PROJECT_B
 set -euo pipefail
+# Every run ends with an install report (install-report-YYYYMMDD-HHMM.md) in the directory it was started from.
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
@@ -34,7 +36,11 @@ Usage:
   scripts/install.sh --project HUB_PROJECT [--managed-projects A,B] [options]
 
 Installer options:
-  --preflight-only          Only run the environment readiness check (nothing is created)
+  --preflight-only          Only run the environment readiness check (nothing is created) and write the install
+                            report with every blocker, its owner and request mail drafts: exit 0 ready, 1 warnings,
+                            2 blocked (needs someone), 3 could not run. Failures the installer fixes itself (APIs, sinks,
+                            grants) are listed as handled automatically, not as blockers
+  --report-format md|json   Install report format (default md); --lang ko|en its language (default ko)
   --prepare-only            Only enable APIs, create/adopt the dataset, sinks, Data Access logs and Gemini Platform
                             inference request metadata logging (--no-vertex-inference-logging to skip it)
 
@@ -113,6 +119,9 @@ fi
 ROOT_DIR="$LOCAL_ROOT"
 # shellcheck source=lib/common.sh
 source "${ROOT_DIR}/scripts/lib/common.sh"
+# Install result report + administrator hand-off guide: written when the install ends, whatever the outcome
+# (prepare.sh and deploy.sh, which this script runs, add to the same report).
+guide_init caps install "$@"
 
 usage() { show_help "${1:-0}"; }
 
@@ -133,10 +142,22 @@ parse_common_args ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
 finalize_args
 
 if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  guide_mode preflight
   ARGS=()
   while IFS= read -r line; do ARGS+=("$line"); done < <(preflight_args)
-  exec "${ROOT_DIR}/scripts/preflight.sh" "${ARGS[@]}"
+  # --install-mode: failures prepare.sh / deploy.sh fix themselves are not blockers of the install.
+  ARGS+=(--install-mode)
+  PF_JSON=""
+  if guide__on; then
+    PF_JSON="${INSTALL_GUIDE_STATE}/preflight-only.json"
+    ARGS+=(--json-output "$PF_JSON")
+  fi
+  PF_RC=0
+  "${ROOT_DIR}/scripts/preflight.sh" "${ARGS[@]}" || PF_RC=$?
+  [[ -z "$PF_JSON" || ! -s "$PF_JSON" ]] || guide__emit pfjson "$PF_JSON"
+  exit "$PF_RC"
 fi
+[[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
 
 run_preflight
 if [[ "$PREPARE_ONLY" != "1" ]]; then

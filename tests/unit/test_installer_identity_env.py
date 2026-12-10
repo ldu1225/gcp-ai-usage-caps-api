@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import support  # noqa: F401  (isolates install reports)
 from usage_caps_api import preflight
 from usage_caps_api.services import readiness_iam, readiness_project
 

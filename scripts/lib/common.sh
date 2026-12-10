@@ -9,10 +9,25 @@
 # Every helper is idempotent (describe -> create|update) and honours DRY_RUN=1 (prints "[dry-run] <command>").
 # shellcheck disable=SC2034  # variables are consumed by the sourcing scripts
 
-log()  { printf '\n==> %s\n' "$*"; }
+# Install result report + administrator hand-off guide (guide_* functions; no-ops until guide_init runs).
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/guide.sh" ]]; then
+  # shellcheck source=guide.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/guide.sh"
+else
+  for _guide_fn in guide_init guide_ctx guide_mode guide_auto guide_warn guide_error guide_step guide_mark_changes \
+      guide_stopped_by_blockers guide_block guide_block_json guide_add_cleanup guide_report guide_warn_hook; do
+    eval "${_guide_fn}() { :; }"
+  done
+  guide_count() { printf '0'; }
+  guide_preflight_exit() { exit 0; }
+  guide__on() { return 1; }
+  unset _guide_fn
+fi
+
+log()  { printf '\n==> %s\n' "$*"; guide_step "$*"; }
 info() { printf '    %s\n' "$*"; }
-warn() { printf '    warning: %s\n' "$*" >&2; }
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() { printf '    warning: %s\n' "$*" >&2; guide_warn_hook "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; guide_error "$*"; exit 1; }
 
 run() {
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
@@ -158,6 +173,10 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --skip-preflight              Do not run the readiness preflight
   --skip-preflight-blockers     Continue even when preflight reports blockers
   --dry-run                     Print commands without changing anything
+  --lang ko|en                  Language of the preflight output and the install report (default ko)
+  --report-format md|json       Install report format (default md). Every install.sh/prepare.sh/deploy.sh run ends
+                                with install-report-YYYYMMDD-HHMM.md in the current directory: status, what was handled
+                                automatically, blockers with owner and exact fix, mail drafts per owner, re-run command
   -h, --help'
 
 need_value() { [[ $# -ge 2 && -n "${2:-}" && "${2:0:2}" != "--" ]] || die "option $1 needs a value"; }
@@ -208,6 +227,7 @@ parse_common_args() {
       --skip-preflight-blockers) SKIP_PREFLIGHT_BLOCKERS=1; shift ;;
       --keep-log-sinks) KEEP_LOG_SINKS=1; shift ;;
       --lang) need_value "$@"; PREFLIGHT_LANG="$2"; shift 2 ;;
+      --report-format) need_value "$@"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage 0 ;;
       *) echo "Unknown option: $1" >&2; usage 2 ;;
@@ -302,6 +322,21 @@ finalize_args() {
   USAGE_SINK="${SERVICE_NAME}-usage-events"
   SUB="${SERVICE_NAME}-usage-events-push"
   ROOT_DIR="${ROOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  guide_caps_context
+}
+
+# guide_caps_context: values the install report fills into its remediation commands.
+guide_caps_context() {
+  guide__on || return 0
+  guide_ctx project "$HUB"
+  guide_ctx region "$REGION"
+  guide_ctx dataset_location "$DATASET_LOCATION"
+  guide_ctx service "$SERVICE_NAME"
+  guide_ctx managed_projects "$MANAGED_PROJECTS"
+  local acct
+  acct="$(gcloud config get-value account 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+  [[ "$acct" == *@* ]] && guide_ctx account "$acct"
+  return 0
 }
 
 # Managed project list: explicit --managed-projects plus projects resolved by preflight under folder/org scope.
@@ -498,8 +533,14 @@ run_preflight() {
   command -v python3 >/dev/null || { warn "python3 not found; skipping preflight"; return 0; }
   log "0. Environment readiness preflight (환경 사전 점검) - nothing is created before it passes"
   env_file="$(mktemp "${TMPDIR:-/tmp}/caps-preflight.XXXXXX")"
+  local -a json_args=()
+  if guide__on; then
+    # The full report (JSON) feeds the install report: blockers with owner and exact fix, adaptations, warnings.
+    json_args=(--json-output "${INSTALL_GUIDE_STATE}/preflight-$$.json")
+  fi
   PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m usage_caps_api.preflight "${args[@]}" \
-    --install-mode --no-strict --env-file "$env_file" || rc=$?
+    --install-mode --no-strict --env-file "$env_file" ${json_args[@]+"${json_args[@]}"} || rc=$?
+  [[ ${#json_args[@]} -eq 0 || ! -s "${json_args[1]}" ]] || guide__emit pfjson "${json_args[1]}"
   load_preflight_env "$env_file"
   export CAPS_API_PREFLIGHT_ENV="$env_file"
   case "$rc" in
@@ -509,9 +550,10 @@ run_preflight() {
         warn "preflight reported blockers; continuing because --skip-preflight-blockers was given"
         return 0
       fi
-      die "preflight found blockers that the installer cannot fix (see [FAIL] above). Nothing was created or changed.
+      guide_stopped_by_blockers
+      die "preflight found blockers that the installer cannot fix (see [FAIL]/[차단] above). Nothing was created or changed.
   Fix them (the remediation script above lists the commands) and re-run, or add --skip-preflight-blockers.
-  [안내] 사전 점검에서 설치를 막는 항목이 발견되어 아무 리소스도 만들지 않았습니다. 위 [FAIL] 항목을 조치한 뒤 다시 실행하세요." ;;
+  [안내] 사전 점검에서 설치를 막는 항목이 발견되어 아무 리소스도 만들지 않았습니다. 위 [차단] 항목을 조치한 뒤 다시 실행하세요." ;;
     *) warn "preflight could not run (exit ${rc}); continuing with runtime fallbacks" ;;
   esac
 }
@@ -564,6 +606,7 @@ _retry_iam_grant() {
   local attempt=1
   while [[ $attempt -le 7 ]]; do
     if "$@" >/dev/null 2>&1; then
+      [[ $attempt -eq 1 ]] || guide_auto "IAM 전파 지연: $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
       return 0
     fi
     sleep $((attempt * 3))
@@ -586,6 +629,7 @@ retry_transient() {
   while :; do
     if "$@" >/dev/null 2>"$err"; then
       rm -f "$err"
+      [[ $attempt -eq 1 ]] || guide_auto "일시 오류: $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
       return 0
     fi
     [[ $attempt -ge 4 ]] && break
@@ -1235,11 +1279,16 @@ YAML
     [[ $rc -eq 0 ]] && break
     if [[ $attempt -lt 4 ]]; then
       warn "Cloud Build failed (attempt ${attempt}/4; new service accounts and IAM bindings can take a minute); retrying in $((attempt * 20))s"
+      guide_auto "Cloud Build 실패 -> IAM 전파 대기 후 자동 재시도 (${attempt}/4)"
       sleep $((attempt * 20))
     fi
   done
   rm -f "$config"
-  [[ $rc -eq 0 ]] || die "container build failed. Check the build log above; or build elsewhere and pass --image IMAGE (or --worker-pool for a private pool)"
+  if [[ $rc -ne 0 ]]; then
+    guide_block cloud_build_failed "gcloud builds submit failed ${attempt} time(s)"
+    guide_stopped_by_blockers
+    die "container build failed. Check the build log above; or build elsewhere and pass --image IMAGE (or --worker-pool for a private pool)"
+  fi
 }
 
 # ---------------------------------------------------------------------------
