@@ -447,6 +447,8 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN"
 ```
 
+Every installer run (success, preflight blockers or an error in the middle) leaves **`install-report-YYYYMMDD-HHMM.md`** in the starting directory: status, what was handled automatically, each blocker with cause, impact, owner (installer, project owner, organization policy admin, VPC-SC admin, network admin, billing admin), the exact fix and how to verify it, **request mail drafts grouped by owner**, the re-run command (secrets masked) and how far the run got (`scripts/teardown.sh`). `--preflight-only` writes the same report (exit 0 ready, 1 warnings, 2 blocked, 3 could not run); failures the installer fixes itself (APIs, sinks, grants) are listed as handled automatically, not as blockers. `--report-format json` and `--lang en` are supported; `INSTALL_GUIDE=0` turns it off.
+
 See [docs/preflight-checklist.md](docs/preflight-checklist.md) for every check.
 
 ## 12. Installation (one-click, Terraform)

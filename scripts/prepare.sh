@@ -15,6 +15,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/common.sh
 source "${ROOT_DIR}/scripts/lib/common.sh"
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
+guide_init caps prepare "$@"
 
 usage() {
   cat <<HELP
@@ -28,6 +30,7 @@ HELP
 init_defaults
 parse_common_args "$@"
 finalize_args
+[[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
 command -v bq >/dev/null || die "bq CLI is required"
 
 run_preflight

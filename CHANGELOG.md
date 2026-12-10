@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+*설치 결과 리포트 + 관리자 핸드오프 가이드 / Install report and administrator hand-off guide*
+
+- **설치 결과 리포트**: `install.sh` / `prepare.sh` / `deploy.sh` 는 성공·차단·중간 오류 어느 경우에도 실행 디렉터리에 `install-report-YYYYMMDD-HHMM.md`(기본 한국어, `--lang en`, `--report-format json`)와 터미널 요약을 남깁니다. 모든 중단 원인을 하나의 카탈로그(리소스 위치, CMEK, 내부 전용 ingress, VPC egress, API 금지, Cloud Build 풀, VPC-SC 경계(identity/service/method), 설치 계정 역할, 결제, 할당량, API 미사용, 권한 거부, Cloud Build 실패, 미분류(마지막 40줄))로 분류해 원인·영향·담당자·조치 명령·확인 방법·재실행 명령과 **담당자별 요청 메일 초안**을 제공합니다. 비밀값은 남기지 않습니다.
+- **`--preflight-only` 리포트 연동**: 사전 점검 결과(JSON, 새 옵션 `preflight --json-output FILE`)를 같은 리포트로 만들고 종료 코드(0/1/2/3)를 그대로 돌려줍니다. 설치 스크립트가 직접 고치는 실패는 `--install-mode` 로 판정해 차단이 아니라 자동 처리 예정으로 분류합니다.
+- **사전 점검 한국어 출력**: `--lang ko`(기본) 텍스트 출력의 상태 표시를 [정상]/[주의]/[차단]/[건너뜀]/[정보]로, 실패 항목마다 담당자를 표시합니다(`--lang en`, json/env 형식은 그대로).
+
 ## [1.5.1] - 2026-12-04
 *엔터프라이즈 조직 규모(50~500+ 프로젝트) 하드닝: `DENY_ATTACHMENT=auto`, 단일 조직 IAM Deny 자동 전환, 500 프로젝트 탐색 및 전 서비스 REST 팬아웃 상한*
 *Enterprise org-scale (50–500+ projects) hardening: `DENY_ATTACHMENT=auto`, automatic single-org IAM Deny attachment, 500-project discovery, and bounded REST fan-out across all services*

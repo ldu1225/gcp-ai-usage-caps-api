@@ -4,7 +4,7 @@
         [--scope-type folder|organization --scope-ids 123,456] [--region R] [--dataset D] [--audit-project P] \
         [--vpc-network N --vpc-subnet S] [--runtime-sa EMAIL] [--enforcer-sa EMAIL] \
         [--format text|json|markdown|env] [--lang ko|en] [--categories apis,orgpolicy,...] \
-        [--strict|--no-strict] [--install-mode] [--output FILE] [--env-file FILE] [--config FILE]
+        [--strict|--no-strict] [--install-mode] [--output FILE] [--env-file FILE] [--json-output FILE] [--config FILE]
 
 Credentials: the gcloud identity the installer uses (GCP_ACCESS_TOKEN or `gcloud auth print-access-token`, which honours
 CLOUDSDK_CORE_ACCOUNT and service-account impersonation); Application Default Credentials through google-auth only when
@@ -28,6 +28,7 @@ import subprocess
 import sys
 
 from . import config
+from . import install_guide
 from .cache import TTLCache
 from .schema import SchemaRegistry
 from .services.base import Ctx
@@ -36,6 +37,7 @@ from .services.readiness_core import CATEGORIES
 from .store import DocStore, MemoryBackend
 
 TAGS = {"pass": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]", "skip": "[SKIP]", "info": "[INFO]"}
+TAGS_KO = {"pass": "[정상]", "warn": "[주의]", "fail": "[차단]", "skip": "[건너뜀]", "info": "[정보]"}
 OVERALL_TEXT = {
     "ready": ("준비 완료", "READY"),
     "ready_with_warnings": ("경고와 함께 준비됨", "READY WITH WARNINGS"),
@@ -101,6 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--client", choices=("auto", "adc", "token"), default="auto")
     p.add_argument("--output", default=None, help="write the formatted report to FILE")
     p.add_argument("--env-file", default=None, help="also write PREFLIGHT_* shell variables to FILE")
+    p.add_argument("--json-output", default=None,
+                   help="also write the full JSON report to FILE (used by the installers' install report)")
     p.add_argument("--no-script", action="store_true", help="omit the remediation script from text output")
     p.add_argument("--verbose", action="store_true", help="also print details of passing checks")
     return p
@@ -270,10 +274,14 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
     out.append("-" * 78)
     label = OVERALL_TEXT.get(report.get("overall"), ("?", "?"))
     out.append("%s: %s" % ("종합 결과" if ko else "Overall", label[0] if ko else label[1]))
-    out.append("OK %d / WARN %d / FAIL %d / SKIP %d / INFO %d   (%s %d, %s %d)" % (
-        s.get("pass", 0), s.get("warn", 0), s.get("fail", 0), s.get("skip", 0), s.get("info", 0),
-        "차단" if ko else "blocking", s.get("blocking", 0),
-        "자동조치불가" if ko else "not auto-fixable", s.get("blocking_unfixable", 0)))
+    if ko:
+        out.append("정상 %d / 주의 %d / 실패 %d / 건너뜀 %d / 정보 %d   (차단 %d, 자동조치불가 %d)" % (
+            s.get("pass", 0), s.get("warn", 0), s.get("fail", 0), s.get("skip", 0), s.get("info", 0),
+            s.get("blocking", 0), s.get("blocking_unfixable", 0)))
+    else:
+        out.append("OK %d / WARN %d / FAIL %d / SKIP %d / INFO %d   (blocking %d, not auto-fixable %d)" % (
+            s.get("pass", 0), s.get("warn", 0), s.get("fail", 0), s.get("skip", 0), s.get("info", 0),
+            s.get("blocking", 0), s.get("blocking_unfixable", 0)))
     adapt = report.get("adaptations") or {}
     if adapt:
         out.append("%s: %s" % ("설치 자동 대응" if ko else "Installer adaptations",
@@ -289,7 +297,11 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         out.append("%s (%d):" % ("설치를 막는 항목 - 직접 조치 필요" if ko else "Blocking - action required by you",
                                  len(blockers)))
         for pid, c in blockers:
-            out.append("  [FAIL] %s @%s  (%s)" % (_title(c, lang), pid, c["id"]))
+            if ko:
+                owner = install_guide.owner_label(owner_of_check(c["id"]), "ko")
+                out.append("  [차단] %s @%s  (%s, 담당자: %s)" % (_title(c, lang), pid, c["id"], owner))
+            else:
+                out.append("  [FAIL] %s @%s  (%s)" % (_title(c, lang), pid, c["id"]))
             for cmd in ((c.get("remediation") or {}).get("commands") or [])[:4]:
                 out.append("         $ %s" % cmd.splitlines()[0])
     out.append("")
@@ -308,11 +320,24 @@ def blocking_items(report: dict, *, install_mode: bool = False) -> list:
             and not (install_mode and c.get("auto_fixable"))]
 
 
+def owner_of_check(cid: str) -> str:
+    """Owner (install_guide.OWNERS key) of a failed readiness check: who has to act on it."""
+    entry = install_guide.CATALOG.get(install_guide.catalog_for_check(cid)) or {}
+    over = ((entry.get("product") or {}).get("caps") or {})
+    return over.get("owner") or entry.get("owner") or "installer"
+
+
 def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool = False) -> list[str]:
-    head = "  %s %s%s" % (TAGS.get(c["status"], "[?]"), _title(c, lang), (" @%s" % project) if project else "")
+    tags = TAGS_KO if lang == "ko" else TAGS
+    head = "  %s %s%s" % (tags.get(c["status"], "[?]"), _title(c, lang), (" @%s" % project) if project else "")
     lines = [head + "  (%s)" % c["id"]]
     if c.get("detail") and (verbose or c["status"] != "pass"):
         lines.append("         %s" % c["detail"])
+    if lang == "ko" and c["status"] == "fail":
+        if c.get("auto_fixable"):
+            lines.append("         담당자: 설치자 (설치 스크립트가 자동 조치)")
+        else:
+            lines.append("         담당자: %s" % install_guide.owner_label(owner_of_check(c["id"]), "ko"))
     if c["status"] in ("fail", "warn"):
         for cmd in ((c.get("remediation") or {}).get("commands") or [])[:3]:
             first = cmd.splitlines()[0] if cmd else ""
@@ -484,6 +509,11 @@ def main(argv=None) -> int:
         with open(args.env_file, "w", encoding="utf-8") as fh:
             fh.write("\n".join(env_lines(report)) + "\n")
         os.chmod(args.env_file, 0o600)
+    if args.json_output:
+        doc = dict(report, _install_mode=bool(args.install_mode))
+        with open(args.json_output, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, default=str)
+        os.chmod(args.json_output, 0o600)
     return exit_code(report, strict=strict, install_mode=args.install_mode)
 
 

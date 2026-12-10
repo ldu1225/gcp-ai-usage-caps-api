@@ -440,6 +440,8 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN"
 ```
 
+설치 명령은 끝날 때마다(성공, 사전 점검 차단, 중간 오류 모두) 실행한 디렉터리에 **`install-report-YYYYMMDD-HHMM.md`** 를 남깁니다: 상태(✅ 완료 / ⚠ 완료(경고 n) / ⛔ 중단(조치 필요 n)), 자동으로 처리한 것, 막힌 항목별 원인·영향·담당자(설치자·프로젝트 소유자·조직 정책 관리자·보안(VPC-SC)·네트워크·결제 관리자)·정확한 조치 명령·확인 방법, **담당자별 요청 메일 초안**, 그대로 복사하는 재실행 명령(비밀값 `****`), 어디까지 만들었는지(`scripts/teardown.sh`). `--preflight-only` 도 같은 리포트를 만들며(종료 코드 0 준비 완료, 1 경고, 2 차단, 3 실행 불가), 설치 스크립트가 직접 고치는 항목(API 활성화, 싱크, 권한 부여)은 차단이 아니라 "자동 처리 예정"으로 분류합니다. `--report-format json`, `--lang en` 을 지원하고 `INSTALL_GUIDE=0` 으로 끌 수 있습니다.
+
 전체 항목은 [docs/preflight-checklist.md](docs/preflight-checklist.md)를 참고하세요.
 
 ## 12. 설치 (원클릭 · Terraform)
