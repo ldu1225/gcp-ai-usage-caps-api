@@ -119,6 +119,17 @@ flowchart TD
 > [!NOTE]
 > 복구는 자동 정지/만료 레코드만 지우며, 같은 부착점에 유효한 수동 차단·차단 규칙이 있으면 다시 계산 과정에서 그대로 남습니다(우발적 해제 방지).
 
+### 3.4 고아 Deny 항목 재조정 (v1.6.2)
+
+* **원장(`deny_ledger`)**: 관리형 규칙을 쓴 모든 부착점(조직·폴더·프로젝트)을 쓰기 **전에** 기록합니다. 그 부착점의 관리형 정책이 사라지면 원장에서 빠집니다.
+* **읽는 범위**: 상태 조회는 스코프 부착점 + 현재 레코드의 프로젝트 + 원장 부착점을, 집행(`POST /v1/caps/enforce`, Enforcer Job, 해제)은 여기에 **관리 프로젝트 전부**(25개 이하, 초과 시 허브)를 더해 읽습니다. 읽지 못한 보조 부착점(429·권한)은 G1을 실패시키지 않고 다음 실행에서 다시 시도합니다.
+* **레코드 기준 재계산**: 부착점마다 현재 레코드(수동 차단, 차단 규칙, 유효한 자동 정지, 이번 실행의 추가)가 정당화하지 않는 관리형 항목은 제거합니다. 레코드가 전혀 없는 항목은 사용량 기반 복구가 아니므로 G3 경고여도 보류하지 않습니다(`plan.restore`).
+* **동시 실행**: Enforcer Job은 상태 버킷의 리스(`enforcer_lease`)로 한 번에 하나만 실행됩니다. 실행 중에 시작된 Job은 `rerun`만 남기고 종료(`result=coalesced`)하며, 실행 중인 Job이 한 사이클을 더 돕니다. 쓰기는 412/409(동시 쓰기) 시 최신 정책을 다시 읽어 **우리 변경분만** 다시 적용하고(최대 5회), 429·5xx는 지수 백오프로 재시도합니다.
+
+### 3.5 해제 전파 상태 (`restoring`)
+
+IAM Deny 항목 제거도 최종 일관성이라 실제 접근 복구는 보통 1–2분, 동시 쓰기 시 최대 약 5분 걸립니다. 상태 API(`GET /v1/caps/users[/{email}]`)는 이 동안 `enforcement_status: "restoring"`과 `restore_propagation`(`state`: `pending_removal`=레코드는 없어졌고 Enforcer가 항목을 아직 지우지 않음 / `propagating`=항목 제거 후 IAM 전파 중, `expected_effective_by`, `max_effective_by`)을 반환합니다. 해제 응답(`POST /v1/users/{email}/unblock`, `POST /v1/groups/{id}/unblock`)에도 같은 `restore_propagation`이 들어 있고, `GET /v1/caps/policy`의 `enforcement_latency.max_unblock_seconds`(300)로 안내할 수 있습니다. 이미 해제된 대상을 다시 해제하면(`had_block: false`) 웹훅을 보내지 않습니다.
+
 ## 4. 안전 게이트 G1–G7 (자동 차단 오작동 방지)
 
 | 게이트 | 내용 | 실패 시 |

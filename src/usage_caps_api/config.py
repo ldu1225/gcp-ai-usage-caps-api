@@ -304,19 +304,59 @@ def is_public_ip(host: str) -> bool:
     return True
 
 
+_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$")
+_DOTTED_QUAD_RE = re.compile(r"^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$")
+# Webhook / outbound HTTPS ports: the standard TLS ports only (no probing of SSH / internal admin ports).
+ALLOWED_HTTPS_PORTS = frozenset((None, 443, 8443))
+
+
+def resolve_public_ips(host: str) -> tuple[list[str], str | None]:
+    """Resolves `host` once. Returns (addresses, None) when EVERY address is public, ([], reason) otherwise. reason is
+    'non_public' (some address is private / loopback / link-local / metadata ...) or 'unresolvable'."""
+    clean = str(host or "").strip("[]").rstrip(".")
+    if not clean:
+        return [], "unresolvable"
+    try:
+        ip = ipaddress.ip_address(clean)
+        return ([str(ip)], None) if _is_public_address(ip) else ([], "non_public")
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return [], "unresolvable"
+    out = []
+    for info in infos or ():
+        try:
+            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        except ValueError:
+            return [], "non_public"
+        if not _is_public_address(ip):
+            return [], "non_public"
+        if str(ip) not in out:
+            out.append(str(ip))
+    return (out, None) if out else ([], "unresolvable")
+
+
 def valid_https_url(url: str, *, check_dns: bool = False) -> bool:
     if not isinstance(url, str) or len(url) > 2048 or CONTROL_RE.search(url):
         return False
     try:
         parsed = urllib.parse.urlparse(url)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         return False
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         return False
+    if port not in ALLOWED_HTTPS_PORTS:
+        return False
     host = parsed.hostname.strip("[]").rstrip(".").lower()
     if not host or host in ("localhost", "metadata.google.internal", "metadata") \
             or host.endswith(".local") or host.endswith(".internal") or host.endswith(".localhost"):
+        return False
+    if _NUMERIC_HOST_RE.match(host) and not _DOTTED_QUAD_RE.match(host):
+        # WS3-09: shorthand / octal / hex IPv4 forms (127.1, 0177.0.0.1, 0x7f.1, 2130706433) are resolved by the
+        # C library to private addresses; never accept them as host names.
         return False
     try:
         ip = ipaddress.ip_address(host)

@@ -41,6 +41,7 @@ EXPORT_GROUP_BY = DIMENSIONS
 GRANULARITIES = {"hour": dt.timedelta(hours=1), "day": dt.timedelta(days=1)}
 MAX_WINDOW = {"hour": dt.timedelta(days=31), "day": dt.timedelta(days=400)}
 SETTLE_DELAY = dt.timedelta(minutes=15)       # Cloud Logging -> BigQuery sink delivery delay we treat as "not final"
+EXPORT_MAX_AGE_DAYS = 400
 EXPORT_ID_RE = re.compile(r"^usage-facts-hourly-(\d{4}-\d{2}-\d{2})$")
 REASONING_RE = re.compile(r"-(minimal|low|medium|high|max)$")
 LONG_RENAMES = {"long_requests": "long_context_requests", "long_input_tokens": "long_context_input_tokens",
@@ -759,6 +760,10 @@ def download_export(ctx):
     now = dt.datetime.now(UTC)
     if day > now.date():
         raise ApiError("not_found", "This export period has not started yet.", status=404)
+    if (now.date() - day).days > EXPORT_MAX_AGE_DAYS:
+        # WS3-02: same window as GET /v1/usage/exports (an export that is never listed is not downloadable either).
+        raise ApiError("not_found", "This export period is outside the %d-day export window." % EXPORT_MAX_AGE_DAYS,
+                       status=404)
     start = dt.datetime.combine(day, dt.time.min, tzinfo=UTC)
     res = compute_facts(ctx, start, start + dt.timedelta(days=1), "hour", EXPORT_GROUP_BY,
                         fresh=_bool(ctx.params.get("fresh"), False), include_billing=True)

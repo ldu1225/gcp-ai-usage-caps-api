@@ -86,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--service-name", default=None)
     p.add_argument("--org-id", default=None)
     p.add_argument("--quota-project", default=None, help="project billed for API reads (default: hub)")
+    p.add_argument("--quota-contact-email", default=None,
+                   help="QUOTA_CONTACT_EMAIL the deployment will use (given or kept from the running service)")
     p.add_argument("--deny-attachment", choices=("projects", "scope", "auto"), default=None)
     p.add_argument("--enforcement-backend", choices=config.ENFORCEMENT_BACKENDS, default=None)
     p.add_argument("--discovery-locations", default="", help="extra Discovery Engine locations (comma-separated)")
@@ -149,6 +151,10 @@ def build_config(args) -> dict:
         caps["deny_attachment"] = args.deny_attachment
     if args.enforcement_backend:
         caps["enforcement_backend"] = args.enforcement_backend
+    qce = (getattr(args, "quota_contact_email", None) or "").strip()
+    if qce and config.valid_email(qce):
+        # WS2-03: check the value the deployment will really use (flag or inherited from the running service).
+        cfg["quotas"]["contact_email"] = qce
     cfg["storage"]["backend"] = "memory"
     return config.finalize(cfg)
 

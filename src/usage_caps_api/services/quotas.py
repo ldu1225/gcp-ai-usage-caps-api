@@ -321,7 +321,11 @@ def patch_project_limit(ctx) -> dict:
     body = dict(ctx.body or {})
     if "value" not in body:
         raise ApiError("bad_request", "Field 'value' is required.")
-    body["requested_value"] = body.pop("value")
+    val = body.pop("value")
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 10 ** 15:
+        # WS3-08: name the field the caller sent (the message used to say 'requested_value').
+        raise ApiError("bad_request", "Field 'value' must be a non-negative integer.")
+    body["requested_value"] = val
     return _submit(ctx, row, body)
 
 

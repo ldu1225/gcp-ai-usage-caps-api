@@ -491,6 +491,9 @@ def get_readiness(ctx) -> dict:
     project = (ctx.params.get("project") or "").strip().lower() or None
     if project and not config.valid_project(project):
         raise ApiError("bad_request", "Invalid 'project' parameter.")
+    if project and project not in ctx.all_projects:
+        # WS3-02: an unmanaged project is 403 on every endpoint (was 400 here, 404 / 200 elsewhere).
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project)
     refresh = str(ctx.params.get("refresh") or "").strip().lower() in _TRUE
     report, age = (None, None) if refresh else _cached(ctx, _ttl(ctx))
     if report is None:
@@ -500,7 +503,7 @@ def get_readiness(ctx) -> dict:
     else:
         cached = True
     if project and project not in [p.get("project_id") for p in report.get("projects") or []]:
-        raise ApiError("bad_request", "Project '%s' is not in the configured workspace scope." % project)
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project)
     out = filter_report(report, project)
     out = dict(out)
     out["cached"] = cached

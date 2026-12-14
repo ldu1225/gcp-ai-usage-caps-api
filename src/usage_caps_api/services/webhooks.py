@@ -10,12 +10,16 @@ Deliveries are signed with HMAC-SHA256:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import hmac
 import json
 import logging
 import re
 import secrets
+import socket
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 from .. import config
@@ -85,6 +89,16 @@ def create_webhook(ctx) -> dict:
     if not isinstance(raw_url, str) or not config.valid_https_url(raw_url.strip(), check_dns=False):
         raise ApiError("bad_request", "Field 'url' must be a valid public HTTPS URL.")
     url = raw_url.strip()
+    # WS3-09: resolve now as well. A host that resolves to a private / loopback / link-local / metadata address
+    # (169.254.169.254.nip.io, an internal DNS name) is refused at registration; an unresolvable host is accepted with a
+    # warning (DNS may not exist yet) - every delivery re-resolves, re-checks and connects only to the checked address.
+    _addrs, why = config.resolve_public_ips(urllib.parse.urlparse(url).hostname or "")
+    if why == "non_public":
+        raise ApiError("bad_request", "Field 'url' must be a valid public HTTPS URL (the host resolves to a "
+                                      "non-public address).")
+    if why == "unresolvable":
+        ctx.warn("webhooks", "webhook_host_unresolved",
+                 "The webhook host does not resolve yet; deliveries fail until it resolves to a public address.")
     raw_name = body.get("name")
     if raw_name is not None and not isinstance(raw_name, str):
         raise ApiError("bad_request", "Field 'name' must be a string.")
@@ -163,12 +177,43 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection to an address that was resolved and checked beforehand (no second DNS lookup between the
+    SSRF check and the connect: DNS rebinding / TOCTOU). TLS still verifies the certificate for the host name."""
+
+    def __init__(self, host: str, pinned_ip: str, **kwargs):
+        super().__init__(host, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
 def _default_sender(url: str, body: bytes, headers: dict) -> int:
-    if not config.valid_https_url(url, check_dns=True):
+    if not config.valid_https_url(url, check_dns=False):
         raise ValueError("webhook URL failed public IP check")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with _NO_REDIRECT_OPENER.open(req, timeout=DELIVERY_TIMEOUT_SECONDS) as resp:  # nosec B310
-        return int(getattr(resp, "status", 200))
+    parsed = urllib.parse.urlparse(url)
+    addrs, why = config.resolve_public_ips(parsed.hostname or "")
+    if not addrs:
+        raise ValueError("webhook URL failed public IP check (%s)" % why)
+    conn = _PinnedHTTPSConnection(parsed.hostname, addrs[0], port=parsed.port or 443,
+                                  timeout=DELIVERY_TIMEOUT_SECONDS)
+    try:
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if 300 <= status < 400:
+            # Redirects are never followed (a registered endpoint must not bounce us to an internal address).
+            raise ValueError("webhook redirect blocked (HTTP %s)" % status)
+        if status >= 400:
+            raise urllib.error.HTTPError(url, status, resp.reason, resp.headers, None)
+        return status
+    finally:
+        conn.close()
 
 
 def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[dict]:

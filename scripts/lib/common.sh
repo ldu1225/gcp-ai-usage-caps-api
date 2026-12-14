@@ -506,6 +506,15 @@ preflight_args() {
   [[ -n "$VPC_EGRESS" ]] && args+=(--vpc-egress "$VPC_EGRESS")
   [[ -n "$ORG_ID" ]] && args+=(--org-id "$ORG_ID")
   [[ "${GRANT_ORG_ROLES:-0}" == "1" ]] && args+=(--grant-org-roles)
+  # WS2-03: the preflight runs before deploy.sh inherits settings from the running service, so it judged an upgrade
+  # without --quota-contact-email as "QUOTA_CONTACT_EMAIL is empty" although the deployed value is kept. Pass the value
+  # the deployment will use: the flag, else the running service's (a read-only describe; empty on a first install).
+  local qce="${QUOTA_CONTACT_EMAIL:-}"
+  if [[ -z "$qce" && "${DRY_RUN:-0}" != "1" ]]; then
+    [[ -n "$CURRENT_SERVICE_ENV" ]] || load_current_service_env
+    qce="$(current_service_env QUOTA_CONTACT_EMAIL)"
+  fi
+  [[ "$qce" =~ ^[^[:space:]\|\'\"]+@[^[:space:]\|\'\"]+$ ]] && args+=(--quota-contact-email "$qce")
   args+=(--runtime-sa "$API_SA" --enforcer-sa "$ENFORCER_SA")
   printf '%s\n' "${args[@]}"
 }

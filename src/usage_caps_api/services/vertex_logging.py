@@ -106,7 +106,7 @@ def get_handler(ctx) -> dict:
     """GET /v1/projects/{project_id}/vertex-logging"""
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if project not in ctx.all_projects:
-        raise ApiError("not_found", "Project '%s' is not a managed project of this hub." % project)
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     return dict({"object": "vertex_inference_logging"}, **status(ctx, project, fresh=fresh))
 
@@ -115,7 +115,7 @@ def enable_handler(ctx) -> dict:
     """POST /v1/projects/{project_id}/vertex-logging/enable {dryRun?: bool}"""
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if project not in ctx.all_projects:
-        raise ApiError("not_found", "Project '%s' is not a managed project of this hub." % project)
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project)
     body = ctx.body or {}
     dry_run = body.get("dryRun", body.get("dry_run", False))
     if not isinstance(dry_run, bool):

@@ -53,8 +53,14 @@ class AuthAndCliTests(unittest.TestCase):
     def test_expired_api_key_rejected(self):
         app, _ = build_test_app()
         created = auth.create_api_key(
-            app.store, name="expired-key", scopes=["usage:read"], expires_at="2020-01-01T00:00:00Z",
+            app.store, name="expired-key", scopes=["usage:read"], expires_at="2099-01-01T00:00:00Z",
         )
+
+        def _age(doc):  # the key expired after it was issued (issuing an expired key is refused)
+            for k in doc.get("keys") or []:
+                k["expires_at"] = "2020-01-01T00:00:00Z"
+            return doc
+        app.store.mutate(auth.API_KEYS_DOC, _age)
         with LiveTestServer(app) as srv:
             st, body, _ = srv.request("GET", "/v1/usage/users", token=created["key"])
             self.assertEqual(st, 401)

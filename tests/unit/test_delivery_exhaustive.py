@@ -96,9 +96,9 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
             for m in methods:
                 if m.lower() in ("get", "post", "put", "patch", "delete"):
                     openapi_ops.add((m.upper(), path))
-        router_ops = set(ROUTER.routes()) | {("GET", "/v1/openapi.yaml")}
+        router_ops = set(ROUTER.routes()) | {("GET", "/v1/openapi.yaml"), ("GET", "/v1/openapi.json")}
         self.assertEqual(router_ops, openapi_ops, "Router and openapi.yaml operation drift detected!")
-        self.assertEqual(len(router_ops), 105)
+        self.assertEqual(len(router_ops), 106)  # + GET /v1/openapi.json (documented, QA WS3-05)
 
         # Create one scoped key per non-admin scope
         scope_keys = {}
@@ -461,12 +461,23 @@ class DeliveryBugRegressionsTests(unittest.TestCase):
                                        body={"name": bad, "scopes": ["usage:read"]})
                 self.assertEqual(st, 400)
 
-            # Expired key shows status="expired" in list and fails auth with 401
+            # Issuing a key that is already expired is refused (QA WS3-06) ...
             past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            st, _, _ = srv.request("POST", "/v1/admin/api-keys", token=ADMIN,
+                                   body={"name": "expired-test", "scopes": ["usage:read"], "expires_at": past})
+            self.assertEqual(st, 400)
+            # ... a key that expires later shows status="expired" in the list and fails auth with 401
+            soon = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
             st, created, _ = srv.request("POST", "/v1/admin/api-keys", token=ADMIN,
-                                         body={"name": "expired-test", "scopes": ["usage:read"], "expires_at": past})
+                                         body={"name": "expired-test", "scopes": ["usage:read"], "expires_at": soon})
             self.assertEqual(st, 201)
-            self.assertEqual(created["status"], "expired")
+
+            def _age(doc):
+                for k in doc.get("keys") or []:
+                    if k.get("id") == created["id"]:
+                        k["expires_at"] = past
+                return doc
+            app.store.mutate(auth.API_KEYS_DOC, _age)
             st, listed, _ = srv.request("GET", "/v1/admin/api-keys", token=ADMIN)
             self.assertEqual(st, 200)
             rec = next(k for k in listed["data"] if k["id"] == created["id"])

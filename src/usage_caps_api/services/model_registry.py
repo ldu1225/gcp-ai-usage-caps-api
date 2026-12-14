@@ -51,6 +51,9 @@ LAUNCH_STAGES = {
 _PUBLISHER_HINTS: dict[str, str] = {}
 
 
+MODEL_STAGES = ("ga", "preview", "private_preview", "experimental", "deprecated")
+
+
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -514,6 +517,12 @@ def _observed_usage(ctx, days: int = 30) -> dict[str, dict]:
 def list_models(ctx) -> dict:
     """GET /v1/models?publisher=&surface=&stage=&source=&q=&include=usage,access&project=&limit=&cursor="""
     from . import caps as caps_svc
+    from ..httpkit import validate_enum_param
+    validate_enum_param(ctx.params, "stage", MODEL_STAGES)
+    validate_enum_param(ctx.params, "include", ("usage", "access"), multi=True)
+    raw_surface = config.normalize_service(ctx.params.get("surface") or "")
+    if raw_surface and raw_surface not in config.VALID_SERVICES:
+        raise ApiError("bad_request", "Parameter 'surface' must be one of: %s." % ", ".join(config.VALID_SERVICES))
     refresh = str(ctx.params.get("refresh") or "").lower() in ("1", "true")
     catalog = load_catalog(ctx, refresh=refresh)
     pricing = pricing_svc.resolve_pricing(ctx, caps_svc.effective_policy(ctx))

@@ -509,3 +509,16 @@ class BaseHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ApiError("bad_request", "Request body exceeds maximum size of %d bytes." % limit)
         return self.rfile.read(length) if length else b""
+
+
+def validate_enum_param(params: dict, name: str, allowed, *, multi: bool = False) -> None:
+    """WS3-03: 400 for a query value outside the documented enum (comma-separated lists when multi=True) instead of
+    silently ignoring the filter (a typo used to look like "no data")."""
+    raw = str((params or {}).get(name) or "").strip().lower()
+    if not raw:
+        return
+    vals = [v.strip() for v in raw.split(",") if v.strip()] if multi else [raw]
+    bad = [v for v in vals if v not in allowed]
+    if bad:
+        raise ApiError("bad_request", "Parameter '%s' has an unsupported value '%s'. Allowed: %s."
+                       % (name, bad[0], ", ".join(sorted(allowed))))

@@ -149,6 +149,11 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None) -> dict:
 # Validation helpers
 # ---------------------------------------------------------------------------
 
+def caps_text(body: dict, key: str, max_len: int) -> str:
+    from . import caps as caps_svc
+    return caps_svc.text_field(body, key, max_len=max_len)
+
+
 def _gid(ctx) -> str:
     gid = str(ctx.path_params.get("group_id") or "").strip().lower()
     if not GROUP_ID_RE.match(gid):
@@ -255,13 +260,15 @@ def list_groups(ctx) -> dict:
 def create_group(ctx) -> dict:
     """POST /v1/groups {id, name?, description?, priority?, members?, google_group?, excluded?}"""
     body = ctx.body or {}
-    gid = str(body.get("id") or "").strip().lower()
+    gid = str(body.get("id") or "").strip()
     if not GROUP_ID_RE.match(gid) or gid in _RESERVED_GROUP_IDS:
+        # WS3-08: no silent lower-casing ('BAD' used to create 'bad'): the id is what the caller addresses later.
         raise ApiError("bad_request", "Field 'id' is required and must match ^[a-z][a-z0-9-]{1,62}$ (and not be reserved).")
+    from . import caps as _caps
     rec = {
         "id": gid,
-        "name": str(body.get("name") or gid)[:120],
-        "description": str(body.get("description") or "")[:500],
+        "name": _caps.text_field(body, "name", max_len=120) or gid,
+        "description": _caps.text_field(body, "description", max_len=500),
         "priority": _priority(body.get("priority")),
         "members": _people(body.get("members"), "members"),
         "google_group": _google_group(body.get("google_group")),
@@ -312,9 +319,9 @@ def patch_group(ctx) -> dict:
     body = ctx.body or {}
     updates: dict = {}
     if "name" in body:
-        updates["name"] = str(body.get("name") or gid)[:120]
+        updates["name"] = caps_text(body, "name", 120) or gid
     if "description" in body:
-        updates["description"] = str(body.get("description") or "")[:500]
+        updates["description"] = caps_text(body, "description", 500)
     if "priority" in body:
         updates["priority"] = _priority(body.get("priority"))
     if "members" in body:
@@ -944,7 +951,7 @@ def block_group(ctx, *, deny_client=None) -> dict:
     policy = caps_svc.effective_policy(ctx)
     services = caps_svc._validate_services(body.get("services"), default=policy.get("default_block_services"))  # pylint: disable=protected-access
     projects = caps_svc._validate_projects(ctx, body.get("projects"))  # pylint: disable=protected-access
-    reason = str(body.get("reason") or body.get("note") or "")[:200]
+    reason = caps_text(body, "reason", 200) or caps_text(body, "note", 200)
     until = body.get("until") or None
     if until is not None and timeutil.parse_rfc3339(until) is None:
         raise ApiError("bad_request", "Field 'until' must be an RFC3339 timestamp.")
@@ -980,7 +987,7 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
     from . import caps as caps_svc
     gid = _gid(ctx)
     g = _require_group(ctx, gid)
-    reason = str((ctx.body or {}).get("reason") or "")[:200]
+    reason = caps_text(ctx.body or {}, "reason", 200)
     holder = {"had_block": False, "had_rule_block": False, "block": None, "rule": None}
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
@@ -1005,14 +1012,18 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
     expanded = expand_state(ctx, caps_svc._load_user_caps_state(ctx))  # pylint: disable=protected-access
     still = sorted(p for p in effective_members(g) if expanded["blocks"].get(p) or
                    (expanded["rules"].get(p) or {}).get("type") == "block")
+    had = bool(holder["had_block"] or holder["had_rule_block"])
     audit.write_audit(ctx, "group.unblocked", target="group:" + gid,
                       details={"reason": reason, "members": len(effective_members(g)), "still_blocked": still,
-                               "enforcement": enforcement})
-    webhooks.dispatch_event(ctx, "group.unblocked", {"group": gid, "reason": reason, "actor": ctx.caller.id,
-                                                     "members_still_blocked": still})
+                               "enforcement": enforcement, "noop": not had})
+    if had:
+        # A repeated unblock changes nothing: no duplicate group.unblocked notification (WS3-11).
+        webhooks.dispatch_event(ctx, "group.unblocked", {"group": gid, "reason": reason, "actor": ctx.caller.id,
+                                                         "members_still_blocked": still})
     return {"object": "group_unblock", "group": gid, "status": "active",
-            "had_block": holder["had_block"] or holder["had_rule_block"],
-            "members_still_blocked": still, "reason": reason or None, "enforcement": enforcement}
+            "had_block": had,
+            "members_still_blocked": still, "reason": reason or None, "enforcement": enforcement,
+            "restore_propagation": caps_svc.restore_propagation_hint() if had else None}
 
 
 # ---------------------------------------------------------------------------
@@ -1027,7 +1038,7 @@ def validate_group_rule(ctx, gid: str, body: dict) -> dict:
     until = body.get("until") or None
     if until is not None and timeutil.parse_rfc3339(until) is None:
         raise ApiError("bad_request", "Field 'until' must be an RFC3339 timestamp.")
-    rule = {"group": gid, "type": rtype, "until": until, "note": str(body.get("note") or "")[:200],
+    rule = {"group": gid, "type": rtype, "until": until, "note": caps_text(body, "note", 200),
             "updated_at": now_iso(), "updated_by": ctx.caller.id}
     if rtype == "limit":
         c = caps_svc._opt_nonneg_float(body.get("cost_cap"), "cost_cap")  # pylint: disable=protected-access

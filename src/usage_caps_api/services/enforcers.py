@@ -59,6 +59,10 @@ REQUEST_TIMEOUT = 30
 APPLY_BATCH = 8
 RETRY_KINDS = frozenset(("conflict", "precondition"))
 TRANSIENT_KINDS = frozenset(("unavailable", "timeout", "network"))
+# Writes: an etag conflict (412 / 409 ABORTED: a concurrent writer) is retried with a live re-read and a rebase of OUR
+# delta up to WRITE_ATTEMPTS times, with jittered backoff; a 429 / 5xx on the write itself backs off and retries.
+WRITE_ATTEMPTS = 5
+WRITE_BACKOFF_SECONDS = (0.5, 1.0, 2.0, 4.0)
 READ_RETRIES = 2
 READ_RETRY_SECONDS = 1
 # 429 RESOURCE_EXHAUSTED on IAM v2 policy reads (per-project read quota): exponential backoff with jitter.
@@ -317,6 +321,101 @@ def attachment_points(ctx) -> list[str]:
     return resolve_attachment_points(ctx)
 
 
+# ---------------------------------------------------------------------------
+# Deny ledger: every attachment point this service has written managed rules to (WS3-07)
+# ---------------------------------------------------------------------------
+# Reconciliation used to read only the scope attachment points + the project points of CURRENT records. A project
+# point whose last record was removed (project-scoped user / group block -> unblock), but whose deny rule survived
+# (concurrent Enforcer runs, a 429 on the lift read, a crash between write and record update) was never read again:
+# the entry stayed forever while every status view said "unblocked". The ledger remembers every point that received
+# a managed rule; reconciliation always reads it (plus every managed project when there are few enough) and removes
+# any rule no current record justifies. A point leaves the ledger only once its managed policy is gone.
+
+LEDGER_DOC = "deny_ledger"
+LIFT_MARK_TTL = 900.0           # seconds a removal marker is kept (status: enforcement_status="restoring")
+
+
+def _ledger_doc(ctx) -> dict:
+    store = getattr(ctx, "store", None)
+    if store is None or not hasattr(store, "load"):
+        return {}
+    try:
+        doc, _ = store.load(LEDGER_DOC)
+    except Exception:  # pylint: disable=broad-except
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def ledger_points(ctx) -> list[str]:
+    """Attachment points recorded as holding (or having held) managed user deny rules, within the allowlist."""
+    raw = _ledger_doc(ctx).get("attachments") or []
+    if not raw:
+        return []
+    allowed = set(allowed_attachments(ctx))
+    return [ap for ap in dict.fromkeys(a for a in raw if isinstance(a, str)) if ap in allowed]
+
+
+def lift_markers(ctx, now: float | None = None) -> dict[str, dict]:
+    """{person_key: {"at": epoch, "attachments": [...]}} for deny entries removed within LIFT_MARK_TTL."""
+    now = time.time() if now is None else now
+    out = {}
+    for person, rec in (_ledger_doc(ctx).get("lifts") or {}).items():
+        if isinstance(rec, dict) and isinstance(rec.get("at"), (int, float)) and now - rec["at"] < LIFT_MARK_TTL:
+            out[person] = rec
+    return out
+
+
+def ledger_update(ctx, *, add=(), remove=(), lifted: dict | None = None, now: float | None = None) -> None:
+    """Records attachment points written (add), points whose managed policy is gone (remove) and people whose deny
+    entries were just removed (lifted: {person_key: [attachment points]}). Best effort: never fails a write."""
+    add = [a for a in dict.fromkeys(add or ()) if isinstance(a, str)]
+    remove = {a for a in (remove or ()) if isinstance(a, str)} - set(add)
+    lifted = {p: list(v or ()) for p, v in (lifted or {}).items() if p}
+    if not (add or remove or lifted):
+        return
+    store = getattr(ctx, "store", None)
+    if store is None or not hasattr(store, "mutate"):
+        return
+    now = time.time() if now is None else now
+    cur = _ledger_doc(ctx)
+    have = set(cur.get("attachments") or [])
+    if not lifted and set(add) <= have and not (remove & have):
+        return
+
+    def _mut(doc):
+        pts = [a for a in (doc.get("attachments") or []) if isinstance(a, str) and a not in remove]
+        pts += [a for a in add if a not in pts]
+        doc["attachments"] = pts
+        lifts = {p: r for p, r in (doc.get("lifts") or {}).items()
+                 if isinstance(r, dict) and isinstance(r.get("at"), (int, float)) and now - r["at"] < LIFT_MARK_TTL}
+        for person, aps in lifted.items():
+            lifts[person] = {"at": now, "attachments": sorted(set(aps))}
+        doc["lifts"] = lifts
+        return doc
+
+    try:
+        store.mutate(LEDGER_DOC, _mut)
+    except Exception:  # pylint: disable=broad-except
+        LOG.warning("deny ledger update failed (best effort)")
+
+
+def reconcile_points(ctx, *, for_enforcement: bool = False) -> list[str]:
+    """Attachment points to read IN ADDITION to the scope points so that a stale managed rule can be found anywhere
+    this service may have written one: every ledger point, and - for enforcement runs - every managed project (up to
+    MAX_PROJECT_DENY_ATTACHMENTS; above that the hub, since the ledger already covers every point written)."""
+    scope = set(attachment_points(ctx))
+    allowed = set(allowed_attachments(ctx))
+    pts = list(ledger_points(ctx))
+    if for_enforcement:
+        projects = [p for p in dict.fromkeys(ctx.all_projects or ()) if config.valid_project(p)]
+        if len(projects) > MAX_PROJECT_DENY_ATTACHMENTS:
+            ws = (getattr(ctx, "config", None) or {}).get("workspace") or {}
+            hub = str(ws.get("project_id") or getattr(ctx, "project", "") or "").strip().lower()
+            projects = [hub] if config.valid_project(hub) else []
+        pts += [ap for ap in (project_attachment(p) for p in projects) if ap]
+    return [ap for ap in dict.fromkeys(pts) if ap not in scope and ap in allowed]
+
+
 def project_attachment(pid: str) -> str | None:
     if not config.valid_project(pid):
         return None
@@ -565,6 +664,8 @@ class AttachmentState:
 @dataclass
 class DenyState:
     attachments: list[AttachmentState] = field(default_factory=list)
+    # Best-effort reconcile points that could not be read (429 / denied / foreign): not part of the plan, reported.
+    skipped: list = field(default_factory=list)
 
     def _usable(self) -> list[AttachmentState]:
         return [st for st in self.attachments if st.error is None and not st.foreign]
@@ -750,7 +851,31 @@ def extend_state(ctx, state: DenyState, extra_points, *, client: DenyPolicyClien
     if not missing:
         return state
     more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
-    return DenyState(list(state.attachments) + list(more.attachments))
+    return DenyState(list(state.attachments) + list(more.attachments), list(state.skipped))
+
+
+def extend_state_loose(ctx, state: DenyState, extra_points, *, client: DenyPolicyClient | None = None,
+                       fresh: bool = False) -> DenyState:
+    """Like extend_state, but for best-effort reconcile points (ledger / managed projects without a current record):
+    an unreadable or foreign point is left out of the plan (reported in `skipped`) instead of failing gate G1 for
+    every change. Points read with managed entries are added to the ledger (seeds it on upgraded installs)."""
+    have = {st.attachment for st in state.attachments}
+    allowed = set(allowed_attachments(ctx))
+    missing = [ap for ap in dict.fromkeys(extra_points or ()) if ap not in have and ap in allowed]
+    if not missing:
+        return state
+    more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
+    good = [st for st in more.attachments if st.error is None and not st.foreign]
+    skipped = list(state.skipped) + [{"attachment": st.attachment, "error": st.error or "foreign_policy"}
+                                     for st in more.attachments if st.error is not None or st.foreign]
+    if skipped:
+        LOG.warning("%d reconcile attachment point(s) unreadable; their stale entries are retried next run",
+                    len(skipped) - len(state.skipped))
+    seen = {a for a in ledger_points(ctx)}
+    seed = [st.attachment for st in good if st.principals and st.attachment not in seen]
+    if seed:
+        ledger_update(ctx, add=seed)
+    return DenyState(list(state.attachments) + good, skipped)
 
 
 def _desired_for(ap: str, desired: dict, per_attachment: dict | None) -> dict[str, frozenset[str]]:
@@ -895,14 +1020,18 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
                 return _done(item, "applied" if res["done"] else "pending", None, missing)
             kind, message = _op_error_kind(res["error"]), res["error"].get("message")
         gone = _missing_principal(kind, op, message, desired)
+        retryable = (kind in RETRY_KINDS or kind in TRANSIENT_KINDS or (kind == "not_found" and op != "create")
+                     or (kind == "conflict" and op == "create"))
         if gone is not None and len(missing) < MAX_MISSING_PRINCIPALS:
             missing.append(gone)
             desired = {k: v for k, v in desired.items() if k != gone}
             changes.pop(gone, None)
             item = plan(DenyState([st]), desired)[0]
-        elif attempt == 2 or not (kind in RETRY_KINDS or (kind == "not_found" and op != "create")):
+        elif attempt >= WRITE_ATTEMPTS or not retryable:
             return _done(item, "failed", kind, missing)
         else:
+            wait = WRITE_BACKOFF_SECONDS[min(attempt - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
+            client.sleep(wait + random.uniform(0, wait / 2))
             attempt += 1
             st = _read_one(client, st.attachment, pid, fresh=True)
             if st.error is None and not st.foreign:
@@ -943,6 +1072,9 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
             results[idx] = _done(item, "failed" if item["error"] else "skipped", item["error"])
         else:
             writes.append(idx)
+    # Record every point about to receive a managed rule BEFORE writing it: a crash / lost record after the write must
+    # never leave a rule on a point that reconciliation does not read again (WS3-07).
+    ledger_update(ctx, add=[items[i]["attachment"] for i in writes if items[i]["op"] in ("create", "update")])
     for start in range(0, len(writes), APPLY_BATCH):
         chunk = writes[start:start + APPLY_BATCH]
         outcome = ctx.run({i: (lambda i=i: _execute(
@@ -953,6 +1085,19 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
             results[i] = val if (ok and isinstance(val, dict)) else _done(items[i], "failed", _error_kind(val))
     statuses = [r["status"] for r in results]
     missing = sorted({p for r in results for p in (r.get("missing") or ())})
+    gone_points, lifted = [], {}
+    for r in results:
+        ap = r.get("attachment")
+        st = by_ap.get(ap)
+        if r.get("op") == "delete" and r.get("status") in ("applied", "pending"):
+            gone_points.append(ap)
+        elif r.get("op") == "none" and st is not None and not st.exists and st.error is None:
+            gone_points.append(ap)
+        if r.get("status") in ("applied", "pending") and r.get("remove"):
+            for uri in r["remove"]:
+                person = identity.person_key(uri) or uri
+                lifted.setdefault(person, []).append(ap)
+    ledger_update(ctx, remove=gone_points, lifted=lifted)
     return {
         "items": results,
         "applied": any(s in ("applied", "pending") for s in statuses),

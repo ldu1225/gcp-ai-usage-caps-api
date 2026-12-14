@@ -840,14 +840,16 @@ class Scale500ProjectsAuditTests(unittest.TestCase):
             iam_posts2 = [u for m, u, _, _ in gcp.rest_calls if m == "POST" and ":getIamPolicy" in u]
             self.assertEqual(len(iam_posts2), 25)
 
-            # 10) enforce_job.main completes cleanly & fast at 300 projects with 1 org IAM Deny GET (no 300-project storm)
+            # 10) enforce_job.main completes cleanly & fast at 300 projects: the org IAM Deny GET + the hub project
+            # (stale-rule reconcile point, WS3-07) - never a 300-project storm.
             gcp.rest_calls.clear()
             app.cache.clear()
             code = enforce_job.main(["--trigger", "scheduler"], app=app, environ={})
             self.assertEqual(code, 0)
             deny_gets = [u for u in _deny_gets(gcp) if "gcp-ai-caps-managed" in u]
-            self.assertEqual(len(deny_gets), 1, deny_gets)
+            self.assertEqual(len(deny_gets), 2, deny_gets)
             self.assertIn("organizations%2F123456789012", deny_gets[0])
+            self.assertIn("projects%2Fhub-proj", deny_gets[1])
 
 
 if __name__ == "__main__":

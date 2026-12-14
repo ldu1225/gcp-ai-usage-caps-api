@@ -116,7 +116,10 @@ def validate_rule(ctx, body: dict, *, is_default: bool = False) -> dict:
     for item in limits_raw:
         if not isinstance(item, dict):
             raise ApiError("bad_request", "Each limit must be an object.")
-        pattern = str(item.get("model") or "*").strip().lower()
+        if not isinstance(item.get("model"), str) or not item["model"].strip():
+            # WS3-08: `model` is required (use "*" for every model) instead of silently defaulting to "*".
+            raise ApiError("bad_request", "Each limit needs a 'model' (a model id or pattern; \"*\" = every model).")
+        pattern = item["model"].strip().lower()
         if pattern != "*":
             reg.parse_model_ref(pattern)
         lim = {"model": pattern}
@@ -974,6 +977,9 @@ def get_user_rate_limits(ctx) -> dict:
 def put_user_rate_limits(ctx) -> dict:
     """PUT /v1/rate-limits/users/{email} {limits: [...], on_violation?, block_minutes?}"""
     email = _email(ctx)
+    if not isinstance((ctx.body or {}).get("limits"), list):
+        # WS3-08: `limits` is required (an empty list clears them; DELETE removes the user's own limits).
+        raise ApiError("bad_request", "Field 'limits' is required and must be a list.")
     patch_fields = {k: v for k, v in (ctx.body or {}).items()
                     if k in ("limits", "on_violation", "block_minutes", "block_services")}
 
@@ -1015,6 +1021,12 @@ def delete_user_rate_limits(ctx) -> dict:
 
 def list_violations(ctx) -> dict:
     """GET /v1/model-violations?email=&type=&action="""
+    from ..httpkit import validate_enum_param
+    validate_enum_param(ctx.params, "type", ("model_not_allowed", "model_denied", "limit_exceeded"))
+    validate_enum_param(ctx.params, "action", ("block_service", "notify", "deferred"))
+    raw_surface = config.normalize_service(ctx.params.get("surface") or "")
+    if raw_surface and raw_surface not in config.VALID_SERVICES:
+        raise ApiError("bad_request", "Parameter 'surface' must be one of: %s." % ", ".join(config.VALID_SERVICES))
     doc, _ = ctx.store.load(RULES_DOC)
     rows = list(reversed(doc.get("violations") or []))
     for field in ("email", "type", "action", "surface"):

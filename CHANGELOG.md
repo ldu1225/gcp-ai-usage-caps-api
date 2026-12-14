@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+*QA 결함 수정 (WS3 Caps API, WS2 업그레이드) / QA defect fixes*
+
+- **(P1, WS3-07) 프로젝트 범위 차단 해제 후 남는 고아 IAM Deny 항목 제거**: 재조정이 스코프 부착점과 "현재 레코드의 프로젝트"만 읽어, 레코드가 사라진 프로젝트(`projects/<p>`)의 `gcp-ai-caps-managed` 규칙은 다시 읽히지 않고 영구히 남았습니다(상태는 active/none, 실제 403, `POST /v1/caps/enforce` → `restore=[]`). 이제
+  - 관리형 규칙을 쓴 모든 부착점을 쓰기 **전에** 원장 문서(`deny_ledger`)에 기록하고, 상태 조회는 원장 부착점까지, 집행(Enforcer Job·`/v1/caps/enforce`·해제)은 **관리 프로젝트 전부**(25개 이하, 초과 시 허브)까지 읽습니다. 읽지 못한 보조 부착점은 G1을 실패시키지 않고 `skipped`로 남겨 다음 실행에서 재시도합니다.
+  - 부착점별 원하는 상태를 **레코드 기준**으로 계산해, 수동 차단·차단 규칙·유효한 자동 정지·이번 실행의 추가가 정당화하지 않는 관리형 항목은 제거합니다. 레코드가 전혀 없는 Deny 항목은 사용량 기반 복구가 아니므로 G3 경고여도 `plan.restore`에 들어갑니다.
+  - Enforcer Job 단일 실행 리스(`enforcer_lease`, TTL 660초): 실행 중에 시작된 Job은 `rerun`만 표시하고 `result=coalesced`로 종료, 실행 중인 Job이 한 사이클을 더 돕니다(요청 유실 없음, 동시 실행 없음). 실패/중단 시 리스를 즉시 해제합니다.
+  - Deny 쓰기: 412/409 동시 쓰기 시 최신 정책을 다시 읽어 우리 변경분만 재적용(최대 5회, 지터 백오프), 429·5xx도 백오프 후 재시도.
+- **(P2, WS3-04) 인증 실패 IP 잠금이 유효한 키까지 막던 문제**: 같은 IP에서 잘못된 키가 분당 30회를 넘어도 **유효한 키/토큰은 통과**합니다. 잠금 중에는 알려진 키 ID만 (캐시된 키 문서로) 검증하므로 잘못된 키 폭주가 저장소 읽기를 늘리지 않으며, 잘못된 시도는 계속 429입니다.
+- **(WS3-13) 해제 전파 상태 노출**: 해제 후 실제 접근 복구(1–5분) 동안 `GET /v1/caps/users[/{email}]`가 `enforcement_status: "restoring"`과 `restore_propagation`(`pending_removal` | `propagating`, `expected_effective_by`, `max_effective_by`)을 반환합니다. 해제 응답(`/v1/users/{email}/unblock`, `/v1/groups/{id}/unblock`)에 `restore_propagation`·`had_block`, `enforcement_latency.max_unblock_seconds`(300) 추가.
+- **(WS3-11)** 이미 해제된 대상의 재해제는 `user.unblocked` / `group.unblocked` 웹훅을 보내지 않습니다(감사 로그에는 `noop: true`).
+- **(WS3-01)** `GET /v1/model-rules/default`의 `rule: null`을 스펙에 명시(`oneOf [ModelRule, null]`).
+- **(WS3-02)** 관리 대상이 아닌 프로젝트는 모든 조회 엔드포인트에서 **403**(`quota-status?project=` 200→403, `admin/readiness?project=` 400→403, `projects/{id}/vertex-logging` 404→403). 400일 초과 사용량 내보내기 다운로드는 404(목록 창과 동일).
+- **(WS3-03)** 쿼리 enum·불리언 검증 통일: `fresh`/`used`/`multi_project`/`near_limit`/`refresh`/`dry_run`/`include_helpers`에 `maybe` 같은 값 → 400, `/v1/models?surface|stage|include`, `/v1/model-violations?type|action|surface`, `/v1/operations?kind|status`, `/v1/usage/users?include`, `/v1/wtu/pools[/{id}]?include` 잘못된 값 → 400(인증 실패는 여전히 401 우선).
+- **(WS3-05)** `/v1/openapi.yaml|json`의 `servers[0].url`을 배포의 `PUBLIC_BASE_URL`(없으면 `/`)로 치환, `/v1/openapi.json` 경로 문서화.
+- **(WS3-06)** `POST /v1/admin/api-keys`가 과거 `expires_at`을 400으로 거부(이름 120자 초과도 400).
+- **(WS3-08)** 쓰기 검증 강화: `note`/`reason`/`description`/그룹 `name`의 길이 초과·제어문자(NUL 등)는 잘라내거나 저장하지 않고 400, 그룹 `id` 대문자 자동 소문자화 중단(400), `PUT /v1/rate-limits/users/{e}`의 `limits` 필수, 모델 규칙 limit의 `model` 필수(`"*"`=전체), `type=limit`의 `projects`는 검증(미관리 프로젝트 400) 후 무시 경고(`projects_ignored_for_limit`), `PATCH .../rate-limits/{id}` 오류 메시지가 실제 필드명(`value`) 표기. 통화는 대소문자 무시 후 대문자 저장으로 스펙 정정(`^[A-Za-z]{3}$`).
+- **(WS3-09)** 웹훅 SSRF: 등록 시에도 DNS를 해석해 사설·루프백·링크로컬·메타데이터 주소(`*.nip.io` 포함)면 거부, 단축/8진/16진 IPv4 표기(`127.1`, `0177.0.0.1`, `0x7f.0.0.1`, `2130706433`) 거부, 포트는 443/8443만. 전송 시에는 한 번 해석·검사한 **그 주소로만** 접속(TLS SNI/인증서는 호스트명으로 검증)해 DNS 리바인딩 TOCTOU를 제거, 리다이렉트는 계속 거부.
+- **(WS3-10)** `POST /v1/admin/webhooks` 이벤트 enum을 코드와 동일한 23종으로(`wtu.pool_*` 3종 추가).
+- **(WS3-12)** `POST /v1/wtu/check` 응답에 `failures[{project_id, error, detail}]`(예: `denied` → `roles/monitoring.viewer` 부여 안내).
+- **(WS4-05) `by_model` ↔ `by_surface` 불일치 수정**: 사용자 `by_model`이 모델 ID로만 합산되어, 같은 모델을 Antigravity와 Gemini Platform에서 함께 쓰면 한 행(첫 surface 라벨)으로 합쳐졌습니다(예: by_model[antigravity] req 600 vs by_surface.antigravity 483 — 차이 117 = Gemini Platform 호출). 이제 `/v1/usage/users[/{email}]`의 `by_model`은 같은 원장의 프로젝트별 surface 조각으로 **(모델, surface)별 한 행**을 만들어, 한 surface의 행 합이 `by_surface[surface]`와 정확히 같습니다(조각 합이 모델 합과 다르면 기존 단일 행 유지).
+- **(WS4-02)** `period: wtu_cycle` 정산 창이 `timezone: "UTC"`로 고정 반환되던 문제 — 정책 `reset_timezone`(없으면 워크스페이스 시간대)을 반환하고, `GET /v1/caps/policy`의 `current_window.timezone`을 추가했습니다(시각 자체는 UTC 인스턴트).
+- **(WS2-03)** 업그레이드 사전 점검이 실행 중 서비스의 `QUOTA_CONTACT_EMAIL`(상속값)을 기준으로 판단 — 거짓 경고 '쿼터 증설 요청 연락처: QUOTA_CONTACT_EMAIL is empty' 제거(`preflight --quota-contact-email`).
+- **(WS2-04)** 이미지를 가변 태그 `:latest` 대신 불변 버전 태그 `<release>-<UTC 시각>`(예: `1.6.1-20261214-161500`)으로 빌드·배포하고, 이미지 digest를 로그와 설치 리포트에 기록합니다.
+
 ## [1.6.1] - 2026-12-14
 *설치 결과 리포트 + 관리자 핸드오프 가이드 / Install report and administrator hand-off guide*
 

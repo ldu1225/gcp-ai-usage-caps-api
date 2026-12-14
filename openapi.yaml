@@ -43,6 +43,8 @@ info:
       **~1 hour** for Google Cloud to resume Gemini Platform traffic.
 
 servers:
+  # GET /v1/openapi.yaml|json replaces this with the deployment's PUBLIC_BASE_URL (or "/" when unset), so Swagger UI
+  # and generated clients call the running service directly.
   - url: https://your-api-service.run.app
     description: Cloud Run deployment URL
 
@@ -122,6 +124,19 @@ paths:
             application/yaml:
               schema:
                 type: string
+  /v1/openapi.json:
+    get:
+      tags: [System]
+      summary: Download OpenAPI 3.1 specification (JSON)
+      description: Same document as /v1/openapi.yaml; `servers[0].url` is the deployment's PUBLIC_BASE_URL (or "/").
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3.1 JSON specification
+          content:
+            application/json:
+              schema:
+                type: object
 
   /v1/usage/users:
     get:
@@ -486,8 +501,8 @@ paths:
           description: JSONL file
           content:
             application/x-ndjson:
-              schema: { type: string, description: "Newline-delimited UsageFact JSON objects" }
-        "404": { $ref: "#/components/responses/Error" }
+              schema: { type: string, description: "Newline-delimited UsageFact JSON objects (empty for a day without usage)" }
+        "404": { description: "Unknown export id, a day that has not started, or older than the 400-day export window", $ref: "#/components/responses/Error" }
 
   /v1/caps/policy:
     get:
@@ -940,7 +955,22 @@ paths:
           application/json:
             schema: { type: object, properties: { reason: { type: string } } }
       responses:
-        "200": { description: Group unblocked }
+        "200":
+          description: Group unblocked (`had_block=false` = nothing to lift; no group.unblocked webhook is sent)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [group_unblock] }
+                  group: { type: string }
+                  status: { type: string, enum: [active] }
+                  had_block: { type: boolean }
+                  members_still_blocked: { type: array, items: { type: string } }
+                  reason: { type: ["string", "null"] }
+                  enforcement: { type: ["object", "null"] }
+                  restore_propagation: { $ref: "#/components/schemas/RestorePropagation" }
+        "404": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}/model-rules:
     get:
@@ -950,6 +980,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/GroupId" }]
       responses:
         "200": { description: Group model rule (null when none) }
+        "404": { description: Group does not exist, $ref: "#/components/responses/Error" }
     put:
       tags: [Groups, Model Rules]
       summary: Set the group model rule (allow/deny list, per-model limits, on_violation)
@@ -1156,7 +1187,7 @@ paths:
               properties:
                 monthly_usd: { type: number, minimum: 0, description: "Monthly cap in USD" }
                 amount: { type: number, minimum: 0, description: "Monthly cap amount in `currency`" }
-                currency: { type: string, pattern: "^[A-Z]{3}$", description: "Cap currency (ISO 4217, e.g. USD or KRW)" }
+                currency: { type: string, pattern: "^[A-Za-z]{3}$", description: "Cap currency (ISO 4217, e.g. USD or KRW; case-insensitive, stored upper-case)" }
                 action: { type: string, enum: [hard_cap, notify], default: hard_cap }
                 services:
                   type: array
@@ -1317,7 +1348,11 @@ paths:
     post:
       tags: [Admin]
       summary: Register a signed outbound webhook
-      description: Requires scope `admin`. Returns `secret` once for verifying `X-Signature-256`.
+      description: |
+        Requires scope `admin`. Returns `secret` once for verifying `X-Signature-256`. The URL must be public HTTPS on
+        port 443 or 8443; numeric shorthand IPv4 hosts (`127.1`, `0177.0.0.1`, `2130706433`) and hosts that resolve to
+        private / loopback / link-local / metadata addresses are rejected (400). Every delivery re-resolves the host,
+        re-checks the address and connects only to that checked address; redirects are never followed.
       requestBody:
         required: true
         content:
@@ -1353,6 +1388,9 @@ paths:
                       - group.blocked
                       - group.unblocked
                       - group.membership_changed
+                      - wtu.pool_threshold_reached
+                      - wtu.pool_exhaustion_forecast
+                      - wtu.pool_reset
                 enabled: { type: boolean, default: true }
       responses:
         "201":
@@ -1697,7 +1735,7 @@ paths:
       summary: Get the default model rule applied to every user without an override
       description: Requires `models:read`.
       responses:
-        "200": { description: Default rule, content: { application/json: { schema: { type: object, properties: { object: { type: string }, scope: { type: string }, rule: { $ref: "#/components/schemas/ModelRule" } } } } } }
+        "200": { description: "Default rule. `rule` is null when no default rule is configured.", content: { application/json: { schema: { type: object, required: [object, scope, rule], properties: { object: { type: string, enum: [model_rule] }, scope: { type: string, enum: [default] }, rule: { oneOf: [ { $ref: "#/components/schemas/ModelRule" }, { type: "null" } ] } } } } } }
     put:
       tags: [Model Rules]
       summary: Set the default model rule
@@ -1940,6 +1978,7 @@ paths:
         - { name: project, in: query, schema: { type: string } }
       responses:
         "200": { description: Readiness report, content: { application/json: { schema: { $ref: "#/components/schemas/ReadinessReport" } } } }
+        "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
 
   /v1/admin/readiness/run:
@@ -2039,6 +2078,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/UserQuotaStatus" }
         "400": { $ref: "#/components/responses/Error" }
+        "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
 
   /v1/wtu/pools:
     get:
@@ -2110,6 +2150,15 @@ paths:
                   checked: { type: integer }
                   notified: { type: integer }
                   failed: { type: integer }
+                  failures:
+                    type: array
+                    description: One entry per project whose WTU pool could not be read
+                    items:
+                      type: object
+                      properties:
+                        project_id: { type: string }
+                        error: { type: string, example: denied }
+                        detail: { type: string }
                   changed: { type: integer }
                   generated_at: { type: string }
 
@@ -2151,7 +2200,7 @@ paths:
         - { name: project_id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Status, content: { application/json: { schema: { $ref: "#/components/schemas/VertexLoggingStatus" } } } }
-        "404": { $ref: "#/components/responses/Error" }
+        "403": { description: Project is not managed by this hub, $ref: "#/components/responses/Error" }
 
   /v1/projects/{project_id}/vertex-logging/enable:
     post:
@@ -2168,7 +2217,7 @@ paths:
             schema: { type: object, properties: { dryRun: { type: boolean, default: false } } }
       responses:
         "200": { description: Result, content: { application/json: { schema: { $ref: "#/components/schemas/VertexLoggingStatus" } } } }
-        "404": { $ref: "#/components/responses/Error" }
+        "403": { description: Project is not managed by this hub, $ref: "#/components/responses/Error" }
 
   /v1/vertex-logging/enable:
     post:
@@ -2407,6 +2456,7 @@ components:
         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         by_model:
           type: array
+          description: "One row per (model, surface): a model used on two surfaces appears twice, so the rows of one surface add up to by_surface[surface]."
           items:
             type: object
             properties:
@@ -2454,8 +2504,8 @@ components:
         blocked_services: { type: array, items: { type: string } }
         enforcement_status:
           type: string
-          enum: [none, propagating, enforced, notify_only]
-          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization)"
+          enum: [none, propagating, enforced, notify_only, restoring]
+          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization); restoring = the block was lifted but access is not back yet (deny entry still being removed, or removed and IAM propagation in progress - usually 1-2 min, at most ~5 min; see restore_propagation)"
 
     PricingSource:
       type: object
@@ -2859,6 +2909,7 @@ components:
             source: { type: string, description: "calendar | wtu_live | wtu_refilled | wtu_last_known | wtu_extrapolated | fallback_weekly" }
             anchor_project: { type: ["string", "null"] }
             anchor_edition: { type: ["string", "null"] }
+            timezone: { type: string, description: "IANA display time zone of the window (reset_timezone; the instants are UTC)" }
 
     CapPolicyUpdate:
       type: object
@@ -2923,8 +2974,10 @@ components:
           additionalProperties: { type: array, items: { type: string } }
         enforcement_status:
           type: string
-          enum: [none, propagating, enforced, notify_only]
-          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization)"
+          enum: [none, propagating, enforced, notify_only, restoring]
+          description: "none = not blocked; propagating = block saved and IAM Deny v2 rollout in progress; enforced = live in IAM Deny v2; notify_only = block recorded and notified but not enforced (ENFORCEMENT_BACKEND=notify_only, e.g. a project without an organization); restoring = the block was lifted but access is not back yet (deny entry still being removed, or removed and IAM propagation in progress - usually 1-2 min, at most ~5 min; see restore_propagation)"
+        restore_propagation:
+          $ref: "#/components/schemas/RestorePropagation"
         pending_blocked_services:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
@@ -3008,6 +3061,22 @@ components:
         hint: { type: ["string", "null"] }
         reason: { type: ["string", "null"] }
         enforcement: { type: object }
+        had_block: { type: boolean, description: "false = nothing was blocked (no state change, no user.unblocked webhook)" }
+        restore_propagation: { $ref: "#/components/schemas/RestorePropagation" }
+
+    RestorePropagation:
+      type: ["object", "null"]
+      description: |
+        Honest timing of a lift (IAM Deny removal is eventually consistent). null when nothing is being restored.
+        `pending_removal`: the record is gone but the deny entry is still live (the Enforcer Job removes it shortly);
+        `propagating`: the entry was removed at `started_at` and access returns by `expected_effective_by` (typically),
+        at the latest `max_effective_by`.
+      properties:
+        state: { type: string, enum: [pending_removal, propagating] }
+        started_at: { type: ["string", "null"], format: date-time }
+        expected_effective_by: { type: string, format: date-time }
+        max_effective_by: { type: string, format: date-time }
+        note: { type: string }
 
     SafetyGate:
       type: object

@@ -115,6 +115,11 @@ def list_operations(ctx) -> dict:
     items = [public_view(o) for o in reversed(doc.get("operations") or []) if isinstance(o, dict)]
     kind = (ctx.params.get("kind") or "").strip()
     status = (ctx.params.get("status") or "").strip()
+    # WS3-03: unknown filters are a 400, not an empty list.
+    if kind and kind.split(".", 1)[0] not in PROPAGATION:
+        raise ApiError("bad_request", "Parameter 'kind' must start with one of: %s." % ", ".join(sorted(PROPAGATION)))
+    if status and status not in ("propagating", "succeeded", "failed"):
+        raise ApiError("bad_request", "Parameter 'status' must be propagating, succeeded or failed.")
     if kind:
         items = [o for o in items if str(o.get("kind", "")).startswith(kind)]
     if status:

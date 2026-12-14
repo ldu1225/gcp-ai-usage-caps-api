@@ -117,6 +117,7 @@
 6. **전파와 403**: IAM Deny는 보통 **1-2분** 안에 전파되며, 이후 요청은 해당 서비스·프로젝트에서 403을 받습니다. 이미 진행 중인 요청은 완료됩니다.
 7. **알림**: 80% / 100% 도달 시 `cap.threshold_reached` / `cap.exceeded`(그룹 풀은 `group.cap_*`), 차단 시 `user.blocked` / `group.blocked` Webhook.
 8. **자동 복구**: 다음 기간 리셋(일/주/월) 시 자동으로 Deny 항목을 제거하고 `user.unblocked`를 보냅니다. 수동 차단과 다른 사유의 정지는 유지됩니다.
+9. **해제도 전파 시간이 있습니다**: 해제(수동 해제·그룹 해제·캡 상향) 후 실제 접근 복구까지 보통 1-2분, 최대 약 5분 걸립니다. 그동안 상태 API는 `enforcement_status: "restoring"`과 `restore_propagation.expected_effective_by` / `max_effective_by`를 반환하므로 포털은 "해제됨"이 아니라 "해제 반영 중(최대 5분)"으로 안내하세요. 레코드가 정당화하지 않는 Deny 항목(동시 실행 경합 등으로 남은 고아 항목)은 다음 집행 실행에서 모든 관리 부착점을 읽어 제거됩니다([docs/enforcement-logic.md §3.4-3.5](docs/enforcement-logic.md)).
 
 `enforcement_mode`가 `auto`이면 즉시 정지, `manual`이면 검토 대기 목록(`plan`)과 알림만 생성합니다. 상세 규칙은 [docs/enforcement-logic.md](docs/enforcement-logic.md)를 참고하세요.
 

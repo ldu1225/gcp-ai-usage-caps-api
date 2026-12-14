@@ -1027,6 +1027,7 @@ def put_project_cap(ctx) -> dict:
         currency, field_name = "USD", "monthly_usd"
         raw_amt = body.get("monthly_usd", body.get("amount"))
     else:
+        # Case-insensitive ISO 4217 code, stored upper-case (documented in openapi.yaml: pattern ^[A-Za-z]{3}$).
         currency = str(raw_cur).strip().upper() if isinstance(raw_cur, str) else ""
         if not CURRENCY_RE.fullmatch(currency):
             raise ApiError("bad_request", "Field 'currency' must be an ISO 4217 code such as USD or KRW.")

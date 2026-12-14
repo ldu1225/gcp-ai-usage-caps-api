@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -19,6 +20,21 @@ from .services import (audit, base as svc_base, caps, chargeback, groups, model_
                        pricing_sync, quotas, readiness, scope as scope_svc, spend_caps, surface_models, usage,
                        usage_events, usage_facts, user_model_rules, user_quota, vertex_logging, webhooks, wtu)
 from .store import StoreConflict, StoreError, make_doc_store
+
+OPENAPI_PLACEHOLDER_SERVER = "https://your-api-service.run.app"
+_SERVER_URL_RE = re.compile(r"https?://[A-Za-z0-9.\-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~\-/]*)?")
+# WS3-03: boolean query parameters accept only these spellings; anything else ('maybe', 'abc') is a 400 instead of
+# being read as false (a typo used to look like "no data").
+BOOL_QUERY_PARAMS = ("fresh", "used", "multi_project", "near_limit", "refresh", "dry_run", "include_helpers")
+_BOOL_SPELLINGS = frozenset(("", "1", "0", "true", "false", "yes", "no", "on", "off"))
+
+
+def validate_bool_params(params: dict) -> None:
+    for name in BOOL_QUERY_PARAMS:
+        raw = params.get(name)
+        if raw is not None and str(raw).strip().lower() not in _BOOL_SPELLINGS:
+            raise ApiError("bad_request", "Parameter '%s' must be true or false." % name)
+
 
 LOG = logging.getLogger("usage_caps_api.app")
 
@@ -321,7 +337,14 @@ class App:
             if not os.path.isfile(path):
                 raise ApiError("not_found", "OpenAPI specification file not found.")
             with open(path, "r", encoding="utf-8") as fh:
-                self._openapi_text = fh.read()
+                text = fh.read()
+            # WS3-05: serve the real deployment URL instead of the repository placeholder, so Swagger UI and generated
+            # clients call this service directly (relative "/" when PUBLIC_BASE_URL is not configured).
+            raw_base = str(((self.config.get("auth") or {}).get("public_base_url")) or "")
+            bases = [b.strip().rstrip("/") for b in raw_base.split(",") if b.strip()]
+            server = bases[0] if bases and _SERVER_URL_RE.fullmatch(bases[0]) else "/"
+            self._openapi_text = text.replace("  - url: %s\n" % OPENAPI_PLACEHOLDER_SERVER,
+                                              "  - url: %s\n" % server, 1)
         return self._openapi_text
 
     def openapi_json(self) -> str:
@@ -356,18 +379,24 @@ class App:
                 try:
                     if not is_public or optional_auth:
                         has_auth_hdr = bool((self.headers.get("Authorization") or "").strip())
-                        if has_auth_hdr:
-                            # Block credential-stuffing IPs before authenticate() so invalid keys cannot amplify GCS reads.
-                            app.limiter.check_not_exhausted("authfail:" + rip, "auth_fail")
-                        else:
+                        locked, retry_after = (app.limiter.is_exhausted("authfail:" + rip, "auth_fail")
+                                               if has_auth_hdr else (False, 0))
+                        if not has_auth_hdr:
                             app.limiter.check("anon:" + rip, "general")
                         try:
+                            # WS3-04: an IP with too many failed attempts is locked for INVALID credentials only. A
+                            # valid key / token from the same egress IP (shared NAT, Cloud Run egress) still works;
+                            # while locked, verification uses only cached key data (no extra GCS reads to amplify).
                             caller = app.authenticator.authenticate(
-                                self.headers, self.client_ip(), path, allow_optional=is_public,
+                                self.headers, self.client_ip(), path, allow_optional=is_public, cheap=locked,
                             )
                         except ApiError as auth_err:
                             if has_auth_hdr and auth_err.code in ("unauthenticated", "forbidden"):
                                 app.limiter.allow("authfail:" + rip, "auth_fail")
+                                if locked:
+                                    raise ApiError("rate_limited", "Too many failed authentication attempts. Retry "
+                                                   "after %d seconds." % retry_after,
+                                                   headers=[("Retry-After", str(retry_after))]) from auth_err
                             raise
                     if caller is not None:
                         req_scope = opts.get("scope")
@@ -379,6 +408,7 @@ class App:
                     else:
                         app.limiter.check("anon:" + rip, "general")
 
+                    validate_bool_params(params)
                     body = {}
                     if method in ("POST", "PUT", "PATCH", "DELETE"):
                         raw = self.read_body_bytes()

@@ -117,6 +117,7 @@ See [docs/architecture.md](docs/architecture.md) for components and data flows, 
 6. **Propagation and 403**: IAM Deny typically propagates within **1-2 minutes**; subsequent requests on that service and project receive 403. In-flight requests complete.
 7. **Notifications**: `cap.threshold_reached` / `cap.exceeded` at 80% / 100% (`group.cap_*` for group pools), `user.blocked` / `group.blocked` on block.
 8. **Automatic restore**: at the next period reset (daily / weekly / monthly) deny entries are removed automatically and `user.unblocked` is sent. Manual blocks and suspensions for other reasons are kept.
+9. **Lifting takes time too**: after an unblock (manual, group, raised cap) access usually returns within 1-2 minutes, at most ~5 minutes. Meanwhile the status API reports `enforcement_status: "restoring"` with `restore_propagation.expected_effective_by` / `max_effective_by`, so portals should show "unblock propagating (up to 5 min)" rather than "unblocked". Deny entries no record justifies (orphans left by concurrent runs) are removed by the next enforcement run, which reads every managed attachment point ([docs/enforcement-logic.md §3.4-3.5](docs/enforcement-logic.md)).
 
 With `enforcement_mode: auto` users are suspended immediately; with `manual` only a review plan (`plan`) and notifications are produced. See [docs/enforcement-logic.md](docs/enforcement-logic.md).
 

@@ -1876,9 +1876,39 @@ def traffic_view(rec: dict) -> dict:
     return {t: {k: int(v.get(k) or 0) for k in TRAFFIC_COUNTERS} for t, v in sorted((rec.get("by_traffic") or {}).items())}
 
 
-def model_rows(by_model: dict, pricing: pricing_svc.Pricing) -> list[dict]:
+def _surface_model_split(rec: dict) -> list[tuple[str, dict]]:
+    """WS4-05: per-(model, surface) buckets for a user's by_model rows. `by_model` is keyed by model only, so a model
+    used on two surfaces (the same model via Antigravity AND Gemini Platform) was one row labelled with the
+    first surface: by_model[surface=antigravity] summed to more than by_surface.antigravity. The per-project surface
+    slices hold the same counts split by surface; they are used whenever they add up exactly to the model total
+    (otherwise - e.g. an old cached snapshot without slices - the model keeps its single merged row)."""
+    by_model = rec.get("by_model") or {}
+    split: dict[str, dict[str, dict]] = {}
+    for prec in (rec.get("by_project") or {}).values():
+        for surf, srec in ((prec or {}).get("by_surface") or {}).items():
+            for model, mrec in ((srec or {}).get("by_model") or {}).items():
+                dst = split.setdefault(model, {}).setdefault(
+                    surf, dict(_new_counters(), surface=surf, publisher=mrec.get("publisher")))
+                _add(dst, mrec)
+    out: list[tuple[str, dict]] = []
+    for model, mrec in sorted(by_model.items()):
+        parts = split.get(model) or {}
+        keys = ("requests", "total_tokens")
+        if len(parts) > 1 and all(sum(int(p.get(k) or 0) for p in parts.values()) == int(mrec.get(k) or 0)
+                                  for k in keys):
+            for surf, prec in sorted(parts.items()):
+                if not prec.get("publisher"):
+                    prec["publisher"] = mrec.get("publisher")
+                out.append((model, prec))
+        else:
+            out.append((model, mrec))
+    return out
+
+
+def model_rows(by_model, pricing: pricing_svc.Pricing) -> list[dict]:
     out = []
-    for model_id, mrec in sorted((by_model or {}).items()):
+    items = by_model if isinstance(by_model, list) else sorted((by_model or {}).items())
+    for model_id, mrec in items:
         m_cost, m_partial = pricing_svc.estimate_cost({"by_model": {model_id: mrec}}, pricing)
         row = {"model": model_id, "publisher": mrec.get("publisher"), "surface": mrec.get("surface") or "antigravity"}
         row.update(_public_counts(mrec))
@@ -1915,7 +1945,7 @@ def _format_user_row(email: str, rec: dict, pricing: pricing_svc.Pricing) -> dic
         "cost_partial": partial,
         "currency": pricing.currency if est_cost is not None else None,
         "quota_breakdown": pricing_svc.quota_breakdown(rec, pricing),
-        "by_model": model_rows(rec.get("by_model"), pricing),
+        "by_model": model_rows(_surface_model_split(rec), pricing),
         "by_surface": {s: _public_counts(v) for s, v in sorted((rec.get("by_surface") or {}).items())},
         "by_project": by_project_list,
         "last_active": iso(rec.get("last_active")),
@@ -1967,6 +1997,8 @@ def list_user_usage(ctx) -> dict:
     rows = [_format_user_row(mail, rec, pricing) for mail, rec in usage.users.items()]
     if model_f:
         rows = [r for r in rows if any(m["model"] == model_f for m in r["by_model"])]
+    from ..httpkit import validate_enum_param
+    validate_enum_param(ctx.params, "include", ("groups",), multi=True)
     include = {p.strip().lower() for p in str(ctx.params.get("include") or "").split(",") if p.strip()}
     if "groups" in include:
         from . import groups as groups_svc

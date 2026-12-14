@@ -65,6 +65,23 @@ def _validate_services(raw, *, default=None, allow_empty: bool = False) -> list[
     return out
 
 
+def text_field(body: dict, *keys: str, max_len: int = 200) -> str:
+    """Free-text field (note / reason / description): must be a string without control characters and at most
+    `max_len` characters. Rejected instead of silently truncated / stored with NUL bytes (WS3-08)."""
+    for key in keys:
+        val = (body or {}).get(key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            raise ApiError("bad_request", "Field '%s' must be a string." % key)
+        if any((ord(ch) < 32 and ch not in "\t") or ord(ch) == 127 for ch in val):
+            raise ApiError("bad_request", "Field '%s' must not contain control characters." % key)
+        if len(val) > max_len:
+            raise ApiError("bad_request", "Field '%s' must be at most %d characters (got %d)." % (key, max_len, len(val)))
+        return val
+    return ""
+
+
 def _opt_nonneg_float(val, field: str, hi: float = 1e9) -> float | None:
     if val is None:
         return None
@@ -203,6 +220,7 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
             "source": win.get("source") or "calendar",
             "anchor_project": win.get("anchor_project"),
             "anchor_edition": win.get("anchor_edition"),
+            "timezone": win.get("timezone") or policy.get("reset_timezone") or ctx.tz_name,
         },
         # Worst case from "over cap" to "actually denied" for the UI ("실제 차단까지 최대 약 N분"): one scheduler interval
         # (the installer schedules the Enforcer Job every 5 minutes; the Pub/Sub real-time path is usually faster)
@@ -214,6 +232,23 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
 
 ENFORCE_SCHEDULE_SECONDS = 300      # deploy.sh: Cloud Scheduler "*/5 * * * *"
 IAM_PROPAGATION_SECONDS = 120       # IAM Deny v2 changes are eventually consistent (~1-2 min)
+# Measured (QA): access returns 60-110 s after an unblock, up to ~280 s under concurrent writes. Status reports
+# enforcement_status="restoring" for this long after a deny entry was removed (WS3-13).
+UNBLOCK_PROPAGATION_MAX_SECONDS = 300
+
+
+def restore_propagation_hint(started: dt.datetime | None = None, *, state: str = "propagating") -> dict:
+    """Honest timing of a lift: IAM Deny removal is eventually consistent, access returns within minutes."""
+    start = started or utcnow()
+    return {
+        "state": state,
+        "started_at": iso(start) if state == "propagating" else None,
+        "expected_effective_by": iso(start + dt.timedelta(seconds=IAM_PROPAGATION_SECONDS)),
+        "max_effective_by": iso(start + dt.timedelta(seconds=UNBLOCK_PROPAGATION_MAX_SECONDS)),
+        "note": ("IAM Deny removal is eventually consistent: access usually returns within ~%d s, at most ~%d s. "
+                 "Requests may still be denied (403) until then." % (IAM_PROPAGATION_SECONDS,
+                                                                     UNBLOCK_PROPAGATION_MAX_SECONDS)),
+    }
 
 
 def _latency_hint(ctx) -> dict:
@@ -230,6 +265,7 @@ def _latency_hint(ctx) -> dict:
         "realtime_events": realtime,
         "typical_block_seconds": (60 + IAM_PROPAGATION_SECONDS) if realtime else interval // 2 + IAM_PROPAGATION_SECONDS,
         "unblock_seconds": IAM_PROPAGATION_SECONDS,
+        "max_unblock_seconds": UNBLOCK_PROPAGATION_MAX_SECONDS,
     }
 
 
@@ -557,7 +593,9 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
             # record (no IAM change needed). Still over cap -> the `missing` branch above re-applies the suspension.
             restore_list.append(email)
         elif currently_denied and over is not True:
-            if (u.get("expired_block") or _suspension_ended(susp, now) or (susp is None and over is None)
+            # No record of any kind (block, block rule, suspension) justifies the live entry (WS3-07: a rule left at a
+            # project point by a race / lost record): it is not a usage-based suspension, so G3 never withholds it.
+            if (u.get("expired_block") or _suspension_ended(susp, now) or susp is None
                     or (over is False and g3_ok) or u.get("uncapped")
                     or (u.get("suspension_period_ended") and over is False)):
                 restore_list.append(email)
@@ -965,7 +1003,7 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
 
 CAPS_STATUS_CACHE_TTL = 60.0
 # Documents the per-user status depends on (status cache key generations).
-_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps")
+_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps", enforcers.LEDGER_DOC)
 
 
 def _doc_generation(ctx, name: str):
@@ -1024,6 +1062,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                                             fresh=fresh or deny_fresh)
         # In org/folder/auto scope attachment mode, scope attachment points + active project-scoped records (`scoped_now`)
         # are already read above; never fan out IAM v2 GETs across all discovered org/folder projects (429 storm).
+        # Best effort (WS3-07): every ledger point (a point that received a managed rule and still may hold one) and,
+        # for enforcement runs, every managed project (bounded), so a rule without a record is found and removed.
+        deny_state = enforcers.extend_state_loose(
+            ctx, deny_state, enforcers.reconcile_points(ctx, for_enforcement=for_enforcement),
+            client=deny_client, fresh=fresh or deny_fresh)
 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
     deny_projects = deny_state.projects_by_person() if backend == "iam_deny" else {}
@@ -1033,10 +1076,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     member_of = state.get("_membership") or {}
     pools = groups_svc.pool_status(state, usage_res, pricing, policy, cap_check, pricing_svc.estimate_cost)
     pool_people = {p for pool in pools.values() for p in pool["members"]}
+    lifts = enforcers.lift_markers(ctx) if backend == "iam_deny" else {}
 
     all_people = sorted(set(usage_res.users.keys()) | set(active_rules.keys()) | set(active_blocks.keys()) |
                         set(suspensions.keys()) | set(deny_by_person.keys()) | set(deny_projects.keys()) |
-                        pool_people)
+                        pool_people | set(lifts.keys()))
     def_cost = float(policy.get("cost_cap") or 0.0)
     def_tok = int(policy.get("token_cap") or 0)
     def_req = int(policy.get("request_cap") or 0)
@@ -1322,6 +1366,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "group_pools": [g for g in member_of.get(email, []) if g in pools],
             "manual_block": mblock,
             "suspension": susp,
+            "_lift_marker": lifts.get(email),
         })
 
     deny_meta = {
@@ -1465,6 +1510,7 @@ def _public_user_cap(row: dict) -> dict:
     desired_global = set(out.pop("_desired_blocked_services", None) or ())
     desired_projects = {p: set(v or ()) for p, v in (out.pop("_desired_blocked_projects", None) or {}).items()}
     backend = out.pop("_enforcement_backend", "iam_deny")
+    marker = out.pop("_lift_marker", None)
 
     live_global = set(out.get("blocked_services") or ())
     live_projects = {p: set(v or ()) for p, v in (out.get("blocked_projects") or {}).items()}
@@ -1497,6 +1543,22 @@ def _public_user_cap(row: dict) -> dict:
     else:
         enf_status = "enforced"
 
+    # WS3-13: a lift is not instant. (1) The record is gone but the deny entry is still live (the Enforcer Job has not
+    # removed it yet) -> pending_removal; (2) the entry was removed recently -> IAM propagation (1-5 min). Both are
+    # reported as enforcement_status="restoring" with the expected time instead of an immediate "none".
+    restore = None
+    if backend == "iam_deny" and out.get("over_cap") is not True:
+        stale_live = bool(live_global - desired_global) or any(
+            v - desired_projects.get(p, set()) - desired_global for p, v in live_projects.items())
+        if stale_live and not desired_global and not desired_projects:
+            enf_status = "restoring"
+            restore = restore_propagation_hint(state="pending_removal")
+        elif enf_status == "none" and isinstance(marker, dict) and isinstance(marker.get("at"), (int, float)):
+            started = dt.datetime.fromtimestamp(float(marker["at"]), dt.timezone.utc)
+            if (utcnow() - started).total_seconds() < UNBLOCK_PROPAGATION_MAX_SECONDS:
+                enf_status = "restoring"
+                restore = restore_propagation_hint(started)
+
     pub_projects = []
     for pr_ in out.get("projects") or []:
         p_out = dict(pr_)
@@ -1508,11 +1570,14 @@ def _public_user_cap(row: dict) -> dict:
         p_out["blocked_services"] = p_eff
         p_out["enforcement_status"] = ("none" if not p_eff else "notify_only" if backend != "iam_deny" else
                                        "propagating" if p_pending else "enforced")
+        if restore is not None and p_out["enforcement_status"] in ("none", "enforced") and not p_desired:
+            p_out["enforcement_status"] = "restoring"
         pub_projects.append(p_out)
 
     out["blocked_services"] = eff_global
     out["blocked_projects"] = eff_projects
     out["enforcement_status"] = enf_status
+    out["restore_propagation"] = restore
     out["pending_blocked_services"] = pending_global
     out["pending_blocked_projects"] = pending_projects
     out["projects"] = pub_projects
@@ -1580,6 +1645,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "blocked_services": [],
         "blocked_projects": {},
         "enforcement_status": "none",
+        "restore_propagation": None,
         "pending_blocked_services": [],
         "pending_blocked_projects": {},
         "over_cap": False,
@@ -1643,11 +1709,18 @@ def put_user_cap(ctx) -> dict:
         "email": email,
         "type": rtype,
         "until": until,
-        "note": str(body.get("note") or body.get("reason") or "")[:200],
+        "note": text_field(body, "note", "reason"),
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
     }
     if rtype == "limit":
+        if body.get("projects") is not None:
+            # `projects` scopes block rules only; validate it anyway (an unmanaged project is an error, not ignored)
+            # and say how per-project limits are set.
+            _validate_projects(ctx, body.get("projects"))
+            ctx.warn("caps", "projects_ignored_for_limit",
+                     "Field 'projects' applies to type='block' only and was ignored; use 'project_caps' for "
+                     "per-project limits.")
         c = _opt_nonneg_float(body.get("cost_cap"), "cost_cap")
         t = _opt_nonneg_int(body.get("token_cap"), "token_cap")
         r = _opt_nonneg_int(body.get("request_cap"), "request_cap", hi=10 ** 9)
@@ -1814,6 +1887,16 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
         ap: {em: set(svcs) for em, svcs in deny_state.services_at(ap).items()} for ap in aps}
     for ap in aps:
         cur = current[ap]
+        # Record-driven reconciliation (WS3-07): an entry survives only when a current record (block, block rule,
+        # active suspension, or an addition planned by this run) justifies it at THIS attachment point. Anything else
+        # is a stale rule left by a race / lost record and is removed wherever it is found.
+        just: set[str] = set()
+        lifted_here = set(restores) | {em for em, projs in restore_projects.items() if applies(ap, projs)}
+        for em, susp in suspensions.items():
+            if em in lifted_here or em in group_restores:
+                continue
+            if isinstance(susp, dict) and not _suspension_ended(susp, now) and applies(ap, susp.get("projects")):
+                just.add(em)
         for em in restores:
             cur.pop(em, None)
         for em, projs in restore_projects.items():
@@ -1825,15 +1908,18 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
             if susp is not None and applies(ap, susp.get("projects")):
                 eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
                 cur[em] = set(eff_s or (rules.get(em) or {}).get("services") or def_svcs)
+                just.add(em)
         for em in add_suspensions:
             if applies(ap, suspend_projects.get(em)):
                 rule = rules.get(em) or {}
                 eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
                 cur[em] = set(cur.get(em) or ()) | set(eff_s or rule.get("services") or def_svcs)
+                just.add(em)
         for em in add_blocks:
             src = blocks.get(em) or rules.get(em) or {}
             if applies(ap, src.get("projects")):
                 cur[em] = set(src.get("services") or def_svcs)
+                just.add(em)
             else:
                 susp = suspensions.get(em)
                 active_susp = isinstance(susp, dict) and not _suspension_ended(susp, now) and applies(ap, susp.get("projects"))
@@ -1842,11 +1928,15 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
         for em, rule in rules.items():
             if rule.get("type") == "block" and applies(ap, rule.get("projects")):
                 cur[em] = set(rule.get("services") or def_svcs)
+                just.add(em)
             elif rule.get("type") == "allow" and em not in blocks:
                 cur.pop(em, None)
         for em, blk in blocks.items():
             if applies(ap, blk.get("projects")):
                 cur[em] = set(blk.get("services") or def_svcs)
+                just.add(em)
+        for em in [e for e in cur if e not in just]:
+            cur.pop(em, None)
 
     out: dict[str, dict[str, frozenset[str]]] = {}
     for ap, people in current.items():
@@ -1888,7 +1978,7 @@ def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) ->
     policy = effective_policy(ctx)
     services = _validate_services(body.get("services"), default=policy.get("default_block_services"))
     projects = _validate_projects(ctx, body.get("projects"))
-    reason = str(body.get("reason") or body.get("note") or "")[:200]
+    reason = text_field(body, "reason", "note")
     until = body.get("until")
     if until is not None and until != "":
         if timeutil.parse_rfc3339(until) is None:
@@ -1959,11 +2049,11 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     policy = effective_policy(ctx)
     target_services = _validate_services(body.get("services"), allow_empty=True) if "services" in body else None
     target_projects = _validate_projects(ctx, body.get("projects")) if body.get("projects") is not None else None
-    reason = str(body.get("reason") or body.get("note") or "")[:200]
+    reason = text_field(body, "reason", "note")
     managed = list(ctx.all_projects)
 
     with _WRITE_LOCK:
-        remaining_holder: dict = {"services": [], "projects": None, "any": False}
+        remaining_holder: dict = {"services": [], "projects": None, "any": False, "had": False}
         removed_projects: set[str] = set()
 
         def _collect_projects(rec):
@@ -1978,6 +2068,8 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
             susps = dict(doc.get("suspensions") or {})
             existing_blk = blocks.get(email)
             existing_rule = rules.get(email)
+            remaining_holder["had"] = bool(existing_blk or email in susps
+                                           or (existing_rule and existing_rule.get("type") == "block"))
             _collect_projects(existing_blk)
             _collect_projects(susps.get(email))
             if existing_rule and existing_rule.get("type") == "block":
@@ -2046,22 +2138,29 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
 
     _invalidate_caps_caches(ctx)
     status = "blocked" if (remaining_holder["any"] or group_left) else "active"
+    lifted_entries = any(it.get("remove") and it.get("status") in ("applied", "pending")
+                         for it in ((enforcement or {}).get("items") or []) if isinstance(it, dict))
+    changed = bool(remaining_holder["had"] or lifted_entries)
     audit.write_audit(ctx, "user.unblocked", target=email,
                       details={"unblocked_services": target_services or list(config.VALID_SERVICES),
                                "unblocked_projects": target_projects or "all",
                                "remaining_services": remaining_holder["services"],
                                "remaining_projects": remaining_holder["projects"],
-                               "reason": reason, "enforcement": enforcement})
-    webhooks.dispatch_event(ctx, "user.unblocked", {
-        "email": email, "unblocked_services": target_services or list(config.VALID_SERVICES),
-        "unblocked_projects": target_projects or "all",
-        "remaining_services": remaining_holder["services"], "remaining_projects": remaining_holder["projects"],
-        "reason": reason, "trigger": "manual", "actor": ctx.caller.id,
-    })
+                               "reason": reason, "enforcement": enforcement, "noop": not changed})
+    if changed:
+        # Unblocking someone who is not blocked changes nothing: no duplicate user.unblocked notification (WS3-11).
+        webhooks.dispatch_event(ctx, "user.unblocked", {
+            "email": email, "unblocked_services": target_services or list(config.VALID_SERVICES),
+            "unblocked_projects": target_projects or "all",
+            "remaining_services": remaining_holder["services"], "remaining_projects": remaining_holder["projects"],
+            "reason": reason, "trigger": "manual", "actor": ctx.caller.id,
+        })
     return {
         "object": "user_unblock",
         "email": email,
         "status": status,
+        "had_block": changed,
+        "restore_propagation": restore_propagation_hint() if changed else None,
         "blocked_services": remaining_holder["services"],
         "blocked_projects": remaining_holder["projects"] if remaining_holder["any"] else None,
         "unblocked_projects": target_projects,
@@ -2160,7 +2259,10 @@ def _lift_state(ctx, deny_client, strict_projects, lift_projects) -> enforcers.D
         more = enforcers.read_state(ctx, attachments=loose, client=deny_client)
         deny_state = enforcers.DenyState(list(deny_state.attachments)
                                          + [st for st in more.attachments if st.error is None and not st.foreign])
-    return deny_state
+    # Every point that may still hold a managed rule (ledger + managed projects): a lift must converge even when the
+    # record that pointed at the project is already gone (WS3-07).
+    return enforcers.extend_state_loose(ctx, deny_state, enforcers.reconcile_points(ctx, for_enforcement=True),
+                                        client=deny_client)
 
 
 def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
@@ -2316,6 +2418,7 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
     projects = _scoped_projects(expanded) | {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
     scope_points = list(enforcers.attachment_points(ctx))
     extra_pts = [ap for ap in (enforcers.project_attachment(p) for p in sorted(projects)) if ap]
+    extra_pts += enforcers.ledger_points(ctx)
     if any(enforcers.attachment_project(ap) is None for ap in scope_points):
         # Also release any stale fallback policy left on the hub project before org-level attachment became active.
         hub_ap = enforcers.project_attachment(ctx.project)

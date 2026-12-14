@@ -107,6 +107,9 @@ def quota_status_handler(ctx) -> dict:
     used = [p["project"] for p in (snap.get("projects") or []) if (p.get("usage") or {}).get("requests")]
     want = []
     sel = ctx.selected_project
+    if sel != "all" and sel not in ctx.all_projects:
+        # WS3-02: was silently ignored (200 for a typo); unmanaged projects are 403 everywhere.
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % sel)
     for p in ([sel] if sel != "all" else []) + used + [wtu_svc.anchor_project(ctx, policy)]:
         if p and p in ctx.all_projects and p not in want:
             want.append(p)

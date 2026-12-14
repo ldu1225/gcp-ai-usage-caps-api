@@ -33,6 +33,15 @@ LOG = logging.getLogger("usage_caps_api.enforce_job")
 
 EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
 TRIGGERS = ("scheduler", "usage", "admin")
+
+# Single-flight lease (WS3-07): every block / unblock starts an Enforcer Job execution, so several used to run at
+# once, each planning from its own snapshot and racing on the same deny policies (412s, 'aborted', stale writes).
+# Now one execution holds a lease document in the state bucket; an execution that finds it held sets `rerun` and
+# exits 0, and the holder runs another cycle before releasing (coalescing: no request is lost, at most one runs).
+# Both steps are one generation-checked write, so a rerun request is never lost between check and release.
+LEASE_DOC = "enforcer_lease"
+LEASE_TTL_SECONDS = 660        # > Cloud Run Job task timeout (600 s): a crashed holder's lease expires on its own
+MAX_CYCLES = 4                 # holder runs at most this many coalesced cycles per execution
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
@@ -88,6 +97,76 @@ def summarize(out: dict) -> dict:
     }
 
 
+def acquire_lease(store, holder: str, *, now: float | None = None) -> bool:
+    """Takes the lease (free, expired, or already ours) or, when another execution holds it, asks it to rerun."""
+    now = time.time() if now is None else now
+    got = {"ok": False}
+
+    def _mut(doc):
+        cur = doc.get("holder")
+        exp = doc.get("expires_at") if isinstance(doc.get("expires_at"), (int, float)) else 0
+        if not cur or cur == holder or exp <= now:
+            doc.update(holder=holder, expires_at=now + LEASE_TTL_SECONDS, acquired_at=now, rerun=False)
+            got["ok"] = True
+        else:
+            doc["rerun"] = True
+            doc["rerun_requested_at"] = now
+            got["ok"] = False
+        return doc
+
+    store.mutate(LEASE_DOC, _mut)
+    return got["ok"]
+
+
+def release_or_rerun(store, holder: str, *, now: float | None = None) -> bool:
+    """Atomically: when a rerun was requested, clears it and renews the lease (returns True = run again); otherwise
+    releases the lease (returns False)."""
+    now = time.time() if now is None else now
+    again = {"v": False}
+
+    def _mut(doc):
+        if doc.get("holder") not in (holder, None, ""):
+            again["v"] = False       # lease expired and was taken over: the new holder owns the pending work
+            return doc
+        if doc.get("rerun"):
+            doc.update(holder=holder, expires_at=now + LEASE_TTL_SECONDS, rerun=False)
+            again["v"] = True
+        else:
+            doc.update(holder=None, expires_at=0, released_at=now, rerun=False)
+            again["v"] = False
+        return doc
+
+    store.mutate(LEASE_DOC, _mut)
+    return again["v"]
+
+
+def release_lease(store, holder: str, *, now: float | None = None) -> None:
+    """Frees the lease unconditionally (keeps a pending `rerun` flag for whoever runs next). Best effort."""
+    now = time.time() if now is None else now
+
+    def _mut(doc):
+        if doc.get("holder") == holder:
+            doc.update(holder=None, expires_at=0, released_at=now)
+        return doc
+
+    try:
+        store.mutate(LEASE_DOC, _mut)
+    except Exception:  # pylint: disable=broad-except
+        LOG.warning("enforcer lease release failed; it expires in %ds", LEASE_TTL_SECONDS)
+
+
+def _merge_summary(acc: dict | None, cur: dict) -> dict:
+    if acc is None:
+        return dict(cur)
+    out = dict(cur)
+    for k in ("suspended", "blocked", "restored", "failed", "deferred", "review"):
+        out[k] = int(acc.get(k) or 0) + int(cur.get(k) or 0)
+    out["executed"] = bool(acc.get("executed")) or bool(cur.get("executed"))
+    if acc.get("result") == "failed":
+        out["result"] = "failed"
+    return out
+
+
 def main(argv=None, *, app: App | None = None, environ=None) -> int:
     started = time.monotonic()
     _configure_logging()
@@ -108,11 +187,36 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
         check_ready(app, env)
         ctx = svc_base.Ctx(app, app.config, job_caller())
         ctx.deny_quota_patience = True
-        out = caps.enforce_cycle(ctx, trigger=args.trigger, dry_run=args.dry_run, use_job_if_configured=False)
-        summary.update(summarize(out))
-        from .services import governance_cycle
-        summary["governance"] = governance_cycle.run(ctx, dry_run=args.dry_run, trigger=args.trigger)
-        exit_code = EXIT_FAILED if (summary.get("failed") or summary.get("result") == "failed") else EXIT_OK
+        holder = env.get("CLOUD_RUN_EXECUTION") or ("local-%d-%d" % (os.getpid(), int(time.time() * 1000)))
+        use_lease = not args.dry_run
+        if use_lease and not acquire_lease(app.store, holder):
+            # Another execution is running: it was asked to run one more cycle, which covers this trigger.
+            summary.update(result="coalesced", executed=False, cycles=0)
+            exit_code = EXIT_OK
+        else:
+            from .services import governance_cycle
+            merged, cycles, released = None, 0, not use_lease
+            try:
+                while True:
+                    cycles += 1
+                    app.store.clear_cache()
+                    out = caps.enforce_cycle(ctx, trigger=args.trigger, dry_run=args.dry_run,
+                                             use_job_if_configured=False)
+                    merged = _merge_summary(merged, summarize(out))
+                    if released or cycles >= MAX_CYCLES:
+                        break
+                    if not release_or_rerun(app.store, holder):
+                        released = True
+                        break
+            finally:
+                if not released:
+                    # Crash or cycle limit: free the lease now (a pending rerun flag stays for the next execution /
+                    # scheduler tick) instead of blocking every trigger until the lease expires.
+                    release_lease(app.store, holder)
+            summary.update(merged or {})
+            summary["cycles"] = cycles
+            summary["governance"] = governance_cycle.run(ctx, dry_run=args.dry_run, trigger=args.trigger)
+            exit_code = EXIT_FAILED if (summary.get("failed") or summary.get("result") == "failed") else EXIT_OK
     except RuntimeError as err:
         summary.update(result="configuration_error", error=scrub(str(err)))
         exit_code = EXIT_CONFIG

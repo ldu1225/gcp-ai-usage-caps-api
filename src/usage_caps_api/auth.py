@@ -98,13 +98,19 @@ def create_api_key(store, *, name: str, scopes: list[str], created_by: str = "sy
     """Creates a new scoped API key. Plaintext `key` is returned ONCE and never stored."""
     if not isinstance(name, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise ApiError("bad_request", "Field 'name' must be a printable string.")
-    clean_name = name.strip()[:120]
+    clean_name = name.strip()
     if not clean_name:
         raise ApiError("bad_request", "Field 'name' is required.")
+    if len(clean_name) > 120:
+        raise ApiError("bad_request", "Field 'name' must be at most 120 characters.")
     clean_scopes = validate_scopes(scopes)
     if expires_at is not None and expires_at != "":
-        if not isinstance(expires_at, str) or parse_rfc3339(expires_at) is None:
+        exp = parse_rfc3339(expires_at) if isinstance(expires_at, str) else None
+        if exp is None:
             raise ApiError("bad_request", "Field 'expires_at' must be an RFC3339 timestamp.")
+        if exp <= dt.datetime.now(dt.timezone.utc):
+            # WS3-06: a key that is expired on issue can never authenticate.
+            raise ApiError("bad_request", "Field 'expires_at' must be in the future.")
     else:
         expires_at = None
 
@@ -320,6 +326,10 @@ class Authenticator:
         self._bootstrap_hash = _hash_secret(self._bootstrap_salt, raw_boot) if raw_boot else ""
         self._last_used_touch: dict[str, float] = {}
         self._touch_lock = threading.Lock()
+        # Key ids seen in the key document (WS3-04): while an IP is locked out after failed attempts, only keys whose
+        # id is known are verified (an unknown id cannot be valid) -> no storage reads for invalid-key floods.
+        self._known_key_ids: frozenset = frozenset()
+        self._known_at = 0.0          # monotonic time of the last key-document read (refresh at most every 10 s)
 
     def _touch_last_used(self, key_id: str):
         now = time.monotonic()
@@ -338,7 +348,7 @@ class Authenticator:
         except Exception:
             pass
 
-    def _verify_api_key(self, token: str) -> Caller:
+    def _verify_api_key(self, token: str, cheap: bool = False) -> Caller:
         if self._bootstrap_hash:
             cand = _hash_secret(self._bootstrap_salt, token)
             if hmac.compare_digest(cand.encode("ascii"), self._bootstrap_hash.encode("ascii")):
@@ -348,13 +358,19 @@ class Authenticator:
         if parsed is None:
             raise ApiError("unauthenticated", "Invalid API key format.")
         key_id, secret = parsed
+        if cheap and key_id not in self._known_key_ids and time.monotonic() - self._known_at < 10.0:
+            raise ApiError("unauthenticated", "API key is invalid.")
         doc, cached_gen = self.store.load(API_KEYS_DOC)
         # Lightweight cross-instance generation check (2s TTL) so revoked or newly issued keys
         # propagate promptly across Cloud Run instances instead of waiting up to READ_TTL_SECONDS.
         gen_fn = getattr(self.store, "generation", None)
-        live_gen = gen_fn(API_KEYS_DOC) if callable(gen_fn) else None
+        # cheap=True (the caller IP is locked out after failed attempts): no generation probe / forced re-read, so a
+        # flood of invalid keys cannot amplify storage reads; a valid key still verifies against the cached document.
+        live_gen = gen_fn(API_KEYS_DOC) if (callable(gen_fn) and not cheap) else None
         if live_gen is not None and live_gen != cached_gen:
             doc, _ = self.store.load(API_KEYS_DOC, fresh=True)
+        self._known_key_ids = frozenset(str(r.get("id")) for r in (doc.get("keys") or []) if isinstance(r, dict))
+        self._known_at = time.monotonic()
         hit = None
         for rec in doc.get("keys") or []:
             if isinstance(rec, dict) and rec.get("id") == key_id:
@@ -409,14 +425,15 @@ class Authenticator:
             scopes.add(INTERNAL_SCOPE)
         return Caller(id=email, name=email, auth_type="oidc", scopes=frozenset(scopes), rate_key="oidc:" + email)
 
-    def authenticate(self, headers, peer: str, path: str, *, allow_optional: bool = False) -> Caller | None:
+    def authenticate(self, headers, peer: str, path: str, *, allow_optional: bool = False,
+                     cheap: bool = False) -> Caller | None:
         auth = headers.get("Authorization") or ""
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if token:
             # JWTs have two dots; API keys start with gcpai_ or match bootstrap key.
             if token.count(".") == 2 and not token.startswith(KEY_PREFIX + "_"):
                 return self._verify_oidc(token, path)
-            return self._verify_api_key(token)
+            return self._verify_api_key(token, cheap=cheap)
         # Optional local loopback dev bypass (explicit opt-in only, strictly refused on Cloud Run).
         if (self.cfg.get("auth") or {}).get("allow_local_insecure") and not self.environ.get("K_SERVICE"):
             forwarded = any(headers.get(h) for h in FORWARDING_HEADERS)

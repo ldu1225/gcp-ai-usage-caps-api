@@ -201,7 +201,7 @@ class VertexAttributionTests(_Base):
             st, cur, _ = srv.request("GET", "/v1/projects/%s/vertex-logging" % HUB, token=ADMIN)
             self.assertTrue(cur["enabled"])
             st, _, _ = srv.request("GET", "/v1/projects/not-managed-x/vertex-logging", token=ADMIN)
-            self.assertEqual(st, 404)
+            self.assertEqual(st, 403)  # unmanaged project: 403 like every other endpoint (QA WS3-02)
 
 
 class OfficialSkuPricingTests(_Base):

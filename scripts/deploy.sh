@@ -59,7 +59,14 @@ if [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
     || die "cannot read the project number of ${HUB} ('gcloud projects describe ${HUB}' failed): check the project id and your access, then re-run"
 fi
 AR_REPO="ai-usage-caps"
-IMAGE="${PREBUILT_IMAGE:-${REGION}-docker.pkg.dev/${HUB}/${AR_REPO}/${SERVICE_NAME}:latest}"
+# WS2-04: every build gets an immutable version tag (<release>-<UTC timestamp>) instead of the mutable :latest, so the
+# service / Enforcer Job revision always names the exact image it runs (traceability and rollback); the image digest
+# is recorded in the log and the install report.
+APP_VERSION="$(sed -n 's/^__version__ = "\([0-9A-Za-z.+-]*\)"$/\1/p' "${ROOT_DIR}/src/usage_caps_api/__init__.py" 2>/dev/null | head -1)"
+IMAGE_TAG="${APP_VERSION:-unknown}-$(date -u +%Y%m%d-%H%M%S)"
+IMAGE_TAG="${IMAGE_TAG//+/-}"
+IMAGE="${PREBUILT_IMAGE:-${REGION}-docker.pkg.dev/${HUB}/${AR_REPO}/${SERVICE_NAME}:${IMAGE_TAG}}"
+IMAGE_DIGEST=""
 STATE_BUCKET="$(bucket_name "$HUB" "${SERVICE_NAME}-state")"
 ENFORCER_JOB="${SERVICE_NAME}-enforcer"
 ENFORCER_JOB_REF="projects/${HUB}/locations/${REGION}/jobs/${ENFORCER_JOB}"
@@ -212,6 +219,19 @@ else
   else
     cloud_build_image
   fi
+fi
+if [[ "${DRY_RUN:-0}" != "1" && "$IMAGE" != *"@sha256:"* ]]; then
+  IMAGE_DIGEST="$(gcloud artifacts docker images describe "$IMAGE" --format='value(image_summary.digest)' \
+    </dev/null 2>/dev/null || true)"
+  [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || IMAGE_DIGEST=""
+elif [[ "$IMAGE" == *"@sha256:"* ]]; then
+  IMAGE_DIGEST="${IMAGE##*@}"
+fi
+if [[ -n "$IMAGE_DIGEST" ]]; then
+  info "image ${IMAGE} (digest ${IMAGE_DIGEST})"
+  guide_auto "container image ${IMAGE} (digest ${IMAGE_DIGEST}) deployed to the service and the Enforcer Job"
+else
+  info "image ${IMAGE}"
 fi
 
 # Env vars use a custom delimiter (^|^) because SCAN_PROJECTS / SCOPE_IDS contain commas.

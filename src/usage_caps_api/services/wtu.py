@@ -35,7 +35,7 @@ import logging
 import re
 
 from ..gcp import GcpError
-from ..httpkit import ApiError, iso_z, now_iso
+from ..httpkit import ApiError, iso_z, now_iso, validate_enum_param
 from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.wtu")
@@ -458,6 +458,7 @@ def _summary(items: list[dict], now: dt.datetime) -> dict:
 def list_pools_handler(ctx) -> dict:
     """GET /v1/wtu/pools?project=&include=users&fresh="""
     st = settings(ctx.config)
+    validate_enum_param(ctx.params, "include", ("users",), multi=True)
     include_users = "users" in str(ctx.params.get("include") or "").lower().split(",")
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     if ctx.selected_project != "all":
@@ -494,6 +495,7 @@ def _as_of(ctx) -> dt.datetime | None:
 def get_pool_handler(ctx) -> dict:
     """GET /v1/wtu/pools/{project_id}?include=users&fresh=&as_of="""
     project = _require_managed(ctx, ctx.path_params.get("project_id"))
+    validate_enum_param(ctx.params, "include", ("users",), multi=True)
     include_users = "users" in str(ctx.params.get("include") or "").lower().split(",")
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     return project_status(ctx, project, include_users=include_users, fresh=fresh, now=_as_of(ctx))
@@ -527,6 +529,9 @@ def _select_pool(pools: list[dict], policy: dict) -> dict | None:
 def cycle_window(ctx, policy: dict, now: dt.datetime | None = None, *, fallback=None) -> dict:
     """Settlement window aligned to the anchor project's WTU pool (falls back to `fallback()` = calendar weekly)."""
     now = (now or utcnow()).astimezone(dt.timezone.utc)
+    # WS4-02: the pool clock is an instant (UTC); report the policy's display time zone like every other period
+    # (was hard-coded "UTC", so clients rendered the window in UTC next to a KST header).
+    tz = str(policy.get("reset_timezone") or getattr(ctx, "tz_name", None) or "UTC")
     project = anchor_project(ctx, policy)
     pool = None
     try:
@@ -545,7 +550,7 @@ def cycle_window(ctx, policy: dict, now: dt.datetime | None = None, *, fallback=
             return {
                 "start": ws, "end": now, "period_end": reset, "next_reset": reset,
                 "start_iso": iso_z(ws), "end_iso": iso_z(now), "period_end_iso": iso_z(reset),
-                "next_reset_iso": iso_z(reset), "timezone": "UTC", "period": PERIOD, "window": "calendar",
+                "next_reset_iso": iso_z(reset), "timezone": tz, "period": PERIOD, "window": "calendar",
                 "source": "wtu_" + str(pool.get("clock_source") or "live"), "anchor_project": project,
                 "anchor_edition": pool.get("edition"), "anchor_location": pool.get("location"),
             }
@@ -563,6 +568,16 @@ def _pool_key(p: dict) -> str:
     return "%s|%s" % (p.get("edition") or "unknown", p.get("location") or "global")
 
 
+_FAILURE_HINTS = {
+    "denied": ("Permission denied reading Cloud Monitoring time series: grant the Caps API runtime service account "
+               "roles/monitoring.viewer on this project."),
+    "not_found": "The project or its Cloud Monitoring workspace was not found.",
+    "unavailable": "Cloud Monitoring was unavailable or rate limited; retried on the next run.",
+    "timeout": "Cloud Monitoring timed out; retried on the next run.",
+    "invalid": "Cloud Monitoring rejected the query (the Gemini Enterprise metric may not exist in this project yet).",
+}
+
+
 def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
     """Governance-cycle step: refresh pool clocks, persist last-known windows, emit WTU webhooks."""
     from . import webhooks
@@ -572,11 +587,16 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
     targets, _, _ = ctx.bounded_projects(st["max_projects"])
     now = now or utcnow()
     checked, notified, failed = 0, 0, 0
+    failures: list[dict] = []
     updates: dict[str, dict] = {}
     for project in targets:
         status = project_status(ctx, project, now=now)
         if status.get("error"):
             failed += 1
+            # WS3-12: say which project failed and why (e.g. denied = the runtime SA lacks monitoring.viewer there).
+            failures.append({"project_id": project, "error": status.get("error"),
+                             "detail": _FAILURE_HINTS.get(status.get("error"),
+                                                          "Cloud Monitoring time series could not be read.")})
             continue
         checked += 1
         known = _last_known(ctx, project).get("pools") or {}
@@ -626,7 +646,8 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
             doc["projects"] = projects
             return doc
         ctx.store.mutate(STATE_DOC, save)
-    return {"checked": checked, "notified": notified, "failed": failed, "changed": len(updates)}
+    return {"checked": checked, "notified": notified, "failed": failed, "failures": failures,
+            "changed": len(updates)}
 
 
 def monitor_handler(ctx) -> dict:
