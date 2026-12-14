@@ -164,7 +164,7 @@ while [[ $# -gt 0 ]]; do
 done
 printf '%s' "$FAKE_PF_JSON" >"$out"
 echo "[차단] fake preflight"
-exit 2
+exit "${FAKE_PF_RC:-2}"
 """
 
 
@@ -229,6 +229,33 @@ class ScriptReportTest(unittest.TestCase):
         for verb in ("services enable", " create ", "add-iam-policy-binding", "run deploy", "builds submit"):
             self.assertNotIn(verb, calls)
         self.assertIn(found[0], res.stderr)
+
+    def test_install_preflight_only_with_warnings_is_ready(self):
+        # Live finding: preflight "ready with warnings" exits 1; that is a result, not an unclassified error.
+        warn_checks = [check("logging.freshness.%d" % i, "warn", "경고 항목 %d" % i, "stale") for i in range(5)]
+        report = dict(REPORT, projects=[{"project_id": HUB, "role": "hub", "checks": warn_checks}],
+                      overall="ready_with_warnings", _install_mode=True,
+                      summary={"pass": 0, "warn": 5, "fail": 0, "skip": 0, "info": 0, "blocking": 0,
+                               "blocking_unfixable": 0})
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_tree(tmp)
+            with open(os.path.join(ws, "scripts", "preflight.sh"), "w", encoding="utf-8") as fh:
+                fh.write(FAKE_PREFLIGHT)
+            env, _, start = stub_env(tmp, FAKE_PF_JSON=json.dumps(report), FAKE_PF_RC="1")
+            res = self.run_script(ws, "install.sh", ["--preflight-only", "--project", HUB], env, start)
+            self.assertEqual(res.returncode, 1, res.stderr[-3000:])
+            found = reports(start)
+            self.assertEqual(len(found), 1, res.stderr[-3000:])
+            with open(found[0], encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn("⚠ 설치 가능(경고 5)", text)
+        self.assertIn("막힌 항목이 없습니다.", text)
+        self.assertNotIn("unknown", text)
+        self.assertNotIn("분류되지 않은 오류", text + res.stderr)
+        self.assertIn("## 5. 설치 명령", text)
+        self.assertIn("· … 외 1건 (리포트 참고)", res.stderr)
+        self.assertIn("설치 명령:", res.stderr)
+        self.assertNotIn("조치 후 재실행", res.stderr)
 
     def test_mid_install_failure_is_classified_with_progress(self):
         err = ("ERROR: (gcloud.services.enable) FAILED_PRECONDITION: Billing account for project '111111111111' "

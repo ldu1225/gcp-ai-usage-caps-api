@@ -131,10 +131,17 @@ guide_count() {
 }
 # guide_preflight_exit: read-only check finished: exit 2 with blockers, 1 with warnings only, 0 when ready.
 guide_preflight_exit() {
-  if [[ "$(guide_count 'block|blockj')" != "0" ]]; then exit 2; fi
-  if [[ "$(guide_count warn)" != "0" ]]; then exit 1; fi
-  exit 0
+  local rc=0
+  if [[ "$(guide_count 'block|blockj')" != "0" ]]; then
+    rc=2
+  elif [[ "$(guide_count warn)" != "0" ]]; then
+    rc=1
+  fi
+  guide_exit_intended "$rc"
+  exit "$rc"
 }
+# guide_exit_intended RC: the coming exit RC is a result (read-only check: 1 warnings, 2 blocked), not an error.
+guide_exit_intended() { guide__emit meta exit_intended "$1"; }
 
 guide__err() {
   local rc="$1" line="$2" cmd="$3"

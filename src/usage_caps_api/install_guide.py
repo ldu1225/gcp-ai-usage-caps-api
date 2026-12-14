@@ -742,7 +742,10 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
 
     raw_blocks = list(st["blocks"])
     # A run that failed for another reason than its recorded blockers: classify the error text as well.
-    if exit_code not in (0,) and not st["stopped"] and not (mode == "preflight" and raw_blocks):
+    # Intended non-zero exits are results, not errors: the read-only check's 1 (warnings) / 2 (blocked), recorded by
+    # the scripts as meta exit_intended (and, for older callers, any 1/2 of a preflight run).
+    intended = str(exit_code) == str(st["meta"].get("exit_intended", "")) or (mode == "preflight" and exit_code in (1, 2))
+    if exit_code not in (0,) and not st["stopped"] and not intended:
         err_text = "\n".join(st["errors"][-3:])
         tail_text = "\n".join(st["errors"] + st["cmds"][-2:] + st["log_tail"])
         gid, params = classify(err_text)
@@ -864,7 +867,7 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     entry = st["meta"].get("entry") or "install"
     root = st["meta"].get("root") or pinfo["install_dir"]
     args = list(st["args"])
-    install_args = [a for a in args if a != "--preflight-only"]
+    install_args = [a for a in args if a not in ("--preflight-only", "--dry-run")]
     check_args = install_args + ["--preflight-only"]
     extras = []
     for it in items:
@@ -1037,10 +1040,7 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
         out.append("```")
         out.append("")
     r = m["resume"]
-    if m["blockers"]:
-        out.append("## 5. %s" % T("조치 후 재실행 명령 (그대로 복사)", "Re-run after fixing (copy as is)"))
-    else:
-        out.append("## 5. %s" % T("다시 실행 / 설정 갱신 명령 (그대로 복사)", "Run again / update (copy as is)"))
+    out.append("## 5. %s" % T("%s (그대로 복사)" % rerun_label(m, "ko"), "%s (copy as is)" % rerun_label(m, "en")))
     out.append("")
     out.append("```bash")
     out.append(r["install"])
@@ -1097,6 +1097,21 @@ def _short(text: str, width: int = 110) -> str:
     return text
 
 
+def rerun_label(m: dict, lang: str = "ko") -> str:
+    """Label of the command to run next: install (read-only check passed, dry run), re-run/upgrade (installed), or
+    re-run after fixing (stopped / blocked)."""
+    ko = lang == "ko"
+    if m["status"] in ("blocked", "pf_blocked"):
+        return "조치 후 재실행 명령" if ko else "Re-run after fixing"
+    if m["status"] in ("pf_ok", "pf_warn", "dry_ok"):
+        return "설치 명령" if ko else "Install command"
+    return "재실행(업그레이드) 명령" if ko else "Re-run (upgrade) command"
+
+
+def _more(n: int, lang: str) -> str:
+    return ("   · … 외 %d건 (리포트 참고)" % n) if lang == "ko" else ("   · … and %d more (see the report)" % n)
+
+
 def render_box(m: dict, path: str, lang: str = "ko") -> str:
     ko = lang == "ko"
     T = (lambda k, e: k if ko else e)
@@ -1108,11 +1123,13 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
         for a in m["auto"][:6]:
             out.append("   · %s" % _short(a))
         if len(m["auto"]) > 6:
-            out.append("   · ... %s" % T("리포트 2장 참고", "see the report"))
+            out.append(_more(len(m["auto"]) - 6, lang))
     if m["warnings"]:
         out.append("  %s (%d)" % (T("경고", "Warnings"), len(m["warnings"])))
         for w in m["warnings"][:4]:
             out.append("   · %s" % _short(w))
+        if len(m["warnings"]) > 4:
+            out.append(_more(len(m["warnings"]) - 4, lang))
     if m["blockers"]:
         out.append("  %s (%d)" % (T("조치가 필요한 항목", "Action required"), len(m["blockers"])))
         for i, it in enumerate(m["blockers"], 1):
@@ -1122,9 +1139,8 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
             out.append("  %s: %s" % (T("담당자별 요청 메일 초안", "Mail drafts"),
                                      ", ".join(x["owner_label"] for x in m["mails"])))
     out.append("  %s" % m["progress"]["text"][:240])
-    if m["status"] not in ("ok", "dry_ok"):
-        out.append("  %s:" % T("조치 후 재실행", "Re-run after fixing"))
-        out.append("    %s" % m["resume"]["install"])
+    out.append("  %s:" % rerun_label(m, lang))
+    out.append("    %s" % m["resume"]["install"])
     if path:
         out.append("  %s: %s" % (T("리포트", "Report"), path))
     out.append(bar)

@@ -155,6 +155,8 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   PF_RC=0
   "${ROOT_DIR}/scripts/preflight.sh" "${ARGS[@]}" || PF_RC=$?
   [[ -z "$PF_JSON" || ! -s "$PF_JSON" ]] || guide__emit pfjson "$PF_JSON"
+  # 0 ready, 1 warnings, 2 blocked are results of the check; only 3 (could not run) is an error of the run.
+  [[ "$PF_RC" == "3" ]] || guide_exit_intended "$PF_RC"
   exit "$PF_RC"
 fi
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run

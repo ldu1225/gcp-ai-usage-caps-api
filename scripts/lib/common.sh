@@ -15,7 +15,7 @@ if [[ -f "$(dirname "${BASH_SOURCE[0]}")/guide.sh" ]]; then
   source "$(dirname "${BASH_SOURCE[0]}")/guide.sh"
 else
   for _guide_fn in guide_init guide_ctx guide_mode guide_auto guide_warn guide_error guide_step guide_mark_changes \
-      guide_stopped_by_blockers guide_block guide_block_json guide_add_cleanup guide_report guide_warn_hook; do
+      guide_stopped_by_blockers guide_block guide_block_json guide_add_cleanup guide_report guide_warn_hook guide_exit_intended; do
     eval "${_guide_fn}() { :; }"
   done
   guide_count() { printf '0'; }
