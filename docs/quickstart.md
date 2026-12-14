@@ -10,7 +10,8 @@
 **내부 운영 대시보드**와 **고객용 콘솔**(또는 직접 만든 포털)을 연결할 수 있습니다.
 
 **꼭 넣을 값은 허브 프로젝트 ID 하나입니다.** [3.1](#31-내-값-한-번에-저장하기)에서 한 번 저장하면 그 뒤의 명령은 고치지 않고
-Cloud Shell에 그대로 붙여 넣으면 됩니다. 조직 ID는 설치가 허브 프로젝트에서 자동으로 찾고, 결제 계정이나 릴리스 번호는 넣을 필요가 없습니다.
+Cloud Shell에 그대로 붙여 넣으면 됩니다. 조직 ID는 설치가 허브 프로젝트에서 자동으로 찾고, 결제 계정은 넣을 필요가 없습니다.
+아래 명령에는 검증된 릴리스 버전(`v1.6.1`)이 이미 고정되어 있어 그대로 붙여 넣으면 됩니다.
 
 ---
 
@@ -172,7 +173,7 @@ gcloud projects get-iam-policy "$HUB" --flatten="bindings[].members" \
 
 - [ ] **Antigravity 메타데이터 로깅 켜기 (가장 많이 빠뜨림).** Gemini Enterprise > 설정 > AI developer tools > 규정 준수 > **Metadata logging**. 기본값은 꺼짐입니다. 위치(`global`, `us`, `eu`)마다 따로 켜야 하며, **`global`이 꺼져 있으면 기본 라우팅 호출이 로그를 남기지 않습니다.** 프롬프트·응답 로깅은 켤 필요가 없습니다.
 - [ ] 개발자는 Antigravity에 **구독(라이선스) 방식**으로 로그인합니다(Use a Google Cloud project / Use Business Account). ADC나 종량제 로그인은 사람별 토큰 로그가 남지 않아 사람별 한도를 걸 수 없습니다.
-- [ ] Gemini Platform 호출은 `vertexai=True` + OAuth/ADC를 권장합니다. AI Studio 키(`generativelanguage.googleapis.com`)와 Express Mode 키는 사람별 추적·차단 대상이 아닙니다.
+- [ ] Gemini Platform 호출은 `vertexai=True` + OAuth/ADC를 권장합니다. AI Studio 키(`generativelanguage.googleapis.com`)와 Express Mode 키는 사람별 추적·차단 대상이 아닙니다. 설치 시 허브와 스포크 프로젝트에 `aiplatform.googleapis.com`(API 활성화 자체는 무료)과 추론 요청 메타데이터 로깅(`inference_request`)이 자동으로 켜집니다(`--skip-vertex-logging`으로 건너뛸 수 있음). 권한 부족 등으로 자동 설정에 실패했거나 나중에 `aiplatform.googleapis.com`을 직접 켠 경우 2단계 설치 명령을 다시 실행(또는 `POST /v1/projects/{project}/vertex-logging/enable` 호출)하세요.
 - [ ] Gemini Enterprise 앱이 없어도 설치됩니다(해당 항목만 `not_applicable`).
 
 ### 3.4 도구
@@ -190,12 +191,11 @@ CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
   --preflight-only --project "$HUB" --region "$REGION" ${SPOKES:+--managed-projects "$SPOKES"}
 ```
 
-결과는 `ready`, `ready_with_warnings`, `blocked` 중 하나입니다.
+점검이 끝나면 리포트(`install-report-YYYYMMDD-HHMM.md`)가 생성되며 상태는 아래 세 가지 중 하나입니다.
 
-- `blocked`: 요약 줄의 **`자동조치불가`** 숫자를 봅니다.
-  - **`자동조치불가 0`이면 그대로 2단계로 넘어갑니다.** 새 프로젝트에서는 API 미활성화, 아직 없는 서비스 계정 권한 같은 항목이 FAIL로 나오지만 설치가 모두 자동으로 처리합니다(항목 설명에 "prepare.sh / deploy.sh … automatically"로 표시). 설치 중에도 같은 "차단됨" 안내가 한 번 나온 뒤 정상 완료됩니다.
-  - `자동조치불가`가 1 이상이면 그 항목에 나온 명령을 실행하거나 담당자(조직 관리자 등)에게 전달한 뒤 다시 점검합니다.
-- `ready_with_warnings`: 설치는 됩니다. 경고(예: 메타데이터 로깅 꺼짐, 조직 역할 없음)는 설치 후에 고쳐도 됩니다.
+- **`✅ 설치 준비 완료`** (`ready`, 종료 코드 `0`): 그대로 2단계로 넘어갑니다. 새 프로젝트에서 아직 꺼져 있는 API, 아직 없는 데이터세트·싱크·서비스 계정 등은 콘솔에 **`[자동 처리 예정]`**(리포트의 **`자동 처리 예정`**)으로 표시되며 설치 스크립트가 자동으로 생성·활성화하므로 설치를 막지 않습니다.
+- **`⚠ 설치 가능(경고 N)`** (`ready_with_warnings`, 종료 코드 `1`): 설치를 진행할 수 있습니다. 경고 항목(예: 쿼터 증설 연락처 미입력, 메타데이터 로깅 꺼짐 등)은 설치 후에 설정해도 됩니다.
+- **`⛔ 설치 불가(조치 필요 N)`** (`blocked`, 종료 코드 `2`): 설치 스크립트가 자동으로 고칠 수 없는 항목(결제 미연결, 설치 계정 권한 부족, 조직 정책/VPC-SC 차단 등)이 있습니다. 리포트 3장의 조치 명령이나 4장의 담당자별 요청 메일 초안으로 조치한 뒤 다시 점검합니다.
 
 ---
 
@@ -208,7 +208,7 @@ CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 ```bash
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.6.1/scripts/install.sh) \
-  --project "$HUB" --region "$REGION" --grant-org-roles \
+  --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles \
   ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
@@ -218,13 +218,14 @@ CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 ```bash
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.6.1/scripts/install.sh) \
-  --project "$HUB" --region "$REGION" --grant-org-roles \
+  --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles \
   --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 - 조직 관리자 권한이 없으면 `--grant-org-roles`를 빼고 설치합니다. 사용량·비용·한도·알림은 바로 동작하고, 차단은 조직 관리자가 출력된 명령을 실행한 뒤부터 동작합니다.
 - BigQuery 위치를 리전과 다르게 하려면 `--dataset-location US`처럼 붙입니다.
-- 사용량을 날짜별로 묶는 시간대는 기본 UTC입니다. AI Control Plane 워크스페이스 시간대가 `Asia/Seoul`이면 `--timezone Asia/Seoul`을 붙입니다(대시보드의 "시간대 불일치" 경고가 사라집니다). 한 번 설정하면 다시 실행할 때 생략해도 유지됩니다.
+- 서울 리전(`asia-northeast3`)과 AI Control Plane 기본 시간대(`Asia/Seoul`)에 맞춰 기본 명령에 `--timezone Asia/Seoul`이 포함되어 있습니다. 다른 시간대를 쓰면 해당 IANA 시간대로 바꾸세요. 한 번 설정하면 다시 실행할 때 생략해도 유지됩니다.
+- 허브·스포크 프로젝트에 `aiplatform.googleapis.com`이 꺼져 있으면 설치 5단계에서 자동으로 API를 활성화(무료)하고 Gemini Platform 추론 요청 메타데이터 로깅(`inference_request`)을 켭니다. 원치 않으면 `--skip-vertex-logging`을 붙이세요. 권한 부족 등으로 실패하면 설치 결과 리포트 경고에 조치 명령이 기록됩니다.
 - 조직 ID는 허브 프로젝트에서 자동으로 찾습니다. 설치 버전은 검증된 릴리스로 고정되어 있습니다.
 
 ### 설치가 끝나면 확인할 것
@@ -304,7 +305,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 |---|---|
 | `--project` | 대시보드를 띄울 프로젝트 (보통 허브) |
 | `--caps-api-url` | 5단계에서 저장한 `$BASE` |
-| `--caps-api-project` | Caps API가 설치된 **허브**. 설치가 부트스트랩 키로 **이 대시보드 전용 키**(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`)를 발급해 Secret Manager(`ai-control-plane-caps-api-key`)에 바로 저장합니다. 화면에 출력하지 않고, 다시 실행하면 재사용합니다 |
+| `--caps-api-project` | Caps API가 설치된 **허브**. 설치가 부트스트랩 키로 **이 대시보드 전용 키**(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `models:write`)를 발급해 Secret Manager(`ai-control-plane-caps-api-key`)에 바로 저장합니다. 화면에 출력하지 않고, 다시 실행하면 재사용합니다 |
 | `--link-projects` | 같이 볼 프로젝트 (Caps API 스포크와 같게 맞추면 화면이 일치합니다) |
 
 다시 실행할 때(같은 Cloud Shell)는 `--project`만 줘도 저장된 설정(`~/ai-control-plane/deploy.<프로젝트>.env`)을 재사용합니다. 다른 PC나 다른 관리자가 실행할 때는 위 명령을 그대로 다시 붙여 넣습니다.
@@ -459,7 +460,7 @@ unset ADMIN H
 sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
 source ~/caps-quickstart.env
 CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.6.1/scripts/install.sh) \
-  --project "$HUB" --region "$REGION" --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"} \
+  --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
@@ -484,7 +485,7 @@ CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 
 | 대상 | 방법 |
 |---|---|
-| Caps API | Caps API 저장소에서 `bash scripts/teardown.sh --project "$HUB" ${SPOKES:+--managed-projects "$SPOKES"}` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
+| Caps API | `cd ~/gcp-ai-usage-caps-api && bash scripts/teardown.sh --project "$HUB" ${SPOKES:+--managed-projects "$SPOKES"}` (스포크의 싱크까지 정리, 데이터와 거부 정책 기록은 남김) |
 | AI Control Plane | 저장소 README의 [15. 삭제](https://github.com/ldu1225/ai-control-plane#15-삭제). Caps API와 그 안의 한도·차단은 지우지 않습니다 |
 | caps-console | `gcloud run services delete caps-dashboard --region "$REGION" --project "$HUB"` 후 시크릿 3개(`caps-dashboard-api-key`, `caps-dashboard-session-secret`, `caps-dashboard-admin-hash`) 삭제, 키는 `issue_api_key.sh --revoke`로 폐기 |
 
@@ -496,6 +497,7 @@ CAPS_API_REF=v1.6.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 |---|---|---|
 | 명령이 `HUB: unbound variable` 또는 빈 값으로 실패 | Cloud Shell이 다시 열려 3.1의 값이 사라짐 | `source ~/caps-quickstart.env` |
 | Antigravity 사용자가 0명 | 메타데이터 로깅이 꺼짐(특히 `global`), 또는 로그가 남는 프로젝트가 스포크에 없음 | 3.3대로 켜고, 그 프로젝트를 스포크에 추가 (11.1) |
+| 스포크의 Gemini Platform 사용량이 0 | 스포크에 `aiplatform.googleapis.com` 또는 추론 요청 로깅(`inference_request`)이 꺼져 있음 | 2단계 설치 명령을 다시 실행(자동 활성화)하거나, API를 수동으로 켠 뒤 `POST /v1/projects/{project}/vertex-logging/enable` 호출 |
 | 쓴 사람이 있는데 일부만 보임 | ADC·종량제로 로그인한 개발자 | 구독(라이선스) 로그인으로 안내 |
 | 한도를 넘었는데 정지되지 않음 | `enforcement_mode: manual`, 또는 조직 역할 미부여(`notify_only`) | 정책을 `auto`로, 조직 관리자가 출력된 역할 부여 명령 실행 |
 | 정지가 바로 안 됨 | IAM 거부 정책 전파 시간 | 보통 1~2분. 진행 중이던 요청은 끝까지 처리됩니다 |

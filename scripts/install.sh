@@ -42,7 +42,7 @@ Installer options:
                             grants) are listed as handled automatically, not as blockers
   --report-format md|json   Install report format (default md); --lang ko|en its language (default ko)
   --prepare-only            Only enable APIs, create/adopt the dataset, sinks, Data Access logs and Gemini Platform
-                            inference request metadata logging (--no-vertex-inference-logging to skip it)
+                            inference request metadata logging (--skip-vertex-logging / --no-vertex-inference-logging to skip)
 
 Run scripts/prepare.sh --help for every common option (scope, datasets, adoption, VPC, org roles, ...).
 HELP

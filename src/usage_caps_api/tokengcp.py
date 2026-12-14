@@ -52,8 +52,8 @@ class StaticTokenGcp:
         self._opener = urllib.request.build_opener(_NoRedirect())
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-q")
         self.subpool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-sub")
-        # Quota projects that rejected x-goog-user-project (API not enabled there yet); requests skip the header.
-        self._quota_rejected: set[str] = set()
+        # (quota_project, host) pairs that rejected x-goog-user-project (API not enabled there yet); skip the header.
+        self._quota_rejected: set[tuple[str, str]] = set()
 
     # -- credentials ----------------------------------------------------------------
     def _fetch_gcloud_token(self) -> str:
@@ -103,10 +103,12 @@ class StaticTokenGcp:
             body = data if isinstance(data, bytes) else str(data).encode("utf-8")
         if headers:
             hdrs.update(headers)
-        if quota_project and quota_project not in self._quota_rejected:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if quota_project and (quota_project, host) not in self._quota_rejected:
             hdrs["x-goog-user-project"] = quota_project
         status, raw, resp_headers = 0, b"", {}
         retried_without_quota = False
+        orig_quota_rejected = None
         refresh = False
         for attempt in (1, 2, 3):
             hdrs["Authorization"] = "Bearer " + self.token(force=refresh)
@@ -149,12 +151,17 @@ class StaticTokenGcp:
                 if rejected:
                     # Brand-new hub: its APIs are not enabled yet, so it cannot be the quota project. Retry billed
                     # to the gcloud credential's own project; keep skipping the header once that works.
+                    orig_quota_rejected = (status, raw, resp_headers)
                     retried_without_quota = True
                     hdrs.pop("x-goog-user-project", None)
                     continue
             break
         if retried_without_quota and status < 300:
-            self._quota_rejected.add(quota_project)
+            self._quota_rejected.add((quota_project, host))
+        elif retried_without_quota and orig_quota_rejected is not None and status in (403, 429):
+            # WS1-01: retrying without x-goog-user-project hit a default-project 429 ("Quota exceeded for quota metric
+            # '...'") or 403; preserve the true SERVICE_DISABLED error from the user's quota project instead.
+            status, raw, resp_headers = orig_quota_rejected
         payload = None
         if expect_json and raw:
             try:

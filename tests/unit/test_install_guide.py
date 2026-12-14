@@ -100,8 +100,12 @@ class PreflightIngestTest(unittest.TestCase):
         self.assertEqual(len(m["warnings"]), 1)
         self.assertIn("--kms-key auto", m["resume"]["extra_hint"])
         cmd = m["resume"]["install"]
-        prefix = "bash <(curl -fsSL %s) " % install_guide.PRODUCTS["caps"]["install_url"]
-        self.assertEqual(shlex.split(cmd[len(prefix):]), ["--project", HUB, "--managed-projects", "a-proj,b-proj"])
+        ref = "v" + install_guide._package_version()
+        url = install_guide.PRODUCTS["caps"]["install_url"].format(ref=ref)
+        prefix = "CAPS_API_REF=%s bash <(curl -fsSL %s) " % (ref, url)
+        self.assertTrue(cmd.startswith(prefix), cmd)
+        self.assertEqual(shlex.split(cmd[len(prefix):]),
+                         ["--project", HUB, "--managed-projects", "a-proj,b-proj", "--grant-org-roles"])
 
     def test_preflight_text_is_korean_with_owners_and_json_output(self):
         with tempfile.TemporaryDirectory() as tmp:

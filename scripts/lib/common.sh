@@ -165,8 +165,10 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --dataset-kms-key KEY         CMEK key for the BigQuery dataset when it must differ from --kms-key (other location)
   --quota-contact-email EMAIL   Contact for quota increase requests
   --model-violation-action ACT  Default notify (block_service = opt-in model-rule IAM Deny blocks)
-  --no-vertex-inference-logging Do not enable Gemini Platform inference request metadata logging (default: enabled on
-                                every project; env ENABLE_VERTEX_INFERENCE_LOGGING=false)
+  --no-vertex-inference-logging / --skip-vertex-logging
+                                Do not auto-enable aiplatform.googleapis.com or Gemini Platform inference request
+                                metadata logging (default: enabled on hub and every managed project; env
+                                ENABLE_VERTEX_INFERENCE_LOGGING=false)
   --enforcement-backend iam_deny|notify_only   (env ENFORCEMENT_BACKEND, default iam_deny)
   --cap-scope total|per_project --metered-surfaces A,B --vertex-user-header-label L
   --model-violation-block-scope project|all    Optional runtime settings (also read from the same-named env vars)
@@ -217,7 +219,7 @@ parse_common_args() {
       --quota-contact-email) need_value "$@"; QUOTA_CONTACT_EMAIL="$2"; shift 2 ;;
       --model-violation-action) need_value "$@"; MODEL_VIOLATION_ACTION="$2"; shift 2 ;;
       --enable-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="true"; shift ;;
-      --no-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="false"; shift ;;
+      --no-vertex-inference-logging|--skip-vertex-logging) ENABLE_VERTEX_INFERENCE_LOGGING="false"; shift ;;
       --enforcement-backend) need_value "$@"; ENFORCEMENT_BACKEND="$2"; ENFORCEMENT_BACKEND_EXPLICIT=1; shift 2 ;;
       --cap-scope) need_value "$@"; CAP_SCOPE="$2"; shift 2 ;;
       --metered-surfaces) need_value "$@"; METERED_SURFACES="$2"; shift 2 ;;
@@ -1085,10 +1087,10 @@ enable_vertex_inference_logging() {
   for try in 1 2 3 4 5 6; do
     code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
       -H "x-goog-user-project: ${project}" -H "Content-Type: application/json" "$set_url" -d "$VERTEX_LOGGING_BODY" 2>/dev/null || echo 000)"
-    # Just enabled by this installer (always the case for the hub): for a minute or two the API answers 403 either
-    # SERVICE_DISABLED or a plain PERMISSION_DENIED for setPublisherModelConfig even for an Owner (seen live on a new
-    # hub project). Retry the hub on any 403, other projects only on the service-disabled wording.
-    if [[ "$code" == "403" && $try -lt 6 ]] && { [[ "$project" == "${HUB:-}" ]] \
+    # Just enabled by this installer (hub or spoke auto-enabled in step 5): for a minute or two the API answers 403
+    # either SERVICE_DISABLED or a plain PERMISSION_DENIED for setPublisherModelConfig even for an Owner (seen live on
+    # a new project). Retry on any 403 when just enabled, otherwise only on the service-disabled wording.
+    if [[ "$code" == "403" && $try -lt 6 ]] && { [[ "$project" == "${HUB:-}" || "${VERTEX_API_JUST_ENABLED:-0}" == "1" ]] \
        || grep -Eq 'SERVICE_DISABLED|has not been used|it is disabled' "$out" 2>/dev/null; }; then
       sleep 20
       continue
@@ -1100,13 +1102,13 @@ enable_vertex_inference_logging() {
     409) info "${project}: Gemini Platform inference request metadata logging already ENABLED (409)" ;;
     *)
       if grep -Eq 'SERVICE_DISABLED|has not been used|it is disabled' "$out" 2>/dev/null; then
-        warn "${project}: aiplatform.googleapis.com is disabled (Gemini Platform unused there); inference logging not enabled"
+        warn "${project}: aiplatform.googleapis.com is disabled; Gemini Platform usage/cost/caps will NOT be measured on ${project}. Enable it and re-run the installer (or run): gcloud services enable aiplatform.googleapis.com --project=${project} && ${manual}"
       elif grep -Eq 'VPC Service Controls|SECURITY_POLICY_VIOLATED' "$out" 2>/dev/null; then
-        warn "${project}: blocked by VPC Service Controls (aiplatform.googleapis.com); add an ingress rule for this caller, then: ${manual}"
+        warn "${project}: blocked by VPC Service Controls (aiplatform.googleapis.com); Gemini Platform usage/cost/caps will NOT be measured until an ingress rule is added and you run: ${manual}"
       elif [[ "$code" == "403" ]]; then
-        warn "${project}: permission denied (needs aiplatform.endpoints.setPublisherModelConfig, e.g. roles/aiplatform.user); run: ${manual}"
+        warn "${project}: permission denied enabling Gemini Platform inference logging (needs aiplatform.endpoints.setPublisherModelConfig, e.g. roles/aiplatform.user); Gemini Platform usage/cost/caps will NOT be measured until you run: ${manual}"
       else
-        warn "${project}: could not enable Gemini Platform inference logging (HTTP ${code}); run: ${manual}"
+        warn "${project}: could not enable Gemini Platform inference logging (HTTP ${code}); Gemini Platform usage/cost/caps will NOT be measured until you run: ${manual}"
       fi ;;
   esac
   rm -f "$out"

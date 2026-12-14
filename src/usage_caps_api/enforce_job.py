@@ -118,6 +118,28 @@ def acquire_lease(store, holder: str, *, now: float | None = None) -> bool:
     return got["ok"]
 
 
+def request_rerun_if_held(store, *, now: float | None = None) -> str | None:
+    """If an execution holds an active (unexpired) lease, atomically asks it to run one more cycle and returns the
+    holder id; otherwise returns None without modifying the lease (WS1-18)."""
+    now = time.time() if now is None else now
+    active: dict = {"holder": None}
+
+    def _mut(doc):
+        cur = doc.get("holder")
+        exp = doc.get("expires_at") if isinstance(doc.get("expires_at"), (int, float)) else 0
+        if cur and exp > now:
+            doc["rerun"] = True
+            doc["rerun_requested_at"] = now
+            active["holder"] = str(cur)
+        return doc
+
+    try:
+        store.mutate(LEASE_DOC, _mut)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return active["holder"]
+
+
 def release_or_rerun(store, holder: str, *, now: float | None = None) -> bool:
     """Atomically: when a rerun was requested, clears it and renews the lease (returns True = run again); otherwise
     releases the lease (returns False)."""
@@ -201,7 +223,7 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
                     cycles += 1
                     app.store.clear_cache()
                     out = caps.enforce_cycle(ctx, trigger=args.trigger, dry_run=args.dry_run,
-                                             use_job_if_configured=False)
+                                             use_job_if_configured=False, skip_noop_audit=(cycles > 1))
                     merged = _merge_summary(merged, summarize(out))
                     if released or cycles >= MAX_CYCLES:
                         break

@@ -495,7 +495,7 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 ... --reuse-dataset LOGGING_PROJECT:existing_ai_logs --reuse-sinks
 ```
 
-설치 순서: **1. Preflight**, **2. prepare**(API, 데이터셋, 싱크, 감사 로그, Gemini Platform 추론 요청 로그 활성화), **3. deploy**(서비스 계정, Cloud Run, Job, Pub/Sub, Scheduler, Secret). 완료 시 API URL과 부트스트랩 관리자 키(Secret Manager 저장)를 출력합니다. 추론 요청 로그 활성화는 `--no-vertex-inference-logging`으로 생략할 수 있습니다.
+설치 순서: **1. Preflight**, **2. prepare**(API, 데이터셋, 싱크, 감사 로그, 허브·스포크 `aiplatform.googleapis.com` 자동 활성화(무료) 및 Gemini Platform 추론 요청 로그 활성화), **3. deploy**(서비스 계정, Cloud Run, Job, Pub/Sub, Scheduler, Secret). 완료 시 API URL과 부트스트랩 관리자 키(Secret Manager 저장)를 출력합니다. 추론 요청 로그(및 스포크 `aiplatform.googleapis.com` 자동 활성화)는 `--skip-vertex-logging` / `--no-vertex-inference-logging`으로 생략할 수 있으며, 권한 부족 등으로 실패하거나 나중에 `aiplatform.googleapis.com`을 수동으로 켠 경우 설치 명령을 다시 실행(또는 `POST /v1/projects/{project}/vertex-logging/enable` 호출)하세요.
 
 ```bash
 # 가장 단순한 설치: 프로젝트 하나 (새로 만든 빈 프로젝트도 그대로 됩니다. 결제 계정만 연결되어 있으면 됩니다)

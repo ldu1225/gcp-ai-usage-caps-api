@@ -21,8 +21,8 @@ from .. import config
 from ..gcp import GcpError
 from . import enforcers
 from .readiness_core import (CRM_V1, CRM_V3, DOCS, IAM_V2, PUBSUB_V1, QUOTAS_V1, RUN_V2, SCHEDULER_V1, check,
-                             cmd_bind_folder, cmd_bind_org, cmd_bind_project, cmd_enable, disabled_service,
-                             sa_member, skipped)
+                             cmd_bind_folder, cmd_bind_org, cmd_bind_project, cmd_enable, crm_disabled,
+                             crm_disabled_skip, disabled_service, sa_member, skipped)
 
 # Project-level custom role holding only aiplatform.endpoints.fetchPublisherModelConfig (created by deploy.sh /
 # Terraform in every project); `{project}` is replaced by the project id in grant commands.
@@ -337,11 +337,15 @@ def runtime_permission_check(run, pid: str) -> dict:
             granted, valid = test_permissions(run, "%s/projects/%s:testIamPermissions" % (
                 CRM_V1, urllib.parse.quote(pid, safe="")), [n[0] for n in needed], hint=pid)
         except GcpError as err:
+            if crm_disabled(run, pid, err):
+                return crm_disabled_skip(run, pid, cid, "iam", *title, what="runtime permissions on %s" % pid)
             return skipped(cid, "iam", *title, err, what="projects.testIamPermissions on %s" % pid)
         run.set_fact(pid, "runtime_granted", granted)
         return _verdict(run, pid, cid, title, run.runtime_sa, member, needed, granted, valid, "testIamPermissions")
     granted, roles, err = _bindings_granted(run, pid, member)
     if err is not None:
+        if crm_disabled(run, pid, err):
+            return crm_disabled_skip(run, pid, cid, "iam", *title, what="IAM policy of %s" % pid)
         return skipped(cid, "iam", *title, err, what="IAM policy of %s" % pid)
     run.set_fact(pid, "runtime_granted", granted)
     if not roles and not run.runtime_sa_configured:
@@ -371,6 +375,8 @@ def enforcer_permission_check(run, pid: str) -> dict | None:
     needed = _applicable(run, pid, ENFORCER_PERMISSIONS)
     granted, roles, err, org_unreadable = _bindings_granted_meta(run, pid, member)
     if err is not None:
+        if crm_disabled(run, pid, err):
+            return crm_disabled_skip(run, pid, cid, "iam", *title, what="IAM policy of %s" % pid)
         return skipped(cid, "iam", *title, err, what="IAM policy of %s and its ancestors" % pid)
     run.set_fact(pid, "enforcer_granted", granted)
     if not roles and not run.enforcer_sa_configured:
@@ -412,6 +418,8 @@ def deployer_permission_check(run, pid: str) -> dict | None:
         granted, valid = test_permissions(run, "%s/projects/%s:testIamPermissions" % (
             CRM_V1, urllib.parse.quote(pid, safe="")), asked, hint=pid)
     except GcpError as err:
+        if crm_disabled(run, pid, err):
+            return crm_disabled_skip(run, pid, cid, "iam", *title, what="deployer permissions on %s" % pid)
         return skipped(cid, "iam", *title, err, what="projects.testIamPermissions on %s" % pid)
     member = deployer_member(run)
     who = member.split(":", 1)[1] if member != "user:YOUR_ACCOUNT" else "The caller"
@@ -457,8 +465,17 @@ def deployer_org_permission_check(run) -> list[dict]:
     cid = "iam.deployer.org_permissions"
     org = run.org_of(run.hub)
     if not org:
-        item = check(cid, "iam", "warn", *title,
-                     "--grant-org-roles has no effect: %s has no organization. %s" % (run.hub, NO_ORG_HINT))
+        if _known_no_org(run, run.hub):
+            item = check(cid, "iam", "warn", *title,
+                         "--grant-org-roles has no effect: %s has no organization. %s" % (run.hub, NO_ORG_HINT))
+        else:
+            anc_err = run.fact(run.hub, "ancestry_err")
+            if crm_disabled(run, run.hub, anc_err):
+                item = crm_disabled_skip(run, run.hub, cid, "iam", *title,
+                                         what="organization ancestry of %s" % run.hub)
+            else:
+                item = skipped(cid, "iam", *title, anc_err or "denied",
+                               what="organization ancestry of %s" % run.hub)
         item["project"] = run.hub
         return [item]
     member = deployer_member(run)
@@ -724,10 +741,15 @@ def quota_checks(run, pid: str) -> list[dict]:
                              impact=["quota_management"], commands=[cmd_enable(pid, ["cloudquotas.googleapis.com"])],
                              auto_fixable=True))
         elif err.kind == "denied":
+            # WS1-02: in pre-install (bindings) mode or when cloudquotas.googleapis.com is disabled, deploy.sh enables
+            # the API and grants roles/cloudquotas.admin to the runtime SA automatically.
+            auto_fix = (run.identity_mode == "bindings"
+                        or run.api_enabled(pid, "cloudquotas.googleapis.com") is False)
             out.append(check("quotas.api", "quotas", "warn", *title,
                              "Quota infos of %s are not readable (roles/cloudquotas.viewer, or admin for requests)." % pid,
                              impact=["quota_management"],
-                             commands=[cmd_bind_project(pid, sa_member(run.runtime_sa), "roles/cloudquotas.admin")]))
+                             commands=[cmd_bind_project(pid, sa_member(run.runtime_sa), "roles/cloudquotas.admin")],
+                             auto_fixable=auto_fix))
         else:
             out.append(skipped("quotas.api", "quotas", *title, err, what="Cloud Quotas quotaInfos"))
     if run.is_hub(pid):

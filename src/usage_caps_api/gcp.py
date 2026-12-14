@@ -160,8 +160,8 @@ class Gcp:
         self._scoped: dict = {}
         self._bq: dict = {}
         self._local = threading.local()
-        # Quota projects that rejected x-goog-user-project (API not enabled there yet); requests skip the header.
-        self._quota_rejected: set[str] = set()
+        # (quota_project, host) pairs that rejected x-goog-user-project (API not enabled there yet); skip the header.
+        self._quota_rejected: set[tuple[str, str]] = set()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-q")
         self.subpool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-sub")
 
@@ -216,7 +216,8 @@ class Gcp:
     def request(self, method: str, url: str, *, quota_project: str, params=None, json_body=None, data=None,
                 headers=None, timeout: int = 30, expect_json: bool = True):
         import requests  # type: ignore
-        if quota_project and quota_project in self._quota_rejected:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if quota_project and (quota_project, host) in self._quota_rejected:
             quota_project = ""
         hdrs = self.auth_headers(quota_project)
         if headers:
@@ -258,8 +259,10 @@ class Gcp:
                     resp_retry = self._session().request(method, url, params=params, json=json_body, data=data,
                                                          headers=hdrs, timeout=timeout, allow_redirects=False)
                     if resp_retry.status_code < 300:
-                        self._quota_rejected.add(rejected_project)
-                    resp = resp_retry
+                        self._quota_rejected.add((rejected_project, host))
+                        resp = resp_retry
+                    elif resp_retry.status_code not in (403, 429):
+                        resp = resp_retry
             break
         assert resp is not None
         payload = None

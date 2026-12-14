@@ -122,16 +122,37 @@ if [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "true" ]]; then
       info "${pid}: already ENABLED (preflight)"
       continue
     fi
-    # The hub got aiplatform.googleapis.com in step 1 (after the preflight ran on a blank hub): never skip it.
-    if [[ "$pid" != "$HUB" ]] && _csv_has "${PREFLIGHT_VERTEX_LOGGING_NA:-}" "$pid"; then
-      info "${pid}: aiplatform.googleapis.com not enabled (Gemini Platform unused); skipped"
-      continue
+    _vertex_just_enabled=0
+    # WS1-07: managed (spoke) projects often start with aiplatform.googleapis.com disabled. Enabling the API itself is
+    # free; auto-enable it (unless --skip-vertex-logging / --no-vertex-inference-logging was passed) so Gemini Platform
+    # inference_request metadata logging is turned on immediately instead of silently skipping the project.
+    if [[ "$pid" != "$HUB" ]]; then
+      _need_aiplatform=0
+      if _csv_has "${PREFLIGHT_VERTEX_LOGGING_NA:-}" "$pid"; then
+        _need_aiplatform=1
+      elif [[ "${DRY_RUN:-0}" != "1" ]] && ! _csv_has "${PREFLIGHT_VERTEX_LOGGING_DISABLED:-}" "$pid"; then
+        if [[ -z "$(gcloud services list --enabled --project="$pid" --filter="config.name:aiplatform.googleapis.com" --format="value(config.name)" 2>/dev/null || true)" ]]; then
+          _need_aiplatform=1
+        fi
+      fi
+      if [[ "$_need_aiplatform" == "1" ]]; then
+        info "${pid}: aiplatform.googleapis.com is disabled; enabling automatically (free) for Gemini Platform inference logging"
+        if [[ "${DRY_RUN:-0}" == "1" ]]; then
+          run gcloud services enable aiplatform.googleapis.com --project="$pid" --quiet
+        elif gcloud services enable aiplatform.googleapis.com --project="$pid" --quiet >/dev/null 2>&1; then
+          _vertex_just_enabled=1
+          guide_auto "${pid}: aiplatform.googleapis.com 자동 활성화 (Gemini Platform 추론 요청 로깅 측정)"
+        else
+          warn "${pid}: could not enable aiplatform.googleapis.com (Gemini Platform usage, cost and caps will NOT be measured on ${pid}). Enable it and re-run the installer (or pass --skip-vertex-logging): gcloud services enable aiplatform.googleapis.com --project=${pid}"
+          continue
+        fi
+      fi
     fi
     _csv_has "${PREFLIGHT_VERTEX_LOGGING_DISABLED:-}" "$pid" && info "${pid}: disabled according to preflight; enabling"
-    enable_vertex_inference_logging "$pid"
+    VERTEX_API_JUST_ENABLED="$_vertex_just_enabled" enable_vertex_inference_logging "$pid"
   done
 else
-  info "skipped (ENABLE_VERTEX_INFERENCE_LOGGING=false): Gemini Platform token usage, cost and caps are NOT measured."
+  info "skipped (ENABLE_VERTEX_INFERENCE_LOGGING=false / --skip-vertex-logging): Gemini Platform token usage, cost and caps are NOT measured."
   info "Enable later per project: POST /v1/projects/{project}/vertex-logging/enable (or POST /v1/vertex-logging/enable)"
 fi
 

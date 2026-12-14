@@ -6,8 +6,8 @@ import re
 import urllib.parse
 
 from ..gcp import GcpError
-from .readiness_core import (BILLING_V1, CRM_V3, SERVICEUSAGE_V1, check, cmd_enable, disabled_service,
-                             reason_of, skipped)
+from .readiness_core import (BILLING_V1, CRM_V3, SERVICEUSAGE_V1, check, cmd_enable, crm_disabled, crm_disabled_skip,
+                             disabled_service, reason_of, skipped)
 
 # (service, level, impact features, short description). level: required | optional | surface
 HUB_APIS = (
@@ -111,8 +111,13 @@ def project_checks(run, pid: str) -> list[dict]:
 
     anc = run.ancestry(pid)
     if anc is None:
-        out.append(skipped("project.ancestry", "project", "조직/폴더 계층", "Organization / folder ancestry", "denied",
-                           what="the project ancestry (resourcemanager.projects.get)"))
+        anc_err = run.fact(pid, "ancestry_err")
+        if crm_disabled(run, pid, anc_err):
+            out.append(crm_disabled_skip(run, pid, "project.ancestry", "project", "조직/폴더 계층",
+                                         "Organization / folder ancestry", what="project ancestry"))
+        else:
+            out.append(skipped("project.ancestry", "project", "조직/폴더 계층", "Organization / folder ancestry",
+                               anc_err or "denied", what="the project ancestry (resourcemanager.projects.get)"))
     else:
         org = next((a["id"] for a in anc if a["type"] == "organization"), "")
         folders = [a["id"] for a in anc if a["type"] == "folder"]

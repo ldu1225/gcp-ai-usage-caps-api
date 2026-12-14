@@ -182,6 +182,36 @@ def is_missing(err) -> bool:
     return getattr(err, "kind", "") == "not_found"
 
 
+def crm_disabled(run, pid: str, err) -> bool:
+    """True when a Cloud Resource Manager call failed because cloudresourcemanager.googleapis.com is disabled
+    (either reported directly as SERVICE_DISABLED or inferred from api.cloudresourcemanager.enabled=False when
+    CRM returned a quota/denied error on a blank project)."""
+    if err is None:
+        return False
+    if disabled_service(err) == "cloudresourcemanager.googleapis.com":
+        return True
+    crm_off = (run.api_enabled(pid, "cloudresourcemanager.googleapis.com") is False
+               or run.api_enabled(run.hub, "cloudresourcemanager.googleapis.com") is False)
+    if not crm_off:
+        return False
+    kind = getattr(err, "kind", "")
+    msg = str(getattr(err, "message", "") or "").lower()
+    return kind == "denied" or (kind == "unavailable" and "quota" in msg)
+
+
+def crm_disabled_skip(run, pid: str, cid: str, category: str, title_ko: str, title_en: str, *,
+                      what: str = "") -> dict:
+    """Accurate skip result when cloudresourcemanager.googleapis.com is not enabled yet (WS1-01)."""
+    cmds = [cmd_enable(run.hub, ["cloudresourcemanager.googleapis.com"])]
+    if pid and pid != run.hub and run.api_enabled(pid, "cloudresourcemanager.googleapis.com") is False:
+        cmds.append(cmd_enable(pid, ["cloudresourcemanager.googleapis.com"]))
+    detail = ("Cloud Resource Manager API (cloudresourcemanager.googleapis.com) is not enabled yet — "
+              "will be enabled automatically during install (enable it first to check %s before install)."
+              % (what or pid))
+    return check(cid, category, "skip", title_ko, title_en, detail, commands=cmds, auto_fixable=True,
+                 data={"api_disabled": "cloudresourcemanager.googleapis.com"})
+
+
 # ---------------------------------------------------------------------------
 # Organization policy helpers (ported from scripts/lib/common.sh preflight_org_policies)
 # ---------------------------------------------------------------------------
@@ -514,17 +544,59 @@ class Run:
             return cached
         payload, err = self.try_call("POST", "%s/projects/%s:getAncestry" % (CRM_V1, urllib.parse.quote(pid, safe="")),
                                      json_body={}, project_hint=pid)
-        if err is not None:
-            return None
-        out = []
-        for item in (payload or {}).get("ancestor") or []:
-            rid = (item or {}).get("resourceId") or {}
-            if rid.get("type") and rid.get("id"):
-                out.append({"type": str(rid["type"]), "id": str(rid["id"])})
-        self.set_fact(pid, "ancestry", out)
-        org = next((a["id"] for a in out if a["type"] == "organization"), "")
-        self.set_fact(pid, "org", org)
-        return out
+        if err is None:
+            out = []
+            for item in (payload or {}).get("ancestor") or []:
+                rid = (item or {}).get("resourceId") or {}
+                if rid.get("type") and rid.get("id"):
+                    out.append({"type": str(rid["type"]), "id": str(rid["id"])})
+            self.set_fact(pid, "ancestry", out)
+            org = next((a["id"] for a in out if a["type"] == "organization"), "")
+            self.set_fact(pid, "org", org)
+            return out
+        self.set_fact(pid, "ancestry_err", err)
+        # WS1-01: CRM v1 :getAncestry often fails on a blank hub where cloudresourcemanager.googleapis.com is disabled
+        # while CRM v3 GET /projects/{pid} already succeeded and returned `parent`. Walk the v3 parent chain before
+        # giving up so organization ancestry is still resolved when possible.
+        parent = self.fact(pid, "parent")
+        if parent is None and self.fact(pid, "exists") is None:
+            pmeta, perr = self.try_call("GET", "%s/projects/%s" % (CRM_V3, urllib.parse.quote(pid, safe="")),
+                                        project_hint=pid)
+            if perr is None and isinstance(pmeta, dict):
+                parent = str(pmeta.get("parent") or "")
+                self.set_fact(pid, "parent", parent)
+        if isinstance(parent, str):
+            if parent == "" and self.fact(pid, "exists") is True:
+                out = [{"type": "project", "id": pid}]
+                self.set_fact(pid, "ancestry", out)
+                self.set_fact(pid, "org", "")
+                return out
+            if parent.startswith("organizations/"):
+                org = parent.split("/", 1)[1]
+                out = [{"type": "project", "id": pid}, {"type": "organization", "id": org}]
+                self.set_fact(pid, "ancestry", out)
+                self.set_fact(pid, "org", org)
+                return out
+            if parent.startswith("folders/"):
+                out = [{"type": "project", "id": pid}]
+                cur = parent
+                for _ in range(10):
+                    if cur.startswith("organizations/"):
+                        org = cur.split("/", 1)[1]
+                        out.append({"type": "organization", "id": org})
+                        self.set_fact(pid, "ancestry", out)
+                        self.set_fact(pid, "org", org)
+                        return out
+                    if not cur.startswith("folders/"):
+                        break
+                    fid = cur.split("/", 1)[1]
+                    out.append({"type": "folder", "id": fid})
+                    fmeta, ferr = self.try_call("GET", "%s/folders/%s" % (CRM_V3, urllib.parse.quote(fid, safe="")),
+                                                project_hint=pid)
+                    if ferr is not None or not isinstance(fmeta, dict):
+                        return None
+                    cur = str(fmeta.get("parent") or "")
+        return None
 
     def org_of(self, pid: str) -> str:
         anc = self.ancestry(pid)

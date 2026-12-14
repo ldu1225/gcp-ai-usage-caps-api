@@ -413,7 +413,8 @@ class ReadinessEngineTests(unittest.TestCase):
         self.assertEqual(report["overall"], "blocked")
         self.assertEqual(report["summary"]["blocking_unfixable"], 0)
         self.assertIn("gcloud services enable logging.googleapis.com --project=spoke-proj", report["remediation_script"])
-        self.assertEqual(preflight.exit_code(report, strict=True, install_mode=True), 1)
+        # WS1-02: install_mode treats auto-fixable missing APIs as handled automatically (exit 0, not 1).
+        self.assertEqual(preflight.exit_code(report, strict=True, install_mode=True), 0)
         self.assertEqual(preflight.exit_code(report, strict=True, install_mode=False), 2)
 
     def test_resource_locations_denying_hub_region_blocks(self):
@@ -1045,6 +1046,10 @@ class ScriptTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertNotIn("setPublisherModelConfig", res.stdout.replace("-> setPublisherModelConfig", ""))
             self.assertIn("ENABLE_VERTEX_INFERENCE_LOGGING=false", res.stdout)
+            res = self._run("prepare.sh", ["--project", HUB, "--managed-projects", "spoke-a",
+                                           "--skip-vertex-logging", "--dry-run"], env)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertNotIn("projects/spoke-a:setPublisherModelConfig", res.stdout)
             env2 = dict(env, ENABLE_VERTEX_INFERENCE_LOGGING="false")
             res = self._run("prepare.sh", ["--project", HUB, "--managed-projects", "spoke-a", "--dry-run"], env2)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
@@ -1058,7 +1063,9 @@ class ScriptTests(unittest.TestCase):
                             env3)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertNotIn("projects/hub-proj:setPublisherModelConfig", res.stdout)
-            self.assertNotIn("projects/spoke-b:setPublisherModelConfig", res.stdout)
+            # WS1-07: spoke-b with aiplatform disabled is auto-enabled (free) and configured for inference logging.
+            self.assertIn("gcloud services enable aiplatform.googleapis.com --project=spoke-b", res.stdout)
+            self.assertIn("projects/spoke-b:setPublisherModelConfig", res.stdout)
             self.assertIn("projects/spoke-a:setPublisherModelConfig", res.stdout)
             self.assertIn("hub-proj: already ENABLED (preflight)", res.stdout)
             res = self._run("prepare.sh", ["--project", HUB, "--dry-run"], dict(env, ENABLE_VERTEX_INFERENCE_LOGGING="maybe"))

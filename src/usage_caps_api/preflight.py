@@ -268,13 +268,13 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         out.append("== %s [%s]%s" % (proj["project_id"], proj["role"],
                                      ("  org %s" % proj["organization_id"]) if proj.get("organization_id") else ""))
         for c in proj.get("checks") or []:
-            out.extend(_check_lines(c, lang, verbose=verbose))
+            out.extend(_check_lines(c, lang, verbose=verbose, install_mode=install_mode))
     cross = report.get("cross_project") or []
     if cross:
         out.append("")
         out.append("== %s" % ("프로젝트 간 / 전역 점검" if ko else "Cross-project / global checks"))
         for c in cross:
-            out.extend(_check_lines(c, lang, project=c.get("project"), verbose=verbose))
+            out.extend(_check_lines(c, lang, project=c.get("project"), verbose=verbose, install_mode=install_mode))
     s = report.get("summary") or {}
     out.append("")
     out.append("-" * 78)
@@ -333,9 +333,14 @@ def owner_of_check(cid: str) -> str:
     return over.get("owner") or entry.get("owner") or "installer"
 
 
-def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool = False) -> list[str]:
+def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool = False,
+                 install_mode: bool = False) -> list[str]:
     tags = TAGS_KO if lang == "ko" else TAGS
-    head = "  %s %s%s" % (tags.get(c["status"], "[?]"), _title(c, lang), (" @%s" % project) if project else "")
+    if install_mode and c["status"] in ("fail", "warn") and c.get("auto_fixable"):
+        tag = "[자동 처리 예정]" if lang == "ko" else "[AUTO]"
+    else:
+        tag = tags.get(c["status"], "[?]")
+    head = "  %s %s%s" % (tag, _title(c, lang), (" @%s" % project) if project else "")
     lines = [head + "  (%s)" % c["id"]]
     if c.get("detail") and (verbose or c["status"] != "pass"):
         lines.append("         %s" % c["detail"])
@@ -447,6 +452,18 @@ def exit_code(report: dict, *, strict: bool, install_mode: bool) -> int:
     blocking = s.get("blocking_unfixable", 0) if install_mode else s.get("blocking", 0)
     if blocking:
         return 2
+    if install_mode and ("projects" in report or "cross_project" in report):
+        # WS1-02: checks that prepare.sh / deploy.sh fix automatically (auto_fixable) do not trigger exit 1.
+        remaining = [
+            c for proj in (report.get("projects") or []) for c in (proj.get("checks") or [])
+            if c.get("status") in ("warn", "fail") and not c.get("auto_fixable")
+        ] + [
+            c for c in (report.get("cross_project") or [])
+            if c.get("status") in ("warn", "fail") and not c.get("auto_fixable")
+        ]
+        if remaining:
+            return 1 if strict else 0
+        return 0
     if s.get("warn") or s.get("fail"):
         return 1 if strict else 0
     return 0

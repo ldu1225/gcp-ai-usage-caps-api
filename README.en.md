@@ -491,7 +491,7 @@ bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scri
 ... --reuse-dataset LOGGING_PROJECT:existing_ai_logs --reuse-sinks
 ```
 
-Install order: **1. Preflight**, **2. prepare** (APIs, dataset, sinks, audit logs, Gemini Platform inference request logging), **3. deploy** (service accounts, Cloud Run, Job, Pub/Sub, Scheduler, Secret). The installer prints the API URL and the bootstrap admin key (stored in Secret Manager). Skip inference logging with `--no-vertex-inference-logging`.
+Install order: **1. Preflight**, **2. prepare** (APIs, dataset, sinks, audit logs, auto-enabling `aiplatform.googleapis.com` (free) and Gemini Platform inference request metadata logging on hub and managed projects), **3. deploy** (service accounts, Cloud Run, Job, Pub/Sub, Scheduler, Secret). The installer prints the API URL and the bootstrap admin key (stored in Secret Manager). Skip inference logging (and spoke `aiplatform.googleapis.com` auto-enablement) with `--skip-vertex-logging` / `--no-vertex-inference-logging`. If automatic setup fails due to permissions or you enable `aiplatform.googleapis.com` manually later, re-run the installer (or call `POST /v1/projects/{project}/vertex-logging/enable`).
 
 ```bash
 # Simplest install: one project (a brand-new empty project works as is; it only needs a linked billing account)

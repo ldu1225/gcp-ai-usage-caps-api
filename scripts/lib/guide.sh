@@ -86,6 +86,7 @@ guide_init() {
     guide__emit meta started "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
     guide__emit meta root "$(cd "${GUIDE_LIB_DIR}/../.." 2>/dev/null && pwd)"
     guide__emit meta mode install
+    [[ -n "${CAPS_API_REF:-}" ]] && guide__emit meta ref "${CAPS_API_REF}"
     local a
     for a in "$@"; do guide__emit arg "$a"; done
   fi

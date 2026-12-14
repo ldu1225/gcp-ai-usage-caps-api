@@ -1964,6 +1964,12 @@ def _trigger_enforcer_job(ctx) -> dict | None:
     job_name = str((ctx.config.get("caps") or {}).get("enforcement_job") or "").strip()
     if not (job_name and config.ENFORCEMENT_JOB_RE.match(job_name)):
         return None
+    # WS1-18: when an Enforcer Job execution already holds the single-flight lease, coalesce into its next cycle
+    # instead of launching a redundant Cloud Run Job execution (prevents duplicate triggers & audit logs).
+    from .. import enforce_job
+    active_holder = enforce_job.request_rerun_if_held(ctx.store)
+    if active_holder:
+        return {"job": job_name, "execution": active_holder, "coalesced": True}
     op = ctx.rest("POST", "%s/%s:run" % (RUN_V2, job_name), json_body={})
     meta = (op or {}).get("metadata") if isinstance((op or {}).get("metadata"), dict) else {}
     return {"job": job_name, "execution": meta.get("name"), "operation": (op or {}).get("name")}
@@ -2492,7 +2498,8 @@ def _lift_blocks_removed_during_run(ctx, policy: dict, added: list[str], *, deny
 
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                   deny_client: enforcers.DenyPolicyClient | None = None,
-                  use_job_if_configured: bool = False, restore_only: bool = False) -> dict:
+                  use_job_if_configured: bool = False, restore_only: bool = False,
+                  skip_noop_audit: bool = False) -> dict:
     """Evaluates policy, fires threshold webhooks, checks G1-G7 gates, and applies IAM Deny v2.
 
     `restore_only=True` (immediate reconcile after an admin relaxed / removed a cap) applies only the restores of the
@@ -2630,8 +2637,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             job_res = _trigger_enforcer_job(ctx)
             if job_res:
                 _invalidate_caps_caches(ctx)
-                audit.write_audit(ctx, "caps.enforce.job_triggered", target=job_res["job"],
-                                  details={"trigger": trigger, "execution": job_res.get("execution")})
+                if not job_res.get("coalesced"):
+                    audit.write_audit(ctx, "caps.enforce.job_triggered", target=job_res["job"],
+                                      details={"trigger": trigger, "execution": job_res.get("execution")})
                 return {
                     "object": "enforcement_run",
                     "trigger": trigger,
@@ -2741,7 +2749,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                                 "status": "applied" if post.get("applied") else "failed"})
 
         # 6. Audit & outbound webhooks
-        audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)
+        has_changes = bool(plan["suspend"] or plan["block"] or plan["restore"] or bg_all or not ok_apply)
+        if not (skip_noop_audit and not has_changes):
+            audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)
         if ok_apply:
             def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
             for em in plan["suspend"]:

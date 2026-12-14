@@ -47,6 +47,7 @@ check_build_path
 load_current_service_env
 inherit_service_settings
 load_project_arrays
+guide_ctx managed_projects "$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 detect_org_id
 adapt_no_org
 
@@ -426,6 +427,23 @@ if [[ "$REALTIME" == "1" ]]; then
   fi
 else
   info "skipped (--no-realtime): the 5-minute scheduler enforces caps"
+fi
+
+# WS1-05: refresh readiness after deployment so the install result report reflects the actual post-install state
+# instead of stale pre-install warnings (APIs that were enabled, dataset/sinks that were created, org roles granted).
+# Note: install.sh passes --skip-preflight to deploy.sh (with CAPS_API_PREFLIGHT_ENV set) so deploy.sh skips the
+# pre-install preflight; still run the post-install refresh unless the user opted out of preflight altogether.
+if [[ "${DRY_RUN:-0}" != "1" && -z "${CAPS_API_SKIP_PREFLIGHT:-}" \
+      && ( "${SKIP_PREFLIGHT:-0}" != "1" || -n "${CAPS_API_PREFLIGHT_ENV:-}" ) ]] \
+    && guide__on && command -v python3 >/dev/null 2>&1; then
+  _post_pf_args=()
+  while IFS= read -r _post_line; do _post_pf_args+=("$_post_line"); done < <(preflight_args)
+  _post_pf_json="${INSTALL_GUIDE_STATE}/postflight-$$.json"
+  if PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m usage_caps_api.preflight \
+      "${_post_pf_args[@]}" --no-strict --format json --output "$_post_pf_json" >/dev/null 2>&1 \
+      && [[ -s "$_post_pf_json" ]]; then
+    guide__emit pfjson_post "$_post_pf_json"
+  fi
 fi
 
 echo ""

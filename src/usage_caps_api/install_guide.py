@@ -41,8 +41,8 @@ PRODUCTS = {
     },
     "caps": {
         "name": "GCP AI Usage Caps API",
-        "install_url": "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh",
-        "teardown": "scripts/teardown.sh --project {project}",
+        "install_url": "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/{ref}/scripts/install.sh",
+        "teardown": "cd ~/gcp-ai-usage-caps-api && scripts/teardown.sh --project {project}{managed_flag}",
         "install_dir": "~/gcp-ai-usage-caps-api",
     },
 }
@@ -455,7 +455,7 @@ def _unesc(s: str) -> str:
 
 def load_state(state_dir: str) -> dict:
     st = {"meta": {}, "ctx": {}, "args": [], "auto": [], "warn": [], "blocks": [], "errors": [], "steps": [],
-          "cmds": [], "stopped": False, "changes": False, "log_tail": [], "pfjson": []}
+          "cmds": [], "stopped": False, "changes": False, "log_tail": [], "pfjson": [], "pfjson_post": []}
     path = os.path.join(state_dir, "events.tsv")
     if os.path.exists(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -505,8 +505,18 @@ def load_state(state_dir: str) -> dict:
                     st["stopped"] = True
                 elif kind == "pfjson" and rest:
                     st["pfjson"].append(rest[0])
-    for pf in st["pfjson"]:
-        ingest_preflight_report(st, pf)
+                elif kind == "pfjson_post" and rest:
+                    st["pfjson_post"].append(rest[0])
+    # WS1-05: when a post-install readiness refresh ran after deployment, keep only auto-handled items from the
+    # pre-install preflight and take warnings/remaining issues from the actual post-install state.
+    if st["pfjson_post"] and st["meta"].get("mode") != "preflight":
+        for pf in st["pfjson"]:
+            ingest_preflight_report(st, pf, auto_only=True)
+        for pf in st["pfjson_post"]:
+            ingest_preflight_report(st, pf, post_install=True)
+    else:
+        for pf in st["pfjson"]:
+            ingest_preflight_report(st, pf)
     log = os.path.join(state_dir, "run.log")
     if os.path.exists(log):
         with open(log, encoding="utf-8", errors="replace") as fh:
@@ -515,7 +525,7 @@ def load_state(state_dir: str) -> dict:
     return st
 
 
-def ingest_preflight_report(st: dict, path: str):
+def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, post_install: bool = False):
     """Caps preflight JSON report (python -m usage_caps_api.preflight --json-output FILE) -> blocks/warnings/auto."""
     try:
         with open(path, encoding="utf-8") as fh:
@@ -528,11 +538,20 @@ def ingest_preflight_report(st: dict, path: str):
             items.append((proj.get("project_id") or "", c))
     for c in report.get("cross_project") or []:
         items.append((c.get("project") or "", c))
-    install_mode = bool(report.get("_install_mode", True))
+    install_mode = False if post_install else bool(report.get("_install_mode", True))
+    is_preflight = st["meta"].get("mode") in ("preflight", "dry-run")
     for pid, c in items:
         status = c.get("status")
         title = c.get("title_ko") or c.get("title_en") or c.get("id")
-        if status == "fail" and c.get("blocking", True) and not (install_mode and c.get("auto_fixable")):
+        if status in ("fail", "warn") and install_mode and c.get("auto_fixable"):
+            msg = ("사전 점검 '%s' (@%s): 설치 시 자동 처리 예정" if is_preflight else
+                   "사전 점검 '%s' (@%s): 설치 스크립트가 자동으로 조치") % (title, pid)
+            if msg not in st["auto"]:
+                st["auto"].append(msg)
+            continue
+        if auto_only:
+            continue
+        if status == "fail" and c.get("blocking", True):
             gid = catalog_for_check(str(c.get("id") or ""))
             params = {"project": pid, "check_id": str(c.get("id") or ""), "message": "%s: %s" % (title, c.get("detail") or "")}
             data = c.get("data") or {}
@@ -543,13 +562,18 @@ def ingest_preflight_report(st: dict, path: str):
             st["blocks"].append({"id": gid, "detail": "%s @%s (%s) - %s" % (title, pid, c.get("id"), c.get("detail") or ""),
                                  "params": params,
                                  "commands": list((c.get("remediation") or {}).get("commands") or [])})
-        elif status == "fail" and install_mode and c.get("auto_fixable"):
-            st["auto"].append("사전 점검 '%s' (@%s): 설치 스크립트가 자동으로 조치" % (title, pid))
         elif status == "warn":
-            st["warn"].append("%s (@%s): %s" % (title, pid, (c.get("detail") or "")[:240]))
-    for k, v in sorted((report.get("adaptations") or {}).items()):
-        if v not in (None, False, "", [], {}):
-            st["auto"].append("사전 점검 자동 대응: %s=%s" % (k, v if not isinstance(v, list) else ",".join(map(str, v))))
+            w = "%s (@%s): %s" % (title, pid, (c.get("detail") or "")[:240])
+            if w not in st["warn"]:
+                st["warn"].append(w)
+    if not post_install:
+        for k, v in sorted((report.get("adaptations") or {}).items()):
+            if v not in (None, False, "", [], {}):
+                msg = ("%s: %s=%s" % (
+                    "사전 점검 자동 대응 예정" if is_preflight else "사전 점검 자동 대응",
+                    k, v if not isinstance(v, list) else ",".join(map(str, v))))
+                if msg not in st["auto"]:
+                    st["auto"].append(msg)
     hub = report.get("hub") or {}
     if hub.get("project_number") and "project_number" not in st["ctx"]:
         st["ctx"]["project_number"] = str(hub["project_number"])
@@ -838,9 +862,35 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
     return model
 
 
+def _package_version() -> str:
+    """Reads __version__ from sibling __init__.py (stdlib-only; works when run directly as a script)."""
+    init_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "__init__.py")
+    try:
+        with open(init_py, encoding="utf-8") as fh:
+            m = re.search(r'^__version__\s*=\s*"([0-9A-Za-z.+-]+)"', fh.read(), re.M)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def _pinned_ref(st: dict, product: str) -> str:
+    if product != "caps":
+        return "main"
+    ref = str((st.get("meta") or {}).get("ref") or os.environ.get("CAPS_API_REF") or "").strip()
+    if ref and ref != "main":
+        return ref
+    ver = _package_version()
+    return ("v" + ver) if ver else "main"
+
+
 def progress_of(st, exit_code, mode, product, ctx, lang):
     ko = lang == "ko"
-    teardown = fill(PRODUCTS.get(product, PRODUCTS["acp"])["teardown"], _Fill(ctx))
+    td_ctx = dict(ctx)
+    managed = str(ctx.get("managed_projects") or "").strip()
+    td_ctx["managed_flag"] = (" --managed-projects %s" % shlex.quote(managed)) if managed else ""
+    teardown = fill(PRODUCTS.get(product, PRODUCTS["acp"])["teardown"], _Fill(td_ctx))
     last = st["steps"][-1] if st["steps"] else ""
     if mode in ("preflight", "dry-run"):
         return {"created": "none", "teardown": "",
@@ -868,6 +918,16 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     root = st["meta"].get("root") or pinfo["install_dir"]
     args = list(st["args"])
     install_args = [a for a in args if a not in ("--preflight-only", "--dry-run")]
+    # WS1-03 / WS1-06: Caps follow-up commands pin the release ref and include --grant-org-roles (unless notify_only).
+    if product == "caps" and "--grant-org-roles" not in install_args:
+        notify_only = False
+        for i, a in enumerate(install_args):
+            if a == "--enforcement-backend" and i + 1 < len(install_args) and install_args[i + 1] == "notify_only":
+                notify_only = True
+            elif a == "--enforcement-backend=notify_only":
+                notify_only = True
+        if not notify_only:
+            install_args.append("--grant-org-roles")
     check_args = install_args + ["--preflight-only"]
     extras = []
     for it in items:
@@ -879,10 +939,13 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     script = "scripts/%s.sh" % (entry if entry in ("install", "deploy", "prepare") else "install")
     out = {"entry": entry, "args_masked": mask_args(args)}
     if entry == "install":
-        out["install"] = ("bash <(curl -fsSL %s) %s" % (pinfo["install_url"], q(install_args))).rstrip()
+        ref = _pinned_ref(st, product)
+        install_url = pinfo["install_url"].format(ref=ref) if "{ref}" in pinfo["install_url"] else pinfo["install_url"]
+        ref_prefix = ("CAPS_API_REF=%s " % shlex.quote(ref)) if (product == "caps" and ref and ref != "main") else ""
+        out["install"] = ("%sbash <(curl -fsSL %s) %s" % (ref_prefix, install_url, q(install_args))).rstrip()
         out["install_local"] = ("cd %s && %s %s" % (shlex.quote(root) if not root.startswith("~") else root, script,
                                                     q(install_args))).rstrip()
-        out["preflight"] = ("bash <(curl -fsSL %s) %s" % (pinfo["install_url"], q(check_args))).rstrip()
+        out["preflight"] = ("%sbash <(curl -fsSL %s) %s" % (ref_prefix, install_url, q(check_args))).rstrip()
     else:
         out["install"] = ("cd %s && %s %s" % (shlex.quote(root) if not root.startswith("~") else root, script,
                                               q(install_args))).rstrip()
@@ -967,14 +1030,16 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
     out += ["| %s | %s |" % (T("항목", "Field"), T("값", "Value")), "|---|---|"]
     out += ["| %s | %s |" % (k, (v or "-").replace("|", "/")) for k, v in rows]
     out.append("")
+    auto_label = (T("자동 처리 예정", "Will be handled automatically") if m["mode"] in ("preflight", "dry-run")
+                  else T("자동으로 처리한 것", "Handled automatically"))
     out.append("## 1. %s" % T("한눈에 보기", "Summary"))
     out.append("")
-    out.append("- %s: %d" % (T("자동으로 처리한 것", "Handled automatically"), len(m["auto"])))
+    out.append("- %s: %d" % (auto_label, len(m["auto"])))
     out.append("- %s: %d" % (T("경고", "Warnings"), len(m["warnings"])))
     out.append("- %s: %d" % (T("조치 필요(막힌 항목)", "Blockers"), len(m["blockers"])))
     out.append("- %s: %s" % (T("진행 상태", "Progress"), m["progress"]["text"]))
     out.append("")
-    out.append("## 2. %s" % T("자동으로 처리한 것", "Handled automatically"))
+    out.append("## 2. %s" % auto_label)
     out.append("")
     out += ["- %s" % a for a in m["auto"]] or ["- %s" % T("없음", "none")]
     out.append("")
@@ -1119,7 +1184,9 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
     out = ["", bar, "  %s %s: %s" % (m["product_name"], T("설치 결과", "result") if m["mode"] != "preflight"
                                       else T("사전 점검 결과", "preflight"), m["status_text"]), bar]
     if m["auto"]:
-        out.append("  %s (%d)" % (T("자동으로 처리한 것", "Handled automatically"), len(m["auto"])))
+        auto_label = (T("자동 처리 예정", "Will be handled automatically") if m["mode"] in ("preflight", "dry-run")
+                      else T("자동으로 처리한 것", "Handled automatically"))
+        out.append("  %s (%d)" % (auto_label, len(m["auto"])))
         for a in m["auto"][:6]:
             out.append("   · %s" % _short(a))
         if len(m["auto"]) > 6:
