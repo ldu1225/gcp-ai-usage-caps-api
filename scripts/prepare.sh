@@ -6,7 +6,7 @@
 #      datasets (--per-project-datasets)
 #   3. a Log Router sink in EVERY project (or one folder/org aggregated sink) routing AI logs to that dataset; each
 #      writer identity gets BigQuery Data Editor on the destination dataset only
-#   4. optional Gemini Platform Data Access audit logs (--enable-data-access-logs), merged without clobbering auditConfigs
+#   4. Gemini Platform Data Access audit logs (default on; --skip-data-access-logs to skip), merged without clobbering auditConfigs
 #   5. Gemini Platform inference request metadata logging (per-request Gemini Platform token counts) on every project via the
 #      v1beta1 setPublisherModelConfig REST call (default on; --no-vertex-inference-logging or
 #      ENABLE_VERTEX_INFERENCE_LOGGING=false to skip). Already-enabled projects are skipped; 409 is tolerated.
@@ -111,7 +111,7 @@ if [[ "$ENABLE_DATA_ACCESS_LOGS" == "1" ]]; then
     enable_data_access_logs "$pid"
   done
 else
-  info "unchanged (pass --enable-data-access-logs to merge DATA_READ/DATA_WRITE for aiplatform.googleapis.com)"
+  info "skipped (--skip-data-access-logs; pass --enable-data-access-logs to merge DATA_READ/DATA_WRITE for aiplatform.googleapis.com)"
 fi
 
 log "5. Gemini Platform inference request metadata logging (aiplatform.googleapis.com/inference_request -> setPublisherModelConfig)"

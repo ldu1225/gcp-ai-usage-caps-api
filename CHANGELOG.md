@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.6.3] - 2026-12-14
+*신규 스포크 Gemini Platform 개인별 사용량 자동 귀속 (WS1-07 보강) / Default-on Data Access Audit Logs for per-user Gemini Platform attribution*
+
+- **(P1, WS1-07 보강) `ENABLE_DATA_ACCESS_LOGS` 기본 활성화**: `install.sh` / `prepare.sh`가 관리 대상 프로젝트(허브·스포크)에 `aiplatform.googleapis.com`의 Data Access Audit Logs(`DATA_READ`, `DATA_WRITE`)를 기존 `auditConfigs`를 덮어쓰지 않고 기본 병합합니다(`--skip-data-access-logs` / `--no-data-access-logs`로 옵트아웃 가능). 이제 신규 빈 스포크에서도 문서 순서 그대로 설치 직후 첫 Vertex AI 호출부터 호출자 이메일 기준 사용량·비용·한도가 `unattributed`로 빠지지 않고 즉시 측정됩니다.
+
 ## [1.6.2] - 2026-12-14
 *상용 QA 전수 검증 결함 수정 (WS1 신규 설치, WS2 업그레이드, WS3 Caps API 105-op 계약, WS4 일관성) / Commercial QA defect fixes*
 

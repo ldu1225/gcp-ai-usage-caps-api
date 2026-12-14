@@ -83,7 +83,7 @@ init_defaults() {
   REUSE_DATASET=""
   REUSE_SINKS=0
   AGGREGATED_SINK=0
-  ENABLE_DATA_ACCESS_LOGS=0
+  ENABLE_DATA_ACCESS_LOGS=1
   ORG_ID=""
   GRANT_ORG_ROLES=0
   BILLING_ACCOUNT=""
@@ -149,7 +149,8 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --per-project-datasets        Legacy: a dataset in every project
   --reuse-dataset P:D           Adopt an existing dataset (no dataset is created)
   --reuse-sinks                 Adopt existing sinks detected by preflight instead of creating ours
-  --enable-data-access-logs     Merge Gemini Platform DATA_READ/DATA_WRITE audit configs into every project (never clobbers)
+  --enable-data-access-logs     (default) Merge Gemini Platform DATA_READ/DATA_WRITE audit configs into every project
+  --skip-data-access-logs       Do not modify project Data Access auditConfigs (aliases: --no-data-access-logs)
   --org-id ID                   Organization id (default: detected)
   --grant-org-roles             Grant org-level roles (Deny Admin/Reviewer, Org Policy Admin; folder/org roles)
   --deny-attachment projects|scope
@@ -202,6 +203,7 @@ parse_common_args() {
       --reuse-dataset) need_value "$@"; REUSE_DATASET="$2"; DATASET_MODE="central"; shift 2 ;;
       --reuse-sinks) REUSE_SINKS=1; shift ;;
       --enable-data-access-logs) ENABLE_DATA_ACCESS_LOGS=1; shift ;;
+      --skip-data-access-logs|--no-data-access-logs) ENABLE_DATA_ACCESS_LOGS=0; shift ;;
       --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
       --grant-org-roles) GRANT_ORG_ROLES=1; shift ;;
       --deny-attachment) need_value "$@"; DENY_ATTACHMENT="$2"; DENY_ATTACHMENT_EXPLICIT=1; shift 2 ;;
@@ -1000,7 +1002,7 @@ enable_data_access_logs() {
   fi
   for attempt in 1 2 3 4; do
     file="$(mktemp)"
-    if ! gcloud projects get-iam-policy "$project" --format=json >"$file" 2>/dev/null; then
+    if ! gcloud projects get-iam-policy "$project" --format=json >"$file" 2>/dev/null || [[ ! -s "$file" ]]; then
       rm -f "$file"
       warn "cannot read the IAM policy of ${project}; Data Access audit logs not changed"
       return 0
