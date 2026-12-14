@@ -1,7 +1,12 @@
 # Changelog
 
-## [Unreleased]
-*QA 결함 수정 (WS3 Caps API, WS2 업그레이드) / QA defect fixes*
+## [1.6.2] - 2026-12-14
+*상용 QA 전수 검증 결함 수정 (WS1 신규 설치, WS2 업그레이드, WS3 Caps API 105-op 계약, WS4 일관성) / Commercial QA defect fixes*
+
+- **(P1, WS1-07) 스포크 `aiplatform.googleapis.com` 자동 활성화 및 Vertex 추론 로깅**: 빈 스포크 프로젝트에 문서 순서대로 설치할 때 `aiplatform.googleapis.com`이 꺼져 있어 Gemini Platform 사용량·비용·한도가 조용히 미측정되던 문제를 수정했습니다. 이제 `--skip-vertex-logging` 옵트아웃이 없는 한 관리 대상 프로젝트에 `aiplatform.googleapis.com`을 무료로 자동 활성화하고 `inference_request` 로깅을 켭니다(권한 부족 등으로 실패 시 설치 결과 리포트 경고에 조치 명령 포함).
+- **(P2, WS1-01/02/05) 빈 프로젝트 `--preflight-only` 및 설치 결과 리포트 정확도 개선**: `cloudresourcemanager.googleapis.com` 미활성 상태에서 발생하던 거짓 `Quota exceeded` / `denied` 건너뜀을 수정해 설치 시 자동 활성화 예정으로 정확히 분류합니다. `--preflight-only`에서는 과거형("자동으로 처리한 것") 대신 미래형("자동 처리 예정") 및 `[자동 처리 예정]` 태그를 사용하고 설치기 자동 처리 항목을 경고가 아닌 `auto_fixable`로 분류합니다. 설치 완료 시점에는 post-install 상태를 다시 점검해 설치 전 경고가 리포트에 그대로 복사되지 않도록 했습니다.
+- **(WS1-03/04/06/08/17) 퀵스타트·후속 명령 정합성**: preflight/설치 완료 화면의 후속 명령이 `raw/main` 대신 고정 릴리스(`CAPS_API_REF=v1.6.2`)와 `--grant-org-roles`를 포함하고, teardown 명령에 `cd ~/gcp-ai-usage-caps-api` 및 `--managed-projects`를 명시합니다. `docs/quickstart.md` 기본 명령에 `--timezone Asia/Seoul` 및 정확한 키 scope(`models:write`)를 반영했습니다.
+- **(WS1-18) Enforcer Job 중복 기동 병합(coalescing)**: Enforcer lease가 이미 점유된 상태에서 트리거가 겹치면 중복 Job을 띄우지 않고 실행 중인 Job의 `rerun`으로 병합하며, 변경이 없는 no-op 재실행 사이클은 중복 `caps.enforce` 감사 로그를 남기지 않습니다.
 
 - **(P1, WS3-07) 프로젝트 범위 차단 해제 후 남는 고아 IAM Deny 항목 제거**: 재조정이 스코프 부착점과 "현재 레코드의 프로젝트"만 읽어, 레코드가 사라진 프로젝트(`projects/<p>`)의 `gcp-ai-caps-managed` 규칙은 다시 읽히지 않고 영구히 남았습니다(상태는 active/none, 실제 403, `POST /v1/caps/enforce` → `restore=[]`). 이제
   - 관리형 규칙을 쓴 모든 부착점을 쓰기 **전에** 원장 문서(`deny_ledger`)에 기록하고, 상태 조회는 원장 부착점까지, 집행(Enforcer Job·`/v1/caps/enforce`·해제)은 **관리 프로젝트 전부**(25개 이하, 초과 시 허브)까지 읽습니다. 읽지 못한 보조 부착점은 G1을 실패시키지 않고 `skipped`로 남겨 다음 실행에서 재시도합니다.
