@@ -110,6 +110,8 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 | `readiness.degraded` | 예 — `notify_once` | `readiness.degraded\|<overall>\|<UTC 날짜>` — 상태(`blocked`/`ready_with_warnings`)별 하루 1회 (프로젝트 구분 없음) |
 | `model.first_seen` | 예 — 카탈로그 원장 | 모델 ID별 **최초 1회**(상태 문서 `model_catalog.observed`에 없을 때만). 한 번에 최대 50건 |
 | `group.cap_threshold_reached`, `group.cap_exceeded` | 예 — `notify_once` | `<group_id>\|<기간 시작 또는 all>\|<임계값 %>` — 그룹·기간·임계값별 1회 |
+| `wtu.pool_threshold_reached` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>\|<임계값 %>` — 풀 윈도·임계값별 1회 |
+| `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>` — 풀 윈도별 1회 |
 | `model.catalog_changed` | 부분 — 변경이 있을 때만 | Model Garden 동기화 결과에 `added`/`delisted`가 있을 때 1회(최초 동기화는 발송 안 함) |
 | 그 외 모든 이벤트 | 아니오 | 상태 변경이 일어날 때마다 1회 디스패치 |
 
@@ -137,6 +139,9 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 | `rate_limit.threshold_reached` | 프로젝트 쿼터 사용률 ≥ `quotas.headroom_warn_pct`(기본 80%) — 거버넌스 주기(시간 단위) | `quotas` 임계값 점검 → `webhooks.notify_once` | 발송 |
 | `quota_request.created` | 쿼터 변경 요청 제출 (드라이런 제외) | `quotas._submit` | 발송 |
 | `quota_request.updated` | 요청 상태 변경(새로고침 시) 또는 취소 | `quotas.refresh_request`, `quotas.cancel_request` | 발송 |
+| `wtu.pool_threshold_reached` | WTU 풀 사용률 ≥ `wtu.pool_thresholds`(기본 75/90/100%) — 거버넌스 주기(5분) 또는 `POST /v1/wtu/check` | `wtu.monitor` | 발송 |
+| `wtu.pool_exhaustion_forecast` | 현재 소진 속도로 풀이 **리셋 전에** 바닥날 것으로 예측(`at_risk`) | `wtu.monitor` | 발송 |
+| `wtu.pool_reset` | 풀의 새 7일 윈도 시작 감지(`window_start_time` 변경) | `wtu.monitor` | 발송 |
 | `readiness.degraded` | `GET /v1/admin/readiness`(캐시 미사용 실행) 또는 `POST /v1/admin/readiness/run` 결과의 `overall`이 `blocked`/`ready_with_warnings` — 상태별 하루 1회 | `app._notify_readiness` | 발송 |
 | `model.first_seen` | 어떤 서비스 로그에서든 **처음 사용된** 모델 (내장 목록 없이 로그 관측으로 추적) | `model_registry.record_observed` (사용량 수집 시) | 발송 (1.2.0) |
 | `model.catalog_changed` | Model Garden 동기화에서 신규 모델(`added`) 또는 사라진 모델(`delisted`) 발견 | `model_registry.discover` (카탈로그 TTL 만료·`POST /v1/models/sync`) | 발송 (1.2.0) |
@@ -557,6 +562,20 @@ Model Garden 동기화(카탈로그 TTL 만료 또는 `POST /v1/models/sync`)에
 | `actor` | 변경한 호출자. `google_group_sync`일 때는 **없음** |
 
 유효 멤버가 실제로 바뀐 경우에만 발송됩니다. 그룹에 집행 중인 정책(그룹 차단, `block`/`allow` 규칙, 공유 풀 캡)이 있으면 변경은 즉시 IAM Deny에 반영됩니다.
+
+### 6.18 `wtu.pool_threshold_reached` / `wtu.pool_exhaustion_forecast` / `wtu.pool_reset`
+
+```json
+{
+  "project_id": "team-a-prod", "edition": "plus", "license_tier": "ENTERPRISE_PLUS", "location": "global",
+  "usage_wtu": 780000, "limit_wtu": 1000000, "utilization_pct": 78.0,
+  "window_start": "2026-12-12T06:00:00Z", "next_reset": "2026-12-19T06:00:00Z",
+  "threshold_pct": 75
+}
+```
+
+`wtu.pool_exhaustion_forecast`는 `threshold_pct` 대신 `burn_rate_wtu_per_hour`, `projected_exhaustion_at`,
+`projected_usage_pct_at_reset`을, `wtu.pool_reset`은 `previous_window_start`를 담습니다.
 
 ## 7. 수신 측 구현 권장사항
 

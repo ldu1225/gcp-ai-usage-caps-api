@@ -1,0 +1,224 @@
+"""Self-service quota status for one person: personal cap, WTU pool, reset clocks, forecasts, warnings.
+
+`GET /v1/users/{email}/quota-status` is built for the developer-facing widget a customer portal (or the CLI wrapper of
+an internal dashboard) shows *before* a request fails:
+
+* personal spend / token / request cap usage, remaining amount and the exact next reset of the settlement window,
+* the shared Gemini Enterprise WTU pool(s) the person draws from (usage %, reset, burn-rate forecast),
+* the person's own WTU slot when Google publishes per-user WTU metrics (Nx single-user cap),
+* one `limiting_factor` (which limit will stop the person first) and a projected exhaustion time,
+* warning level at configurable thresholds (default 75 % / 90 %) with practical tips, and
+* when blocked: which limit was hit, when access comes back and whom to contact.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+
+from .. import identity
+from ..httpkit import ApiError, iso_z
+from ..timeutil import parse_rfc3339
+from . import caps as caps_svc, wtu as wtu_svc
+
+MAX_POOL_PROJECTS = 5
+TIPS = (
+    "Switch to a lighter / faster model for routine edits and reserve the most capable model for hard tasks.",
+    "Lower the reasoning (thinking) effort or start a fresh conversation to shrink the context sent per request.",
+    "Batch small requests and avoid re-running long agent loops; cached context is billed at a discounted rate.",
+)
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _level(pct: float | None, blocked: bool, thresholds: list[int]) -> str:
+    if blocked:
+        return "exhausted"
+    if pct is None:
+        return "unknown"
+    if pct >= 100:
+        return "exhausted"
+    if thresholds and pct >= thresholds[-1]:
+        return "critical"
+    if thresholds and pct >= thresholds[0]:
+        return "warning"
+    return "ok"
+
+
+def _personal_forecast(snap: dict, now: dt.datetime) -> dict:
+    """Linear projection of the person's spend within the current settlement window."""
+    period = snap.get("period") or {}
+    start = parse_rfc3339(period.get("start"))
+    reset = parse_rfc3339(period.get("next_reset"))
+    usage = snap.get("usage") or {}
+    limit = snap.get("limit") or {}
+    cost = float(usage.get("estimated_cost") or 0.0)
+    cost_cap = float(limit.get("cost_cap") or 0.0)
+    out = {"burn_rate_per_hour": None, "projected_usage_at_reset": None, "projected_pct_at_reset": None,
+           "projected_exhaustion_at": None, "at_risk": False, "unit": limit.get("currency") or "USD"}
+    if start is None or now <= start:
+        return out
+    elapsed_h = max((now - start).total_seconds() / 3600.0, 1e-6)
+    if elapsed_h < 0.25:
+        return out
+    rate = cost / elapsed_h
+    out["burn_rate_per_hour"] = round(rate, 4)
+    if reset is not None and reset > now:
+        proj = cost + rate * (reset - now).total_seconds() / 3600.0
+        out["projected_usage_at_reset"] = round(proj, 4)
+        if cost_cap > 0:
+            out["projected_pct_at_reset"] = round(proj / cost_cap * 100.0, 2)
+    if cost_cap > 0:
+        if cost >= cost_cap:
+            out["projected_exhaustion_at"] = iso_z(now)
+            out["at_risk"] = True
+        elif rate > 0 and (cost_cap - cost) / rate <= wtu_svc.FORECAST_HORIZON_HOURS:
+            exhaust = now + dt.timedelta(hours=(cost_cap - cost) / rate)
+            out["projected_exhaustion_at"] = iso_z(exhaust)
+            out["at_risk"] = bool(reset is None or exhaust < reset)
+    return out
+
+
+def _contact(ctx) -> str | None:
+    st = wtu_svc.settings(ctx.config)
+    return st["support_contact"] or str((ctx.config.get("quotas") or {}).get("contact_email") or "").strip() or None
+
+
+def _pool_view(project: str, pool: dict) -> dict:
+    keep = ("edition", "license_tier", "location", "active", "usage_wtu", "limit_wtu", "remaining_wtu",
+            "utilization_pct", "window_start", "next_reset", "seconds_until_reset", "burn_rate_wtu_per_hour",
+            "projected_exhaustion_at", "projected_usage_pct_at_reset", "at_risk", "clock_source")
+    return dict({k: pool.get(k) for k in keep}, project_id=project)
+
+
+def quota_status_handler(ctx) -> dict:
+    """GET /v1/users/{email}/quota-status?fresh=&project="""
+    email = identity.person_key(ctx.path_params.get("email") or "")
+    if not email:
+        raise ApiError("bad_request", "Path parameter 'email' must be a valid email or workforce principal.")
+    fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
+    now = utcnow()
+    st = wtu_svc.settings(ctx.config)
+    snap = caps_svc.get_user_cap_snapshot(ctx, email, fresh=fresh)
+    policy = caps_svc.effective_policy(ctx)
+
+    # Projects whose pool this person draws from: where they used AI this period, plus the WTU anchor project.
+    used = [p["project"] for p in (snap.get("projects") or []) if (p.get("usage") or {}).get("requests")]
+    want = []
+    sel = ctx.selected_project
+    for p in ([sel] if sel != "all" else []) + used + [wtu_svc.anchor_project(ctx, policy)]:
+        if p and p in ctx.all_projects and p not in want:
+            want.append(p)
+    want = want[:MAX_POOL_PROJECTS]
+    pools, personal_wtu, unreadable = [], [], []
+    if st["enabled"]:
+        res = ctx.run({p: (lambda p=p: wtu_svc.project_status(ctx, p, include_users=True)) for p in want})
+        for p in want:
+            ok, status = res.get(p, (False, None))
+            if not ok or not isinstance(status, dict):
+                unreadable.append(p)
+                continue
+            if status.get("error"):
+                unreadable.append(p)
+            for pool in status.get("pools") or []:
+                pools.append(_pool_view(p, pool))
+            for u in ((status.get("users") or {}).get("data") or []):
+                if u.get("user") in (email, identity.uid_for(email)):
+                    personal_wtu.append(_pool_view(p, u))
+
+    status = snap.get("status") or "active"
+    blocked = status in ("blocked", "suspended")
+    personal_pct = snap.get("utilization_pct")
+    personal_level = _level(personal_pct, blocked, st["user_warning_thresholds"])
+    forecast = _personal_forecast(snap, now)
+
+    candidates = []
+    lim = snap.get("limit") or {}
+    has_cap = any(lim.get(k) for k in ("cost_cap", "token_cap", "request_cap"))
+    if personal_pct is not None and (has_cap or personal_pct > 0):
+        candidates.append(("personal_cap", personal_pct or 0.0, (snap.get("period") or {}).get("next_reset"),
+                           forecast.get("projected_exhaustion_at")))
+    for u in personal_wtu:
+        if u.get("utilization_pct") is not None:
+            candidates.append(("personal_wtu", u["utilization_pct"], u.get("next_reset"),
+                               u.get("projected_exhaustion_at")))
+    for pl in pools:
+        if pl.get("active") and pl.get("utilization_pct") is not None:
+            candidates.append(("wtu_pool", pl["utilization_pct"], pl.get("next_reset"),
+                               pl.get("projected_exhaustion_at")))
+    limiting = None
+    if blocked:
+        limiting = {"factor": "manual_block" if snap.get("block_source") in ("manual", "rule") or
+                    str(snap.get("block_source") or "").startswith("group:") else "personal_cap",
+                    "utilization_pct": personal_pct, "resets_at": snap.get("restore_at"),
+                    "projected_exhaustion_at": None}
+    elif candidates:
+        f, pct, reset, exhaust = max(candidates, key=lambda c: (c[1], c[0] == "personal_cap"))
+        limiting = {"factor": f, "utilization_pct": pct, "resets_at": reset, "projected_exhaustion_at": exhaust}
+    headline_pct = limiting["utilization_pct"] if limiting else personal_pct
+    level = _level(headline_pct, blocked, st["user_warning_thresholds"])
+    if not blocked and any(c[3] and c[2] and c[3] < c[2] for c in candidates) and level == "ok":
+        level = "warning"   # forecast says a limit runs out before it resets
+
+    block = None
+    if blocked:
+        block = {
+            "blocked": True,
+            "status": status,
+            "reason": snap.get("block_source"),
+            "limit_hit": (limiting or {}).get("factor"),
+            "over_cap_reasons": snap.get("over_cap_reasons") or [],
+            "restore_at": snap.get("restore_at"),
+            "blocked_services": snap.get("blocked_services") or [],
+            "blocked_projects": snap.get("blocked_projects") or {},
+            "contact": _contact(ctx),
+        }
+    messages = []
+    if level in ("warning", "critical") and limiting:
+        messages.append("%s at %.0f%%; resets at %s." % (
+            {"personal_cap": "Your personal cap", "personal_wtu": "Your weekly WTU slot",
+             "wtu_pool": "The shared weekly pool"}.get(limiting["factor"], "A limit"),
+            limiting["utilization_pct"] or 0.0, limiting.get("resets_at") or "the next period"))
+    if block:
+        messages.append("Access is paused (%s). It is restored at %s%s." % (
+            block["reason"] or "limit reached", block["restore_at"] or "the next reset",
+            ("; contact %s" % block["contact"]) if block["contact"] else ""))
+    return {
+        "object": "user_quota_status",
+        "email": email,
+        "uid": identity.uid_for(email),
+        "generated_at": iso_z(now),
+        "status": status,
+        "level": level,
+        "headline": {
+            "percent_used": headline_pct,
+            "limiting_factor": (limiting or {}).get("factor"),
+            "resets_at": (limiting or {}).get("resets_at") or (snap.get("period") or {}).get("next_reset"),
+            "projected_exhaustion_at": (limiting or {}).get("projected_exhaustion_at"),
+        },
+        "personal_cap": {
+            "level": personal_level,
+            "utilization_pct": personal_pct,
+            "limit": snap.get("limit"),
+            "usage": snap.get("usage"),
+            "remaining": snap.get("remaining"),
+            "period": snap.get("period"),
+            "period_type": policy.get("period") or "monthly",
+            "rule_source": snap.get("effective_source") or snap.get("rule_source"),
+            "groups": snap.get("groups") or [],
+            "forecast": forecast,
+        },
+        "wtu": {
+            "enabled": st["enabled"],
+            "pools": pools,
+            "personal": personal_wtu,
+            "personal_available": bool(personal_wtu),
+            "unreadable_projects": unreadable,
+        },
+        "block": block,
+        "warning_thresholds": st["user_warning_thresholds"],
+        "messages": messages,
+        "tips": list(TIPS) if level in ("warning", "critical", "exhausted") else [],
+        "contact": _contact(ctx),
+    }

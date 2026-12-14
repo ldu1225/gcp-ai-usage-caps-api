@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.5.1" src="https://img.shields.io/badge/API-1.5.1-1A73E8">
+  <img alt="API 1.6.0" src="https://img.shields.io/badge/API-1.6.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -70,7 +70,7 @@
 | **환경 사전점검** | VPC-SC, Org Policy, API 활성화, 기존 BigQuery·로그 싱크 재사용, Gemini Enterprise 앱 유무, IAM, Deny 용량 등 전수 검사 | 어떤 고객 환경에도 안전하게 설치 |
 | **멀티 프로젝트 허브** | 허브 한 곳이 프로젝트 목록 / 폴더 / 조직 단위로 관할, 사용자-프로젝트 N:M | 중앙 운영, 프로젝트별 한도 |
 | **그룹** | 사용자와 동일한 기능을 가진 정책 주체, Google Group 동기화, 예외(제외) 목록, 우선순위 | 조직도 단위 정책 |
-| **Webhook** | 20종 이벤트, HMAC-SHA256 서명 | 포털 알림·워크플로 연동 |
+| **Webhook** | 23종 이벤트, HMAC-SHA256 서명 | 포털 알림·워크플로 연동 |
 | **감사** | 모든 API 호출·차단·정책 변경 감사 로그 | 컴플라이언스 증적 |
 
 **설계 원칙**
@@ -398,9 +398,37 @@ def generate(user_email: str, prompt: str) -> dict:
 * 상향은 **API로 바로 Google Cloud에 제출**합니다. 단일/다수 프로젝트, `Idempotency-Key`, 상태(`pending`, `approved`, `partially_approved`, `denied`) 추적, 취소, Webhook을 지원합니다.
 * 사용자별 RPM/TPM 한도(`/v1/rate-limits/users/{email}`)는 로그 기반으로 감지해 차단합니다.
 
+### 9.1 Gemini Enterprise WTU 풀 · 리셋 시점 · 사용자 쿼터 현황
+
+Antigravity(Gemini Enterprise AI 개발자 도구)는 프로젝트·에디션·로케이션별 **주간 WTU(Weighted Token Unit) 풀**을
+소진하며, 풀은 첫 요청 시점부터 7일 슬라이딩 윈도로 리필됩니다(`reset = window_start_time + 7일`).
+
+| 기능 | 엔드포인트 / 설정 | 설명 |
+|---|---|---|
+| 풀 현황 | `GET /v1/wtu/pools`, `GET /v1/wtu/pools/{project_id}` | Cloud Monitoring `discoveryengine.googleapis.com/quota/ratev2/agentic_wtu_tier_*`(`net_usage`·`limit`·`exceeded`)를 읽어, 겹쳐 있는 모든 활성 쿼터 윈도를 합산한 사용량·한도·사용률·라이선스 티어(Plus/Standard)·**다음 리필 시각과 리필 일정**(`refill_schedule`)을 반환. `?as_of=`로 과거 시점 조회 |
+| 소진 예측 | 위 응답의 `burn_rate_wtu_per_hour`, `projected_exhaustion_at`, `at_risk` | 현재 윈도 샘플로 소진 속도를 계산해 **리셋 전에 풀이 바닥나는지** 예측 |
+| 사용자별 WTU | `?include=users` | Google이 per-user WTU 지표(`pppu`/`ppu`, 단일 사용자 Nx 상한)를 게시하면 사용자별 윈도·사용률 |
+| 리셋 시각 보존 | `wtu_state` 문서 | Monitoring 장애·유휴 풀에서도 마지막 윈도를 저장·7일 단위로 외삽(`clock_source=last_known/extrapolated`) |
+| 풀 동기화 캡 | `PUT /v1/caps/policy {"period":"wtu_cycle"}` | 모든 사용자 한도를 **앵커 프로젝트 풀 리셋과 동시에** 초기화(사용자마다 리필 시각이 달라지는 문제 제거). 정지된 사용자는 리셋 후 다음 집행 사이클에서 자동 복구. 풀 시각을 모르면 달력 주간으로 폴백 |
+| 사용자 셀프 서비스 | `GET /v1/users/{email}/quota-status` | 개인 한도·WTU 풀·개인 WTU·리셋 시각·소진 예측을 한 번에, `limiting_factor`, 경고 단계(`ok/warning/critical/exhausted`, 기본 75/90%), 팁, 차단 시 원인·복구 시각·담당 연락처 |
+| 알림 | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` | Enforcer Job 거버넌스 사이클(5분)과 `POST /v1/wtu/check`에서 윈도당 1회 발송 |
+
+```bash
+# 풀 리셋에 맞춘 주간 1인 $15 한도 (Plus 풀 기준)
+curl -s -X PUT "$BASE/v1/caps/policy" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"period":"wtu_cycle","wtu_edition":"plus","cost_cap":15,"enforcement_mode":"auto"}'
+
+# 개발자 위젯용 셀프 서비스 상태
+curl -s "$BASE/v1/users/alice%40company.com/quota-status" -H "Authorization: Bearer $KEY"
+```
+
+> [!NOTE]
+> 필요 권한은 기존과 같습니다(`roles/monitoring.viewer`, 설치 스크립트가 이미 부여). 설정은 `config.yaml`의 `wtu:`
+> 섹션(`pool_thresholds`, `user_warning_thresholds`, `support_contact` 등)에서 조정합니다.
+
 ## 10. Webhook
 
-HMAC-SHA256 서명(`X-Signature-256`), 이벤트별 중복 방지, 20종 이벤트:
+HMAC-SHA256 서명(`X-Signature-256`), 이벤트별 중복 방지, 23종 이벤트:
 
 | 분류 | 이벤트 |
 |---|---|
@@ -409,6 +437,7 @@ HMAC-SHA256 서명(`X-Signature-256`), 이벤트별 중복 방지, 20종 이벤�
 | 그룹 | `group.cap_threshold_reached`, `group.cap_exceeded`, `group.blocked`, `group.unblocked`, `group.membership_changed` |
 | 모델 | `model.access_changed`, `model.lifecycle_notice`, `model.first_seen`, `model.catalog_changed` |
 | 쿼터 | `rate_limit.threshold_reached`, `quota_request.created`, `quota_request.updated` |
+| WTU 풀 | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` |
 | 환경 | `readiness.degraded` |
 
 페이로드와 서명 검증 방법은 [docs/webhooks.md](docs/webhooks.md)를 참고하세요.
@@ -603,7 +632,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.5.1, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.6.0, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
@@ -612,6 +641,10 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 사용량 | GET | `/v1/usage/users` | `usage:read` |
 | 사용량 | GET | `/v1/usage/users/{email}` | `usage:read` |
 | 사용량 | GET | `/v1/users/{email}/projects` | `usage:read` |
+| WTU 풀 | GET | `/v1/users/{email}/quota-status` | `usage:read` 또는 `caps:read` |
+| WTU 풀 | GET | `/v1/wtu/pools` | `quotas:read` 또는 `caps:read` |
+| WTU 풀 | GET | `/v1/wtu/pools/{project_id}` | `quotas:read` 또는 `caps:read` |
+| WTU 풀 | POST | `/v1/wtu/check` | `caps:write` 또는 `admin` |
 | 사용량 | GET | `/v1/billing/users` | `usage:read` |
 | 사용량 | GET | `/v1/usage/facts` | `usage:read` |
 | 사용량 | GET | `/v1/usage/exports` | `usage:read` |
@@ -718,7 +751,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 지출 한도 | 조직 / 프로젝트 예산 | 사용자 · 그룹(공유 풀 / 멤버별) · 전역 캡(합산 또는 프로젝트별) + 프로젝트 하드캡 |
 | 차단 | API 키 폐기(즉시) | IAM Deny v2, 프로젝트 단위 가능(**1-2분 전파**), 우회 불가 |
 | 그룹 정책 | 일부 지원 | Google Group 동기화, 예외, 우선순위, 공유 풀 |
-| Webhook | 제한적 | 20종 이벤트, HMAC 서명 |
+| Webhook | 제한적 | 23종 이벤트, HMAC 서명 |
 
 ## 17. 제약 사항
 

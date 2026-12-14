@@ -132,6 +132,10 @@ DEFAULTS = {
         "reset_time": "00:00",
         "cycle_days": 30,
         "cycle_start": "",
+        # period=wtu_cycle: caps reset with this project's Gemini Enterprise WTU pool ("" = hub / first managed).
+        "wtu_anchor_project": "",
+        "wtu_edition": "auto",
+        "wtu_location": "",
         "cost_cap": 0.0,
         "token_cap": 0,
         "request_cap": 0,
@@ -211,6 +215,19 @@ DEFAULTS = {
         "headroom_warn_pct": 80,
         "max_projects_per_call": 25,
         "max_bulk_projects": 25,
+    },
+    # Gemini Enterprise / Antigravity WTU pool telemetry (Cloud Monitoring), reset clocks, forecasts and alerts.
+    "wtu": {
+        "enabled": True,
+        "lookback_hours": 170,
+        "alignment_seconds": 3600,
+        "limit_lookback_hours": 720,
+        "forecast_hours": 24,
+        "cache_ttl_seconds": 60,
+        "max_projects": 25,
+        "pool_thresholds": [75, 90, 100],
+        "user_warning_thresholds": [75, 90],
+        "support_contact": "",
     },
     # Environment readiness diagnostics (preflight).
     "readiness": {
@@ -536,7 +553,7 @@ def finalize(cfg: dict) -> dict:
     out["pricing"]["excluded_sku_patterns"] = excluded
     if not valid_timezone(out["workspace"].get("timezone")):
         out["workspace"]["timezone"] = "UTC"
-    if out["caps"].get("period") not in PERIODS:
+    if out["caps"].get("period") not in PERIODS + ("wtu_cycle",):
         out["caps"]["period"] = "monthly"
     if out["caps"].get("window") not in WINDOWS:
         out["caps"]["window"] = "calendar"

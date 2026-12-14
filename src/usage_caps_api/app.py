@@ -17,7 +17,7 @@ from .httpkit import (ApiError, BaseHandler, RawResponse, Router, Server, now_is
 from .schema import SchemaRegistry
 from .services import (audit, base as svc_base, caps, chargeback, groups, model_access, model_registry, operations,
                        pricing_sync, quotas, readiness, scope as scope_svc, spend_caps, surface_models, usage,
-                       usage_events, usage_facts, user_model_rules, vertex_logging, webhooks)
+                       usage_events, usage_facts, user_model_rules, user_quota, vertex_logging, webhooks, wtu)
 from .store import StoreConflict, StoreError, make_doc_store
 
 LOG = logging.getLogger("usage_caps_api.app")
@@ -158,6 +158,14 @@ ROUTER.route("POST", "/v1/users/{email}/block", scope="users:write", rate="write
 ROUTER.route("POST", "/v1/users/{email}/unblock", scope="users:write", rate="write")(caps.unblock_user)
 ROUTER.route("GET", "/v1/users/{email}/projects", scope="usage:read", range=True,
              rate="general")(usage.get_user_projects)
+ROUTER.route("GET", "/v1/users/{email}/quota-status", scope=("usage:read", "caps:read"),
+             rate="general")(user_quota.quota_status_handler)
+
+# -- Gemini Enterprise / Antigravity WTU pools (Cloud Monitoring) -------------------
+ROUTER.route("GET", "/v1/wtu/pools", scope=("quotas:read", "caps:read"), rate="general")(wtu.list_pools_handler)
+ROUTER.route("GET", "/v1/wtu/pools/{project_id}", scope=("quotas:read", "caps:read"),
+             rate="general")(wtu.get_pool_handler)
+ROUTER.route("POST", "/v1/wtu/check", scope=("caps:write", "admin"), rate="enforce")(wtu.monitor_handler)
 
 # -- Groups (first-class policy subjects, same capabilities as users) ---------
 ROUTER.route("GET", "/v1/groups", scope=("caps:read", "users:write"), rate="general")(groups.list_groups)

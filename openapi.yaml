@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.5.1
+  version: 1.6.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -68,6 +68,8 @@ tags:
   - name: Rate Limits & Quotas
   - name: Operations
   - name: Readiness
+  - name: WTU Pools
+    description: Gemini Enterprise / Antigravity weekly WTU pools (Cloud Monitoring), reset clocks, forecasts, per-user quota status.
 
 paths:
   /v1/health:
@@ -91,7 +93,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.5.1 }
+                  version: { type: string, example: 1.6.0 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   scan_all_projects: { type: boolean, description: "Included when authenticated" }
@@ -2015,6 +2017,102 @@ paths:
                   telemetry: { $ref: "#/components/schemas/Telemetry" }
         "400": { $ref: "#/components/responses/Error" }
 
+  /v1/users/{email}/quota-status:
+    get:
+      tags: [WTU Pools, Spend Caps]
+      summary: Self-service quota status (personal cap, WTU pool, reset times, forecast, warnings, block reason)
+      description: |
+        Requires `usage:read` or `caps:read`. Built for the developer-facing widget of a customer portal: the personal
+        spend / token / request cap with remaining amount and next reset, the Gemini Enterprise WTU pool(s) the person
+        draws from (usage %, exact reset = window_start_time + 7 d, burn-rate forecast), the person's own WTU slot when
+        per-user WTU metrics exist, the `limiting_factor` that will stop the person first, warning `level`
+        (`ok | warning | critical | exhausted | unknown`, thresholds `wtu.user_warning_thresholds`, default 75/90),
+        tips, and — when blocked — which limit was hit, `restore_at` and the support contact.
+      parameters:
+        - { name: email, in: path, required: true, schema: { type: string } }
+        - { name: project, in: query, schema: { type: string } }
+        - { name: fresh, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: User quota status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserQuotaStatus" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /v1/wtu/pools:
+    get:
+      tags: [WTU Pools]
+      summary: WTU pool status of every managed project (usage, limit, reset clock, burn rate, exhaustion forecast)
+      description: |
+        Requires `quotas:read` or `caps:read`. Reads `discoveryengine.googleapis.com/quota/ratev2/agentic_wtu_tier_*`
+        (`net_usage`, `limit`, `exceeded`) with exact-metric `timeSeries.list` reads and sums every overlapping active quota window
+        (each series carries its own `window_start_time`), exposing `refill_schedule` and `?as_of=` point-in-time views. Detects the license
+        tier (Enterprise Plus / Standard), computes `next_reset = window_start_time + 7 days`, the burn rate, the
+        projected exhaustion time and `at_risk` (pool runs dry before it resets). When Monitoring is unreadable or the
+        pool is idle the persisted last-known clock is served (`clock_source = last_known | extrapolated`).
+        `include=users` adds per-user WTU slots when Google publishes them (single-user Nx cap).
+      parameters:
+        - { name: project, in: query, schema: { type: string } }
+        - { name: include, in: query, schema: { type: string, enum: [users] } }
+        - { name: fresh, in: query, schema: { type: boolean } }
+        - { name: as_of, in: query, schema: { type: string, format: date-time }, description: "Point-in-time view (last 30 days)" }
+      responses:
+        "200":
+          description: WTU pools
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [list] }
+                  data: { type: array, items: { $ref: "#/components/schemas/WtuPoolStatus" } }
+                  total: { type: integer }
+                  projects_total: { type: integer }
+                  truncated: { type: boolean }
+                  summary: { type: object }
+
+  /v1/wtu/pools/{project_id}:
+    get:
+      tags: [WTU Pools]
+      summary: WTU pool status of one managed project
+      description: Requires `quotas:read` or `caps:read`.
+      parameters:
+        - { name: project_id, in: path, required: true, schema: { type: string } }
+        - { name: include, in: query, schema: { type: string, enum: [users] } }
+        - { name: fresh, in: query, schema: { type: boolean } }
+        - { name: as_of, in: query, schema: { type: string, format: date-time }, description: "Point-in-time view (last 30 days)" }
+      responses:
+        "200":
+          description: WTU pool status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WtuPoolStatus" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /v1/wtu/check:
+    post:
+      tags: [WTU Pools]
+      summary: Run the WTU monitor now (persist reset clocks, emit wtu.pool_* webhooks)
+      description: |
+        Requires `caps:write` or `admin`. Also runs every governance cycle (Enforcer Job, every 5 minutes). Emits
+        `wtu.pool_threshold_reached` (thresholds `wtu.pool_thresholds`, default 75/90/100), `wtu.pool_exhaustion_forecast`
+        (projected to run dry before reset) and `wtu.pool_reset` (new window started), each once per window.
+      responses:
+        "200":
+          description: Monitor result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [wtu_check] }
+                  checked: { type: integer }
+                  notified: { type: integer }
+                  failed: { type: integer }
+                  changed: { type: integer }
+                  generated_at: { type: string }
+
   /v1/pricing:
     get:
       tags: [Usage & Billing]
@@ -2632,6 +2730,87 @@ components:
           type: object
           additionalProperties: { $ref: "#/components/schemas/SurfaceBillingSummary" }
 
+    WtuPool:
+      type: object
+      properties:
+        edition: { type: string, enum: [plus, standard, unknown] }
+        license_tier: { type: string, enum: [ENTERPRISE_PLUS, ENTERPRISE_STANDARD, UNKNOWN] }
+        location: { type: string }
+        tier_metric: { type: ["string", "null"] }
+        user: { type: string, description: "per-user slots only (ge_user label)" }
+        active: { type: boolean }
+        usage_wtu: { type: ["integer", "null"] }
+        limit_wtu: { type: ["integer", "null"] }
+        remaining_wtu: { type: ["integer", "null"] }
+        utilization_pct: { type: ["number", "null"] }
+        active_windows: { type: integer, description: "overlapping quota windows still counting against the pool" }
+        window_start: { type: ["string", "null"] }
+        next_reset: { type: ["string", "null"], description: "next refill (earliest active window end)" }
+        full_refill_at: { type: ["string", "null"], description: "when every active window has ended" }
+        last_window_ended_at: { type: ["string", "null"] }
+        refill_schedule:
+          type: array
+          items: { type: object, properties: { at: { type: string }, wtu: { type: integer }, window_start: { type: string } } }
+        seconds_until_reset: { type: ["integer", "null"] }
+        exceeded_requests: { type: integer }
+        last_sample_at: { type: ["string", "null"] }
+        burn_rate_wtu_per_hour: { type: ["number", "null"] }
+        forecast_basis: { type: ["string", "null"] }
+        projected_exhaustion_at: { type: ["string", "null"] }
+        projected_usage_pct_at_reset: { type: ["number", "null"] }
+        at_risk: { type: boolean }
+        clock_source: { type: string, enum: [live, refilled, last_known, extrapolated, none] }
+
+    WtuPoolStatus:
+      type: object
+      properties:
+        object: { type: string, enum: [wtu_pool_status] }
+        project_id: { type: string }
+        observed_at: { type: string }
+        source: { type: string, enum: [cloud_monitoring, last_known, unavailable] }
+        active: { type: boolean }
+        pools: { type: array, items: { $ref: "#/components/schemas/WtuPool" } }
+        primary: { oneOf: [{ $ref: "#/components/schemas/WtuPool" }, { type: "null" }] }
+        users:
+          type: ["object", "null"]
+          properties:
+            available: { type: boolean }
+            count: { type: integer }
+            data: { type: array, items: { $ref: "#/components/schemas/WtuPool" } }
+        error: { type: ["string", "null"] }
+        cached: { type: boolean }
+
+    UserQuotaStatus:
+      type: object
+      properties:
+        object: { type: string, enum: [user_quota_status] }
+        email: { type: string }
+        uid: { type: string }
+        generated_at: { type: string }
+        status: { type: string, enum: [active, over_cap, suspended, blocked] }
+        level: { type: string, enum: [ok, warning, critical, exhausted, unknown] }
+        headline:
+          type: object
+          properties:
+            percent_used: { type: ["number", "null"] }
+            limiting_factor: { type: ["string", "null"], enum: [personal_cap, personal_wtu, wtu_pool, manual_block, null] }
+            resets_at: { type: ["string", "null"] }
+            projected_exhaustion_at: { type: ["string", "null"] }
+        personal_cap: { type: object }
+        wtu:
+          type: object
+          properties:
+            enabled: { type: boolean }
+            pools: { type: array, items: { type: object } }
+            personal: { type: array, items: { type: object } }
+            personal_available: { type: boolean }
+            unreadable_projects: { type: array, items: { type: string } }
+        block: { type: ["object", "null"] }
+        warning_thresholds: { type: array, items: { type: integer } }
+        messages: { type: array, items: { type: string } }
+        tips: { type: array, items: { type: string } }
+        contact: { type: ["string", "null"] }
+
     CapPolicy:
       type: object
       properties:
@@ -2640,7 +2819,7 @@ components:
         token_cap: { type: integer }
         request_cap: { type: integer }
         currency: { type: string }
-        period: { type: string, enum: [daily, weekly, monthly, custom, all] }
+        period: { type: string, enum: [daily, weekly, monthly, custom, all, wtu_cycle], description: "wtu_cycle = reset together with the Gemini Enterprise WTU pool of wtu_anchor_project (window_start_time + 7 days); falls back to the calendar week while no pool clock is known" }
         window: { type: string, enum: [calendar, rolling] }
         reset_timezone: { type: string }
         reset_day: { type: integer }
@@ -2668,7 +2847,18 @@ components:
           items: { type: string }
           default: ["REGULAR_QUOTA"]
           description: "Antigravity metadata.quotaType markers classified as included_quota for visibility and optional waiver"
-        current_window: { type: object }
+        wtu_anchor_project: { type: string, description: "period=wtu_cycle anchor project (empty = hub / first managed project)" }
+        wtu_edition: { type: string, enum: [auto, plus, standard] }
+        wtu_location: { type: string }
+        current_window:
+          type: object
+          properties:
+            start: { type: ["string", "null"] }
+            end: { type: ["string", "null"] }
+            next_reset: { type: ["string", "null"] }
+            source: { type: string, description: "calendar | wtu_live | wtu_refilled | wtu_last_known | wtu_extrapolated | fallback_weekly" }
+            anchor_project: { type: ["string", "null"] }
+            anchor_edition: { type: ["string", "null"] }
 
     CapPolicyUpdate:
       type: object
@@ -2677,12 +2867,15 @@ components:
         token_cap: { type: integer, minimum: 0 }
         request_cap: { type: integer, minimum: 0 }
         currency: { type: string }
-        period: { type: string, enum: [daily, weekly, monthly, custom, all] }
+        period: { type: string, enum: [daily, weekly, monthly, custom, all, wtu_cycle], description: "wtu_cycle = reset together with the Gemini Enterprise WTU pool of wtu_anchor_project (window_start_time + 7 days); falls back to the calendar week while no pool clock is known" }
         window: { type: string, enum: [calendar, rolling] }
         reset_timezone: { type: string }
         reset_day: { type: integer, minimum: 1, maximum: 31 }
         reset_weekday: { type: integer, minimum: 0, maximum: 6 }
         reset_time: { type: string, pattern: "^([01]?[0-9]|2[0-3]):[0-5][0-9]$" }
+        wtu_anchor_project: { type: string }
+        wtu_edition: { type: string, enum: [auto, plus, standard] }
+        wtu_location: { type: string }
         enforcement_mode: { type: string, enum: [manual, auto] }
         enforcement_backend: { type: string, enum: [iam_deny, notify_only] }
         default_block_services:

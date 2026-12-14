@@ -5,7 +5,7 @@ from __future__ import annotations
 import pathlib
 import unittest
 
-import support  # noqa: F401
+from tests.unit import support  # noqa: F401
 from usage_caps_api import auth, identity, store
 from usage_caps_api.httpkit import ApiError
 

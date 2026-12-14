@@ -5,7 +5,8 @@ Steps (each isolated; one failure never stops the others):
   1. Per-user model rules safety net (detect disallowed model use / exceeded per-model limits -> block + notify).
   2. Quota request status refresh (pending -> approved / partially_approved / denied) + webhooks.
   3. Rate-limit headroom thresholds (hourly) -> `rate_limit.threshold_reached` webhooks.
-  4. Model access intent reconcile (hourly): re-expands patterns such as `<family>-*` when new models appear in the live catalog.
+  4. WTU pool monitor: persist pool reset clocks, `wtu.pool_*` threshold / forecast / reset webhooks.
+  5. Model access intent reconcile (hourly): re-expands patterns such as `<family>-*` when new models appear in the live catalog.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ def _step(name: str, fn) -> dict:
 
 
 def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
-    from . import groups, model_access, quotas, spend_caps, user_model_rules
+    from . import groups, model_access, quotas, spend_caps, user_model_rules, wtu
     out = {"model_rules": _step("model_rules", lambda: user_model_rules.evaluate_all(ctx, dry_run=dry_run,
                                                                                      trigger=trigger))}
     if not spend_caps.billing_budget_mode(ctx.config):
@@ -51,6 +52,7 @@ def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
     out["group_sync"] = _step("group_sync", lambda: groups.sync_all(ctx))
     out["quota_requests"] = _step("quota_requests", lambda: quotas.refresh_pending(ctx))
     out["rate_limit_thresholds"] = _step("rate_limit_thresholds", lambda: quotas.check_thresholds(ctx))
+    out["wtu_monitor"] = _step("wtu_monitor", lambda: wtu.monitor(ctx))
     if spend_caps.billing_budget_mode(ctx.config):
         out["project_caps"] = _step("project_caps", lambda: notify_enforced_project_caps(ctx))
     out["model_lifecycle"] = _step("model_lifecycle", lambda: notify_model_lifecycle(ctx))

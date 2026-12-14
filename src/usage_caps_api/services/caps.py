@@ -21,6 +21,7 @@ from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso, paginate_list
 from . import audit, enforcers, groups as groups_svc, pricing as pricing_svc, usage as usage_svc, webhooks
+from . import wtu as wtu_svc
 from .base import iso, to_int
 
 LOG = logging.getLogger("usage_caps_api.caps")
@@ -133,10 +134,21 @@ def _applies(projects: list[str] | None, project: str) -> bool:
     return projects is None or project in projects
 
 
+POLICY_PERIODS = timeutil.PERIODS + (wtu_svc.PERIOD,)
+WTU_EDITIONS = ("auto",) + wtu_svc.EDITIONS
+
+
 def _period_info(ctx, policy: dict, now: dt.datetime | None = None) -> dict:
     tz = policy.get("reset_timezone") or ctx.tz_name
+    period = policy.get("period") or "monthly"
+    if period == wtu_svc.PERIOD:
+        # Caps reset together with the Gemini Enterprise WTU pool (window_start_time + 7 d) of the anchor project;
+        # falls back to the calendar week (reset_weekday / reset_time) while no pool clock is known.
+        return wtu_svc.cycle_window(ctx, policy, now, fallback=lambda: timeutil.period_window(
+            period="weekly", window="calendar", now=now or utcnow(), tz=tz,
+            weekday=int(policy.get("reset_weekday") or 0), at=str(policy.get("reset_time") or "00:00")))
     return timeutil.period_window(
-        period=policy.get("period") or "monthly",
+        period=period,
         window=policy.get("window") or "calendar",
         now=now or utcnow(),
         tz=tz,
@@ -168,6 +180,9 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
         "reset_time": str(policy.get("reset_time") or "00:00"),
         "cycle_days": int(policy.get("cycle_days") or 30),
         "cycle_start": str(policy.get("cycle_start") or ""),
+        "wtu_anchor_project": str(policy.get("wtu_anchor_project") or ""),
+        "wtu_edition": str(policy.get("wtu_edition") or "auto"),
+        "wtu_location": str(policy.get("wtu_location") or ""),
         "enforcement_mode": policy.get("enforcement_mode") or "manual",
         "enforcement_backend": policy.get("enforcement_backend") or "iam_deny",
         "default_block_services": list(policy.get("default_block_services") or config.VALID_SERVICES),
@@ -185,6 +200,9 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
             "start": win["start_iso"],
             "end": win["period_end_iso"],
             "next_reset": win["next_reset_iso"],
+            "source": win.get("source") or "calendar",
+            "anchor_project": win.get("anchor_project"),
+            "anchor_edition": win.get("anchor_edition"),
         },
         # Worst case from "over cap" to "actually denied" for the UI ("실제 차단까지 최대 약 N분"): one scheduler interval
         # (the installer schedules the Enforcer Job every 5 minutes; the Pub/Sub real-time path is usually faster)
@@ -234,9 +252,24 @@ def update_policy(ctx) -> dict:
             raise ApiError("bad_request", "Field 'currency' must be a 3-letter ISO currency code.")
         updates["currency"] = cur
     if "period" in body:
-        if body["period"] not in timeutil.PERIODS:
-            raise ApiError("bad_request", "Field 'period' must be one of: %s." % ", ".join(timeutil.PERIODS))
+        if body["period"] not in POLICY_PERIODS:
+            raise ApiError("bad_request", "Field 'period' must be one of: %s." % ", ".join(POLICY_PERIODS))
         updates["period"] = body["period"]
+    if "wtu_anchor_project" in body:
+        ap = str(body["wtu_anchor_project"] or "").strip().lower()
+        if ap and ap not in ctx.all_projects:
+            raise ApiError("bad_request", "Field 'wtu_anchor_project' must be a managed project of this hub.")
+        updates["wtu_anchor_project"] = ap
+    if "wtu_edition" in body:
+        ed = str(body["wtu_edition"] or "auto").strip().lower()
+        if ed not in WTU_EDITIONS:
+            raise ApiError("bad_request", "Field 'wtu_edition' must be one of: %s." % ", ".join(WTU_EDITIONS))
+        updates["wtu_edition"] = ed
+    if "wtu_location" in body:
+        loc = str(body["wtu_location"] or "").strip().lower()
+        if loc and not config.LOCATION_RE.match(loc):
+            raise ApiError("bad_request", "Field 'wtu_location' must be a valid location (e.g. global, us, eu).")
+        updates["wtu_location"] = loc
     if "window" in body:
         if body["window"] not in timeutil.WINDOWS:
             raise ApiError("bad_request", "Field 'window' must be 'calendar' or 'rolling'.")
@@ -373,7 +406,7 @@ def update_policy(ctx) -> dict:
 _RELAX_FIELDS = frozenset(("cost_cap", "token_cap", "request_cap", "cap_scope", "project_defaults", "metered_surfaces",
                            "exclude_included_quota", "antigravity_included_quota_values", "period", "window",
                            "reset_timezone", "reset_day", "reset_weekday", "reset_time", "cycle_days", "cycle_start",
-                           "enforcement_mode"))
+                           "enforcement_mode", "wtu_anchor_project", "wtu_edition", "wtu_location"))
 
 
 def _invalidate_caps_caches(ctx):

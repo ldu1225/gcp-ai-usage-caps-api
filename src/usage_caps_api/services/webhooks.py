@@ -46,6 +46,9 @@ SUPPORTED_EVENTS = (
     "group.blocked",
     "group.unblocked",
     "group.membership_changed",
+    "wtu.pool_threshold_reached",
+    "wtu.pool_exhaustion_forecast",
+    "wtu.pool_reset",
 )
 SUPPORTED_EVENTS_SET = frozenset(SUPPORTED_EVENTS)
 MAX_WEBHOOKS = 50

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.5.1" src="https://img.shields.io/badge/API-1.5.1-1A73E8">
+  <img alt="API 1.6.0" src="https://img.shields.io/badge/API-1.6.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -70,7 +70,7 @@
 | **Environment preflight** | VPC-SC, Org Policy, enabled APIs, reuse of existing BigQuery datasets and log sinks, presence of Gemini Enterprise apps, IAM, Deny capacity and more | Safe installation in any customer environment |
 | **Multi-project hub** | One hub governs a project list, a folder or an organization; users and projects are N:M | Central operations with per-project limits |
 | **Groups** | Policy subjects with the same capabilities as users, Google Group sync, exclusions, priority | Policies that follow the org chart |
-| **Webhooks** | 20 event types, HMAC-SHA256 signed | Portal notifications and workflows |
+| **Webhooks** | 23 event types, HMAC-SHA256 signed | Portal notifications and workflows |
 | **Audit** | Every API call, block and policy change is audited | Compliance evidence |
 
 **Design principles**
@@ -405,9 +405,27 @@ Model rules resolve **user > group (by priority) > default rule**. Publishers ar
 * Increases are **submitted directly to Google Cloud via the API**: single or multiple projects, `Idempotency-Key`, status tracking (`pending`, `approved`, `partially_approved`, `denied`), cancellation and webhooks.
 * Per-user RPM / TPM limits (`/v1/rate-limits/users/{email}`) are detected from logs and enforced by blocking.
 
+### 9.1 Gemini Enterprise WTU pools, reset clocks and per-user quota status
+
+Antigravity (Gemini Enterprise AI developer tools) draws from a **weekly WTU (Weighted Token Unit) pool** per project,
+edition and location that refills on a 7-day sliding window (`reset = window_start_time + 7 days`).
+
+| Capability | Endpoint / setting | What it does |
+|---|---|---|
+| Pool status | `GET /v1/wtu/pools`, `GET /v1/wtu/pools/{project_id}` | Reads `discoveryengine.googleapis.com/quota/ratev2/agentic_wtu_tier_*` (`net_usage`, `limit`, `exceeded`) and sums every overlapping active quota window: usage, limit, utilization, license tier (Plus / Standard), the **next refill time and refill schedule** (`refill_schedule`); `?as_of=` gives a point-in-time view |
+| Exhaustion forecast | `burn_rate_wtu_per_hour`, `projected_exhaustion_at`, `at_risk` | Burn rate from the current window; flags pools that **run dry before they reset** |
+| Per-user WTU | `?include=users` | Per-user windows when Google publishes the per-user (`pppu` / `ppu`, single-user Nx cap) metrics |
+| Durable clocks | `wtu_state` document | Last-known window persisted and extrapolated in 7-day steps during Monitoring outages or idle pools |
+| Pool-aligned caps | `PUT /v1/caps/policy {"period":"wtu_cycle"}` | Every person's cap resets **together with the anchor project's pool** (no drifting per-user refill times); suspended users are restored by the next cycle after the reset; falls back to the calendar week while no clock is known |
+| Self-service status | `GET /v1/users/{email}/quota-status` | Personal cap, WTU pool, personal WTU, reset times and forecast in one call, plus `limiting_factor`, warning level (`ok/warning/critical/exhausted`, default 75/90 %), tips and, when blocked, the reason, restore time and contact |
+| Alerts | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` | Once per window from the governance cycle (every 5 minutes) and `POST /v1/wtu/check` |
+
+No new permissions are needed (`roles/monitoring.viewer` is already granted by the installer). Tune the `wtu:` section of
+`config.yaml` (`pool_thresholds`, `user_warning_thresholds`, `support_contact`, ...).
+
 ## 10. Webhooks
 
-HMAC-SHA256 signatures (`X-Signature-256`), per-event deduplication, 20 event types:
+HMAC-SHA256 signatures (`X-Signature-256`), per-event deduplication, 23 event types:
 
 | Category | Events |
 |---|---|
@@ -612,7 +630,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.5.1, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.6.0, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
@@ -621,6 +639,10 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.5
 | Usage | GET | `/v1/usage/users` | `usage:read` |
 | Usage | GET | `/v1/usage/users/{email}` | `usage:read` |
 | Usage | GET | `/v1/users/{email}/projects` | `usage:read` |
+| WTU pools | GET | `/v1/users/{email}/quota-status` | `usage:read` or `caps:read` |
+| WTU pools | GET | `/v1/wtu/pools` | `quotas:read` or `caps:read` |
+| WTU pools | GET | `/v1/wtu/pools/{project_id}` | `quotas:read` or `caps:read` |
+| WTU pools | POST | `/v1/wtu/check` | `caps:write` or `admin` |
 | Usage | GET | `/v1/billing/users` | `usage:read` |
 | Usage | GET | `/v1/usage/facts` | `usage:read` |
 | Usage | GET | `/v1/usage/exports` | `usage:read` |
@@ -727,7 +749,7 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.5
 | Spend limits | Organization / project budgets | User, group (shared pool or per member) and global caps (total or per project) + project hard caps |
 | Blocking | Revoke API key (immediate) | IAM Deny v2, per project possible (**1-2 min propagation**), non-bypassable |
 | Group policies | Partial | Google Group sync, exclusions, priority, shared pools |
-| Webhooks | Limited | 20 event types, HMAC-signed |
+| Webhooks | Limited | 23 event types, HMAC-signed |
 
 ## 17. Limitations
 

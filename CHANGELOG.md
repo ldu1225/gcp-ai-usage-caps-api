@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.0] - 2026-12-14
+*Gemini Enterprise WTU 풀 가시화 · 풀 동기화 캡(`wtu_cycle`) · 사용자 셀프 서비스 쿼터 현황*
+*Gemini Enterprise WTU pool visibility, pool-aligned caps (`wtu_cycle`) and self-service quota status*
+
+- **WTU 풀 현황 API** (`GET /v1/wtu/pools`, `GET /v1/wtu/pools/{project_id}`): Cloud Monitoring `discoveryengine.googleapis.com/quota/ratev2/agentic_wtu_tier_*`(`net_usage`, `limit`, `exceeded`)를 정확한 지표 이름으로 읽어(Monitoring은 요청당 지표 1개만 허용) 에디션·`regional_location`별로 겹쳐 있는 활성 윈도를 합산한 사용량·한도(30일 lookback)·사용률·라이선스 티어, 다음 리필(`window_start_time + 7일`)과 리필 일정을 반환. `?as_of=` 과거 시점 조회. `include=users`는 per-user WTU 슬롯(`pppu`/`ppu`).
+- **소진 예측**: 현재 윈도 샘플의 burn rate로 `projected_exhaustion_at`, `projected_usage_pct_at_reset`, `at_risk`(리셋 전 소진) 계산.
+- **리셋 시각 보존**: 거버넌스 사이클이 윈도를 `wtu_state`에 저장하고, Monitoring 장애·유휴 풀에서 마지막 시각을 7일 단위로 외삽.
+- **`period: wtu_cycle`**: 사용자·그룹 한도와 자동 정지 해제를 앵커 프로젝트(`wtu_anchor_project`, `wtu_edition`, `wtu_location`) 풀 리셋에 맞춤. 풀 시각을 모르면 달력 주간으로 폴백, `current_window.source`로 근거 표시.
+- **`GET /v1/users/{email}/quota-status`**: 개인 한도·WTU 풀·개인 WTU·리셋·예측·`limiting_factor`·경고 단계(기본 75/90%)·팁·차단 원인/복구 시각/연락처(`wtu.support_contact`).
+- **Webhook 3종**: `wtu.pool_threshold_reached`(기본 75/90/100%), `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` — 윈도당 1회. `POST /v1/wtu/check`로 즉시 실행.
+- 설정: `config.yaml` `wtu:` 섹션. 추가 IAM 권한 없음(`roles/monitoring.viewer` 기존 부여).
+
 ## [1.5.1] - 2026-12-04
 *엔터프라이즈 조직 규모(50~500+ 프로젝트) 하드닝: `DENY_ATTACHMENT=auto`, 단일 조직 IAM Deny 자동 전환, 500 프로젝트 탐색 및 전 서비스 REST 팬아웃 상한*
 *Enterprise org-scale (50–500+ projects) hardening: `DENY_ATTACHMENT=auto`, automatic single-org IAM Deny attachment, 500-project discovery, and bounded REST fan-out across all services*

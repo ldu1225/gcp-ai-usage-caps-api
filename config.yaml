@@ -158,6 +158,20 @@ quotas:
   headroom_warn_pct: 80
   max_projects_per_call: 25
 
+# Gemini Enterprise / Antigravity WTU pool telemetry (Cloud Monitoring discoveryengine quota/ratev2 metrics).
+# Set caps.period: "wtu_cycle" to reset every person's cap together with the pool (window_start_time + 7 days).
+wtu:
+  enabled: true
+  lookback_hours: 170                 # >= 7 days: every still-active (overlapping) quota window is visible
+  alignment_seconds: 3600
+  limit_lookback_hours: 720           # `limit` is only emitted while requests are served
+  forecast_hours: 24                  # burn-rate window
+  cache_ttl_seconds: 60
+  max_projects: 25
+  pool_thresholds: [75, 90, 100]      # wtu.pool_threshold_reached webhooks
+  user_warning_thresholds: [75, 90]   # /v1/users/{email}/quota-status warning levels
+  support_contact: ""                 # shown to blocked users (falls back to quotas.contact_email)
+
 readiness:
   cache_ttl_seconds: 900
   strict: true
