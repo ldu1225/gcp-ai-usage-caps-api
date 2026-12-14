@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.6.1] - 2026-12-14
 *설치 결과 리포트 + 관리자 핸드오프 가이드 / Install report and administrator hand-off guide*
 
 - **설치 결과 리포트**: `install.sh` / `prepare.sh` / `deploy.sh` 는 성공·차단·중간 오류 어느 경우에도 실행 디렉터리에 `install-report-YYYYMMDD-HHMM.md`(기본 한국어, `--lang en`, `--report-format json`)와 터미널 요약을 남깁니다. 모든 중단 원인을 하나의 카탈로그(리소스 위치, CMEK, 내부 전용 ingress, VPC egress, API 금지, Cloud Build 풀, VPC-SC 경계(identity/service/method), 설치 계정 역할, 결제, 할당량, API 미사용, 권한 거부, Cloud Build 실패, 미분류(마지막 40줄))로 분류해 원인·영향·담당자·조치 명령·확인 방법·재실행 명령과 **담당자별 요청 메일 초안**을 제공합니다. 비밀값은 남기지 않습니다.
