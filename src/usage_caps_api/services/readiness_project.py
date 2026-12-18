@@ -65,6 +65,18 @@ def managed_apis(run) -> tuple:
     return tuple(out)
 
 
+# APIs the installer enables only when an option is given: service -> (installer flag, Korean feature name).
+CONDITIONAL_APIS = {
+    "billingbudgets.googleapis.com": ("--spend-caps", "프로젝트 지출 한도(spend caps)"),
+}
+
+
+def _conditional_api_needed(run, service: str) -> bool:
+    if service == "billingbudgets.googleapis.com":
+        return bool((run.cfg.get("caps") or {}).get("spend_caps_enabled"))
+    return True
+
+
 def short(service: str) -> str:
     return service.split(".", 1)[0]
 
@@ -198,6 +210,91 @@ def _billing_link_commands(run, pid: str):
 
 
 # ---------------------------------------------------------------------------
+# region (cross-project, category `config`)
+# ---------------------------------------------------------------------------
+
+RUN_V1 = "https://run.googleapis.com/v1"
+REGION_RE = re.compile(r"^[a-z]+(-[a-z]+)+[0-9]{1,2}$")
+
+
+def region_check(run) -> dict:
+    """config.region: the hub region must be a real Cloud Run location. A typo (asia-northeast-3, seoul) otherwise
+    passes every policy check and fails half-way through the install. Syntax is checked locally; the list of Cloud
+    Run locations of the hub is read when Cloud Run is enabled (unreadable = could not verify, never a pass)."""
+    title = ("허브 리전 값", "Hub region value")
+    cid = "config.region"
+    region = run.region
+    verify = "gcloud run regions list --project %s --format='value(locationId)'" % run.hub
+    if not REGION_RE.match(region):
+        item = check(cid, "config", "fail", *title,
+                     "'%s' is not a valid region name (expected e.g. asia-northeast3, us-central1; zones and "
+                     "multi-regions are not regions). [안내] 리전 이름 형식이 아닙니다(예: asia-northeast3). --region 값을 "
+                     "고쳐 다시 실행하세요." % region, impact=["deployment"], commands=[verify],
+                     data={"region": region})
+        item["project"] = run.hub
+        return item
+    payload, err = run.try_call("GET", "%s/projects/%s/locations" % (RUN_V1, urllib.parse.quote(run.hub, safe="")),
+                                params={"pageSize": 500}, project_hint=run.hub)
+    names = sorted({str(l.get("locationId") or "") for l in (payload or {}).get("locations") or []
+                    if isinstance(l, dict) and l.get("locationId")}) if err is None else []
+    if err is not None or not names:
+        why = reason_of(err) if err is not None else "the location list was empty"
+        if run.api_enabled(run.hub, "run.googleapis.com") is False:
+            why = "run.googleapis.com is not enabled yet (the installer enables it)"
+        item = check(cid, "config", "skip", *title,
+                     "Region '%s' has a valid form, but the Cloud Run locations of %s could not be listed (%s), so "
+                     "it was not confirmed to exist. [확인 불가] 리전 형식은 맞지만 실제 지원 리전인지 조회하지 못했습니다. "
+                     "아래 명령으로 확인하세요." % (region, run.hub, why), commands=[verify], data={"region": region})
+    elif region not in names:
+        near = [n for n in names if n.split("-")[0] == region.split("-")[0]][:6]
+        item = check(cid, "config", "fail", *title,
+                     "Region '%s' is not a Cloud Run location of %s (typo or unsupported). Available e.g.: %s. "
+                     "[안내] 이 프로젝트에서 Cloud Run 을 배포할 수 없는 리전입니다. --region 값을 고쳐 다시 실행하세요."
+                     % (region, run.hub, ", ".join(near or names[:6])), impact=["deployment"], commands=[verify],
+                     data={"region": region, "available": names[:100], "suggest_region": (near or names)[0]})
+    else:
+        item = check(cid, "config", "pass", *title, "Region %s is a Cloud Run location of %s." % (region, run.hub),
+                     data={"region": region})
+    item["project"] = run.hub
+    return item
+
+
+def cross_org_checks(run) -> list[dict]:
+    """project.cross_org: a managed (spoke) project of ANOTHER organization than the hub. Organization-level roles
+    (Deny Admin / Reviewer, Organization Policy Administrator) granted by --grant-org-roles apply to the hub's
+    organization only (deploy.sh grants on ORG_ID of the hub), so blocking and model governance do not work there
+    until that organization's administrator grants them; domain restricted sharing of either organization can also
+    refuse the cross-organization grants."""
+    hub_org = run.fact(run.hub, "org")
+    out = []
+    for pid in run.projects[1:]:
+        org = run.fact(pid, "org")
+        if not hub_org or not org or org == hub_org:
+            continue
+        cmds = [cmd_bind_org_role(org, run.enforcer_sa, "roles/iam.denyAdmin"),
+                cmd_bind_org_role(org, run.runtime_sa, "roles/iam.denyReviewer"),
+                cmd_bind_org_role(org, run.runtime_sa, "roles/orgpolicy.policyAdmin")]
+        item = check("project.cross_org", "project", "warn", "타 조직 관리 프로젝트", "Managed project in another organization",
+                     "Managed project %s belongs to organization %s, the hub %s to organization %s. --grant-org-roles "
+                     "grants organization roles only on the hub's organization: IAM Deny blocking and model "
+                     "governance in %s need the commands below, run by an administrator of organization %s. Domain "
+                     "restricted sharing in either organization can refuse these cross-organization grants (and the "
+                     "log sink writer grant on the hub dataset). [안내] 관리 프로젝트가 허브와 다른 조직에 있습니다. 조직 수준 "
+                     "역할은 허브 조직에만 부여되므로, 차단·모델 거버넌스를 쓰려면 상대 조직 관리자가 아래 명령을 실행해야 합니다."
+                     % (pid, org, run.hub, hub_org, pid, org),
+                     impact=["caps_enforcement", "model_governance"], commands=cmds,
+                     data={"hub_organization": hub_org, "organization": org})
+        item["project"] = pid
+        out.append(item)
+    return out
+
+
+def cmd_bind_org_role(org: str, sa_email: str, role: str) -> str:
+    return ("gcloud organizations add-iam-policy-binding %s --member=serviceAccount:%s --role=%s --condition=None"
+            % (org, sa_email, role))
+
+
+# ---------------------------------------------------------------------------
 # apis
 # ---------------------------------------------------------------------------
 
@@ -241,6 +338,16 @@ def api_checks(run, pid: str) -> list[dict]:
                              impact=impact))
             continue
         cmd = cmd_enable(pid, [service])
+        if service in CONDITIONAL_APIS and not _conditional_api_needed(run, service):
+            # The installer enables this API only with the matching option (deploy.sh HUB_OPTIONAL); without it the
+            # API is simply not used. Reporting it as "will be enabled automatically" or as a warning would be false.
+            flag, what_ko = CONDITIONAL_APIS[service]
+            out.append(check(cid, "apis", "info", title_ko, title_en,
+                             "%s is not enabled on %s and is not needed: %s is off (the installer enables it only "
+                             "with %s). [안내] %s 옵션을 쓰지 않으므로 필요하지 않습니다(%s 를 주면 설치 스크립트가 켭니다)."
+                             % (service, pid, what, flag, what_ko, flag),
+                             impact=impact, data={"not_needed": True, "enabled_by_flag": flag}))
+            continue
         if level == "required":
             if run.is_hub(pid) or service in MANAGED_CORE or not run.central:
                 missing_required.append(service)

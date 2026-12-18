@@ -520,6 +520,52 @@ def deployer_org_permission_check(run) -> list[dict]:
     return [item]
 
 
+def billing_account_permission_check(run) -> list[dict]:
+    """iam.billing_account.permissions: with --spend-caps the installer grants roles/billing.costsManager to the
+    runtime service account on the billing account (deploy.sh grant_billing_account_role). Without
+    billing.accounts.setIamPolicy there the grant only warns during the install and project spend caps do not work."""
+    if run.on_cloud_run or not (run.cfg.get("caps") or {}).get("spend_caps_enabled"):
+        return []
+    title = ("결제 계정 권한(지출 한도)", "Billing account permissions (spend caps)")
+    cid = "iam.billing_account.permissions"
+    acct = str(((run.ws.get("billing") or {}).get("account_id")) or "").strip()
+    member = sa_member(run.runtime_sa)
+    if not acct:
+        item = check(cid, "iam", "warn", *title,
+                     "--spend-caps was given without --billing-account: project spend caps (Cloud Billing budgets) "
+                     "need the billing account id. [안내] --spend-caps 에는 --billing-account XXXXXX-XXXXXX-XXXXXX 가 "
+                     "필요합니다. 없으면 지출 한도 기능이 동작하지 않습니다.", impact=["spend_caps"],
+                     commands=["gcloud billing projects describe %s --format='value(billingAccountName)'" % run.hub])
+        item["project"] = run.hub
+        return [item]
+    grant = ("gcloud billing accounts add-iam-policy-binding %s --member=%s --role=roles/billing.costsManager"
+             % (acct, member))
+    try:
+        granted, valid = test_permissions(run, "https://cloudbilling.googleapis.com/v1/billingAccounts/%s"
+                                          ":testIamPermissions" % acct,
+                                          ["billing.accounts.getIamPolicy", "billing.accounts.setIamPolicy"])
+    except GcpError as err:
+        item = skipped(cid, "iam", *title, err, what="billingAccounts/%s testIamPermissions" % acct,
+                       impact=["spend_caps"], commands=[grant])
+        item["project"] = "billingAccounts/%s" % acct
+        return [item]
+    lack = [p for p in ("billing.accounts.getIamPolicy", "billing.accounts.setIamPolicy") if p in valid and p not in granted]
+    if lack:
+        item = check(cid, "iam", "warn", *title,
+                     "The installer identity lacks %s on billing account %s: it cannot grant roles/billing.costsManager "
+                     "to %s, so project spend caps will not work until a Billing Account Administrator runs the command "
+                     "below (the rest of the install is unaffected). [안내] 설치 계정에 결제 계정 IAM 변경 권한이 없습니다. "
+                     "결제 관리자가 아래 명령을 실행해야 지출 한도가 동작합니다(나머지 설치는 영향 없음)."
+                     % (", ".join(lack), acct, run.runtime_sa), impact=["spend_caps"], commands=[grant],
+                     data={"billing_account": acct, "missing": lack, "owner": "billing_admin"})
+    else:
+        item = check(cid, "iam", "pass", *title,
+                     "The installer identity can grant roles on billing account %s." % acct,
+                     data={"billing_account": acct})
+    item["project"] = "billingAccounts/%s" % acct
+    return [item]
+
+
 def scope_permission_checks(run) -> list[dict]:
     """iam.scope.permissions on folders/organizations when caps.deny_attachment='scope' (cross-project)."""
     if run.deny_attachment != "scope" or run.ws.get("scope_type") not in ("folder", "organization"):

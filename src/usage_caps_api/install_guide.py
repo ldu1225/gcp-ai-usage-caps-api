@@ -142,16 +142,130 @@ CATALOG = {
         "rerun_extra": ["--vpc-network", "<NETWORK>", "--vpc-subnet", "<SUBNET>"],
     },
     "required_api_denied": {
-        "title": ("필수 API 사용 금지(serviceuser.services)", "Required APIs denied (serviceuser.services)"),
-        "cause": ("조직 정책이 필수 API 사용을 금지합니다: {apis}", "An organization policy denies required APIs: {apis}"),
+        "title": ("필수 API 사용 금지(조직 정책)", "Required APIs denied by an organization policy"),
+        "cause": ("조직 정책 '{constraint_short}' 이(가) 필수 API 사용을 금지합니다: {apis}",
+                  "The organization policy '{constraint_short}' denies required APIs: {apis}"),
         "impact": ("해당 API 없이 설치할 수 없습니다.", "The product cannot be installed without these APIs."),
         "owner": "org_policy_admin",
         "actions": [
-            "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/serviceuser.services\nspec:\n"
+            "# 조직 정책 관리자: 이 프로젝트에만 아래 API 를 허용하는 예외 정책 적용",
+            "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/{constraint_short}\nspec:\n"
             "  inheritFromParent: true\n  rules:\n  - values:\n      allowedValues:\n{apis_yaml}\nYAML\n"
             "gcloud org-policies set-policy services-exception.yaml",
         ],
-        "verify": ["gcloud org-policies describe serviceuser.services --project {project} --effective"],
+        "verify": ["gcloud org-policies describe {constraint_short} --project {project} --effective"],
+    },
+    "sa_creation_disabled": {
+        "title": ("서비스 계정 생성 금지(iam.disableServiceAccountCreation)",
+                  "Service account creation disabled (iam.disableServiceAccountCreation)"),
+        "cause": ("조직 정책이 '{project}' 에서 서비스 계정 생성을 금지하는데, 설치에 필요한 서비스 계정이 아직 없습니다: "
+                  "{service_accounts}",
+                  "An organization policy forbids creating service accounts in '{project}', and the service accounts "
+                  "the install needs do not exist yet: {service_accounts}"),
+        "impact": ("설치 2단계(서비스 계정 생성)에서 실패합니다. 사전 점검이 미리 멈췄으므로 아무것도 만들지 않았습니다.",
+                   "The install would fail when it creates its service accounts; nothing was created."),
+        "owner": "org_policy_admin",
+        "actions": [
+            "# 방법 A (조직 정책 관리자): 이 프로젝트만 예외 처리(설치 후 다시 강제 가능 - 재실행/업그레이드는 기존 계정을 재사용)",
+            "cat > sa-exception.yaml <<'YAML'\nname: projects/{project}/policies/iam.disableServiceAccountCreation\nspec:\n"
+            "  rules:\n  - enforce: false\nYAML\ngcloud org-policies set-policy sa-exception.yaml",
+            "# 방법 B (예외 권한이 있는 관리자): 같은 이름으로 미리 생성 - 설치 스크립트는 이미 있는 계정을 그대로 사용합니다",
+            "{sa_create_commands}",
+        ],
+        "verify": ["gcloud iam service-accounts list --project {project} --format='value(email)' | grep ai-usage-caps"],
+    },
+    "cmek_key_project_denied": {
+        "title": ("CMEK 키 프로젝트 제한(gcp.restrictCmekCryptoKeyProjects)",
+                  "CMEK key project restricted (gcp.restrictCmekCryptoKeyProjects)"),
+        "cause": ("조직 정책이 CMEK 키를 특정 프로젝트/폴더의 키로만 제한하는데(허용: {allowed}), 지정한 키의 프로젝트 "
+                  "'{key_project}' 가 허용 목록에 없습니다.",
+                  "An organization policy only allows CMEK keys from specific projects/folders (allowed: {allowed}); "
+                  "the key project '{key_project}' is not among them."),
+        "impact": ("이 키로 암호화한 데이터세트·버킷·비밀·저장소·Cloud Run 을 만들 수 없습니다.",
+                   "Resources encrypted with this key cannot be created."),
+        "owner": "org_policy_admin",
+        "actions": [
+            "# 방법 A (설치자): 허용된 키 프로젝트의 키로 다시 실행 --kms-key projects/<허용된 프로젝트>/locations/{region}/keyRings/<R>/cryptoKeys/<K>",
+            "# 방법 B (조직 정책 관리자): 허용 목록에 under:projects/{key_project} 추가",
+            "gcloud org-policies describe gcp.restrictCmekCryptoKeyProjects --project {project} --effective",
+        ],
+        "verify": ["gcloud org-policies describe gcp.restrictCmekCryptoKeyProjects --project {project} --effective"],
+    },
+    "vpc_peering_restricted": {
+        "title": ("VPC 피어링 제한(compute.restrictVpcPeering)", "VPC peering restricted (compute.restrictVpcPeering)"),
+        "cause": ("VPC-SC 경계 안 허브에서는 설치 스크립트가 Cloud Build 프라이빗 풀용 VPC 피어링(Service Networking)을 "
+                  "만드는데, 조직 정책이 VPC 피어링을 제한합니다(허용: {allowed}).",
+                  "Inside a VPC-SC perimeter the installer creates a Service Networking peering for a Cloud Build "
+                  "private pool, but an organization policy restricts VPC peering (allowed: {allowed})."),
+        "impact": ("프라이빗 풀을 만들지 못해 컨테이너 이미지 빌드 단계에서 실패할 수 있습니다.",
+                   "The private pool cannot be created, so the image build can fail."),
+        "owner": "org_policy_admin",
+        "actions": [
+            "# 방법 A (설치자): 이미 있는 프라이빗 풀 사용 --worker-pool projects/<P>/locations/{region}/workerPools/<POOL>",
+            "# 방법 B (설치자): 다른 곳에서 빌드한 이미지 사용 --image {region}-docker.pkg.dev/<P>/<REPO>/<IMAGE>:<TAG>",
+            "# 방법 C (조직 정책 관리자): 이 프로젝트의 Service Networking 피어링을 허용하는 예외",
+            "gcloud org-policies describe compute.restrictVpcPeering --project {project} --effective",
+        ],
+        "verify": ["gcloud org-policies describe compute.restrictVpcPeering --project {project} --effective"],
+    },
+    "custom_constraint_denied": {
+        "title": ("커스텀 조직 정책 제약 위반", "Denied by a custom organization policy constraint"),
+        "cause": ("조직이 만든 커스텀 제약 '{constraint_short}' 의 조건에 걸려 리소스 생성/변경이 거부되었습니다.",
+                  "A resource was refused by the organization's custom constraint '{constraint_short}'."),
+        "impact": ("해당 리소스를 만들 수 없어 설치가 중단되었습니다. 제약의 조건(CEL)은 조직마다 달라 설치 스크립트가 자동으로 "
+                   "맞출 수 없습니다.", "The resource could not be created; the installer cannot adapt to custom CEL "
+                                        "conditions."),
+        "owner": "org_policy_admin",
+        "actions": [
+            "# 조직 정책 관리자: 제약의 조건(condition)과 대상 리소스 유형 확인",
+            "gcloud org-policies describe-custom-constraint {constraint_short} --organization=<ORGANIZATION_ID>",
+            "gcloud org-policies describe {constraint_short} --project {project} --effective",
+            "# 이 프로젝트만 예외(enforce: false) 처리하거나, 조건에 맞는 설치 옵션(리전·인그레스·VPC 등)을 알려 주세요",
+            "cat > custom-exception.yaml <<'YAML'\nname: projects/{project}/policies/{constraint_short}\nspec:\n"
+            "  rules:\n  - enforce: false\nYAML\ngcloud org-policies set-policy custom-exception.yaml",
+        ],
+        "verify": ["gcloud org-policies describe {constraint_short} --project {project} --effective"],
+    },
+    "region_invalid": {
+        "title": ("리전 값 오류", "Invalid region"),
+        "cause": ("'{region}' 은(는) 이 프로젝트에서 Cloud Run 을 배포할 수 있는 리전이 아닙니다(오타이거나 미지원 리전).",
+                  "'{region}' is not a region where Cloud Run can be deployed in this project (typo or unsupported)."),
+        "impact": ("Cloud Run·Artifact Registry·버킷·비밀을 만드는 단계에서 실패합니다.",
+                   "Creating Cloud Run, Artifact Registry, buckets and secrets would fail."),
+        "owner": "installer",
+        "actions": [
+            "# 사용할 수 있는 리전 목록을 확인한 뒤 재실행 명령의 --region 값을 바꾸세요 (예: asia-northeast3)",
+            "gcloud run regions list --project {project} --format='value(locationId)'",
+        ],
+        "verify": ["gcloud run regions list --project {project} --format='value(locationId)' | grep -x '<REGION>'"],
+    },
+    "preflight_unavailable": {
+        "title": ("사전 점검을 실행하지 못함", "The preflight could not run"),
+        "cause": ("환경 사전 점검이 실행되지 않았습니다(로그인 만료, python3 없음, 인자 오류 등): {message}",
+                  "The environment preflight did not run (expired sign-in, no python3, bad arguments, ...): {message}"),
+        "impact": ("막히는 원인을 미리 확인할 수 없어 설치를 시작하지 않았습니다(아무것도 만들지 않음).",
+                   "Blockers could not be checked, so nothing was installed."),
+        "owner": "installer",
+        "actions": [
+            "gcloud auth login {account}",
+            "gcloud auth print-access-token >/dev/null && echo OK",
+            "python3 --version   # 3.8 이상 필요",
+            "# 점검 없이 강행하려면(권장하지 않음) --skip-preflight 를 붙이세요",
+        ],
+        "verify": ["# 같은 명령에 --preflight-only 를 붙여 점검이 끝까지 도는지 확인"],
+    },
+    "tool_missing": {
+        "title": ("실행 환경 도구 부족", "Required local tool missing"),
+        "cause": ("설치를 실행하는 컴퓨터에 필요한 도구가 없거나 버전이 낮습니다: {message}",
+                  "A tool the installer needs is missing or too old on this machine: {message}"),
+        "impact": ("설치를 시작하지 않았습니다(아무것도 만들지 않음).", "Nothing was installed."),
+        "owner": "installer",
+        "actions": [
+            "# 권장: Google Cloud Shell (gcloud, bq, python3, git, curl, docker 가 모두 있습니다)",
+            "# 또는 Google Cloud CLI 설치/갱신: https://cloud.google.com/sdk/docs/install  (gcloud components update)",
+            "gcloud components install bq   # bq 가 없을 때 (패키지 관리자로 설치한 gcloud 는 google-cloud-cli-bq 패키지)",
+        ],
+        "verify": ["gcloud version && bq version && python3 --version"],
     },
     "build_pool_denied": {
         "title": ("Cloud Build 기본 풀 금지(cloudbuild.allowedWorkerPools)", "Cloud Build default pool denied"),
@@ -375,6 +489,12 @@ CHECK_MAP = [
     ("orgpolicy.run.allowedIngress", "ingress_internal_only"),
     ("orgpolicy.run.allowedVPCEgress", "vpc_egress_subnet"),
     ("orgpolicy.serviceuser.services", "required_api_denied"),
+    ("orgpolicy.gcp.restrictServiceUsage", "required_api_denied"),
+    ("orgpolicy.iam.disableServiceAccountCreation", "sa_creation_disabled"),
+    ("orgpolicy.gcp.restrictCmekCryptoKeyProjects", "cmek_key_project_denied"),
+    ("orgpolicy.compute.restrictVpcPeering", "vpc_peering_restricted"),
+    ("orgpolicy.customConstraints", "custom_constraint_denied"),
+    ("config.region", "region_invalid"),
     ("orgpolicy.cloudbuild.allowedWorkerPools", "build_pool_denied"),
     ("orgpolicy.", "org_policy_denied"),
     ("vpcsc.", "vpcsc_perimeter"),
@@ -398,6 +518,60 @@ def catalog_for_check(cid: str) -> str:
 def owner_label(owner: str, lang: str = "ko") -> str:
     pair = OWNERS.get(owner, OWNERS["installer"])
     return pair[0] if lang == "ko" else pair[1]
+
+
+def params_from_check(c: dict, pid: str) -> dict:
+    """Template parameters of the catalog entry of a failed readiness check, taken from the check itself (id, data)
+    so the guidance names the real constraint, APIs, locations, roles and service accounts instead of <PLACEHOLDER>s."""
+    cid = str(c.get("id") or "")
+    data = c.get("data") or {}
+    title = c.get("title_ko") or c.get("title_en") or cid
+    params = {"project": pid, "check_id": cid, "message": "%s: %s" % (title, c.get("detail") or "")}
+    if cid.startswith("orgpolicy.") and cid != "orgpolicy.customConstraints":
+        params["constraint"] = "constraints/" + cid[len("orgpolicy."):]
+    if data.get("constraint"):
+        params["constraint"] = str(data["constraint"])
+    roles = data.get("missing_roles") or []
+    if roles and cid.startswith("iam.deployer"):
+        params["roles"] = " ".join(str(r) for r in roles)
+    if data.get("denied_required"):
+        params["apis"] = " ".join(str(a) for a in data["denied_required"])
+    if data.get("services"):
+        params["services"] = ", ".join(str(s) for s in data["services"])
+    if data.get("allowed"):
+        params["allowed"] = ", ".join(str(a) for a in list(data["allowed"])[:10])
+    for key in ("region", "key_project", "suggest_region"):
+        if data.get(key):
+            params[key] = str(data[key])
+    if data.get("missing_service_accounts"):
+        emails = [str(e) for e in data["missing_service_accounts"]]
+        params["service_accounts"] = ", ".join(emails)
+        params["sa_create_commands"] = "\n".join(
+            "gcloud iam service-accounts create %s --project %s" % (e.split("@", 1)[0], pid) for e in emails)
+    return params
+
+
+def guide_for_check(c: dict, pid: str, hub: dict | None = None, lang: str = "ko") -> dict:
+    """{title, cause, impact, owner, owner_label, actions, verify} of the catalog entry of a readiness check, filled
+    with the check's own values (used by the preflight text output; the install report builds the same from events)."""
+    li = 0 if lang == "ko" else 1
+    gid = catalog_for_check(str(c.get("id") or ""))
+    entry = _entry(gid, "caps")
+    values = {}
+    hub = hub or {}
+    if hub.get("region"):
+        values["region"] = str(hub["region"])
+    if hub.get("project_number"):
+        values["project_number"] = str(hub["project_number"])
+    values.update({k: v for k, v in params_from_check(c, pid).items() if v != ""})
+    if gid == "preflight_check_failed":
+        values["message"] = str(c.get("detail") or "")
+    values = _derived(values)
+    owner = entry.get("owner", "installer")
+    return {"id": gid, "title": entry["title"][li], "cause": mask(fill(entry["cause"][li], values)),
+            "impact": mask(fill(entry["impact"][li], values)), "owner": owner, "owner_label": owner_label(owner, lang),
+            "actions": [mask(fill(a, values)) for a in entry.get("actions") or []],
+            "verify": [mask(fill(v, values)) for v in entry.get("verify") or []]}
 
 
 # ---------------------------------------------------------------------------------------------------- masking
@@ -510,8 +684,14 @@ def load_state(state_dir: str) -> dict:
     # WS1-05: when a post-install readiness refresh ran after deployment, keep only auto-handled items from the
     # pre-install preflight and take warnings/remaining issues from the actual post-install state.
     if st["pfjson_post"] and st["meta"].get("mode") != "preflight":
+        # An item the pre-install preflight promised to handle that is STILL open after the install was not handled
+        # (e.g. an optional API the installer enables only with another flag): it is reported once, as the warning of
+        # the post-install state, never also under "handled automatically".
+        still_open = set()
+        for pf in st["pfjson_post"]:
+            still_open |= open_check_keys(pf)
         for pf in st["pfjson"]:
-            ingest_preflight_report(st, pf, auto_only=True)
+            ingest_preflight_report(st, pf, auto_only=True, still_open=still_open)
         for pf in st["pfjson_post"]:
             ingest_preflight_report(st, pf, post_install=True)
     else:
@@ -525,25 +705,49 @@ def load_state(state_dir: str) -> dict:
     return st
 
 
-def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, post_install: bool = False):
-    """Caps preflight JSON report (python -m usage_caps_api.preflight --json-output FILE) -> blocks/warnings/auto."""
-    try:
-        with open(path, encoding="utf-8") as fh:
-            report = json.load(fh)
-    except (OSError, ValueError):
-        return
+def _report_items(report: dict) -> list:
     items = []
     for proj in report.get("projects") or []:
         for c in proj.get("checks") or []:
             items.append((proj.get("project_id") or "", c))
     for c in report.get("cross_project") or []:
         items.append((c.get("project") or "", c))
+    return items
+
+
+def open_check_keys(path: str) -> set:
+    """{(project, check id)} of the checks of a preflight JSON report that are still warn/fail."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    return {(pid, str(c.get("id") or "")) for pid, c in _report_items(report) if c.get("status") in ("fail", "warn")}
+
+
+def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, post_install: bool = False,
+                            still_open: set | None = None):
+    """Caps preflight JSON report (python -m usage_caps_api.preflight --json-output FILE) -> blocks/warnings/auto."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError):
+        return
+    items = _report_items(report)
     install_mode = False if post_install else bool(report.get("_install_mode", True))
     is_preflight = st["meta"].get("mode") in ("preflight", "dry-run")
+    unverified = st.setdefault("unverified", [])
     for pid, c in items:
         status = c.get("status")
         title = c.get("title_ko") or c.get("title_en") or c.get("id")
+        if status == "skip" and not auto_only and not (c.get("data") or {}).get("not_applicable"):
+            u = "%s (@%s, %s): %s" % (title, pid, c.get("id"), (c.get("detail") or "")[:240])
+            if u not in unverified:
+                unverified.append(u)
+            continue
         if status in ("fail", "warn") and install_mode and c.get("auto_fixable"):
+            if still_open and (pid, str(c.get("id") or "")) in still_open:
+                continue
             msg = ("사전 점검 '%s' (@%s): 설치 시 자동 처리 예정" if is_preflight else
                    "사전 점검 '%s' (@%s): 설치 스크립트가 자동으로 조치") % (title, pid)
             if msg not in st["auto"]:
@@ -553,7 +757,7 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
             continue
         if status == "fail" and c.get("blocking", True):
             gid = catalog_for_check(str(c.get("id") or ""))
-            params = {"project": pid, "check_id": str(c.get("id") or ""), "message": "%s: %s" % (title, c.get("detail") or "")}
+            params = params_from_check(c, pid)
             data = c.get("data") or {}
             if gid == "caller_missing_roles":
                 roles = data.get("missing_roles") or data.get("roles") or []
@@ -580,7 +784,8 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
 
 
 # ------------------------------------------------------------------------------------------------ classification
-_CONSTRAINT_RE = re.compile(r"constraints/([A-Za-z0-9_.]+)")
+_CONSTRAINT_RE = re.compile(r"(?<![A-Za-z])constraints/([A-Za-z0-9_.]+)")
+_CUSTOM_CONSTRAINT_RE = re.compile(r"(?:customConstraints/|constraints/)(custom\.[A-Za-z0-9_.]+)")
 _PERM_RE = re.compile(r"(?:Permission|permission)\s+['\"]?([a-z][a-zA-Z0-9]*\.[a-zA-Z0-9.]+)['\"]?")
 _API_RE = re.compile(r"([a-z0-9-]+\.googleapis\.com)")
 _BUILD_URL_RE = re.compile(r"https://console\.cloud\.google\.com/cloud-build/builds[^\s'\"\])]*")
@@ -595,8 +800,16 @@ RULES = [
     ("cmek_required", re.compile(r"restrictNonCmekServices|requires? (a )?(CMEK|customer[- ]managed)", re.I)),
     ("ingress_internal_only", re.compile(r"run\.allowedIngress", re.I)),
     ("vpc_egress_subnet", re.compile(r"run\.allowedVPCEgress|--vpc-network needs", re.I)),
-    ("required_api_denied", re.compile(r"serviceuser\.services", re.I)),
+    ("required_api_denied", re.compile(r"serviceuser\.services|gcp\.restrictServiceUsage", re.I)),
     ("build_pool_denied", re.compile(r"cloudbuild\.allowedWorkerPools", re.I)),
+    ("sa_creation_disabled", re.compile(r"iam\.(managed\.)?disableServiceAccountCreation|"
+                                        r"Service account creation is not allowed", re.I)),
+    ("cmek_key_project_denied", re.compile(r"restrictCmekCryptoKeyProjects", re.I)),
+    ("vpc_peering_restricted", re.compile(r"compute\.restrictVpcPeering", re.I)),
+    ("custom_constraint_denied", re.compile(r"customConstraints/custom\.|constraints/custom\.[A-Za-z0-9_]", re.I)),
+    ("preflight_unavailable", re.compile(r"preflight could not run|사전 점검을 실행하지 못", re.I)),
+    ("tool_missing", re.compile(r"required tool|필수 도구|python3 (is required|3\.[0-9]+ or newer)|bq CLI is required|"
+                                r"gcloud CLI is required|does not support --no-invoker-iam-check", re.I)),
     ("org_policy_denied", re.compile(r"violates? (the )?(organization policy )?constraint|constraints/[a-z]+\.[A-Za-z.]+|"
                                      r"Organization Policy|orgpolicy:", re.I)),
     ("billing_disabled", re.compile(r"Cloud Billing is not enabled|Billing must be enabled|billing (is )?(not enabled|disabled)|BILLING_DISABLED|"
@@ -637,6 +850,7 @@ def classify_lines(lines):
 
 GENERIC_IDS = {"unknown", "cloud_build_failed", "permission_denied", "iam_propagation"}
 SPECIFIC_IDS = {"vpcsc_perimeter", "resource_location_denied", "cmek_required", "ingress_internal_only",
+                "sa_creation_disabled", "cmek_key_project_denied", "vpc_peering_restricted", "custom_constraint_denied",
                 "vpc_egress_subnet", "required_api_denied", "build_pool_denied", "org_policy_denied", "billing_disabled",
                 "quota_exceeded", "api_not_enabled"}
 
@@ -655,6 +869,12 @@ def extract_params(gid: str, text: str) -> dict:
     m = _CONSTRAINT_RE.search(text)
     if m:
         p["constraint"] = "constraints/" + m.group(1)
+    m = _CUSTOM_CONSTRAINT_RE.search(text)
+    if m and gid == "custom_constraint_denied":
+        p["constraint"] = m.group(1)
+    if gid == "required_api_denied" and "constraint" not in p:
+        p["constraint"] = ("constraints/gcp.restrictServiceUsage" if re.search(r"restrictServiceUsage", text, re.I)
+                           else "constraints/serviceuser.services")
     m = _PERM_RE.search(text)
     if m:
         p["permission"] = m.group(1)
@@ -710,6 +930,12 @@ def _derived(values: dict) -> dict:
     v["role_grants"] = "\n".join("gcloud projects add-iam-policy-binding %s --member=\"%s\" --role=\"%s\" --condition=None"
                                  % (v.get("project", "<PROJECT>"), member, r) for r in (roles or ["roles/owner"]))
     v["perimeter_hint"] = (" '%s'" % v["perimeter"]) if v.get("perimeter") else ""
+    v.setdefault("allowed", "-")
+    v.setdefault("key_project", v.get("project", "<PROJECT>"))
+    v.setdefault("service_accounts", "ai-usage-caps-api, ai-usage-caps-enforcer")
+    v.setdefault("sa_create_commands", "\n".join(
+        "gcloud iam service-accounts create %s --project %s" % (n, v.get("project", "<PROJECT>"))
+        for n in ("ai-usage-caps-api", "ai-usage-caps-enforcer", "ai-usage-caps-build")))
     v.setdefault("perimeter", "<PERIMETER>")
     v.setdefault("policy_id", "<ACCESS_POLICY_ID>")
     v.setdefault("project_number", "<PROJECT_NUMBER>")
@@ -852,6 +1078,7 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
             "caps_project", "service", "org_id", "managed_projects")},
         "auto": [mask(a) for a in st["auto"]],
         "warnings": [mask(w) for w in warnings],
+        "unverified": [mask(u) for u in st.get("unverified") or []],
         "blockers": items,
         "mails": mail_drafts(items, ctx, pinfo["name"], progress, lang),
         "resume": resume,
@@ -1037,6 +1264,8 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
     out.append("- %s: %d" % (auto_label, len(m["auto"])))
     out.append("- %s: %d" % (T("경고", "Warnings"), len(m["warnings"])))
     out.append("- %s: %d" % (T("조치 필요(막힌 항목)", "Blockers"), len(m["blockers"])))
+    if m.get("unverified"):
+        out.append("- %s: %d" % (T("확인 불가(통과 아님)", "Could not verify (not a pass)"), len(m["unverified"])))
     out.append("- %s: %s" % (T("진행 상태", "Progress"), m["progress"]["text"]))
     out.append("")
     out.append("## 2. %s" % auto_label)
@@ -1047,6 +1276,18 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
         out.append("## %s" % T("경고", "Warnings"))
         out.append("")
         out += ["- %s" % w for w in m["warnings"]]
+        out.append("")
+    if m.get("unverified"):
+        out.append("## %s" % T("확인 불가 항목 (통과로 보지 마세요)", "Could not verify (do not read as a pass)"))
+        out.append("")
+        out.append(T("아래 항목은 점검 계정의 권한 부족·API 미활성·VPC-SC 등으로 조회하지 못했습니다. 문제가 없다는 뜻이 아닙니다: "
+                     "해당 역할(예: roles/orgpolicy.policyViewer, roles/iam.securityReviewer, "
+                     "roles/accesscontextmanager.policyReader)을 받은 뒤 --preflight-only 로 다시 점검하거나 담당자에게 확인을 "
+                     "요청하세요.",
+                     "These conditions could not be read (missing permission, disabled API, VPC-SC). This does not "
+                     "mean they are fine: get the viewer roles and re-run --preflight-only, or ask the owner."))
+        out.append("")
+        out += ["- %s" % u for u in m["unverified"]]
         out.append("")
     out.append("## 3. %s" % T("막힌 항목과 조치 방법", "Blockers and how to fix them"))
     out.append("")
@@ -1197,6 +1438,11 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
             out.append("   · %s" % _short(w))
         if len(m["warnings"]) > 4:
             out.append(_more(len(m["warnings"]) - 4, lang))
+    if m.get("unverified"):
+        out.append("  %s (%d)" % (T("확인 불가 - 통과 아님(리포트 참고)", "Could not verify - not a pass (see the report)"),
+                                  len(m["unverified"])))
+        for u in m["unverified"][:3]:
+            out.append("   · %s" % _short(u))
     if m["blockers"]:
         out.append("  %s (%d)" % (T("조치가 필요한 항목", "Action required"), len(m["blockers"])))
         for i, it in enumerate(m["blockers"], 1):

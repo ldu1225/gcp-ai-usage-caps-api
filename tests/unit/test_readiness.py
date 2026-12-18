@@ -132,6 +132,8 @@ class FakeCloud:
         self.hub_resources = True
         self.calls: list[tuple] = []
         self.unknown_permissions: set[str] = set()
+        self.run_locations = ["asia-northeast1", "asia-northeast3", "asia-southeast1", "europe-west1", "europe-west4",
+                              "us-central1", "us-east1", "us-west1"]
 
     # -- client contract -----------------------------------------------------------
     def request(self, method, url, *, quota_project="", params=None, json_body=None, data=None, headers=None,
@@ -259,6 +261,9 @@ class FakeCloud:
             if "/subscriptions/" in path:
                 return {"pushConfig": {"pushEndpoint": "https://x.run.app/v1/internal/usage-event"}}
             return {"name": path}
+        if host.startswith("run.") and re.match(r"^/v1/projects/[^/]+/locations$", path):
+            # Cloud Run locations of the project (config.region check).
+            return {"locations": [{"locationId": r} for r in self.run_locations]}
         if host.startswith("cloudscheduler") or host.startswith("run."):
             if not self.hub_resources:
                 raise self._nf()

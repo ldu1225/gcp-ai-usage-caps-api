@@ -102,6 +102,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="auto-fixable failures (APIs, sinks, grants done by the installer) are not blocking")
     p.add_argument("--grant-org-roles", action="store_true",
                    help="the installer will grant organization roles: check the installer identity can do it")
+    p.add_argument("--spend-caps", action="store_true",
+                   help="the installer runs with --spend-caps (billingbudgets API and billing-account grants are needed)")
+    p.add_argument("--billing-account", default=None, help="billing account id used for project spend caps")
     p.add_argument("--client", choices=("auto", "adc", "token"), default="auto")
     p.add_argument("--output", default=None, help="write the formatted report to FILE")
     p.add_argument("--env-file", default=None, help="also write PREFLIGHT_* shell variables to FILE")
@@ -151,6 +154,11 @@ def build_config(args) -> dict:
         caps["deny_attachment"] = args.deny_attachment
     if args.enforcement_backend:
         caps["enforcement_backend"] = args.enforcement_backend
+    if getattr(args, "spend_caps", False):
+        caps["spend_caps_enabled"] = True
+    acct = (getattr(args, "billing_account", None) or "").strip().upper()
+    if re.match(r"^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$", acct):
+        ws.setdefault("billing", {})["account_id"] = acct
     qce = (getattr(args, "quota_contact_email", None) or "").strip()
     if qce and config.valid_email(qce):
         # WS2-03: check the value the deployment will really use (flag or inherited from the running service).
@@ -290,7 +298,8 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
             s.get("blocking", 0), s.get("blocking_unfixable", 0)))
     adapt = report.get("adaptations") or {}
     if adapt:
-        out.append("%s: %s" % ("설치 자동 대응" if ko else "Installer adaptations",
+        # Read-only run: nothing has been adapted yet, so the label is future tense ("will adapt").
+        out.append("%s: %s" % ("설치 시 자동 대응 예정" if ko else "Installer will adapt",
                                ", ".join("%s=%s" % (k, v) for k, v in sorted(adapt.items()))))
     if script and report.get("remediation_script") and "Nothing to fix" not in report["remediation_script"]:
         out.append("")
@@ -308,10 +317,54 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
                 out.append("  [차단] %s @%s  (%s, 담당자: %s)" % (_title(c, lang), pid, c["id"], owner))
             else:
                 out.append("  [FAIL] %s @%s  (%s)" % (_title(c, lang), pid, c["id"]))
-            for cmd in ((c.get("remediation") or {}).get("commands") or [])[:4]:
+            guide = install_guide.guide_for_check(c, pid, hub, lang)
+            for label, key in ((("원인", "Cause"), "cause"), (("영향", "Impact"), "impact")):
+                if guide.get(key):
+                    out.append("         %s: %s" % (label[0] if ko else label[1], guide[key]))
+            # Exact commands of the check first, then the general guidance of the catalog (complete, copyable:
+            # multi-line policy files are printed in full, never cut after the first line).
+            out.append("         %s:" % ("조치" if ko else "Fix"))
+            shown = set()
+            for cmd in list((c.get("remediation") or {}).get("commands") or [])[:6] + list(guide.get("actions", [])[:6]):
+                for ln in str(cmd).splitlines():
+                    if not ln.strip() or ln in shown:
+                        continue
+                    shown.add(ln)
+                    out.append("           %s" % ln)
+            for v in guide.get("verify", [])[:1]:
+                out.append("         %s: %s" % ("확인" if ko else "Verify", v.splitlines()[0]))
+        out.append("  %s" % ("조치 후 같은 명령을 다시 실행하세요. 설치 리포트(install-report-*.md)에 그대로 복사할 수 있는 명령 블록, "
+                           "담당자별 요청 메일 초안, 재실행 명령이 있습니다."
+                           if ko else "After fixing, re-run the same command (the install report has mail drafts per "
+                                      "owner and the exact re-run command)."))
+    unknown = unverified_items(report)
+    if unknown:
+        out.append("")
+        out.append("-" * 78)
+        out.append("%s (%d):" % ("확인 불가 - 통과로 보지 마세요 (권한 부족 등으로 조회하지 못함)" if ko else
+                                 "Could not verify - NOT a pass (the check could not read what it needs)", len(unknown)))
+        for pid, c in unknown[:25]:
+            out.append("  %s %s @%s  (%s)" % ("[확인 불가]" if ko else "[UNVERIFIED]", _title(c, lang), pid, c["id"]))
+            if c.get("detail"):
+                out.append("         %s" % c["detail"][:300])
+            for cmd in ((c.get("remediation") or {}).get("commands") or [])[:2]:
                 out.append("         $ %s" % cmd.splitlines()[0])
+        if len(unknown) > 25:
+            out.append("  ... +%d" % (len(unknown) - 25))
     out.append("")
     return "\n".join(out)
+
+
+def unverified_items(report: dict) -> list:
+    """[(project, check)] of `skip` checks: conditions the preflight could not evaluate (missing permission, API
+    disabled, VPC-SC). They are neither a pass nor a blocker; the report lists them so nobody reads them as OK."""
+    items = []
+    for proj in report.get("projects") or []:
+        for c in proj.get("checks") or []:
+            items.append((proj["project_id"], c))
+    for c in report.get("cross_project") or []:
+        items.append((c.get("project") or "", c))
+    return [(pid, c) for pid, c in items if c.get("status") == "skip" and not (c.get("data") or {}).get("not_applicable")]
 
 
 def blocking_items(report: dict, *, install_mode: bool = False) -> list:
@@ -336,7 +389,9 @@ def owner_of_check(cid: str) -> str:
 def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool = False,
                  install_mode: bool = False) -> list[str]:
     tags = TAGS_KO if lang == "ko" else TAGS
-    if install_mode and c["status"] in ("fail", "warn") and c.get("auto_fixable"):
+    if c["status"] == "skip" and not (c.get("data") or {}).get("not_applicable"):
+        tag = "[확인 불가]" if lang == "ko" else "[UNVERIFIED]"
+    elif install_mode and c["status"] in ("fail", "warn") and c.get("auto_fixable"):
         tag = "[자동 처리 예정]" if lang == "ko" else "[AUTO]"
     else:
         tag = tags.get(c["status"], "[?]")
@@ -395,6 +450,7 @@ def env_lines(report: dict) -> list[str]:
         "PREFLIGHT_BLOCKING": s.get("blocking", 0),
         "PREFLIGHT_BLOCKING_UNFIXABLE": s.get("blocking_unfixable", 0),
         "PREFLIGHT_WARNINGS": s.get("warn", 0),
+        "PREFLIGHT_UNVERIFIED": len(unverified_items(report)),
         "PREFLIGHT_DRS": 1 if adapt.get("drs") else 0,
         "PREFLIGHT_NO_INVOKER_IAM_CHECK": 1 if adapt.get("no_invoker_iam_check") else 0,
         "PREFLIGHT_INVOKER_IAM_REQUIRED": 1 if adapt.get("invoker_iam_required") else 0,

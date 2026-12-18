@@ -219,9 +219,15 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
     if run.wants("config"):
         out += _config_checks(run, scope_info)
     out += _central_dataset_checks(run)
+    if run.wants("config") and run.wants("project") and not run.on_cloud_run:
+        # Installer-side validation (the CLI preflight); the running service was already deployed to its region.
+        out += _guard(run, proj_mod.region_check)
+    if run.wants("project"):
+        out += _guard(run, proj_mod.cross_org_checks)
     if run.wants("orgpolicy"):
         org = run.org_of(run.hub)
         out += _guard(run, org_mod.custom_constraints_check, org)
+        out += _guard(run, org_mod.vpc_peering_check)
     if run.wants("vpcsc"):
         for pid in run.projects[1:]:
             out += _guard(run, net_mod.cross_project_check, pid)
@@ -234,6 +240,7 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
     if run.wants("iam"):
         out += _guard(run, iam_mod.scope_permission_checks)
         out += _guard(run, iam_mod.deployer_org_permission_check)
+        out += _guard(run, iam_mod.billing_account_permission_check)
     return out
 
 

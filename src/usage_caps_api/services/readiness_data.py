@@ -600,6 +600,19 @@ def _has_data_access(configs: list, services=("aiplatform.googleapis.com", "allS
     return types
 
 
+def _exempted_members(configs: list, services=("aiplatform.googleapis.com", "allServices")) -> list:
+    """Members exempted from DATA_READ / DATA_WRITE audit logs of Gemini Platform (their calls are not logged)."""
+    out = []
+    for cfg in configs or []:
+        if cfg.get("service") in services:
+            for lc in cfg.get("auditLogConfigs") or []:
+                if str(lc.get("logType") or "") in ("DATA_READ", "DATA_WRITE"):
+                    for m in lc.get("exemptedMembers") or []:
+                        if str(m) not in out:
+                            out.append(str(m))
+    return out
+
+
 def audit_config_check(run, pid: str) -> dict:
     title = ("Gemini Platform 데이터 액세스 감사 로그", "Gemini Platform Data Access audit logs")
     cid = "logging.audit_config.aiplatform"
@@ -611,26 +624,46 @@ def audit_config_check(run, pid: str) -> dict:
         return skipped(cid, "logging", *title, err, what="the IAM policy of %s (resourcemanager.projects.getIamPolicy)"
                        % pid)
     types = _has_data_access((pol or {}).get("auditConfigs"))
+    exempted = _exempted_members((pol or {}).get("auditConfigs"))
+    ancestors_unread = []
     source = "project"
-    if not {"DATA_READ", "DATA_WRITE"} <= types:
-        for anc in run.ancestry(pid) or []:
-            if anc["type"] == "organization":
-                apol, aerr = run.try_call("POST", "%s/organizations/%s:getIamPolicy" % (CRM_V1, anc["id"]),
-                                          json_body={"options": {"requestedPolicyVersion": 3}})
-            elif anc["type"] == "folder":
-                apol, aerr = run.try_call("POST", "%s/folders/%s:getIamPolicy" % (CRM_V3, anc["id"]),
-                                          json_body={"options": {"requestedPolicyVersion": 3}})
-            else:
-                continue
-            if aerr is None:
-                extra = _has_data_access((apol or {}).get("auditConfigs"))
-                if extra - types:
-                    types |= extra
-                    source = "%s/%s" % (anc["type"], anc["id"])
-    data = {"log_types": sorted(t for t in types if t), "source": source}
+    # Ancestors are always read: exemptions set on a folder / the organization apply to the project too.
+    for anc in run.ancestry(pid) or []:
+        if anc["type"] == "organization":
+            apol, aerr = run.try_call("POST", "%s/organizations/%s:getIamPolicy" % (CRM_V1, anc["id"]),
+                                      json_body={"options": {"requestedPolicyVersion": 3}})
+        elif anc["type"] == "folder":
+            apol, aerr = run.try_call("POST", "%s/folders/%s:getIamPolicy" % (CRM_V3, anc["id"]),
+                                      json_body={"options": {"requestedPolicyVersion": 3}})
+        else:
+            continue
+        if aerr is None:
+            extra = _has_data_access((apol or {}).get("auditConfigs"))
+            if extra - types:
+                types |= extra
+                source = "%s/%s" % (anc["type"], anc["id"])
+            for m in _exempted_members((apol or {}).get("auditConfigs")):
+                if m not in exempted:
+                    exempted.append(m)
+        else:
+            ancestors_unread.append("%s/%s" % (anc["type"], anc["id"]))
+    data = {"log_types": sorted(t for t in types if t), "source": source, "exempted_members": len(exempted),
+            "ancestors_unreadable": ancestors_unread}
     if {"DATA_READ", "DATA_WRITE"} <= types:
+        if exempted:
+            return check(cid, "logging", "warn", *title,
+                         "DATA_READ and DATA_WRITE audit logs are enabled for Gemini Platform (%s), but %d member(s) "
+                         "are exempted (exemptedMembers) on the project or its folder/organization: their Gemini "
+                         "Platform calls are not logged, so their per-user usage is not attributed and their caps "
+                         "are not enforced. Remove the exemptions for users who must be governed. [안내] 데이터 액세스 "
+                         "감사 로그에서 제외된 구성원(exemptedMembers)이 있습니다. 이들의 사용량은 사용자별로 집계되지 않고 "
+                         "한도도 적용되지 않습니다. 관리 대상 사용자라면 제외 설정을 해제하세요." % (source, len(exempted)),
+                         impact=["gemini_platform", "usage"], data=data, docs_url=DOCS["audit"],
+                         commands=["gcloud projects get-iam-policy %s --format='yaml(auditConfigs)'" % pid])
         return check(cid, "logging", "pass", *title,
-                     "DATA_READ and DATA_WRITE audit logs are enabled for Gemini Platform (%s)." % source, data=data)
+                     "DATA_READ and DATA_WRITE audit logs are enabled for Gemini Platform (%s)%s." % (
+                         source, ("; exemptions on %s could not be read" % ", ".join(ancestors_unread))
+                         if ancestors_unread else ""), data=data)
     missing = sorted({"DATA_READ", "DATA_WRITE"} - types)
     return check(cid, "logging", "warn", *title,
                  "Gemini Platform Data Access audit logs (%s) are off on %s (also checked folder/org inheritance): per-user "

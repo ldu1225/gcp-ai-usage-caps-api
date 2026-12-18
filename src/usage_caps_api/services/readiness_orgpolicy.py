@@ -17,11 +17,20 @@ from .readiness_core import (DOCS, ORGPOLICY_V2, check, cmd_enable, loc_verdict,
                              suggest_regions)
 from .readiness_project import HUB_APIS, managed_apis
 
+IAM_V1 = "https://iam.googleapis.com/v1"
+BUILD_SA_ID = "ai-usage-caps-build"  # scripts/lib/common.sh cloud_build_image
+
 LIST_HUB = ("gcp.resourceLocations", "iam.allowedPolicyMemberDomains", "run.allowedIngress", "run.allowedVPCEgress",
             "run.allowedBinaryAuthorizationPolicies", "gcp.restrictNonCmekServices", "gcp.restrictServiceUsage",
-            "serviceuser.services", "cloudbuild.allowedWorkerPools", "vertexai.allowedModels")
+            "serviceuser.services", "cloudbuild.allowedWorkerPools", "vertexai.allowedModels",
+            "gcp.restrictCmekCryptoKeyProjects")
 BOOLEAN_HUB = ("storage.publicAccessPrevention", "storage.uniformBucketLevelAccess",
-               "iam.disableServiceAccountKeyCreation", "iam.automaticIamGrantsForDefaultServiceAccounts")
+               "iam.disableServiceAccountKeyCreation", "iam.automaticIamGrantsForDefaultServiceAccounts",
+               "iam.managed.disableServiceAccountKeyCreation",
+               "iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts",
+               "cloudbuild.disableCreateDefaultServiceAccount", "cloudbuild.useBuildServiceAccount",
+               "cloudbuild.useComputeServiceAccount")
+SA_CREATION = ("iam.disableServiceAccountCreation", "iam.managed.disableServiceAccountCreation")
 MANAGED_CONSTRAINTS = ("run.managed.requireInvokerIam", "iam.managed.allowedPolicyMembers")
 LIST_MANAGED = ("gcp.resourceLocations", "iam.allowedPolicyMemberDomains", "gcp.restrictNonCmekServices",
                 "gcp.restrictServiceUsage", "serviceuser.services", "vertexai.allowedModels")
@@ -58,6 +67,54 @@ TITLES = {
     "iam.disableServiceAccountKeyCreation": ("서비스 계정 키 생성 금지", "Service account key creation disabled"),
     "iam.automaticIamGrantsForDefaultServiceAccounts": ("기본 SA 자동 권한 금지",
                                                         "No automatic grants for default service accounts"),
+    "iam.managed.disableServiceAccountKeyCreation": ("서비스 계정 키 생성 금지(관리형)",
+                                                     "Service account key creation disabled (managed)"),
+    "iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts": (
+        "기본 SA 기본 역할 금지(관리형)", "No privileged basic roles for default service accounts (managed)"),
+    "cloudbuild.disableCreateDefaultServiceAccount": ("Cloud Build 기본 SA 생성 안 함",
+                                                      "Cloud Build default service account not created"),
+    "cloudbuild.useBuildServiceAccount": ("Cloud Build 레거시 SA 사용 정책", "Cloud Build legacy service account policy"),
+    "cloudbuild.useComputeServiceAccount": ("Cloud Build 가 Compute 기본 SA 사용",
+                                            "Cloud Build uses the Compute default service account"),
+    "iam.disableServiceAccountCreation": ("서비스 계정 생성 금지", "Service account creation disabled"),
+    "gcp.restrictCmekCryptoKeyProjects": ("CMEK 키 프로젝트 제한", "CMEK key project restriction"),
+    "compute.restrictVpcPeering": ("VPC 피어링 제한", "VPC peering restriction"),
+}
+
+# Why an enforced "hygiene" constraint does not affect this product (facts of scripts/deploy.sh and
+# scripts/lib/common.sh cloud_build_image): (English, Korean).
+SATISFIED_REASON = {
+    "storage.publicAccessPrevention": (
+        "buckets are created with --public-access-prevention and never made public",
+        "버킷을 --public-access-prevention 으로 만들고 공개하지 않습니다"),
+    "storage.uniformBucketLevelAccess": (
+        "buckets are created with --uniform-bucket-level-access",
+        "버킷을 --uniform-bucket-level-access 로 만듭니다"),
+    "iam.disableServiceAccountKeyCreation": (
+        "no service account key is created (Cloud Run uses attached service accounts)",
+        "서비스 계정 키를 만들지 않습니다(Cloud Run 에 서비스 계정을 직접 연결)"),
+    "iam.managed.disableServiceAccountKeyCreation": (
+        "no service account key is created (Cloud Run uses attached service accounts)",
+        "서비스 계정 키를 만들지 않습니다(Cloud Run 에 서비스 계정을 직접 연결)"),
+    "iam.automaticIamGrantsForDefaultServiceAccounts": (
+        "the default Compute / Cloud Build service accounts are not used: the image build runs as the dedicated "
+        "ai-usage-caps-build service account and Cloud Run as ai-usage-caps-api / ai-usage-caps-enforcer",
+        "기본 Compute/Cloud Build 서비스 계정을 쓰지 않습니다(빌드는 전용 ai-usage-caps-build, 실행은 전용 서비스 계정)"),
+    "iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts": (
+        "the default Compute / Cloud Build service accounts are not used (dedicated build and runtime service accounts)",
+        "기본 Compute/Cloud Build 서비스 계정을 쓰지 않습니다(전용 빌드·실행 서비스 계정)"),
+    "cloudbuild.disableCreateDefaultServiceAccount": (
+        "the build names its own service account (ai-usage-caps-build) in the build config, so the Cloud Build "
+        "default service account is not needed",
+        "빌드 설정에 전용 서비스 계정(ai-usage-caps-build)을 지정하므로 Cloud Build 기본 서비스 계정이 필요 없습니다"),
+    "cloudbuild.useBuildServiceAccount": (
+        "the build names its own service account (ai-usage-caps-build), so the choice of default build service "
+        "account does not matter",
+        "빌드 설정에 전용 서비스 계정을 지정하므로 기본 빌드 서비스 계정 선택과 무관합니다"),
+    "cloudbuild.useComputeServiceAccount": (
+        "the build names its own service account (ai-usage-caps-build), so the choice of default build service "
+        "account does not matter",
+        "빌드 설정에 전용 서비스 계정을 지정하므로 기본 빌드 서비스 계정 선택과 무관합니다"),
 }
 
 
@@ -84,7 +141,7 @@ def _unsupported(err) -> bool:
 
 def orgpolicy_checks(run, pid: str) -> list[dict]:
     hub = run.is_hub(pid)
-    constraints = (LIST_HUB + BOOLEAN_HUB + MANAGED_CONSTRAINTS) if hub else (LIST_MANAGED + MANAGED_MANAGED)
+    constraints = (LIST_HUB + BOOLEAN_HUB + SA_CREATION + MANAGED_CONSTRAINTS) if hub else (LIST_MANAGED + MANAGED_MANAGED)
     res = _fetch(run, pid, constraints)
     readable = {c: v for c, v in res.items() if v[2] is None or _unsupported(v[2])}
     if not readable:
@@ -111,7 +168,10 @@ def orgpolicy_checks(run, pid: str) -> list[dict]:
         out.extend(_cloud_run(run, pid, pol))
         out.extend(_cloudbuild(run, pid, pol))
         out.extend(_satisfied(run, pid, pol))
+        out.extend(_sa_creation(run, pid, pol))
     out.extend(_cmek(run, pid, pol))
+    if hub:
+        out.extend(_cmek_key_projects(run, pid, pol))
     out.extend(_service_usage(run, pid, pol))
     out.extend(_allowed_models(run, pid, pol))
     return out
@@ -152,6 +212,8 @@ def _resource_locations(run, pid, pol) -> list[dict]:
         detail = "; ".join("%s '%s' is not allowed" % (w, l) for w, l, _ in blocked)
         detail += " (allowed: %s%s). Re-run with %s." % (
             allowed_txt, ("; usable e.g. " + ", ".join(sugg)) if sugg else "", " and ".join(f for _, _, f in blocked))
+        detail += " [안내] 허용되지 않는 위치입니다. 허용된 리전으로 다시 실행하거나 조직 정책 관리자에게 이 프로젝트 예외를 요청하세요."
+        data = dict(data, region=blocked[0][1], suggest_region=sugg[0] if sugg else "")
         return [check(cid, "orgpolicy", "fail", *title, detail, impact=["deployment", "usage"], data=data,
                       docs_url=DOCS["orgpolicy"])]
     if unsure:
@@ -335,10 +397,182 @@ def _satisfied(run, pid, pol) -> list[dict]:
             continue
         title = TITLES[name]
         if p["enforced"]:
+            en, ko = SATISFIED_REASON.get(name, ("this product complies", "이 제품은 이 정책을 준수합니다"))
             out.append(check(_cid(name), "orgpolicy", "info", *title,
-                             "%s is enforced; this product complies (no service account keys, private uniform "
-                             "buckets, explicit least-privilege grants)." % name))
+                             "%s is enforced; this product complies: %s. [안내] 강제되어 있지만 설치에 영향 없음: %s."
+                             % (name, en, ko), data={"constraint": "constraints/" + name, "enforced": True}))
     return out
+
+
+# -- service account creation (hub) ---------------------------------------------------------
+
+def _sa_exists(run, pid: str, email: str):
+    """True / False / None (could not be read)."""
+    _, err = run.try_call("GET", "%s/projects/%s/serviceAccounts/%s" % (IAM_V1, pid, email), project_hint=pid)
+    if err is None:
+        return True
+    return False if getattr(err, "kind", "") == "not_found" else None
+
+
+def _sa_creation(run, pid, pol) -> list[dict]:
+    """iam.disableServiceAccountCreation (legacy and managed): the installer creates ai-usage-caps-api,
+    ai-usage-caps-enforcer and (Cloud Build path) ai-usage-caps-build, but reuses accounts that already exist
+    (deploy.sh: describe || create). Enforced + missing accounts = the install fails at step 2."""
+    name = "iam.disableServiceAccountCreation"
+    title, cid = TITLES[name], _cid(name)
+    legacy, e1 = pol(name)
+    managed, e2 = pol("iam.managed.disableServiceAccountCreation")
+    if e1 is not None and e2 is not None:
+        return [skipped(cid, "orgpolicy", *title, e1, what="constraints/%s" % name,
+                        commands=["gcloud org-policies describe %s --project %s --effective" % (name, pid)])]
+    which = [n for n, p in ((name, legacy), ("iam.managed.disableServiceAccountCreation", managed))
+             if p and p["enforced"]]
+    if not which:
+        return [check(cid, "orgpolicy", "pass", *title, "Not enforced.")]
+    domain = run.runtime_sa.split("@", 1)[1] if "@" in run.runtime_sa else "%s.iam.gserviceaccount.com" % pid
+    build_sa = "%s@%s" % (BUILD_SA_ID, domain)
+    state = {email: _sa_exists(run, pid, email) for email in (run.runtime_sa, run.enforcer_sa, build_sa)}
+    missing_required = [e for e in (run.runtime_sa, run.enforcer_sa) if state[e] is False]
+    missing = [e for e, s in state.items() if s is False]
+    unknown = [e for e, s in state.items() if s is None]
+    data = {"constraint": "constraints/" + which[0], "enforced_by": which, "missing_service_accounts": missing,
+            "unknown_service_accounts": unknown}
+    create = ["gcloud iam service-accounts create %s --project=%s" % (e.split("@", 1)[0], pid) for e in missing]
+    if missing_required:
+        return [check(cid, "orgpolicy", "fail", *title,
+                      "%s is enforced on %s and the service accounts the installer creates do not exist: %s. The "
+                      "install would fail at 'Service accounts & hub roles'. Ask the organization policy administrator "
+                      "for a project exception, or have an administrator create these accounts first (the installer "
+                      "reuses existing ones). [안내] 서비스 계정 생성이 금지되어 있고 필요한 계정이 없습니다. 프로젝트 예외를 "
+                      "받거나, 관리자가 같은 이름으로 미리 만들면 설치 스크립트가 그대로 사용합니다."
+                      % (", ".join(which), pid, ", ".join(missing)),
+                      impact=["deployment"], commands=create, data=data, docs_url=DOCS["orgpolicy"])]
+    if unknown:
+        return [check(cid, "orgpolicy", "skip", *title,
+                      "%s is enforced on %s, but whether the needed service accounts exist could not be read (%s). "
+                      "If they do not exist the install fails at step 2. [확인 불가] 서비스 계정 생성이 금지되어 있는데 필요한 "
+                      "계정의 존재 여부를 조회하지 못했습니다. 아래 명령으로 확인하세요."
+                      % (", ".join(which), pid, ", ".join(unknown)),
+                      commands=["gcloud iam service-accounts list --project=%s --format='value(email)'" % pid],
+                      data=data)]
+    if missing:  # only the build service account
+        return [check(cid, "orgpolicy", "warn", *title,
+                      "%s is enforced on %s. The runtime service accounts exist, but the image build service account "
+                      "%s does not: a Cloud Build image build would fail. Create it first, or pass a prebuilt --image. "
+                      "[안내] 실행용 서비스 계정은 있지만 빌드용 계정이 없습니다. 미리 만들거나 --image 로 빌드를 건너뛰세요."
+                      % (", ".join(which), pid, build_sa), impact=["deployment"], commands=create, data=data)]
+    return [check(cid, "orgpolicy", "info", *title,
+                  "%s is enforced on %s, and every service account the installer needs already exists (they are "
+                  "reused, nothing is created). [안내] 생성 금지 정책이 있지만 필요한 계정이 이미 있어 재사용합니다."
+                  % (", ".join(which), pid), data=data)]
+
+
+# -- CMEK key project restriction (hub) -------------------------------------------------------
+
+def _key_project_match(run, key_project: str, value: str):
+    """True / False / None (cannot be decided) for one gcp.restrictCmekCryptoKeyProjects value."""
+    v = value.strip()
+    for prefix in ("under:", "is:"):
+        if v.lower().startswith(prefix):
+            v = v[len(prefix):]
+    kind, _, rid = v.partition("/")
+    kind = kind.lower()
+    known = key_project in run.projects
+    if kind == "projects":
+        return rid.lower() in {key_project, str(run.fact(key_project, "number") or "\x00")}
+    if not known:
+        return None
+    anc = run.ancestry(key_project)
+    if anc is None:
+        return None
+    if kind == "organizations":
+        return any(a["type"] == "organization" and a["id"] == rid for a in anc)
+    if kind == "folders":
+        return any(a["type"] == "folder" and a["id"] == rid for a in anc)
+    return None
+
+
+def _cmek_key_projects(run, pid, pol) -> list[dict]:
+    name = "gcp.restrictCmekCryptoKeyProjects"
+    title, cid = TITLES[name], _cid(name)
+    p, err = pol(name)
+    if err is not None:
+        return [skipped(cid, "orgpolicy", *title, err, what="constraints/%s" % name,
+                        commands=["gcloud org-policies describe %s --project %s --effective" % (name, pid)])]
+    if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
+        return [check(cid, "orgpolicy", "pass", *title, "No CMEK key project restriction.")]
+    raw_allowed = list(p.get("raw_allowed") or [])[:20]
+    if not run.kms_key:
+        return [check(cid, "orgpolicy", "info", *title,
+                      "CMEK keys are restricted to %s. Not applicable without --kms-key; when you pass --kms-key, "
+                      "use a key of an allowed project. [안내] --kms-key 를 쓸 때는 허용된 프로젝트의 키를 지정하세요."
+                      % (", ".join(raw_allowed) or "-"), data={"allowed": raw_allowed})]
+    key_project = pid if run.kms_key == "auto" else (run.kms_key.split("/") + ["", ""])[1].lower()
+    data = {"allowed": raw_allowed, "denied": list(p.get("raw_denied") or [])[:20], "key_project": key_project,
+            "constraint": "constraints/" + name}
+    denied_hits = [_key_project_match(run, key_project, v) for v in p.get("raw_denied") or []]
+    allowed_hits = [_key_project_match(run, key_project, v) for v in p.get("raw_allowed") or []]
+    if p["all"] == "DENY" or any(h is True for h in denied_hits):
+        verdict = False
+    elif not p["allowed"] or p["all"] == "ALLOW" or any(h is True for h in allowed_hits):
+        verdict = None if any(h is None for h in denied_hits) else True
+    else:
+        verdict = None if any(h is None for h in allowed_hits) else False
+    if verdict is True:
+        return [check(cid, "orgpolicy", "pass", *title,
+                      "The CMEK key project %s is allowed." % key_project, data=data)]
+    if verdict is False:
+        return [check(cid, "orgpolicy", "fail", *title,
+                      "CMEK keys may only come from %s, but --kms-key%s uses a key of project %s: resources encrypted "
+                      "with it are refused. Use a key of an allowed project or ask the organization policy "
+                      "administrator to allow under:projects/%s. [안내] 지정한 키의 프로젝트가 허용 목록에 없습니다."
+                      % (", ".join(raw_allowed) or "(none)", " auto" if run.kms_key == "auto" else "", key_project,
+                         key_project), impact=["deployment"], data=data, docs_url=DOCS["cmek"],
+                      commands=["gcloud org-policies describe %s --project %s --effective" % (name, pid)])]
+    return [check(cid, "orgpolicy", "skip", *title,
+                  "CMEK keys are restricted (allowed: %s); whether the key project %s is covered could not be decided "
+                  "(its folder/organization is not readable from here). [확인 불가] 키 프로젝트가 허용 범위에 드는지 판정하지 "
+                  "못했습니다. 조직 정책 관리자에게 확인하세요." % (", ".join(raw_allowed) or "-", key_project), data=data,
+                  commands=["gcloud org-policies describe %s --project %s --effective" % (name, pid),
+                            "gcloud projects get-ancestors %s" % key_project])]
+
+
+# -- VPC peering restriction (cross-project: needs the VPC-SC verdict of the hub) -----------------
+
+def vpc_peering_check(run):
+    """compute.restrictVpcPeering only matters when the installer auto-creates the Cloud Build private pool for a hub
+    inside a VPC-SC perimeter (scripts/lib/common.sh ensure_vpcsc_worker_pool: Service Networking peering)."""
+    name = "compute.restrictVpcPeering"
+    title, cid = TITLES[name], _cid(name)
+    p, _, err = run.effective_policy("projects/%s" % run.hub, name)
+    if err is not None:
+        if _unsupported(err) or run.fact(run.hub, "orgpolicy_readable") is False:
+            return None  # unknown constraint, or already reported once as orgpolicy.read
+        item = skipped(cid, "orgpolicy", *title, err, what="constraints/%s" % name,
+                       commands=["gcloud org-policies describe %s --project %s --effective" % (name, run.hub)])
+        item["project"] = run.hub
+        return item
+    if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
+        return None
+    allowed = list(p.get("raw_allowed") or [])[:10]
+    data = {"allowed": allowed, "constraint": "constraints/" + name}
+    restricted = run.adaptations.get("vpcsc_restricted")
+    if restricted:
+        item = check(cid, "orgpolicy", "warn", *title,
+                     "VPC peering is restricted (allowed: %s) and the hub is inside a VPC-SC perimeter restricting %s: "
+                     "the installer would create a Cloud Build private pool with a Service Networking peering, which "
+                     "this policy can refuse. Pass --worker-pool (an existing private pool) or --image (prebuilt), or "
+                     "ask for an exception. [안내] VPC-SC 경계 안 허브는 빌드용 프라이빗 풀(피어링)을 자동 생성하는데 "
+                     "피어링 제한 정책에 막힐 수 있습니다. --worker-pool 또는 --image 를 쓰거나 예외를 요청하세요."
+                     % (", ".join(allowed) or "none", ", ".join(restricted)), impact=["deployment"], data=data,
+                     commands=["gcloud org-policies describe %s --project %s --effective" % (name, run.hub)])
+    else:
+        item = check(cid, "orgpolicy", "info", *title,
+                     "VPC peering is restricted (allowed: %s). Not applicable: the installer creates a peering only "
+                     "for the automatic Cloud Build private pool of a hub inside a VPC-SC perimeter. [안내] 이 환경에서는 "
+                     "피어링을 만들지 않으므로 해당 없음." % (", ".join(allowed) or "none"), data=data)
+    item["project"] = run.hub
+    return item
 
 
 # -- 7. CMEK ------------------------------------------------------------------------------------
@@ -460,7 +694,8 @@ def custom_constraints_check(run, org: str) -> dict:
     title = ("조직 커스텀 제약조건", "Organization custom constraints")
     cid = "orgpolicy.customConstraints"
     if not org:
-        return check(cid, "orgpolicy", "skip", *title, "No organization: custom constraints do not apply.")
+        return check(cid, "orgpolicy", "skip", *title, "No organization: custom constraints do not apply.",
+                     data={"not_applicable": True})
     try:
         items, _ = run.paginate("%s/organizations/%s/customConstraints" % (ORGPOLICY_V2, org), "customConstraints",
                                 page_size=100, max_pages=5)
@@ -479,5 +714,9 @@ def custom_constraints_check(run, org: str) -> dict:
     return check(cid, "orgpolicy", "warn", *title,
                  "%d custom constraint(s) target resource types this product creates or updates (%s). If they are "
                  "enforced on the hub/managed projects, creation of those resources may be refused; review their "
-                 "conditions." % (len(hits), ", ".join(h["name"] for h in hits[:10])),
-                 impact=["deployment"], data={"constraints": hits[:50]})
+                 "conditions. [안내] 조직의 커스텀 제약이 이 제품이 만드는 리소스 유형을 대상으로 합니다. 조건(CEL)은 사전에 "
+                 "평가할 수 없으므로 조직 정책 관리자와 조건을 확인하세요(거부되면 설치 리포트가 제약 이름을 알려 줍니다)."
+                 % (len(hits), ", ".join(h["name"] for h in hits[:10])),
+                 impact=["deployment"], data={"constraints": hits[:50]},
+                 commands=["gcloud org-policies describe-custom-constraint %s --organization=%s" % (h["name"], org)
+                           for h in hits[:5]])
