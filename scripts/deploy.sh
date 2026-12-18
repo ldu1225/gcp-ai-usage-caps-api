@@ -40,6 +40,7 @@ HELP
 init_defaults
 parse_common_args "$@"
 finalize_args
+check_local_env deploy
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
 run_preflight
 check_build_path
@@ -64,6 +65,7 @@ AR_REPO="ai-usage-caps"
 # service / Enforcer Job revision always names the exact image it runs (traceability and rollback); the image digest
 # is recorded in the log and the install report.
 APP_VERSION="$(sed -n 's/^__version__ = "\([0-9A-Za-z.+-]*\)"$/\1/p' "${ROOT_DIR}/src/usage_caps_api/__init__.py" 2>/dev/null | head -1)"
+check_existing_deployment "${APP_VERSION:-}"
 IMAGE_TAG="${APP_VERSION:-unknown}-$(date -u +%Y%m%d-%H%M%S)"
 IMAGE_TAG="${IMAGE_TAG//+/-}"
 IMAGE="${PREBUILT_IMAGE:-${REGION}-docker.pkg.dev/${HUB}/${AR_REPO}/${SERVICE_NAME}:${IMAGE_TAG}}"
@@ -266,6 +268,7 @@ ENV_VARS="^|^$(IFS='|'; echo "${ENV_PAIRS[*]}")"
 # Edge access adapted to organization policies.
 RUN_FLAGS=()
 if [[ "${PREFLIGHT_NO_INVOKER_IAM_CHECK:-0}" == "1" ]]; then
+  check_gcloud_run_flag --no-invoker-iam-check
   RUN_FLAGS+=(--no-invoker-iam-check)
 elif [[ "${PREFLIGHT_ALLOW_UNAUTHENTICATED:-1}" == "0" ]]; then
   RUN_FLAGS+=(--no-allow-unauthenticated)

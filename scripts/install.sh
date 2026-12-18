@@ -41,6 +41,7 @@ Installer options:
                             2 blocked (needs someone), 3 could not run. Failures the installer fixes itself (APIs, sinks,
                             grants) are listed as handled automatically, not as blockers
   --report-format md|json   Install report format (default md); --lang ko|en its language (default ko)
+  --spend-caps / --billing-account ID   (checked by the preflight too: Billing Budgets API, billing-account grant)
   --prepare-only            Only enable APIs, create/adopt the dataset, sinks, Data Access logs and Gemini Platform
                             inference request metadata logging (--skip-vertex-logging / --no-vertex-inference-logging to skip)
 
@@ -94,7 +95,25 @@ if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
 fi
 
 if [[ -z "$LOCAL_ROOT" ]]; then
-  command -v git >/dev/null || { echo "error: git is required" >&2; exit 1; }
+  offline_hint() {
+    cat >&2 <<'HINT'
+  [안내] 이 컴퓨터에서 GitHub 에 접속할 수 없거나(사내망·프록시) 'curl | bash' 가 금지된 환경이라면 오프라인 절차로 설치하세요:
+    1) 인터넷이 되는 PC 에서 릴리스 tarball 과 체크섬 생성:
+         git clone --depth 1 --branch <릴리스 태그> https://github.com/ldu1225/gcp-ai-usage-caps-api.git
+         cd gcp-ai-usage-caps-api && bash scripts/package_release.sh      # dist/*.tar.gz 와 SHA256SUMS 생성
+    2) 두 파일을 설치할 컴퓨터로 옮긴 뒤 검증하고 풀기:
+         sha256sum -c SHA256SUMS && tar -xzf gcp-ai-usage-caps-api-*.tar.gz
+    3) 풀린 디렉터리에서 실행 (git, curl 불필요):
+         cd gcp-ai-usage-caps-api-* && bash scripts/install.sh --project HUB_PROJECT --preflight-only
+  자세한 내용: docs/install-environment-guide.md (오프라인/사내망 설치 절차)
+HINT
+  }
+  command -v git >/dev/null || {
+    echo "error: git is required to download the installer (or use the offline tarball)" >&2
+    echo "  [안내] git 이 없어 설치 스크립트를 내려받을 수 없습니다. git 을 설치하거나 아래 오프라인 절차를 쓰세요." >&2
+    offline_hint
+    exit 1
+  }
   if [[ -d "$INSTALL_DIR/.git" ]]; then
     if [[ -n "$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null)" && -z "${CAPS_API_FORCE_UPDATE:-}" ]]; then
       echo "error: $INSTALL_DIR has local changes. Commit or stash them, set CAPS_API_FORCE_UPDATE=1 to discard them," >&2
@@ -102,7 +121,12 @@ if [[ -z "$LOCAL_ROOT" ]]; then
       exit 1
     fi
     echo "==> Updating gcp-ai-usage-caps-api in $INSTALL_DIR (${REPO_REF})"
-    git -C "$INSTALL_DIR" fetch --depth 1 --quiet "$REPO_URL" "$REPO_REF"
+    git -C "$INSTALL_DIR" fetch --depth 1 --quiet "$REPO_URL" "$REPO_REF" || {
+      echo "error: could not fetch ${REPO_REF} from ${REPO_URL} (network / proxy / unknown ref)" >&2
+      echo "  [안내] ${REPO_URL} 에서 ${REPO_REF} 을(를) 받지 못했습니다(네트워크·프록시 차단 또는 없는 태그). 아무것도 변경하지 않았습니다." >&2
+      offline_hint
+      exit 1
+    }
     git -C "$INSTALL_DIR" reset --hard --quiet FETCH_HEAD
   elif [[ -e "$INSTALL_DIR" ]]; then
     echo "error: $INSTALL_DIR exists but is not a git checkout of gcp-ai-usage-caps-api." >&2
@@ -110,7 +134,12 @@ if [[ -z "$LOCAL_ROOT" ]]; then
     exit 1
   else
     echo "==> Cloning gcp-ai-usage-caps-api (${REPO_REF}) into $INSTALL_DIR"
-    git -c advice.detachedHead=false clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR"
+    git -c advice.detachedHead=false clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$INSTALL_DIR" || {
+      echo "error: could not clone ${REPO_REF} from ${REPO_URL} (network / proxy / unknown ref)" >&2
+      echo "  [안내] ${REPO_URL} 에서 ${REPO_REF} 을(를) 받지 못했습니다(네트워크·프록시 차단 또는 없는 태그). 아무것도 변경하지 않았습니다." >&2
+      offline_hint
+      exit 1
+    }
   fi
   chmod +x "$INSTALL_DIR/scripts/"*.sh
   exec "$INSTALL_DIR/scripts/install.sh" "$@"
@@ -143,6 +172,7 @@ finalize_args
 
 if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   guide_mode preflight
+  check_local_env preflight
   ARGS=()
   while IFS= read -r line; do ARGS+=("$line"); done < <(preflight_args)
   # --install-mode: failures prepare.sh / deploy.sh fix themselves are not blockers of the install.
@@ -160,10 +190,13 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   exit "$PF_RC"
 fi
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
+check_local_env install
 
 run_preflight
 if [[ "$PREPARE_ONLY" != "1" ]]; then
   check_build_path
+  # Re-run guard (read-only): the service already deployed in ANOTHER region stops here, before prepare.sh changes anything.
+  check_existing_deployment ""
 fi
 if [[ -n "${CAPS_API_PREFLIGHT_ENV:-}" ]]; then
   export CAPS_API_PREFLIGHT_ENV

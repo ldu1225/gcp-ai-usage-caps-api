@@ -10,6 +10,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-command -v python3 >/dev/null || { echo "error: python3 is required" >&2; exit 3; }
+command -v python3 >/dev/null || {
+  echo "error: python3 is required (python3 3.9 or newer)" >&2
+  echo "  [안내] python3 가 없어 사전 점검을 실행할 수 없습니다. Google Cloud Shell 에서 실행하거나 Python 3.9 이상을 설치하세요." >&2
+  exit 3
+}
 export PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}"
 exec python3 -m usage_caps_api.preflight "$@"

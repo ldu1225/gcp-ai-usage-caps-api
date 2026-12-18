@@ -247,7 +247,18 @@ finalize_args() {
   fi
   [[ -n "$PROJECT_ID" && "$PROJECT_ID" != "(unset)" ]] \
     || die "no hub project: pass --project HUB_PROJECT_ID (gcloud has no default project either; 'gcloud config set project HUB_PROJECT_ID' also works)"
-  [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || die "invalid --project: $PROJECT_ID"
+  if [[ "$PROJECT_ID" =~ ^[0-9]+$ ]]; then
+    die "invalid --project: ${PROJECT_ID} is a project NUMBER; pass the project ID.
+  [안내] --project 에는 프로젝트 번호가 아니라 프로젝트 ID 를 넣어야 합니다. 아래 명령으로 ID 를 확인한 뒤 다시 실행하세요:
+    gcloud projects describe ${PROJECT_ID} --format='value(projectId)'"
+  fi
+  [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || die "invalid --project: $PROJECT_ID
+  [안내] 프로젝트 ID 형식이 아닙니다(소문자로 시작, 소문자·숫자·하이픈 6~30자). 표시 이름이 아니라 ID 를 넣으세요:
+    gcloud projects list --format='table(projectId,name,projectNumber)'"
+  REGION="$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ "$REGION" =~ ^[a-z]+(-[a-z]+)+[0-9]{1,2}$ ]] || die "invalid --region: '${REGION}' is not a region name (for example asia-northeast3 or us-central1; zones such as asia-northeast3-a and multi-regions such as US are not regions).
+  [안내] --region 값이 리전 이름 형식이 아닙니다(예: asia-northeast3). 사용할 수 있는 리전 목록:
+    gcloud run regions list --format='value(locationId)'"
   # --managed-projects none: drop the managed projects the running service has (a re-run keeps them otherwise).
   if [[ "$(printf '%s' "$MANAGED_PROJECTS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" == "none" ]]; then
     MANAGED_PROJECTS=""
@@ -407,6 +418,50 @@ for env in (containers[0].get("env") or []) if containers else []:
 ' 2>/dev/null || true)"
 }
 
+# check_existing_deployment: read-only guards for a re-run, BEFORE anything is changed (deploy.sh).
+#   1) another region: the service already runs in a different region and not in --region. A second deployment would
+#      share the state bucket and double the schedulers; stop and say how to re-run in the same region or move.
+#      CAPS_API_ALLOW_SECOND_REGION=1 continues.
+#   2) downgrade: the running image tag (<version>-<UTC timestamp>, deploy.sh IMAGE_TAG) is newer than this checkout.
+#      A rollback is a legitimate operation, so this only warns (loudly, and in the install report).
+check_existing_deployment() {
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  local regions="" r others="" here=0 image="" running="" mine="${1:-}"
+  regions="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services list --project="$HUB" \
+      --filter="metadata.name=${SERVICE_NAME}" --format='value(region)' </dev/null 2>/dev/null | tr ';,' '\n\n' || true)"
+  for r in $regions; do
+    [[ "$r" =~ ^[a-z]+(-[a-z]+)+[0-9]{1,2}$ ]] || continue
+    if [[ "$r" == "$REGION" ]]; then here=1; else others="${others:+${others}, }${r}"; fi
+  done
+  if [[ "$here" == "0" && -n "$others" && -z "${CAPS_API_ALLOW_SECOND_REGION:-}" ]]; then
+    guide_stopped_by_blockers
+    guide_block invalid_input "service ${SERVICE_NAME} already runs in ${others}, not in ${REGION}" \
+      "message=${SERVICE_NAME} is already deployed in ${others}; --region ${REGION} would create a second deployment"
+    die "${SERVICE_NAME} is already deployed in ${others} (project ${HUB}); --region ${REGION} would create a SECOND deployment. Nothing was changed.
+  [안내] 이 프로젝트에는 이미 ${others} 리전에 ${SERVICE_NAME} 이(가) 배포되어 있습니다. 다른 리전으로 다시 실행하면 서비스가 두 개가 되어
+  상태 버킷을 공유하고 스케줄러가 중복 실행됩니다. 아무것도 변경하지 않았습니다. 다음 중 하나를 선택하세요:
+    1) 업그레이드/재실행: 같은 명령에 --region ${others%%,*} 를 지정
+    2) 리전 이전: 먼저 기존 배포 제거  scripts/teardown.sh --project ${HUB} --region ${others%%,*} --yes  → 이 명령 다시 실행
+    3) 의도적으로 두 리전에 배포: CAPS_API_ALLOW_SECOND_REGION=1 을 붙여 다시 실행 (--service-name 을 다르게 주는 것을 권장)
+  확인: gcloud run services list --project=${HUB} --filter=metadata.name=${SERVICE_NAME} --format='value(region)'"
+  fi
+  [[ "$here" == "1" && -n "$mine" ]] || return 0
+  image="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+      --format='value(spec.template.spec.containers[0].image)' </dev/null 2>/dev/null | head -n 1 || true)"
+  running="$(printf '%s' "$image" | sed -n 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9]\{8\}-[0-9]\{6\}$/\1/p')"
+  [[ -n "$running" ]] || return 0
+  if python3 - "$running" "$mine" <<'PYVER' 2>/dev/null
+import re, sys
+def key(v):
+    return [int(x) for x in re.findall(r"[0-9]+", v)[:4]]
+sys.exit(0 if key(sys.argv[1]) > key(sys.argv[2]) else 1)
+PYVER
+  then
+    warn "DOWNGRADE: the running service is v${running} and this installer is v${mine}. Continuing replaces it with the OLDER version; settings and data written by v${running} may not be understood by v${mine}. [안내] 다운그레이드입니다: 실행 중인 서비스는 v${running}, 지금 설치하려는 버전은 v${mine} 입니다. 의도한 롤백이 아니라면 중단(Ctrl+C)하고 CAPS_API_REF=v${running} 로 다시 실행하세요."
+  fi
+  return 0
+}
+
 # current_service_env NAME: the value NAME has on the running service (empty when unset or unreadable).
 current_service_env() {
   [[ -n "$CURRENT_SERVICE_ENV" ]] || return 0
@@ -510,6 +565,10 @@ preflight_args() {
   [[ -n "$VPC_EGRESS" ]] && args+=(--vpc-egress "$VPC_EGRESS")
   [[ -n "$ORG_ID" ]] && args+=(--org-id "$ORG_ID")
   [[ "${GRANT_ORG_ROLES:-0}" == "1" ]] && args+=(--grant-org-roles)
+  # The preflight must judge the SAME install: billingbudgets.googleapis.com and the billing-account grant are only
+  # part of it with --spend-caps (otherwise the report claimed "handled automatically" for an API never enabled).
+  [[ "${SPEND_CAPS:-false}" == "true" ]] && args+=(--spend-caps)
+  [[ "${BILLING_ACCOUNT:-}" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]] && args+=(--billing-account "$BILLING_ACCOUNT")
   # WS2-03: the preflight runs before deploy.sh inherits settings from the running service, so it judged an upgrade
   # without --quota-contact-email as "QUOTA_CONTACT_EMAIL is empty" although the deployed value is kept. Pass the value
   # the deployment will use: the flag, else the running service's (a read-only describe; empty on a first install).
@@ -543,7 +602,7 @@ run_preflight() {
     echo "[dry-run] scripts/preflight.sh ${args[*]} --install-mode --env-file <tmp>"
     return 0
   fi
-  command -v python3 >/dev/null || { warn "python3 not found; skipping preflight"; return 0; }
+  check_local_env preflight
   log "0. Environment readiness preflight (환경 사전 점검) - nothing is created before it passes"
   env_file="$(mktemp "${TMPDIR:-/tmp}/caps-preflight.XXXXXX")"
   local -a json_args=()
@@ -567,8 +626,87 @@ run_preflight() {
       die "preflight found blockers that the installer cannot fix (see [FAIL]/[차단] above). Nothing was created or changed.
   Fix them (the remediation script above lists the commands) and re-run, or add --skip-preflight-blockers.
   [안내] 사전 점검에서 설치를 막는 항목이 발견되어 아무 리소스도 만들지 않았습니다. 위 [차단] 항목을 조치한 뒤 다시 실행하세요." ;;
-    *) warn "preflight could not run (exit ${rc}); continuing with runtime fallbacks" ;;
+    *)
+      # The check itself did not run (expired gcloud session, invalid arguments, internal error). Continuing would
+      # only move the same problem into the middle of the install, with a raw gcloud error and half-created resources.
+      if [[ "$SKIP_PREFLIGHT_BLOCKERS" == "1" ]]; then
+        warn "preflight could not run (exit ${rc}); continuing because --skip-preflight-blockers was given"
+        return 0
+      fi
+      guide_block preflight_unavailable "preflight exit ${rc}" "message=preflight exit ${rc} (see the error above)"
+      guide_stopped_by_blockers
+      die "preflight could not run (exit ${rc}; see the error above). Nothing was created or changed.
+  [안내] 사전 점검을 실행하지 못했습니다(종료 코드 ${rc}). 아무 리소스도 만들지 않았습니다. 가장 흔한 원인과 조치:
+    1) gcloud 로그인 만료:   gcloud auth login   →  확인: gcloud auth print-access-token >/dev/null && echo OK
+    2) 서비스 계정/사칭 실행: 해당 계정으로 토큰이 발급되는지 확인 (gcloud auth print-access-token)
+    3) 인자 오류: 위 'error:' 줄의 안내대로 수정
+  조치 후 같은 명령을 다시 실행하세요. 점검 없이 강행하려면(권장하지 않음) --skip-preflight 를 붙입니다." ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# Local environment (the machine that runs the installer)
+# ---------------------------------------------------------------------------
+# check_local_env MODE: MODE install (prepare.sh / deploy.sh / install.sh: needs python3 >= 3.9 and bq) or preflight
+# (read-only check: python3 only). Stops BEFORE anything is created with what is missing and how to get it, instead
+# of skipping the preflight (python3) or failing in the middle of the install (bq, old gcloud).
+#   python3 >= 3.9: the preflight and the install report are Python (str.removeprefix is used); the container image
+#                   runs Python 3.12 and the test suite runs on 3.13; 3.9-3.11 are syntax-compatible but untested.
+#   non-interactive runs (CI, pipes): gcloud prompts are disabled so a prompt can never hang the install.
+CAPS_MIN_PYTHON="3.9"
+check_local_env() {
+  local mode="${1:-install}" pyv=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    guide_block tool_missing "python3 not found" "message=python3 not found"
+    guide_stopped_by_blockers
+    die "python3 is required (python3 ${CAPS_MIN_PYTHON} or newer) and was not found. Nothing was created or changed.
+  [안내] python3 가 없어 사전 점검과 설치 리포트를 실행할 수 없습니다. 아무것도 만들지 않았습니다.
+    - 권장: Google Cloud Shell 에서 실행 (python3, gcloud, bq 포함)
+    - 또는 Python ${CAPS_MIN_PYTHON} 이상 설치 후 'python3 --version' 으로 확인하고 다시 실행"
+  fi
+  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    pyv="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+    guide_block tool_missing "python3 ${pyv} is too old" "message=python3 ${pyv} < ${CAPS_MIN_PYTHON}"
+    guide_stopped_by_blockers
+    die "python3 ${CAPS_MIN_PYTHON} or newer is required (found ${pyv:-unknown}). Nothing was created or changed.
+  [안내] python3 버전이 낮습니다(현재 ${pyv:-확인 불가}, 필요 ${CAPS_MIN_PYTHON} 이상). Google Cloud Shell 에서 실행하거나 Python 을 올린 뒤 다시 실행하세요."
+  fi
+  if [[ "$mode" == "install" && "${DRY_RUN:-0}" != "1" ]] && ! command -v bq >/dev/null 2>&1; then
+    guide_block tool_missing "bq not found" "message=bq CLI not found"
+    guide_stopped_by_blockers
+    die "bq CLI is required (it creates the BigQuery dataset and its access entries) and was not found. Nothing was created or changed.
+  [안내] bq 명령이 없습니다(BigQuery 데이터세트 생성·권한 부여에 사용). 아무것도 만들지 않았습니다. 조치:
+    gcloud components install bq        # 패키지 관리자로 설치한 gcloud: sudo apt-get install google-cloud-cli-bq
+  확인: bq version   → 다시 실행"
+  fi
+  if [[ "$mode" == "install" ]] && ! command -v curl >/dev/null 2>&1; then
+    warn "curl not found: Gemini Platform inference request logging cannot be enabled by the installer (the manual command is printed). [안내] curl 이 없어 추론 요청 로깅 자동 활성화를 건너뜁니다."
+  fi
+  if [[ ! -t 0 ]]; then
+    export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+  fi
+  return 0
+}
+
+# check_gcloud_run_flag FLAG: stops with an upgrade hint when this gcloud does not know a 'gcloud run deploy' flag the
+# install needs (read from the local help text: offline, no API call). Old Google Cloud CLI releases reject
+# --no-invoker-iam-check with "unrecognized arguments" in the middle of the install.
+check_gcloud_run_flag() {
+  local flag="$1"
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  local help
+  help="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run deploy --help 2>/dev/null </dev/null || true)"
+  # No help text at all (stubbed or broken gcloud): cannot tell, let the deploy step report it.
+  [[ -n "$help" ]] || return 0
+  if [[ "$help" != *"${flag#--no-}"* ]]; then
+    guide_block tool_missing "gcloud does not support ${flag}" "message=gcloud run deploy does not support ${flag}"
+    guide_stopped_by_blockers
+    die "this Google Cloud CLI does not support --no-invoker-iam-check ('gcloud run deploy ${flag}'), which the install needs under domain restricted sharing. Nothing was deployed yet.
+  [안내] 설치된 gcloud 버전이 낮아 '${flag}' 옵션을 지원하지 않습니다(도메인 제한 공유 환경에서 필요). 조치:
+    gcloud components update            # 패키지 관리자 설치본: sudo apt-get install --only-upgrade google-cloud-cli
+  확인: gcloud run deploy --help | grep -- '${flag#--no-}'   → 같은 명령 다시 실행 (Cloud Shell 은 최신 버전입니다)"
+  fi
+  return 0
 }
 
 # ---------------------------------------------------------------------------

@@ -30,8 +30,8 @@ HELP
 init_defaults
 parse_common_args "$@"
 finalize_args
+check_local_env install
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
-command -v bq >/dev/null || die "bq CLI is required"
 
 run_preflight
 load_project_arrays
