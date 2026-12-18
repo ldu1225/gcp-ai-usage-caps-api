@@ -686,8 +686,9 @@ VERTEX_LOGGING_BODY = '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"
 def vertex_enable_curl(endpoint: str, pid: str) -> str:
     """Copy-paste curl that enables inference request metadata logging on one project (409 = already enabled)."""
     return ("curl -sS -X POST -H \"Authorization: Bearer $(gcloud auth print-access-token)\" "
+            "-H \"X-Goog-User-Project: %s\" "
             "-H \"Content-Type: application/json\" \"%s/projects/%s:setPublisherModelConfig\" -d '%s'"
-            % (endpoint, pid, VERTEX_LOGGING_BODY))
+            % (pid, endpoint, pid, VERTEX_LOGGING_BODY))
 
 
 def vertex_inference_logging_check(run, pid: str) -> dict:

@@ -29,22 +29,70 @@ info() { printf '    %s\n' "$*"; }
 warn() { printf '    warning: %s\n' "$*" >&2; guide_warn_hook "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; guide_error "$*"; exit 1; }
 
-run() {
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry-run] $*"
-  else
-    "$@"
-  fi
+# _is_api_propagation_err FILE: true when FILE holds a transient newly-enabled API propagation error.
+_is_api_propagation_err() {
+  grep -Eqi 'SERVICE_DISABLED|has not been used in project|If you enabled this API recently' "$1" 2>/dev/null
 }
 
-# Like run, but discards the command's stdout when it really runs (the dry-run echo stays visible).
-run_quiet() {
+# _run_retry_exec QUIET CMD...: runs CMD; on transient newly-enabled API propagation errors (SERVICE_DISABLED /
+# "has not been used in project" / "If you enabled this API recently"), retries with linear backoff (10s, 20s, 30s;
+# up to 4 attempts total). Dry-run prints "[dry-run] CMD" untouched.
+_run_retry_exec() {
+  local quiet="$1"
+  shift
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     echo "[dry-run] $*"
-  else
-    "$@" >/dev/null
+    return 0
   fi
+  local can_retry=0
+  if [[ "${1:-}" == "gcloud" && "${2:-} ${3:-}" != "services enable" ]]; then
+    can_retry=1
+  elif [[ "${1:-}" == "bq" ]]; then
+    can_retry=1
+  fi
+  if [[ "$can_retry" != "1" ]]; then
+    if [[ "$quiet" == "1" ]]; then
+      "$@" >/dev/null
+    else
+      "$@"
+    fi
+    return $?
+  fi
+  local max_attempts="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
+  local base_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
+  local attempt=1 rc=0 err delay
+  err="$(mktemp "${TMPDIR:-/tmp}/caps-api-retry.XXXXXX")"
+  while :; do
+    rc=0
+    : >"$err"
+    if [[ "$quiet" == "1" ]]; then
+      "$@" >/dev/null 2>"$err" || rc=$?
+    else
+      "$@" 2>"$err" || rc=$?
+    fi
+    if [[ $rc -eq 0 ]]; then
+      [[ -s "$err" ]] && cat "$err" >&2
+      rm -f "$err"
+      [[ $attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      return 0
+    fi
+    if [[ $attempt -lt $max_attempts ]] && _is_api_propagation_err "$err"; then
+      delay=$((attempt * base_delay))
+      warn "transient API propagation error (SERVICE_DISABLED) on '${1-} ${2-} ${3-}' (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
+      sleep "$delay"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    [[ -s "$err" ]] && cat "$err" >&2
+    rm -f "$err"
+    return "$rc"
+  done
 }
+
+run() { _run_retry_exec 0 "$@"; }
+
+# Like run, but discards the command's stdout when it really runs (the dry-run echo stays visible).
+run_quiet() { _run_retry_exec 1 "$@"; }
 
 # Runs a command quietly (no dry-run echo) and returns its status; used for idempotency probes.
 # Disable gcloud prompts (e.g. "API [compute.googleapis.com] not enabled... enable? (y/N)") and detach stdin
@@ -100,6 +148,8 @@ init_defaults() {
   VPC_EGRESS=""
   WORKER_POOL=""
   PREBUILT_IMAGE=""
+  FORCE_REBUILD="${FORCE_REBUILD:-0}"
+  [[ "$FORCE_REBUILD" == "true" ]] && FORCE_REBUILD=1
   KMS_KEY=""
   DATASET_KMS_KEY=""
   QUOTA_CONTACT_EMAIL=""
@@ -158,6 +208,8 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --mode manual|auto            Default cap enforcement mode           --no-realtime  No Pub/Sub pipeline
   --vpc-network N --vpc-subnet S [--vpc-egress all-traffic|private-ranges-only]
   --worker-pool projects/P/locations/R/workerPools/W   --image IMAGE (prebuilt, skip build)
+  --rebuild                     Force rebuilding the container image even when an image for this clean git commit
+                                already exists in Artifact Registry (env FORCE_REBUILD=1)
   --kms-key auto|projects/P/locations/L/keyRings/R/cryptoKeys/K
                                 CMEK (gcp.restrictNonCmekServices): encrypt the dataset, buckets, secret, Artifact
                                 Registry repository, Pub/Sub topic and Cloud Run service/job with Cloud KMS. "auto"
@@ -216,6 +268,7 @@ parse_common_args() {
       --vpc-egress) need_value "$@"; VPC_EGRESS="$2"; shift 2 ;;
       --worker-pool) need_value "$@"; WORKER_POOL="$2"; shift 2 ;;
       --image) need_value "$@"; PREBUILT_IMAGE="$2"; shift 2 ;;
+      --rebuild) FORCE_REBUILD=1; shift ;;
       --kms-key) need_value "$@"; KMS_KEY="$2"; shift 2 ;;
       --dataset-kms-key) need_value "$@"; DATASET_KMS_KEY="$2"; shift 2 ;;
       --quota-contact-email) need_value "$@"; QUOTA_CONTACT_EMAIL="$2"; shift 2 ;;
@@ -318,6 +371,9 @@ finalize_args() {
     || die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
   [[ -z "$DATASET_KMS_KEY" || -n "$KMS_KEY" ]] || die "--dataset-kms-key needs --kms-key"
   HUB="$PROJECT_ID"
+  # Pin gcloud's active project for all subprocesses so a stale gcloud config default project cannot interfere with
+  # global/organization API calls (Access Context Manager, Org Policy, Vertex AI global endpoint, etc.).
+  export CLOUDSDK_CORE_PROJECT="$HUB"
   if [[ -n "$WORKER_POOL" && "$WORKER_POOL" != projects/* ]]; then
     WORKER_POOL="projects/${HUB}/locations/${REGION}/workerPools/${WORKER_POOL}"
   fi
@@ -453,7 +509,9 @@ check_existing_deployment() {
   [[ "$here" == "1" && -n "$mine" ]] || return 0
   image="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
       --format='value(spec.template.spec.containers[0].image)' </dev/null 2>/dev/null | head -n 1 || true)"
-  running="$(printf '%s' "$image" | sed -n 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9]\{8\}-[0-9]\{6\}$/\1/p')"
+  running="$(printf '%s' "$image" | sed -n \
+    -e 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9]\{8\}-[0-9]\{6\}$/\1/p' \
+    -e 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9a-f]\{7,12\}$/\1/p' | head -n 1)"
   [[ -n "$running" ]] || return 0
   if python3 - "$running" "$mine" <<'PYVER' 2>/dev/null
 import re, sys
@@ -558,8 +616,8 @@ load_preflight_env() {
 }
 
 preflight_args() {
-  local -a args=(--project "$HUB" --region "$REGION" --dataset "$DATASET" --service-name "$SERVICE_NAME"
-                 --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT")
+  local -a args=(--project "$HUB" --quota-project "$HUB" --region "$REGION" --dataset "$DATASET"
+                 --service-name "$SERVICE_NAME" --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT")
   [[ -n "$DATASET_LOCATION" ]] && args+=(--dataset-location "$DATASET_LOCATION")
   [[ -n "$KMS_KEY" ]] && args+=(--kms-key "$KMS_KEY")
   [[ -n "$MANAGED_PROJECTS" ]] && args+=(--managed-projects "$MANAGED_PROJECTS")
@@ -887,11 +945,13 @@ grant_billing_account_role() {  # grant_billing_account_role BILLING_ACCOUNT MEM
   if command -v python3 >/dev/null; then
     local token
     token="$(gcloud auth print-access-token 2>/dev/null || true)"
-    if [[ -n "$token" ]] && BILLING_ACCESS_TOKEN="$token" python3 - "$acct" "$member" "$role" <<'PY'
+    if [[ -n "$token" ]] && BILLING_ACCESS_TOKEN="$token" HUB_QUOTA_PROJECT="${HUB:-}" python3 - "$acct" "$member" "$role" <<'PY'
 import json, os, sys, urllib.error, urllib.request
 acct, member, role = sys.argv[1], sys.argv[2], sys.argv[3]
 base = "https://cloudbilling.googleapis.com/v1/billingAccounts/" + acct
 hdrs = {"Authorization": "Bearer " + os.environ["BILLING_ACCESS_TOKEN"], "Content-Type": "application/json"}
+if os.environ.get("HUB_QUOTA_PROJECT"):
+    hdrs["X-Goog-User-Project"] = os.environ["HUB_QUOTA_PROJECT"]
 try:
     with urllib.request.urlopen(urllib.request.Request(base + ":getIamPolicy", headers=hdrs), timeout=20) as r:
         pol = json.loads(r.read().decode("utf-8"))
@@ -1266,9 +1326,9 @@ enable_vertex_inference_logging() {
   local project="$1" fetch_url set_url token out code
   fetch_url="${VERTEX_LOGGING_ENDPOINT}/projects/${project}:fetchPublisherModelConfig"
   set_url="${VERTEX_LOGGING_ENDPOINT}/projects/${project}:setPublisherModelConfig"
-  local manual="curl -sS -X POST -H \"Authorization: Bearer \$(gcloud auth print-access-token)\" -H \"Content-Type: application/json\" \"${set_url}\" -d '${VERTEX_LOGGING_BODY}'"
+  local manual="curl -sS -X POST -H \"Authorization: Bearer \$(gcloud auth print-access-token)\" -H \"X-Goog-User-Project: ${project}\" -H \"Content-Type: application/json\" \"${set_url}\" -d '${VERTEX_LOGGING_BODY}'"
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry-run] curl -sS -X GET -H \"Authorization: Bearer \$(gcloud auth print-access-token)\" \"${fetch_url}\"  # skip when inferenceEventLoggingConfig.state=ENABLED"
+    echo "[dry-run] curl -sS -X GET -H \"Authorization: Bearer \$(gcloud auth print-access-token)\" -H \"X-Goog-User-Project: ${project}\" \"${fetch_url}\"  # skip when inferenceEventLoggingConfig.state=ENABLED"
     echo "[dry-run] ${manual}  # setPublisherModelConfig (409 = already enabled)"
     return 0
   fi
@@ -1277,7 +1337,7 @@ enable_vertex_inference_logging() {
   [[ -n "$token" ]] || { warn "no access token (gcloud auth print-access-token); enable on ${project} manually: ${manual}"; return 0; }
   out="$(mktemp)"
   code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 30 -H "Authorization: Bearer ${token}" \
-    -H "x-goog-user-project: ${project}" "$fetch_url" 2>/dev/null || echo 000)"
+    -H "X-Goog-User-Project: ${project}" "$fetch_url" 2>/dev/null || echo 000)"
   if [[ "$code" == "200" ]] && grep -Eq '"state"[[:space:]]*:[[:space:]]*"ENABLED"' "$out"; then
     rm -f "$out"
     info "${project}: Gemini Platform inference request metadata logging already ENABLED"
@@ -1286,7 +1346,7 @@ enable_vertex_inference_logging() {
   local try
   for try in 1 2 3 4 5 6; do
     code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
-      -H "x-goog-user-project: ${project}" -H "Content-Type: application/json" "$set_url" -d "$VERTEX_LOGGING_BODY" 2>/dev/null || echo 000)"
+      -H "X-Goog-User-Project: ${project}" -H "Content-Type: application/json" "$set_url" -d "$VERTEX_LOGGING_BODY" 2>/dev/null || echo 000)"
     # Just enabled by this installer (hub or spoke auto-enabled in step 5): for a minute or two the API answers 403
     # either SERVICE_DISABLED or a plain PERMISSION_DENIED for setPublisherModelConfig even for an Owner (seen live on
     # a new project). Retry on any 403 when just enabled, otherwise only on the service-disabled wording.
@@ -1431,6 +1491,19 @@ bucket_name() {
   fi
   hash="$(printf '%s' "$name" | cksum | awk '{print $1}')"
   printf '%s-%s' "${name:0:$((62 - ${#hash}))}" "$hash"
+}
+
+# git_clean_short_sha DIR -> prints short commit SHA (7-12 hex chars) ONLY when DIR is a clean git checkout
+# (no staged/unstaged changes and no non-ignored untracked files); prints nothing for tarballs or dirty trees.
+git_clean_short_sha() {
+  local dir="${1:-$ROOT_DIR}" sha status
+  command -v git >/dev/null 2>&1 || return 0
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  status="$(git -C "$dir" status --porcelain 2>/dev/null || true)"
+  [[ -z "$status" ]] || return 0
+  sha="$(git -C "$dir" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  [[ "$sha" =~ ^[0-9a-f]{7,12}$ ]] && printf '%s' "$sha"
+  return 0
 }
 
 cloud_build_image() {
@@ -1648,7 +1721,9 @@ _project_number() { gcloud projects describe "$1" --format='value(projectNumber)
 
 # _ensure_service_identity PROJECT_NUMBER SERVICE: creates the Google-managed service agent (idempotent).
 _ensure_service_identity() {
-  curl -sS -o /dev/null --max-time 60 -X POST -H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)" \
+  local -a hdrs=(-H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)")
+  [[ -n "${HUB:-}" ]] && hdrs+=(-H "X-Goog-User-Project: ${HUB}")
+  curl -sS -o /dev/null --max-time 60 -X POST "${hdrs[@]}" \
     "https://serviceusage.googleapis.com/v1beta1/projects/$1/services/$2:generateServiceIdentity" >/dev/null 2>&1 || true
 }
 

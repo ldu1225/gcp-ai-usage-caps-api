@@ -129,7 +129,12 @@ class WS102WS103WS105WS106InstallGuideTests(unittest.TestCase):
                  "title_ko": "Cloud Quotas API 접근", "title_en": "Cloud Quotas API", "detail": "denied",
                  "remediation": {"commands": []}, "auto_fixable": True},
             ]}],
-            "cross_project": [],
+            "cross_project": [
+                {"id": "iam.deployer.org_permissions", "category": "iam", "status": "info", "project": "organizations/123",
+                 "title_ko": "설치 실행 계정 조직 권한", "title_en": "Deployer organization permissions",
+                 "detail": "can grant org roles", "remediation": {"commands": []}, "auto_fixable": False,
+                 "data": {"org_id": "123", "can_grant_org_roles": True, "probe_only": True}},
+            ],
             "summary": {"pass": 0, "warn": 3, "fail": 1, "skip": 0, "info": 0, "blocking": 1, "blocking_unfixable": 0},
             "overall": "ready_with_warnings",
             "adaptations": {"drs": True},

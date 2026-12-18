@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.0" src="https://img.shields.io/badge/API-1.7.0-1A73E8">
+  <img alt="API 1.7.1" src="https://img.shields.io/badge/API-1.7.1-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -519,7 +519,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 - **조직이 없는 프로젝트**: IAM Deny 차단과 조직 정책 기반 모델 거버넌스는 동작할 수 없습니다(`roles/iam.denyAdmin`, `roles/orgpolicy.policyAdmin`은 조직에서만 부여 가능하고, 해당 권한은 커스텀 역할에 넣을 수 없으며 Owner에도 없습니다). 사전 점검이 이를 알리고 설치 스크립트가 `ENFORCEMENT_BACKEND=notify_only`를 자동 선택합니다. 사용량·캡·알림·웹훅·허브 그룹은 동작하며, 차단은 기록·통지만 되고 강제되지 않습니다. Google 그룹 동기화에는 Google Workspace / Cloud Identity가 필요합니다.
 - **결제 계정**: 허브에 결제 계정이 연결되어 있어야 합니다. 없으면 사전 점검이 아무것도 만들기 전에 멈추고 정확한 `gcloud billing projects link HUB --billing-account=ID` 명령(볼 수 있는 열린 결제 계정이 하나면 그 ID 포함)을 출력합니다.
 - **서비스 계정도 캡 대상으로**: 기본값은 사람(사용자) 계정만 캡 대상입니다. 서비스 계정 호출에도 한도·차단을 걸려면 `SERVICE_ACCOUNT_SUBJECTS=true`로 설치하세요.
-- 설치가 중간에 멈추면 원인을 고친 뒤 **같은 명령을 다시 실행**하면 이어서 완료됩니다.
+- 설치가 중간에 멈추면 원인을 고친 뒤 **같은 명령을 다시 실행**하면 이어서 완료됩니다. 깨끗한 git 체크아웃의 동일 커밋 이미지가 Artifact Registry에 이미 있으면 재빌드를 생략하고 재사용합니다(강제 재빌드: `--rebuild` 또는 `FORCE_REBUILD=1`).
 
 > [!WARNING]
 > `roles/orgpolicy.policyAdmin`(모델 정책 쓰기)과 `roles/iam.denyAdmin`(차단)은 **조직 수준에서만 부여할 수 있습니다.** `--grant-org-roles`를 쓰거나 출력되는 명령을 조직 관리자에게 전달하세요. Google Group 동기화에는 Google 관리 콘솔의 Groups Reader 역할이 별도로 필요합니다([4장](#4-그룹-groups)).
@@ -527,7 +527,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.7.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.0/scripts/install.sh) \
+CAPS_API_REF=v1.7.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.1/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -641,7 +641,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.7.0, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.7.1, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|

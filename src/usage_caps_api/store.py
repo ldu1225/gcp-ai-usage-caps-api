@@ -183,7 +183,7 @@ class GcsBackend:
         try:
             content, headers = self.gcp.request(
                 "GET", url, quota_project=self.quota_project_fn(),
-                params={"alt": "media"}, expect_json=False,
+                params={"alt": "media"}, expect_json=False, allow_not_found=True,
             )
         except GcpError as err:
             if err.kind == "not_found":
@@ -205,7 +205,7 @@ class GcsBackend:
             urllib.parse.quote(self.bucket, safe=""), urllib.parse.quote(obj, safe=""))
         try:
             meta, _ = self.gcp.request("GET", url, quota_project=self.quota_project_fn(),
-                                       params={"fields": "generation"})
+                                       params={"fields": "generation"}, allow_not_found=True)
         except GcpError as err:
             if err.kind == "not_found":
                 return 0

@@ -660,9 +660,39 @@ def _unesc(s: str) -> str:
     return _ESC_RE.sub(lambda m: {"\\": "\\", "t": "\t", "n": "\n"}[m.group(1)], s)
 
 
+def _truncate_word(text: str, limit: int) -> str:
+    """Truncates TEXT to at most LIMIT chars on a word boundary with '…' (never chops mid-word)."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    cut = s[:max(1, limit - 1)]
+    sp = cut.rfind(" ")
+    if sp >= limit // 2:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:(/-") + "…"
+
+
+def _trim_detail(text: str, limit: int = 500) -> str:
+    """Cleanly trims warning/unverified detail text on a word boundary, preserving any Korean '[안내]' summary."""
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    guide_idx = s.find("[안내]")
+    if guide_idx > 0:
+        guide_part = s[guide_idx:]
+        if len(guide_part) >= limit - 40:
+            return _truncate_word(guide_part, limit)
+        eng_budget = limit - len(guide_part) - 1
+        if eng_budget >= 40:
+            return _truncate_word(s[:guide_idx].rstrip(), eng_budget) + " " + guide_part
+        return guide_part
+    return _truncate_word(s, limit)
+
+
 def load_state(state_dir: str) -> dict:
     st = {"meta": {}, "ctx": {}, "args": [], "auto": [], "warn": [], "blocks": [], "errors": [], "steps": [],
-          "cmds": [], "stopped": False, "changes": False, "log_tail": [], "pfjson": [], "pfjson_post": []}
+          "cmds": [], "stopped": False, "changes": False, "log_tail": [], "pfjson": [], "pfjson_post": [],
+          "org_grant_capable": None}
     path = os.path.join(state_dir, "events.tsv")
     if os.path.exists(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -772,14 +802,31 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
     unverified = st.setdefault("unverified", [])
     for pid, c in items:
         status = c.get("status")
-        title = c.get("title_ko") or c.get("title_en") or c.get("id")
-        if status == "skip" and not auto_only and not (c.get("data") or {}).get("not_applicable"):
-            u = "%s (@%s, %s): %s" % (title, pid, c.get("id"), (c.get("detail") or "")[:240])
+        cid = str(c.get("id") or "")
+        title = c.get("title_ko") or c.get("title_en") or cid
+        data = c.get("data") or {}
+        if cid == "iam.deployer.org_permissions" and not post_install:
+            if "can_grant_org_roles" in data:
+                if data["can_grant_org_roles"] is True:
+                    if st.get("org_grant_capable") is not False:
+                        st["org_grant_capable"] = True
+                elif data["can_grant_org_roles"] is False:
+                    st["org_grant_capable"] = False
+            elif status == "pass":
+                if st.get("org_grant_capable") is not False:
+                    st["org_grant_capable"] = True
+            elif status == "fail":
+                st["org_grant_capable"] = False
+            elif status == "warn" and "has no effect" in str(c.get("detail") or "").lower():
+                st["org_grant_capable"] = False
+        if status == "skip" and not auto_only and not data.get("not_applicable"):
+            scope_prefix = ("@%s, " % pid) if pid else ""
+            u = "%s (%s%s): %s" % (title, scope_prefix, cid, _trim_detail(c.get("detail") or "", 500))
             if u not in unverified:
                 unverified.append(u)
             continue
         if status in ("fail", "warn") and install_mode and c.get("auto_fixable"):
-            if still_open and (pid, str(c.get("id") or "")) in still_open:
+            if still_open and (pid, cid) in still_open:
                 continue
             msg = ("사전 점검 '%s' (@%s): 설치 시 자동 처리 예정" if is_preflight else
                    "사전 점검 '%s' (@%s): 설치 스크립트가 자동으로 조치") % (title, pid)
@@ -789,18 +836,17 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
         if auto_only:
             continue
         if status == "fail" and c.get("blocking", True):
-            gid = catalog_for_check(str(c.get("id") or ""))
+            gid = catalog_for_check(cid)
             params = params_from_check(c, pid)
-            data = c.get("data") or {}
             if gid == "caller_missing_roles":
                 roles = data.get("missing_roles") or data.get("roles") or []
                 if roles:
                     params["roles"] = " ".join(str(r) for r in roles)
-            st["blocks"].append({"id": gid, "detail": "%s @%s (%s) - %s" % (title, pid, c.get("id"), c.get("detail") or ""),
+            st["blocks"].append({"id": gid, "detail": "%s @%s (%s) - %s" % (title, pid, cid, c.get("detail") or ""),
                                  "params": params,
                                  "commands": list((c.get("remediation") or {}).get("commands") or [])})
         elif status == "warn":
-            w = "%s (@%s): %s" % (title, pid, (c.get("detail") or "")[:240])
+            w = "%s (@%s): %s" % (title, pid, _trim_detail(c.get("detail") or "", 500))
             if w not in st["warn"]:
                 st["warn"].append(w)
     if not post_install:
@@ -820,8 +866,24 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
 _CONSTRAINT_RE = re.compile(r"(?<![A-Za-z])constraints/([A-Za-z0-9_.]+)")
 _CUSTOM_CONSTRAINT_RE = re.compile(r"(?:customConstraints/|constraints/)(custom\.[A-Za-z0-9_.]+)")
 _PERM_RE = re.compile(r"(?:Permission|permission)\s+['\"]?([a-z][a-zA-Z0-9]*\.[a-zA-Z0-9.]+)['\"]?")
-_API_RE = re.compile(r"([a-z0-9-]+\.googleapis\.com)")
+_API_RE = re.compile(r"\b([a-z0-9][a-z0-9-]*\.googleapis\.com)\b")
+_ERRORINFO_SERVICE_RE = re.compile(
+    r"(?:['\"]?service['\"]?\s*:\s*['\"]?)([a-z0-9][a-z0-9-]*\.googleapis\.com)(?:['\"]?)"
+)
+_ACTIVATION_URL_API_RE = re.compile(r"apis/api/([a-z0-9][a-z0-9-]*\.googleapis\.com)\b")
+_NON_SERVICE_HOSTS = frozenset({
+    "type.googleapis.com",
+    "console.developers.google.com",
+    "developers.google.com",
+    "googleapis.com",
+    "www.googleapis.com",
+    "oauth2.googleapis.com",
+})
 _BUILD_URL_RE = re.compile(r"https://console\.cloud\.google\.com/cloud-build/builds[^\s'\"\])]*")
+_STEP_LINE_RE = re.compile(r"^\s*==>\s+")
+_TOOL_ERROR_START_RE = re.compile(r"^\s*(?:ERROR:|\*\s*ERROR:)")
+_DIE_ERROR_START_RE = re.compile(r"^\s*error:")
+_FAIL_START_RE = re.compile(r"^\s*(?:ERROR:|error:|\*\s*ERROR:)")
 
 RULES = [
     ("caps_api_key_rejected", re.compile(r"Caps API refused the key|invalid_api_key", re.I)),
@@ -870,15 +932,83 @@ _ERRLINE_RE = re.compile(r"\bERROR\b|^\s*error:|\bFAILED\b|PERMISSION_DENIED|den
                          r"SERVICE_DISABLED|not enabled|RESOURCE_EXHAUSTED|\b(403|409|412|429)\b", re.I)
 
 
+def _valid_api_service(name: str) -> bool:
+    s = str(name or "").strip().lower()
+    if not s or s in _NON_SERVICE_HOSTS or not s.endswith(".googleapis.com"):
+        return False
+    prefix = s[:-len(".googleapis.com")]
+    return bool(prefix and "." not in prefix and re.fullmatch(r"[a-z0-9][a-z0-9-]*", prefix))
+
+
+def _extract_api_services(text: str) -> list:
+    """Extracts GCP API service names from error text, prioritizing ErrorInfo.metadata.service and
+    activation URLs (apis/api/<svc>) and filtering out non-service hosts such as type.googleapis.com."""
+    text = str(text or "")
+    found = []
+    for rx in (_ERRORINFO_SERVICE_RE, _ACTIVATION_URL_API_RE):
+        for m in rx.finditer(text):
+            svc = m.group(1).lower()
+            if _valid_api_service(svc) and svc not in found:
+                found.append(svc)
+    if found:
+        return found[:6]
+    cleaned = re.sub(r"['\"]?@type['\"]?\s*:\s*['\"]?[^\s'\",}]+", " ", text)
+    for m in _API_RE.finditer(cleaned):
+        svc = m.group(1).lower()
+        if _valid_api_service(svc) and svc not in found:
+            found.append(svc)
+    return found[:6]
+
+
+def _last_step_lines(lines: list) -> list:
+    """Returns the slice of log_tail starting at the last '==> ...' step header."""
+    if not lines:
+        return []
+    step_idx = 0
+    for idx, ln in enumerate(lines):
+        if _STEP_LINE_RE.match(ln):
+            step_idx = idx
+    return lines[step_idx:]
+
+
+def _failing_log_scope(lines: list) -> list:
+    """Narrows log_tail to the failing command's error detail (after the last step header and, when present,
+    preferring the last tool ERROR: / * ERROR: block over a trailing script die 'error:' line) so earlier
+    unrelated steps/APIs are never scraped."""
+    scoped = _last_step_lines(lines)
+    if not scoped:
+        return []
+    tool_err_idx = None
+    die_err_idx = None
+    for idx, ln in enumerate(scoped):
+        if _TOOL_ERROR_START_RE.match(ln):
+            tool_err_idx = idx
+        elif _DIE_ERROR_START_RE.match(ln):
+            die_err_idx = idx
+    if tool_err_idx is not None:
+        return scoped[tool_err_idx:]
+    if die_err_idx is not None:
+        return scoped[die_err_idx:]
+    return scoped
+
+
 def classify_lines(lines):
-    """Classifies the error lines of a log (the last one that matches a rule wins): informational lines that merely
-    mention a constraint or a service (preflight [OK] lines, hints) never decide the class."""
+    """Classifies the error lines of a log (the last one that matches a rule wins; within the same block, a
+    specific root cause beats a generic wrapper like permission_denied or cloud_build_failed): informational
+    lines that merely mention a constraint or a service (preflight [OK] lines, hints) never decide the class."""
     err = [ln for ln in lines if _ERRLINE_RE.search(ln) and not re.match(r"^\s*(\[OK\]|\[자동\]|warning:)", ln)]
+    block_text = "\n".join(lines)
+    fallback = None
     for ln in reversed(err[-15:]):
         gid, params = classify(ln)
         if gid not in ("unknown", "invalid_input"):
-            return gid, params
-    return "unknown", {}
+            for k, v in extract_params(gid, block_text).items():
+                params.setdefault(k, v)
+            if gid in SPECIFIC_IDS:
+                return gid, params
+            if fallback is None:
+                fallback = (gid, params)
+    return fallback if fallback is not None else ("unknown", {})
 
 
 GENERIC_IDS = {"unknown", "cloud_build_failed", "permission_denied", "iam_propagation"}
@@ -912,12 +1042,9 @@ def extract_params(gid: str, text: str) -> dict:
     if m:
         p["permission"] = m.group(1)
     if gid in ("api_not_enabled", "required_api_denied"):
-        apis = []
-        for a in _API_RE.findall(text):
-            if a not in apis:
-                apis.append(a)
+        apis = _extract_api_services(text)
         if apis:
-            p["apis"] = " ".join(apis[:6])
+            p["apis"] = " ".join(apis)
     m = _BUILD_URL_RE.search(text)
     if m:
         p["log_url"] = m.group(0)
@@ -1030,17 +1157,36 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
     intended = str(exit_code) == str(st["meta"].get("exit_intended", "")) or (mode == "preflight" and exit_code in (1, 2))
     if exit_code not in (0,) and not st["stopped"] and not intended:
         err_text = "\n".join(st["errors"][-3:])
-        tail_text = "\n".join(st["errors"] + st["cmds"][-2:] + st["log_tail"])
+        step_lines = _last_step_lines(st["log_tail"])
+        scoped_lines = _failing_log_scope(st["log_tail"])
+        scoped_text = "\n".join(st["errors"][-3:] + scoped_lines)
         gid, params = classify(err_text)
-        gid2, params2 = classify_lines(st["log_tail"])
+        gid2, params2 = classify_lines(scoped_lines)
+        if gid2 == "unknown":
+            gid2, params2 = classify_lines(step_lines)
+        if gid2 == "unknown":
+            gid2, params2 = classify_lines(st["log_tail"])
         # A generic stop message ("container build failed", a raw gcloud error) with a more specific cause in the
         # output (VPC-SC, organization policy, quota, billing, disabled API) is reported as that cause.
         if gid == "unknown" and gid2 != "unknown" or (gid in GENERIC_IDS and gid2 in SPECIFIC_IDS):
             gid, params = gid2, params2
-        for k, v in extract_params(gid, tail_text).items():
+        # Scope parameter extraction to the failing command's error detail so unrelated earlier APIs/steps are not
+        # scraped into remediation commands (P0-3). Only fall back to full log_tail for Cloud Build log URLs.
+        for k, v in extract_params(gid, scoped_text).items():
             params.setdefault(k, v)
+        if "log_url" not in params:
+            m_url = _BUILD_URL_RE.search("\n".join(st["log_tail"]))
+            if m_url:
+                params["log_url"] = m_url.group(0)
         if gid not in {b["id"] for b in raw_blocks}:
-            msg = (st["errors"][-1] if st["errors"] else (st["cmds"][-1] if st["cmds"] else "exit %d" % exit_code))
+            if st["errors"]:
+                msg = st["errors"][-1]
+            elif scoped_lines and _FAIL_START_RE.match(scoped_lines[0]):
+                msg = "\n".join(scoped_lines[:12])
+            elif st["cmds"]:
+                msg = st["cmds"][-1]
+            else:
+                msg = "exit %d" % exit_code
             params.setdefault("message", mask(msg.splitlines()[0] if msg else "")[:300])
             raw_blocks.append({"id": gid, "detail": msg, "params": params})
 
@@ -1096,6 +1242,13 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
 
     resume = resume_commands(st, product, items)
     progress = progress_of(st, exit_code, mode, product, ctx, lang)
+    auto_items = [mask(a) for a in st["auto"]]
+    if progress.get("created") == "none" and mode not in ("preflight", "dry-run"):
+        auto_items = [
+            a.replace("설치 스크립트가 자동으로 조치", "설치 시 자동 처리 예정")
+             .replace("사전 점검 자동 대응:", "사전 점검 자동 대응 예정:")
+            for a in auto_items
+        ]
     model = {
         "schema": SCHEMA,
         "product": product,
@@ -1109,7 +1262,7 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
         "context": {k: mask(v) for k, v in ctx.items() if k in (
             "project", "projects", "project_number", "region", "dataset_location", "account", "caps_url",
             "caps_project", "service", "org_id", "managed_projects")},
-        "auto": [mask(a) for a in st["auto"]],
+        "auto": auto_items,
         "warnings": [mask(w) for w in warnings],
         "unverified": [mask(u) for u in st.get("unverified") or []],
         "blockers": items,
@@ -1175,17 +1328,20 @@ def progress_of(st, exit_code, mode, product, ctx, lang):
 def resume_commands(st: dict, product: str, items: list) -> dict:
     pinfo = PRODUCTS.get(product, PRODUCTS["acp"])
     entry = st["meta"].get("entry") or "install"
+    mode = st["meta"].get("mode") or "install"
     root = st["meta"].get("root") or pinfo["install_dir"]
     args = list(st["args"])
     install_args = [a for a in args if a not in ("--preflight-only", "--dry-run")]
-    # WS1-03 / WS1-06: Caps follow-up commands pin the release ref and include --grant-org-roles (unless notify_only).
-    # Live finding: when this very run showed that the installer account cannot set the organization IAM policy, the
-    # follow-up command must not carry --grant-org-roles (it would stop at the same blocker again; the guidance says
-    # to install without it and hand the printed organization commands to an organization administrator).
-    no_org_rights = any(str(it.get("id") or "") == "caller_missing_org_roles" for it in items)
+    # P0-2: never recommend --grant-org-roles when the caller lacks organization IAM permissions, when org
+    # permissions could not be verified, or when the user explicitly ran install/deploy without --grant-org-roles.
+    no_org_rights = (
+        any(str(it.get("id") or "") == "caller_missing_org_roles" for it in items)
+        or st.get("org_grant_capable") is False
+    )
     if no_org_rights:
         install_args = [a for a in install_args if a != "--grant-org-roles"]
-    if product == "caps" and "--grant-org-roles" not in install_args and not no_org_rights:
+    if (product == "caps" and mode == "preflight" and "--grant-org-roles" not in install_args
+            and not no_org_rights and st.get("org_grant_capable") is True):
         notify_only = False
         for i, a in enumerate(install_args):
             if a == "--enforcement-backend" and i + 1 < len(install_args) and install_args[i + 1] == "notify_only":
@@ -1222,6 +1378,39 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     return out
 
 
+def _format_scope_target(targets: list, hub_project: str, lang: str = "ko") -> tuple:
+    """(subject_scope, body_scope) labelling organizations/<ID> as 조직/organization instead of 프로젝트/project."""
+    ko = lang == "ko"
+    clean = [str(t) for t in targets if t]
+    if not clean and hub_project:
+        clean = [hub_project]
+    joined = ", ".join(clean)
+    if clean and all(t.startswith("organizations/") for t in clean):
+        if ko:
+            hub_part = (" (허브 프로젝트: %s)" % hub_project) if hub_project else ""
+            lbl = "조직: %s%s" % (joined, hub_part)
+            return lbl, lbl
+        hub_part = (" (hub project: %s)" % hub_project) if hub_project else ""
+        return "organization: %s%s" % (joined, hub_part), "organization %s%s" % (joined, hub_part)
+    if clean and all(t.startswith("folders/") for t in clean):
+        if ko:
+            hub_part = (" (허브 프로젝트: %s)" % hub_project) if hub_project else ""
+            lbl = "폴더: %s%s" % (joined, hub_part)
+            return lbl, lbl
+        hub_part = (" (hub project: %s)" % hub_project) if hub_project else ""
+        return "folder: %s%s" % (joined, hub_part), "folder %s%s" % (joined, hub_part)
+    if clean and all(t.startswith("billingAccounts/") for t in clean):
+        if ko:
+            hub_part = (" (허브 프로젝트: %s)" % hub_project) if hub_project else ""
+            lbl = "결제 계정: %s%s" % (joined, hub_part)
+            return lbl, lbl
+        hub_part = (" (hub project: %s)" % hub_project) if hub_project else ""
+        return "billing account: %s%s" % (joined, hub_part), "billing account %s%s" % (joined, hub_part)
+    if ko:
+        return "프로젝트: %s" % joined, "프로젝트 %s" % joined
+    return "project: %s" % joined, "project %s" % joined
+
+
 def mail_drafts(items, ctx, product_name, progress, lang):
     ko = lang == "ko"
     by_owner = {}
@@ -1238,11 +1427,12 @@ def mail_drafts(items, ctx, product_name, progress, lang):
             continue
         label = owner_label(owner, lang)
         projects = sorted({it["project"] for it in group if it["project"]}) or [project]
+        subj_scope, body_scope = _format_scope_target(projects, project, lang)
         if ko:
-            subject = "[요청] %s 설치를 위한 %s 조치 요청 (프로젝트: %s)" % (product_name, label, ", ".join(projects))
+            subject = "[요청] %s 설치를 위한 %s 조치 요청 (%s)" % (product_name, label, subj_scope)
             lines = ["%s님, 안녕하세요." % label, "",
-                     "%s 설치 작업(프로젝트 %s%s) 중 아래 %d건은 %s 권한이 필요해 진행하지 못했습니다. 조치를 부탁드립니다."
-                     % (product_name, ", ".join(projects), (", %s" % ctx["region"]) if ctx.get("region") else "",
+                     "%s 설치 작업(%s%s) 중 아래 %d건은 %s 권한이 필요해 진행하지 못했습니다. 조치를 부탁드립니다."
+                     % (product_name, body_scope, (", %s" % ctx["region"]) if ctx.get("region") else "",
                         len(group), label),
                      "(%s)" % progress.get("text", ""), ""]
             for i, it in enumerate(group, 1):
@@ -1259,11 +1449,10 @@ def mail_drafts(items, ctx, product_name, progress, lang):
             lines += ["조치가 끝나면 회신 부탁드립니다. 회신을 받는 대로 같은 설치 명령을 다시 실행하겠습니다.", "",
                       "감사합니다.", "설치 담당: %s" % (account or "<설치 담당자>")]
         else:
-            subject = "[Request] %s install: action needed from %s (project: %s)" % (product_name, label,
-                                                                                    ", ".join(projects))
+            subject = "[Request] %s install: action needed from %s (%s)" % (product_name, label, subj_scope)
             lines = ["Hello %s," % label, "",
-                     "While installing %s in project %s, the %d item(s) below need your permissions. Could you take "
-                     "care of them?" % (product_name, ", ".join(projects), len(group)), "(%s)" % progress.get("text", ""),
+                     "While installing %s in %s, the %d item(s) below need your permissions. Could you take "
+                     "care of them?" % (product_name, body_scope, len(group)), "(%s)" % progress.get("text", ""),
                      ""]
             for i, it in enumerate(group, 1):
                 lines += ["%d. %s" % (i, it["title"]), "   - Cause: %s" % it["cause"], "   - Impact: %s" % it["impact"],
@@ -1277,6 +1466,15 @@ def mail_drafts(items, ctx, product_name, progress, lang):
                       account or "<installer>"]
         mails.append({"owner": owner, "owner_label": label, "subject": mask(subject), "body": mask("\n".join(lines))})
     return mails
+
+
+def _auto_label(m: dict, lang: str = "ko") -> str:
+    ko = lang == "ko"
+    if m.get("mode") in ("preflight", "dry-run"):
+        return "자동 처리 예정" if ko else "Will be handled automatically"
+    if (m.get("progress") or {}).get("created") == "none":
+        return "설치 시 자동으로 처리할 것" if ko else "Will be handled automatically on install"
+    return "자동으로 처리한 것" if ko else "Handled automatically"
 
 
 # ------------------------------------------------------------------------------------------------- rendering
@@ -1296,8 +1494,7 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
     out += ["| %s | %s |" % (T("항목", "Field"), T("값", "Value")), "|---|---|"]
     out += ["| %s | %s |" % (k, (v or "-").replace("|", "/")) for k, v in rows]
     out.append("")
-    auto_label = (T("자동 처리 예정", "Will be handled automatically") if m["mode"] in ("preflight", "dry-run")
-                  else T("자동으로 처리한 것", "Handled automatically"))
+    auto_label = _auto_label(m, lang)
     out.append("## 1. %s" % T("한눈에 보기", "Summary"))
     out.append("")
     out.append("- %s: %d" % (auto_label, len(m["auto"])))
@@ -1345,7 +1542,12 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
             out.append("- **%s**: %s" % (T("영향", "Impact"), it["impact"]))
             out.append("- **%s**: %s" % (T("담당자", "Owner"), it["owner_label"]))
             if it["project"]:
-                out.append("- **%s**: %s" % (T("프로젝트", "Project"), it["project"]))
+                if str(it["project"]).startswith("organizations/"):
+                    hub_p = c.get("project") or ""
+                    val = ("%s (%s: %s)" % (it["project"], T("허브 프로젝트", "hub project"), hub_p)) if hub_p else it["project"]
+                    out.append("- **%s**: %s" % (T("조직", "Organization"), val))
+                else:
+                    out.append("- **%s**: %s" % (T("프로젝트", "Project"), it["project"]))
             out.append("- **%s**:" % T("조치", "Action"))
             out.append("")
             out.append("```bash")
@@ -1464,8 +1666,7 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
     out = ["", bar, "  %s %s: %s" % (m["product_name"], T("설치 결과", "result") if m["mode"] != "preflight"
                                       else T("사전 점검 결과", "preflight"), m["status_text"]), bar]
     if m["auto"]:
-        auto_label = (T("자동 처리 예정", "Will be handled automatically") if m["mode"] in ("preflight", "dry-run")
-                      else T("자동으로 처리한 것", "Handled automatically"))
+        auto_label = _auto_label(m, lang)
         out.append("  %s (%d)" % (auto_label, len(m["auto"])))
         for a in m["auto"][:6]:
             out.append("   · %s" % _short(a))
@@ -1490,7 +1691,7 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
         if m["mails"]:
             out.append("  %s: %s" % (T("담당자별 요청 메일 초안", "Mail drafts"),
                                      ", ".join(x["owner_label"] for x in m["mails"])))
-    out.append("  %s" % m["progress"]["text"][:240])
+    out.append("  %s" % _truncate_word(m["progress"]["text"], 280))
     out.append("  %s:" % rerun_label(m, lang))
     out.append("    %s" % m["resume"]["install"])
     if path:

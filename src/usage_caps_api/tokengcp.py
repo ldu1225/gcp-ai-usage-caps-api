@@ -42,12 +42,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class StaticTokenGcp:
     """Minimal urllib-based REST client with a static (or gcloud-refreshed) OAuth access token."""
 
-    def __init__(self, token: str | None = None, *, max_workers: int = 16, environ=None, gcloud_bin: str | None = None):
+    def __init__(self, token: str | None = None, *, max_workers: int = 16, environ=None, gcloud_bin: str | None = None,
+                 default_quota_project: str = ""):
         self._env = os.environ if environ is None else environ
         self._token = token or self._env.get("GCP_ACCESS_TOKEN") or self._env.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or ""
         self._static = bool(self._token)
         self._token_at = time.monotonic() if self._token else 0.0
         self._gcloud = gcloud_bin or shutil.which("gcloud") or ""
+        self._default_quota_project = str(default_quota_project or "").strip()
         self._lock = threading.Lock()
         self._opener = urllib.request.build_opener(_NoRedirect())
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-q")
@@ -59,9 +61,12 @@ class StaticTokenGcp:
     def _fetch_gcloud_token(self) -> str:
         if not self._gcloud:
             raise GcpError("credentials", message="no GCP_ACCESS_TOKEN and gcloud is not installed")
+        proc_env = dict(self._env)
+        if self._default_quota_project:
+            proc_env["CLOUDSDK_CORE_PROJECT"] = self._default_quota_project
         try:
             res = subprocess.run([self._gcloud, "auth", "print-access-token", "--quiet"], capture_output=True,
-                                 text=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
+                                 text=True, timeout=60, stdin=subprocess.DEVNULL, check=False, env=proc_env)
         except (OSError, subprocess.SubprocessError) as err:
             raise GcpError("credentials", message=type(err).__name__)
         token = (res.stdout or "").strip().splitlines()[-1].strip() if (res.stdout or "").strip() else ""
@@ -89,8 +94,9 @@ class StaticTokenGcp:
 
     # -- REST -----------------------------------------------------------------------
     def request(self, method: str, url: str, *, quota_project: str = "", params=None, json_body=None, data=None,
-                headers=None, timeout: int = 30, expect_json: bool = True):
+                headers=None, timeout: int = 30, expect_json: bool = True, allow_not_found: bool = False):
         """Same contract as gcp.Gcp.request: returns (payload, headers) or raises GcpError."""
+        del allow_not_found  # tokengcp already logs upstream errors at DEBUG level
         check_api_url(url)
         if params:
             query = urllib.parse.urlencode(params, doseq=True)
@@ -104,9 +110,12 @@ class StaticTokenGcp:
             body = data if isinstance(data, bytes) else str(data).encode("utf-8")
         if headers:
             hdrs.update(headers)
+        for existing_key in [k for k in hdrs if k.lower() == "x-goog-user-project"]:
+            hdrs.pop(existing_key, None)
+        eff_quota = str(quota_project or self._default_quota_project or "").strip()
         host = urllib.parse.urlsplit(url).hostname or ""
-        if quota_project and (quota_project, host) not in self._quota_rejected:
-            hdrs["x-goog-user-project"] = quota_project
+        if eff_quota and (eff_quota, host) not in self._quota_rejected:
+            hdrs["X-Goog-User-Project"] = eff_quota
         status, raw, resp_headers = 0, b"", {}
         retried_without_quota = False
         orig_quota_rejected = None
@@ -144,9 +153,9 @@ class StaticTokenGcp:
             if status == 401 and attempt == 1 and self._gcloud:
                 refresh = True
                 continue
-            if status == 403 and "x-goog-user-project" in hdrs and not retried_without_quota:
+            if status == 403 and "X-Goog-User-Project" in hdrs and not retried_without_quota:
                 try:
-                    rejected = quota_project_rejected(json.loads(raw.decode("utf-8")), quota_project)
+                    rejected = quota_project_rejected(json.loads(raw.decode("utf-8")), eff_quota)
                 except (UnicodeDecodeError, ValueError):
                     rejected = False
                 if rejected:
@@ -154,11 +163,11 @@ class StaticTokenGcp:
                     # to the gcloud credential's own project; keep skipping the header once that works.
                     orig_quota_rejected = (status, raw, resp_headers)
                     retried_without_quota = True
-                    hdrs.pop("x-goog-user-project", None)
+                    hdrs.pop("X-Goog-User-Project", None)
                     continue
             break
         if retried_without_quota and status < 300:
-            self._quota_rejected.add((quota_project, host))
+            self._quota_rejected.add((eff_quota, host))
         elif retried_without_quota and orig_quota_rejected is not None and status in (403, 429):
             # WS1-01: retrying without x-goog-user-project hit a default-project 429 ("Quota exceeded for quota metric
             # '...'") or 403; preserve the true SERVICE_DISABLED error from the user's quota project instead.

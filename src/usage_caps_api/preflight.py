@@ -32,7 +32,7 @@ from . import install_guide
 from .cache import TTLCache
 from .schema import SchemaRegistry
 from .services.base import Ctx
-from .services.readiness import run_readiness
+from .services.readiness import remediation_script, run_readiness
 from .services.readiness_core import CATEGORIES
 from .store import DocStore, MemoryBackend
 
@@ -138,6 +138,10 @@ def build_config(args) -> dict:
         ws["audit_project"] = args.audit_project.strip().lower()
     if args.quota_project:
         ws["quota_project_id"] = args.quota_project.strip().lower()
+    else:
+        # Always pin quota/billing project for global/org REST calls to the hub project (--project)
+        # so a stale gcloud config default project cannot interfere.
+        ws["quota_project_id"] = ws["project_id"]
     if args.discovery_locations:
         ws["discovery_engine_locations"] = [l.lower() for l in _csv(args.discovery_locations)
                                             if config.LOCATION_RE.match(l.lower())] or ["global"]
@@ -194,7 +198,7 @@ def make_gcp(mode: str, quota_project: str):
     """
     if mode == "auto":
         from .tokengcp import StaticTokenGcp
-        client = StaticTokenGcp(max_workers=16)
+        client = StaticTokenGcp(max_workers=16, default_quota_project=quota_project)
         if client.credentials_ok():
             return client, "token"
     if mode in ("auto", "adc"):
@@ -208,7 +212,7 @@ def make_gcp(mode: str, quota_project: str):
             import google.auth  # type: ignore  # noqa: F401
             import requests  # type: ignore  # noqa: F401
             from .gcp import Gcp
-            client = Gcp(max_workers=16)
+            client = Gcp(max_workers=16, default_quota_project=quota_project)
             client.auth_headers(quota_project)
             return client, "adc"
         except Exception:  # pylint: disable=broad-except
@@ -217,7 +221,7 @@ def make_gcp(mode: str, quota_project: str):
         finally:
             gcp_log.setLevel(saved)
     from .tokengcp import StaticTokenGcp
-    return StaticTokenGcp(max_workers=16), "token"
+    return StaticTokenGcp(max_workers=16, default_quota_project=quota_project), "token"
 
 
 def gcloud_identity_member(environ=None, gcloud_bin: str | None = None) -> str:
@@ -284,10 +288,31 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         for c in cross:
             out.extend(_check_lines(c, lang, project=c.get("project"), verbose=verbose, install_mode=install_mode))
     s = report.get("summary") or {}
+    all_checks = [c for proj in (report.get("projects") or []) for c in (proj.get("checks") or [])] + list(
+        report.get("cross_project") or [])
+    auto_count = sum(1 for c in all_checks if c.get("status") in ("fail", "warn") and c.get("auto_fixable"))
+    remaining_warns = sum(1 for c in all_checks if c.get("status") == "warn" and not c.get("auto_fixable"))
     out.append("")
     out.append("-" * 78)
-    label = OVERALL_TEXT.get(report.get("overall"), ("?", "?"))
-    out.append("%s: %s" % ("종합 결과" if ko else "Overall", label[0] if ko else label[1]))
+    if install_mode and int(s.get("blocking_unfixable") or 0) == 0:
+        eff_auto = auto_count or int(s.get("blocking") or 0)
+        if eff_auto > 0:
+            if ko:
+                overall_str = "설치 가능 (설치 시 자동 조치 예정 %d건)" % eff_auto
+                if remaining_warns:
+                    overall_str += " — 경고 %d건" % remaining_warns
+            else:
+                overall_str = "READY TO INSTALL (%d item(s) will be handled automatically on install)" % eff_auto
+                if remaining_warns:
+                    overall_str += " — %d warning(s)" % remaining_warns
+        else:
+            eff_key = "ready_with_warnings" if remaining_warns else "ready"
+            label = OVERALL_TEXT.get(eff_key, ("?", "?"))
+            overall_str = label[0] if ko else label[1]
+    else:
+        label = OVERALL_TEXT.get(report.get("overall"), ("?", "?"))
+        overall_str = label[0] if ko else label[1]
+    out.append("%s: %s" % ("종합 결과" if ko else "Overall", overall_str))
     if ko:
         out.append("정상 %d / 주의 %d / 실패 %d / 건너뜀 %d / 정보 %d   (차단 %d, 자동조치불가 %d)" % (
             s.get("pass", 0), s.get("warn", 0), s.get("fail", 0), s.get("skip", 0), s.get("info", 0),
@@ -301,10 +326,12 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         # Read-only run: nothing has been adapted yet, so the label is future tense ("will adapt").
         out.append("%s: %s" % ("설치 시 자동 대응 예정" if ko else "Installer will adapt",
                                ", ".join("%s=%s" % (k, v) for k, v in sorted(adapt.items()))))
-    if script and report.get("remediation_script") and "Nothing to fix" not in report["remediation_script"]:
+    rem_script = (remediation_script(report, exclude_auto_fixable=True, lang=lang)
+                  if (install_mode and all_checks) else (report.get("remediation_script") or ""))
+    if script and rem_script and "Nothing to fix" not in rem_script:
         out.append("")
         out.append("-- %s --" % ("조치 스크립트 (검토 후 실행)" if ko else "Remediation script (review before running)"))
-        out.append(report["remediation_script"].rstrip())
+        out.append(rem_script.rstrip())
     blockers = blocking_items(report, install_mode=install_mode)
     if blockers:
         out.append("")
@@ -346,7 +373,7 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         for pid, c in unknown[:25]:
             out.append("  %s %s @%s  (%s)" % ("[확인 불가]" if ko else "[UNVERIFIED]", _title(c, lang), pid, c["id"]))
             if c.get("detail"):
-                out.append("         %s" % c["detail"][:300])
+                out.append("         %s" % install_guide._trim_detail(c["detail"], 500))  # pylint: disable=protected-access
             for cmd in ((c.get("remediation") or {}).get("commands") or [])[:2]:
                 out.append("         $ %s" % cmd.splitlines()[0])
         if len(unknown) > 25:
@@ -404,7 +431,7 @@ def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool =
             lines.append("         담당자: 설치자 (설치 스크립트가 자동 조치)")
         else:
             lines.append("         담당자: %s" % install_guide.owner_label(owner_of_check(c["id"]), "ko"))
-    if c["status"] in ("fail", "warn"):
+    if c["status"] in ("fail", "warn") and not (install_mode and c.get("auto_fixable") and not verbose):
         for cmd in ((c.get("remediation") or {}).get("commands") or [])[:3]:
             first = cmd.splitlines()[0] if cmd else ""
             lines.append("         $ %s%s" % (first, " ..." if "\n" in cmd else ""))
@@ -540,34 +567,50 @@ def main(argv=None) -> int:
     except ValueError as err:
         print("error: %s" % err, file=sys.stderr)
         return 3
+    hub_project = cfg["workspace"]["project_id"]
+    prev_core_project = os.environ.get("CLOUDSDK_CORE_PROJECT")
+    prev_probe_org = os.environ.get("CAPS_API_PROBE_ORG_ROLES")
+    os.environ["CLOUDSDK_CORE_PROJECT"] = hub_project
+    if not args.grant_org_roles:
+        os.environ["CAPS_API_PROBE_ORG_ROLES"] = "1"
     try:
-        gcp, label = make_gcp(args.client, config.quota_project(cfg))
-    except Exception as err:  # pylint: disable=broad-except
-        print("error: Google credentials unavailable (%s). Run 'gcloud auth login' or set GCP_ACCESS_TOKEN."
-              % type(err).__name__, file=sys.stderr)
-        return 3
-    if label == "token" and not gcp.credentials_ok():
-        print("error: no Google access token. Run 'gcloud auth login' (and 'gcloud auth application-default login') "
-              "or set GCP_ACCESS_TOKEN.", file=sys.stderr)
-        return 3
-    account = installer_account()
-    if account:
-        os.environ["CAPS_INSTALLER_ACCOUNT"] = account
-    if args.grant_org_roles:
-        os.environ["CAPS_API_GRANT_ORG_ROLES"] = "1"
-    if label == "token" and not os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
-        member = gcloud_identity_member()
-        if member:
-            os.environ["CAPS_API_DEPLOYER_MEMBER"] = member
-    if args.format == "text" and os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
-        sys.stdout.write("%s: %s\n" % ("점검 계정(설치 실행 계정)" if args.lang == "ko" else
-                                        "Checking as (installer identity)", os.environ["CAPS_API_DEPLOYER_MEMBER"]))
-    ctx = Ctx(PreflightApp(cfg, gcp), cfg, None)
-    try:
-        report = run_readiness(ctx, categories=categories)
-    except Exception as err:  # pylint: disable=broad-except
-        print("error: preflight failed: %s" % getattr(err, "message", type(err).__name__), file=sys.stderr)
-        return 3
+        try:
+            gcp, label = make_gcp(args.client, config.quota_project(cfg))
+        except Exception as err:  # pylint: disable=broad-except
+            print("error: Google credentials unavailable (%s). Run 'gcloud auth login' or set GCP_ACCESS_TOKEN."
+                  % type(err).__name__, file=sys.stderr)
+            return 3
+        if label == "token" and not gcp.credentials_ok():
+            print("error: no Google access token. Run 'gcloud auth login' (and 'gcloud auth application-default login') "
+                  "or set GCP_ACCESS_TOKEN.", file=sys.stderr)
+            return 3
+        account = installer_account()
+        if account:
+            os.environ["CAPS_INSTALLER_ACCOUNT"] = account
+        if args.grant_org_roles:
+            os.environ["CAPS_API_GRANT_ORG_ROLES"] = "1"
+        if label == "token" and not os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
+            member = gcloud_identity_member()
+            if member:
+                os.environ["CAPS_API_DEPLOYER_MEMBER"] = member
+        if args.format == "text" and os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
+            sys.stdout.write("%s: %s\n" % ("점검 계정(설치 실행 계정)" if args.lang == "ko" else
+                                            "Checking as (installer identity)", os.environ["CAPS_API_DEPLOYER_MEMBER"]))
+        ctx = Ctx(PreflightApp(cfg, gcp), cfg, None)
+        try:
+            report = run_readiness(ctx, categories=categories)
+        except Exception as err:  # pylint: disable=broad-except
+            print("error: preflight failed: %s" % getattr(err, "message", type(err).__name__), file=sys.stderr)
+            return 3
+    finally:
+        if prev_core_project is None:
+            os.environ.pop("CLOUDSDK_CORE_PROJECT", None)
+        else:
+            os.environ["CLOUDSDK_CORE_PROJECT"] = prev_core_project
+        if prev_probe_org is None:
+            os.environ.pop("CAPS_API_PROBE_ORG_ROLES", None)
+        else:
+            os.environ["CAPS_API_PROBE_ORG_ROLES"] = prev_probe_org
     report["client"] = label
     strict = bool((cfg.get("readiness") or {}).get("strict", True)) if args.strict is None else args.strict
     if args.format == "json":

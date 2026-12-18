@@ -139,8 +139,14 @@ class OrgPermissionGuideTest(tph.EngineCase):
         cmds = install_guide.resume_commands(st, "caps", [{"id": "caller_missing_org_roles"}])
         self.assertNotIn("--grant-org-roles", cmds["install"])
         self.assertIn("--project %s" % HUB, cmds["install"])
-        # Unchanged for every other run: the follow-up command still recommends the organization roles.
-        cmds = install_guide.resume_commands({"meta": {"entry": "install"}, "args": ["--project", HUB]}, "caps", [])
+        # Without verified org permissions or on an install run without the flag, never force-append --grant-org-roles.
+        cmds = install_guide.resume_commands({"meta": {"entry": "install", "mode": "install"}, "args": ["--project", HUB]}, "caps", [])
+        self.assertNotIn("--grant-org-roles", cmds["install"])
+        # On a preflight run where org IAM permissions were positively verified, recommending --grant-org-roles is safe.
+        cmds = install_guide.resume_commands(
+            {"meta": {"entry": "install", "mode": "preflight"}, "args": ["--project", HUB], "org_grant_capable": True},
+            "caps", [],
+        )
         self.assertIn("--grant-org-roles", cmds["install"])
 
 

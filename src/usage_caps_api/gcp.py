@@ -204,11 +204,12 @@ def _classify_api_error(err, module: str) -> GcpError:
 class Gcp:
     """Shared ADC credentials, thread-local HTTP sessions, BigQuery clients, and worker pools."""
 
-    def __init__(self, max_workers: int = 24):
+    def __init__(self, max_workers: int = 24, default_quota_project: str = ""):
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._base = None
         self._base_error_at = None   # monotonic time of the last ADC failure; None = never
+        self._default_quota_project = str(default_quota_project or "").strip()
         self._scoped: dict = {}
         self._bq: dict = {}
         self._local = threading.local()
@@ -253,8 +254,10 @@ class Gcp:
                     raise GcpError("credentials", message=type(err).__name__)
             headers: dict[str, str] = {}
             creds.apply(headers)
+        for existing_key in [k for k in headers if k.lower() == "x-goog-user-project"]:
+            headers.pop(existing_key, None)
         if quota_project:
-            headers["x-goog-user-project"] = quota_project
+            headers["X-Goog-User-Project"] = quota_project
         return headers
 
     def _session(self):
@@ -265,10 +268,11 @@ class Gcp:
             self._local.session = sess
         return sess
 
-    def request(self, method: str, url: str, *, quota_project: str, params=None, json_body=None, data=None,
-                headers=None, timeout: int = 30, expect_json: bool = True):
+    def request(self, method: str, url: str, *, quota_project: str = "", params=None, json_body=None, data=None,
+                headers=None, timeout: int = 30, expect_json: bool = True, allow_not_found: bool = False):
         check_api_url(url)
         import requests  # type: ignore
+        quota_project = str(quota_project or self._default_quota_project or "").strip()
         host = urllib.parse.urlsplit(url).hostname or ""
         if quota_project and (quota_project, host) in self._quota_rejected:
             quota_project = ""
@@ -306,7 +310,8 @@ class Gcp:
                     retried_without_quota = True
                     rejected_project, quota_project = quota_project, ""
                     hdrs = self.auth_headers("")
-                    hdrs.pop("x-goog-user-project", None)
+                    for existing_key in [k for k in hdrs if k.lower() == "x-goog-user-project"]:
+                        hdrs.pop(existing_key, None)
                     if headers:
                         hdrs.update(headers)
                     resp_retry = self._session().request(method, url, params=params, json=json_body, data=data,
@@ -327,8 +332,12 @@ class Gcp:
         if resp.status_code >= 300:
             message, reason = _google_error(payload)
             parsed = urllib.parse.urlsplit(url)
-            LOG.warning("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s",
-                        method, parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
+            if allow_not_found and resp.status_code == 404:
+                LOG.debug("upstream not_found (expected) method=%s host=%s path=%s status=%s reason=%s message=%s",
+                          method, parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
+            else:
+                LOG.warning("upstream error method=%s host=%s path=%s status=%s reason=%s message=%s",
+                            method, parsed.hostname, parsed.path[:160], resp.status_code, reason, log_safe(message))
             raise GcpError(_kind_for_status(resp.status_code, reason), status=resp.status_code,
                            message=message, reason=reason)
         if not expect_json:

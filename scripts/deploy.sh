@@ -61,12 +61,18 @@ if [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
     || die "cannot read the project number of ${HUB} ('gcloud projects describe ${HUB}' failed): check the project id and your access, then re-run"
 fi
 AR_REPO="ai-usage-caps"
-# WS2-04: every build gets an immutable version tag (<release>-<UTC timestamp>) instead of the mutable :latest, so the
-# service / Enforcer Job revision always names the exact image it runs (traceability and rollback); the image digest
-# is recorded in the log and the install report.
+# WS2-04 / P1-6: every build gets an immutable version tag instead of the mutable :latest, so the service / Enforcer
+# Job revision always names the exact image it runs (traceability and rollback); clean git checkouts use
+# <release>-<short-sha> so an idempotent re-run of the exact same commit reuses the existing Artifact Registry image
+# unless --rebuild / FORCE_REBUILD=1 is passed. The image digest is recorded in the log and the install report.
 APP_VERSION="$(sed -n 's/^__version__ = "\([0-9A-Za-z.+-]*\)"$/\1/p' "${ROOT_DIR}/src/usage_caps_api/__init__.py" 2>/dev/null | head -1)"
 check_existing_deployment "${APP_VERSION:-}"
-IMAGE_TAG="${APP_VERSION:-unknown}-$(date -u +%Y%m%d-%H%M%S)"
+GIT_CLEAN_SHA="$(git_clean_short_sha "$ROOT_DIR")"
+if [[ -n "$GIT_CLEAN_SHA" && "${FORCE_REBUILD:-0}" != "1" ]]; then
+  IMAGE_TAG="${APP_VERSION:-unknown}-${GIT_CLEAN_SHA}"
+else
+  IMAGE_TAG="${APP_VERSION:-unknown}-$(date -u +%Y%m%d-%H%M%S)"
+fi
 IMAGE_TAG="${IMAGE_TAG//+/-}"
 IMAGE="${PREBUILT_IMAGE:-${REGION}-docker.pkg.dev/${HUB}/${AR_REPO}/${SERVICE_NAME}:${IMAGE_TAG}}"
 IMAGE_DIGEST=""
@@ -179,18 +185,41 @@ GENERATED_KEY=""
 if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
   if [[ "$DRY_RUN" != "1" ]]; then
     GENERATED_KEY="gcpai_$(python3 -c 'import secrets; print(secrets.token_hex(6) + "_" + secrets.token_urlsafe(32))')"
+    REPL_FILE=""
+    SECRET_CREATE_FLAGS=(--data-file=- --project="$HUB")
     if [[ -n "$REGION_KMS_KEY" ]]; then
       # CMEK needs a replication policy file (--kms-key-name only applies to automatic replication).
       REPL_FILE="$(mktemp "${TMPDIR:-/tmp}/caps-repl.XXXXXX")"
       printf '{"userManaged":{"replicas":[{"location":"%s","customerManagedEncryption":{"kmsKeyName":"%s"}}]}}' \
         "$REGION" "$REGION_KMS_KEY" >"$REPL_FILE"
-      printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
-        --replication-policy-file="$REPL_FILE" >/dev/null
-      rm -f "$REPL_FILE"
+      SECRET_CREATE_FLAGS+=(--replication-policy-file="$REPL_FILE")
     else
-      printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" --data-file=- --project="$HUB" \
-        --replication-policy=user-managed --locations="$REGION" >/dev/null
+      SECRET_CREATE_FLAGS+=(--replication-policy=user-managed --locations="$REGION")
     fi
+    _sec_attempt=1
+    _sec_max="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
+    _sec_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
+    _sec_err="$(mktemp "${TMPDIR:-/tmp}/caps-secret.XXXXXX")"
+    while :; do
+      _sec_rc=0
+      : >"$_sec_err"
+      printf '%s' "$GENERATED_KEY" | gcloud secrets create "$BOOT_SECRET" "${SECRET_CREATE_FLAGS[@]}" \
+        >/dev/null 2>"$_sec_err" || _sec_rc=$?
+      if [[ $_sec_rc -eq 0 ]]; then
+        [[ $_sec_attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((_sec_attempt - 1))회 자동 재시도 후 성공 (gcloud secrets create)"
+        break
+      fi
+      if [[ $_sec_attempt -lt $_sec_max ]] && _is_api_propagation_err "$_sec_err"; then
+        warn "transient API propagation error (SERVICE_DISABLED) on 'gcloud secrets create' (attempt ${_sec_attempt}/${_sec_max}); retrying in $((_sec_attempt * _sec_delay))s..."
+        sleep $((_sec_attempt * _sec_delay))
+        _sec_attempt=$((_sec_attempt + 1))
+        continue
+      fi
+      [[ -s "$_sec_err" ]] && cat "$_sec_err" >&2
+      rm -f "$_sec_err" ${REPL_FILE:+"$REPL_FILE"}
+      exit "$_sec_rc"
+    done
+    rm -f "$_sec_err" ${REPL_FILE:+"$REPL_FILE"}
     # Never print the key: terminal scrollback, CI logs and screen shares outlive the install.
     info "Bootstrap Admin API key created and stored in Secret Manager '${BOOT_SECRET}' (not printed)"
   else
@@ -206,25 +235,37 @@ if [[ -z "$VPC_NETWORK" ]] && vpcsc_needs_vpc_egress; then
 fi
 
 log "6/9 Container image (${IMAGE})"
+REUSED_IMAGE=0
 if [[ -n "$PREBUILT_IMAGE" ]]; then
   info "using prebuilt image ${PREBUILT_IMAGE}"
 else
-  probe gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --project="$HUB" || \
-    run gcloud artifacts repositories create "$AR_REPO" --repository-format=docker --location="$REGION" --project="$HUB" \
-      ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"}
-  if [[ -z "$WORKER_POOL" ]] && vpcsc_needs_private_pool; then
-    ensure_vpcsc_worker_pool
+  if [[ "${DRY_RUN:-0}" != "1" && -n "$GIT_CLEAN_SHA" && "${FORCE_REBUILD:-0}" != "1" ]]; then
+    _existing_digest="$(gcloud artifacts docker images describe "$IMAGE" --format='value(image_summary.digest)' \
+      </dev/null 2>/dev/null || true)"
+    if [[ "$_existing_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      IMAGE_DIGEST="$_existing_digest"
+      REUSED_IMAGE=1
+      info "reusing existing Artifact Registry image ${IMAGE} (digest ${IMAGE_DIGEST}, clean commit ${GIT_CLEAN_SHA}; pass --rebuild to force rebuild)"
+    fi
   fi
-  if [[ "${PREFLIGHT_DOCKER_BUILD:-0}" == "1" && -z "$WORKER_POOL" ]]; then
-    command -v docker >/dev/null || [[ "$DRY_RUN" == "1" ]] || die "Cloud Build default pool is not allowed and Docker is unavailable: pass --worker-pool or --image"
-    run gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-    run docker build --platform linux/amd64 -t "$IMAGE" "$ROOT_DIR"
-    run docker push "$IMAGE"
-  else
-    cloud_build_image
+  if [[ "$REUSED_IMAGE" != "1" ]]; then
+    probe gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --project="$HUB" || \
+      run gcloud artifacts repositories create "$AR_REPO" --repository-format=docker --location="$REGION" --project="$HUB" \
+        ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"}
+    if [[ -z "$WORKER_POOL" ]] && vpcsc_needs_private_pool; then
+      ensure_vpcsc_worker_pool
+    fi
+    if [[ "${PREFLIGHT_DOCKER_BUILD:-0}" == "1" && -z "$WORKER_POOL" ]]; then
+      command -v docker >/dev/null || [[ "$DRY_RUN" == "1" ]] || die "Cloud Build default pool is not allowed and Docker is unavailable: pass --worker-pool or --image"
+      run gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+      run docker build --platform linux/amd64 -t "$IMAGE" "$ROOT_DIR"
+      run docker push "$IMAGE"
+    else
+      cloud_build_image
+    fi
   fi
 fi
-if [[ "${DRY_RUN:-0}" != "1" && "$IMAGE" != *"@sha256:"* ]]; then
+if [[ -z "$IMAGE_DIGEST" && "${DRY_RUN:-0}" != "1" && "$IMAGE" != *"@sha256:"* ]]; then
   IMAGE_DIGEST="$(gcloud artifacts docker images describe "$IMAGE" --format='value(image_summary.digest)' \
     </dev/null 2>/dev/null || true)"
   [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || IMAGE_DIGEST=""
@@ -233,7 +274,11 @@ elif [[ "$IMAGE" == *"@sha256:"* ]]; then
 fi
 if [[ -n "$IMAGE_DIGEST" ]]; then
   info "image ${IMAGE} (digest ${IMAGE_DIGEST})"
-  guide_auto "container image ${IMAGE} (digest ${IMAGE_DIGEST}) deployed to the service and the Enforcer Job"
+  if [[ "$REUSED_IMAGE" == "1" ]]; then
+    guide_auto "container image ${IMAGE} (digest ${IMAGE_DIGEST}) reused for clean commit ${GIT_CLEAN_SHA} and deployed to the service and the Enforcer Job"
+  else
+    guide_auto "container image ${IMAGE} (digest ${IMAGE_DIGEST}) deployed to the service and the Enforcer Job"
+  fi
 else
   info "image ${IMAGE}"
 fi
@@ -310,20 +355,39 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
     --cpu=1 --memory=512Mi --max-instances=5 --quiet
 else
   _deploy_err="$(mktemp "${TMPDIR:-/tmp}/caps-deploy.XXXXXX")"
-  if ! _deploy_caps_service 2>"$_deploy_err"; then
-    if grep -qi "Failed to prepare network interface" "$_deploy_err"; then
-      warn "Cloud Run reported transient 'Failed to prepare network interface'; retrying once in 15s..."
-      sleep 15
-      if ! _deploy_caps_service; then
-        rm -f "$_deploy_err"
-        die "Cloud Run deploy failed preparing network interface. If using VPC-SC Ingress exceptions (no VPC egress), re-run with --vpc-network none (or CAPS_VPCSC_AUTO_NETWORK=false)."
-      fi
-    else
-      cat "$_deploy_err" >&2
-      rm -f "$_deploy_err"
-      exit 1
+  _deploy_attempt=1
+  _deploy_max="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
+  _deploy_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
+  _deploy_net_retried=0
+  while :; do
+    _deploy_rc=0
+    : >"$_deploy_err"
+    _deploy_caps_service 2>"$_deploy_err" || _deploy_rc=$?
+    if [[ $_deploy_rc -eq 0 ]]; then
+      [[ -s "$_deploy_err" ]] && cat "$_deploy_err" >&2
+      [[ $_deploy_attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((_deploy_attempt - 1))회 자동 재시도 후 성공 (gcloud run deploy)"
+      break
     fi
-  fi
+    if grep -qi "Failed to prepare network interface" "$_deploy_err"; then
+      if [[ $_deploy_net_retried -eq 0 ]]; then
+        _deploy_net_retried=1
+        warn "Cloud Run reported transient 'Failed to prepare network interface'; retrying once in 15s..."
+        sleep 15
+        continue
+      fi
+      rm -f "$_deploy_err"
+      die "Cloud Run deploy failed preparing network interface. If using VPC-SC Ingress exceptions (no VPC egress), re-run with --vpc-network none (or CAPS_VPCSC_AUTO_NETWORK=false)."
+    fi
+    if [[ $_deploy_attempt -lt $_deploy_max ]] && _is_api_propagation_err "$_deploy_err"; then
+      warn "transient API propagation error (SERVICE_DISABLED) on 'gcloud run deploy' (attempt ${_deploy_attempt}/${_deploy_max}); retrying in $((_deploy_attempt * _deploy_delay))s..."
+      sleep $((_deploy_attempt * _deploy_delay))
+      _deploy_attempt=$((_deploy_attempt + 1))
+      continue
+    fi
+    cat "$_deploy_err" >&2
+    rm -f "$_deploy_err"
+    exit "$_deploy_rc"
+  done
   rm -f "$_deploy_err"
 fi
 # --allow-unauthenticated is only a request: when domain restricted sharing refuses the allUsers binding (or the
@@ -334,8 +398,8 @@ if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticate
   if ! gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
        --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
     info "allUsers run.invoker was refused (domain restricted sharing?); disabling the Cloud Run invoker IAM check instead"
-    gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
-      >/dev/null || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
+    run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
+      || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
   Ask an administrator for an exception to iam.allowedPolicyMemberDomains on ${HUB}, or for run.services.update."
   fi
 fi
@@ -343,8 +407,8 @@ if [[ "${DRY_RUN:-0}" != "1" ]]; then
   ACTUAL_URL="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" --format='value(status.url)' 2>/dev/null || true)"
   if [[ -n "$ACTUAL_URL" && "${ACTUAL_URL%/}" != "${RUN_URL%/}" ]]; then
     info "Cloud Run reports secondary URL ${ACTUAL_URL}; allowing both in PUBLIC_BASE_URL for OIDC audience checks"
-    run gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-      --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" --quiet >/dev/null
+    run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+      --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" --quiet
   fi
 fi
 JOB_VERB="create"
@@ -410,6 +474,7 @@ if [[ "$REALTIME" == "1" ]]; then
   # Only needed for projects created before 2021-04-08; the agent may not exist yet in a brand-new project.
   if [[ "$DRY_RUN" != "1" ]]; then
     curl -sS -o /dev/null --max-time 30 -X POST -H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)" \
+      -H "X-Goog-User-Project: ${HUB}" \
       "https://serviceusage.googleapis.com/v1beta1/projects/${PROJECT_NUMBER}/services/pubsub.googleapis.com:generateServiceIdentity" \
       >/dev/null 2>&1 || true
   fi

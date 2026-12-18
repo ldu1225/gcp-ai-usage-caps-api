@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.0" src="https://img.shields.io/badge/API-1.7.0-1A73E8">
+  <img alt="API 1.7.1" src="https://img.shields.io/badge/API-1.7.1-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -514,7 +514,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 - **Project without an organization**: IAM Deny blocking and org-policy model governance cannot work (`roles/iam.denyAdmin` and `roles/orgpolicy.policyAdmin` can only be granted on an organization, their permissions are not allowed in custom roles and Owner does not hold them). The preflight says so, and the installer selects `ENFORCEMENT_BACKEND=notify_only`: usage, caps, alerts, webhooks and hub groups work; blocks are recorded and notified but not enforced. Google Group sync needs Google Workspace / Cloud Identity.
 - **Billing**: the hub must have a linked billing account. Otherwise the preflight stops before creating anything and prints the exact `gcloud billing projects link HUB --billing-account=ID` command (with your open billing account when you can see exactly one).
 - **Service accounts as cap subjects**: by default only human users get caps. Install with `SERVICE_ACCOUNT_SUBJECTS=true` to cap and block service-account callers too.
-- If an install stops halfway, fix the cause and **run the same command again**; it picks up where it left off.
+- If an install stops halfway, fix the cause and **run the same command again**; it picks up where it left off. For a clean git checkout whose commit image already exists in Artifact Registry, the image is reused without rebuilding (pass `--rebuild` or `FORCE_REBUILD=1` to force a fresh build).
 
 > [!WARNING]
 > `roles/orgpolicy.policyAdmin` (model policy writes) and `roles/iam.denyAdmin` (blocking) **can only be granted at the organization level.** Use `--grant-org-roles` or hand the printed commands to an organization administrator. Google Group sync additionally needs the Groups Reader role in the Google Admin console ([section 4](#4-groups)).
@@ -522,7 +522,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.7.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.0/scripts/install.sh) \
+CAPS_API_REF=v1.7.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.1/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -636,7 +636,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7.0, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7.1, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|

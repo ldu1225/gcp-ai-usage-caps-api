@@ -25,7 +25,7 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
-# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.4.12
+# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.7.1
 REPO_REF="${CAPS_API_REF:-main}"
 
 show_help() {
@@ -44,6 +44,8 @@ Installer options:
   --spend-caps / --billing-account ID   (checked by the preflight too: Billing Budgets API, billing-account grant)
   --prepare-only            Only enable APIs, create/adopt the dataset, sinks, Data Access logs and Gemini Platform
                             inference request metadata logging (--skip-vertex-logging / --no-vertex-inference-logging to skip)
+  --rebuild                 Force rebuilding the container image even when an image for this clean git commit already
+                            exists in Artifact Registry (env FORCE_REBUILD=1)
 
 Run scripts/prepare.sh --help for every common option (scope, datasets, adoption, VPC, org roles, ...).
 HELP

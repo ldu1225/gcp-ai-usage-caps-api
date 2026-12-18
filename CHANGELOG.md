@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.7.1] - 2026-12-18
+*깡통 프로젝트 실전 설치 Lessons Learned 수정 (P0/P1): API 전파 지연 재시도, 안전한 `--grant-org-roles` 추천, 오류 분류·리포트 정제 및 동일 커밋 이미지 재사용 / Blank-project pilot Lessons Learned fixes (P0/P1)*
+
+- **(P0-1) 신규 활성화 API 전파 지연(`SERVICE_DISABLED`) 자동 백오프 재시도 (`scripts/lib/common.sh`, `scripts/deploy.sh`)**:
+  - 깡통 프로젝트에서 API를 막 활성화한 직후 Cloud Run (`deploy`, `services update`, `jobs`), Secret Manager (`secrets create`), Pub/Sub, IAM 등 mutating 호출이 일시적으로 `SERVICE_DISABLED` / `"has not been used in project"` / `"If you enabled this API recently"`를 반환할 때 중단하지 않고 백오프(10s/20s/30s, 최대 4회)로 자동 재시도합니다(`--dry-run` 및 bash 3.2 호환 유지).
+- **(P0-2) 조직 권한 없는 설치 계정에 `--grant-org-roles` 강제 추천 제거 (`src/usage_caps_api/services/readiness_iam.py`, `preflight.py`, `install_guide.py`)**:
+  - `--preflight-only`가 조직 소속 프로젝트에서 `--grant-org-roles` 없이 실행될 때 `resourcemanager.organizations.getIamPolicy` / `setIamPolicy` 보유 여부를 비차단(`info`)으로 사전 확인합니다.
+  - 리포트 추천 명령(`resume_commands`)은 조직 IAM 권한이 확인되지 않았거나 부족한 경우, 또는 사용자가 `--grant-org-roles` 없이 설치/배포를 실행한 경우 `--grant-org-roles`를 임의로 덧붙이지 않습니다.
+- **(P0-3) `api_not_enabled` 오류 분류기 정밀화 (`src/usage_caps_api/install_guide.py`)**:
+  - `ErrorInfo.metadata.service`와 `apis/api/<svc>` 활성 URL을 최우선으로 파싱하고, `type.googleapis.com`·`console.developers.google.com`·`googleapis.com` 등 비서비스 호스트를 제외하며, 실패한 마지막 명령의 오류 블록으로 추출 범위를 제한해 이전 단계의 무관한 API가 조치 명령에 섞이지 않도록 수정했습니다.
+- **(P1-4) 허브 프로젝트 기준 `CLOUDSDK_CORE_PROJECT` 및 `X-Goog-User-Project` 고정 (`scripts/lib/common.sh`, `scripts/deploy.sh`, `src/usage_caps_api/preflight.py`, `gcp.py`, `tokengcp.py`)**:
+  - `--project` 확정 직후 `CLOUDSDK_CORE_PROJECT`를 허브 프로젝트로 내보내고, 글로벌/조직 REST 호출(`accesscontextmanager`, `aiplatform` 글로벌 엔드포인트, `orgpolicy`, `cloudbilling`, `serviceusage`)에 `X-Goog-User-Project: <HUB>`를 고정해 로컬 `gcloud config`의 이전 기본 프로젝트가 간섭하지 않도록 수정했습니다.
+- **(P1-5) `--preflight-only` 내부 요약과 최종 박스 일치 + Step 0 중단 시 미래형 라벨 (`src/usage_caps_api/preflight.py`, `services/readiness.py`, `install_guide.py`)**:
+  - `install_mode`에서 `blocking_unfixable == 0`이면 내부 요약도 `설치 가능 (설치 시 자동 조치 예정 N건)`으로 정렬하고, 자동 조치 항목의 수동 명령 덤프를 조치 스크립트에서 제외했습니다.
+  - Step 0에서 리소스를 만들기 전에 중단(`progress.created == "none"`)된 경우 리포트·박스 라벨을 `설치 시 자동으로 처리할 것` / `Will be handled automatically on install`(미래형)으로 표시합니다.
+- **(P1-6) 깨끗한 동일 커밋 재실행 시 Artifact Registry 이미지 재사용 (`scripts/deploy.sh`, `scripts/lib/common.sh`, `scripts/install.sh`)**:
+  - 깨끗한 git 체크아웃에서는 `<version>-<short-sha>` 태그를 사용하고 동일 이미지가 Artifact Registry에 이미 있으면 재빌드를 생략해 재실행 시간을 단축합니다. 강제 재빌드가 필요하면 `--rebuild`(또는 `FORCE_REBUILD=1`)를 사용합니다.
+- **(P1-7) 리포트 문구 정제 및 빈 상태 버킷 404 로그 노이즈 제거 (`src/usage_caps_api/install_guide.py`, `gcp.py`, `store.py`)**:
+  - 조직 대상 요청 메일 초안과 차단 항목에 `프로젝트: organizations/<ID>` 대신 `조직: organizations/<ID> (허브 프로젝트: <HUB>)`를 표기합니다.
+  - 경고·확인 불가 항목 요약의 절단 길이를 확대하고 단어 경계(`…`)로 정리하며 한국어 `[안내]` 요약을 보존합니다.
+  - 초기 설치 시 아직 없는 GCS 상태 파일(`policy.json`, `user_caps.json`, `api_keys.json`, `audit_local.json`)의 예상 HTTP 404를 `WARNING`에서 `DEBUG`로 강등(`allow_not_found=True`)해 `/v1/health` 호출 시 불필요한 Cloud Run 경고 로그를 제거했습니다.
+
 ## [1.7.0] - 2026-12-18
 *고객사 배포 사전 점검 커버리지 완성 · 엔터프라이즈 보안심사 하드닝 · OpenAPI 3.1/기능 정합성 보강 / Enterprise preflight coverage, security review hardening & OpenAPI 3.1 parity*
 

@@ -92,7 +92,7 @@ Owner 가 아니어도 됩니다. 사전 점검 `iam.deployer.permissions` 가 `
 
 | 상황 | 필요한 것 | 권한이 없을 때 |
 |---|---|---|
-| IAM Deny 차단, 모델 거버넌스 사용 | 조직에 `resourcemanager.organizations.get/setIamPolicy` (예: `roles/resourcemanager.organizationAdmin`) | `iam.deployer.org_permissions` 가 **설치 전에 차단**. `--grant-org-roles` 를 빼고 설치한 뒤 출력되는 명령을 조직 관리자에게 전달(설치 마지막에 "BLOCKING IS NOT ACTIVE YET" 안내). 그 전까지 사용량·한도·알림은 동작하고 차단(HTTP 403)만 동작하지 않음 |
+| IAM Deny 차단, 모델 거버넌스 사용 | 조직에 `resourcemanager.organizations.get/setIamPolicy` (예: `roles/resourcemanager.organizationAdmin`) | `--grant-org-roles` 지정 시 `iam.deployer.org_permissions` 가 **설치 전에 차단**. `--preflight-only` 에서는 비차단으로 조직 권한 보유 여부를 확인해 권한이 확인된 경우에만 추천 명령에 `--grant-org-roles` 를 포함. 조직 권한이 없으면 `--grant-org-roles` 를 빼고 설치한 뒤 출력되는 명령을 조직 관리자에게 전달(설치 마지막에 "BLOCKING IS NOT ACTIVE YET" 안내). 그 전까지 사용량·한도·알림은 동작하고 차단(HTTP 403)만 동작하지 않음 |
 | 폴더/조직 스코프 | 추가로 조직 `roles/iam.organizationRoleAdmin`, 폴더 `roles/resourcemanager.folderIamAdmin` | 동일 |
 | 조직이 없는 프로젝트(개인 프로젝트) | — | IAM Deny 와 조직 정책 모델 거버넌스를 쓸 수 없음. 설치 스크립트가 `notify_only` 백엔드로 자동 전환(`common.sh:adapt_no_org`) |
 | 다른 조직의 스포크 | 그 조직 관리자가 조직 역할 부여 | `project.cross_org` 경고와 그 조직용 명령 출력. `--grant-org-roles` 는 허브 조직에만 부여함 |
@@ -180,7 +180,8 @@ Owner 가 아니어도 됩니다. 사전 점검 `iam.deployer.permissions` 가 `
 
 | 상황 | 동작 | 근거 |
 |---|---|---|
-| 중간 실패 후 재실행 | 멱등(describe → create/update). 리포트가 어느 단계까지 만들었는지와 재실행 명령을 제시 | `common.sh` 각 `ensure_*`, `install_guide.py:progress_of` |
+| 중간 실패 후 재실행 | 멱등(describe → create/update). 신규 활성화 API 전파 지연(`SERVICE_DISABLED`) 시 자동 백오프 재시도(최대 4회). 리포트가 어느 단계까지 만들었는지와 재실행 명령을 제시 | `common.sh:_run_retry_exec`, `install_guide.py:progress_of` |
+| 동일 커밋 재실행 시 이미지 재사용 | 깨끗한 git 체크아웃의 `<버전>-<short-sha>` 이미지가 Artifact Registry 에 이미 있으면 재빌드를 생략하고 기존 이미지를 재사용(`--rebuild` 또는 `FORCE_REBUILD=1` 로 강제 재빌드) | `common.sh:git_clean_short_sha`, `deploy.sh` |
 | 옵션을 빼고 재실행 | 실행 중인 서비스의 설정(관리 프로젝트, 모드, 지출 한도, 시간대, VPC 이그레스 등)을 유지 | `common.sh:inherit_service_settings` |
 | 다른 리전에 이미 배포됨 | **중단**: 같은 리전 재실행, 이전(teardown 후 재설치), 강제(`CAPS_API_ALLOW_SECOND_REGION=1`) 중 선택 안내 | `common.sh:check_existing_deployment` |
 | 다운그레이드 | 경고 후 진행(롤백은 정당한 작업). 실행 중 버전과 설치 버전을 표시 | 동일 |

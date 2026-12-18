@@ -104,8 +104,9 @@ class PreflightIngestTest(unittest.TestCase):
         url = install_guide.PRODUCTS["caps"]["install_url"].format(ref=ref)
         prefix = "CAPS_API_REF=%s bash <(curl -fsSL %s) " % (ref, url)
         self.assertTrue(cmd.startswith(prefix), cmd)
+        # Without a verified org-permission check in REPORT, --grant-org-roles is never force-appended (P0-2).
         self.assertEqual(shlex.split(cmd[len(prefix):]),
-                         ["--project", HUB, "--managed-projects", "a-proj,b-proj", "--grant-org-roles"])
+                         ["--project", HUB, "--managed-projects", "a-proj,b-proj"])
 
     def test_preflight_text_is_korean_with_owners_and_json_output(self):
         with tempfile.TemporaryDirectory() as tmp:

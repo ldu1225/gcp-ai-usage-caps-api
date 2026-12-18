@@ -455,19 +455,28 @@ def deployer_permission_check(run, pid: str) -> dict | None:
 
 
 def deployer_org_permission_check(run) -> list[dict]:
-    """iam.deployer.org_permissions: with --grant-org-roles (CAPS_API_GRANT_ORG_ROLES=1) the installer identity grants
-    Deny Admin / Deny Reviewer / Organization Policy Administrator on the organization (and, with folder/organization
-    scope, the managed roles on every folder plus an organization custom role). Missing permissions stop the install
-    before anything is created, with the exact grant commands for that identity."""
-    if run.on_cloud_run or str((run.env or {}).get("CAPS_API_GRANT_ORG_ROLES") or "") != "1":
+    """iam.deployer.org_permissions:
+    - With --grant-org-roles (CAPS_API_GRANT_ORG_ROLES=1), missing permissions stop the install before anything is
+      created, with the exact grant commands for that identity.
+    - Without --grant-org-roles in CLI preflight (CAPS_API_PROBE_ORG_ROLES=1), performs a read-only non-blocking
+      check (status='info', data.can_grant_org_roles=True|False|None) on organization projects so install reports
+      only suggest --grant-org-roles when the caller actually holds organization IAM permissions."""
+    env = run.env or {}
+    grant_requested = str(env.get("CAPS_API_GRANT_ORG_ROLES") or "") == "1"
+    probe_only = not grant_requested and str(env.get("CAPS_API_PROBE_ORG_ROLES") or "") == "1"
+    if run.on_cloud_run or (not grant_requested and not probe_only):
         return []
-    title = ("설치 실행 계정 조직 권한", "Deployer organization permissions (--grant-org-roles)")
+    title = (("설치 실행 계정 조직 권한", "Deployer organization permissions (--grant-org-roles)")
+             if grant_requested else ("설치 실행 계정 조직 권한", "Deployer organization permissions"))
     cid = "iam.deployer.org_permissions"
     org = run.org_of(run.hub)
     if not org:
+        if probe_only:
+            return []
         if _known_no_org(run, run.hub):
             item = check(cid, "iam", "warn", *title,
-                         "--grant-org-roles has no effect: %s has no organization. %s" % (run.hub, NO_ORG_HINT))
+                         "--grant-org-roles has no effect: %s has no organization. %s" % (run.hub, NO_ORG_HINT),
+                         data={"can_grant_org_roles": False})
         else:
             anc_err = run.fact(run.hub, "ancestry_err")
             if crm_disabled(run, run.hub, anc_err):
@@ -496,6 +505,13 @@ def deployer_org_permission_check(run) -> list[dict]:
         try:
             granted, valid = test_permissions(run, url, perms)
         except GcpError as err:
+            if probe_only:
+                item = check(cid, "iam", "info", *title,
+                             "Could not verify organization IAM permissions on %s for %s; install proceeds without "
+                             "--grant-org-roles unless explicitly requested." % (res, who),
+                             data={"identity": member, "org_id": org, "can_grant_org_roles": None, "probe_only": True})
+                item["project"] = "organizations/%s" % org
+                return [item]
             item = skipped(cid, "iam", *title, err, what="%s testIamPermissions" % res)
             item["project"] = res
             return [item]
@@ -505,9 +521,24 @@ def deployer_org_permission_check(run) -> list[dict]:
             kind, rid = res.split("/", 1)
             cmds.append(cmd_bind_org(rid, member, role) if kind == "organizations" else
                         cmd_bind_folder(rid, member, role))
+    if probe_only:
+        if not missing:
+            item = check(cid, "iam", "info", *title,
+                         "%s holds organization IAM permissions on organizations/%s (can use --grant-org-roles)."
+                         % (who, org),
+                         data={"identity": member, "org_id": org, "can_grant_org_roles": True, "probe_only": True})
+        else:
+            item = check(cid, "iam", "info", *title,
+                         "%s lacks %s (--grant-org-roles is not available for this account; install without "
+                         "--grant-org-roles and hand the printed organization commands to an organization "
+                         "administrator afterward)." % (who, "; ".join(missing)),
+                         data={"identity": member, "missing": missing, "org_id": org,
+                               "can_grant_org_roles": False, "probe_only": True})
+        item["project"] = "organizations/%s" % org
+        return [item]
     if not missing:
         item = check(cid, "iam", "pass", *title, "%s can grant the organization roles on organization %s." % (who, org),
-                     data={"identity": member})
+                     data={"identity": member, "org_id": org, "can_grant_org_roles": True})
     else:
         item = check(cid, "iam", "fail", *title,
                      "%s lacks %s, which --grant-org-roles needs to grant Deny Admin / Deny Reviewer / Organization "
@@ -515,7 +546,7 @@ def deployer_org_permission_check(run) -> list[dict]:
                      "commands to an organization administrator)." % (who, "; ".join(missing)),
                      impact=["deployment", "caps_enforcement", "model_governance"],
                      commands=list(dict.fromkeys(cmds)), blocking=True, auto_fixable=False,
-                     data={"identity": member, "missing": missing, "org_id": org})
+                     data={"identity": member, "missing": missing, "org_id": org, "can_grant_org_roles": False})
     item["project"] = "organizations/%s" % org
     return [item]
 
