@@ -5,7 +5,15 @@
 #          -e PROJECT_ID=my-project \
 #          -e BOOTSTRAP_ADMIN_KEY=gcpai_bootstrap_change_me \
 #          gcp-ai-usage-caps-api:local
-FROM python:3.12-slim
+#
+# Base image pinned by digest (supply chain): the tag `python:3.12-slim` moves, the digest does not.
+#   tag:    python:3.12-slim (multi-arch image index)
+#   digest: read from mirror.gcr.io/library/python:3.12-slim on 2026-12-18
+# To update (security patches of the base image arrive only when this line changes):
+#   docker buildx imagetools inspect python:3.12-slim        # or: crane digest python:3.12-slim
+#   -> replace the sha256 below with the printed index digest, rebuild, run scripts/test.sh, redeploy.
+# Python packages are pinned by version in requirements.txt; hash pinning (pip --require-hashes) is not in place.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
