@@ -1576,6 +1576,9 @@ def _public_user_cap(row: dict) -> dict:
 
     out["blocked_services"] = eff_global
     out["blocked_projects"] = eff_projects
+    out["effective_blocked_services"] = sorted(
+        eff_global_set | {s for svcs in eff_projects.values() for s in svcs}
+    )
     out["enforcement_status"] = enf_status
     out["restore_propagation"] = restore
     out["pending_blocked_services"] = pending_global
@@ -1644,6 +1647,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "block_source": None,
         "blocked_services": [],
         "blocked_projects": {},
+        "effective_blocked_services": [],
         "enforcement_status": "none",
         "restore_propagation": None,
         "pending_blocked_services": [],
