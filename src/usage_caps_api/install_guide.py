@@ -55,8 +55,9 @@ OWNERS = {
     "security_vpcsc": ("보안(VPC-SC) 담당", "Security (VPC Service Controls) administrator"),
     "network": ("네트워크 담당", "Network administrator"),
     "billing_admin": ("결제 관리자", "Billing administrator"),
+    "org_admin": ("조직 관리자", "Organization administrator"),
 }
-OWNER_ORDER = ["org_policy_admin", "security_vpcsc", "network", "billing_admin", "project_owner", "installer"]
+OWNER_ORDER = ["org_admin", "org_policy_admin", "security_vpcsc", "network", "billing_admin", "project_owner", "installer"]
 
 # ------------------------------------------------------------------------------------------------------ catalog
 # Each entry: title/cause/impact (ko, en), owner, actions and verify (templates; {name} is filled from the block
@@ -148,7 +149,12 @@ CATALOG = {
         "impact": ("해당 API 없이 설치할 수 없습니다.", "The product cannot be installed without these APIs."),
         "owner": "org_policy_admin",
         "actions": [
-            "# 조직 정책 관리자: 이 프로젝트에만 아래 API 를 허용하는 예외 정책 적용",
+            "# 방법 A (조직 정책이 금지 목록(deniedValues)이거나 이 프로젝트 전체 예외, 권장):",
+            "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/{constraint_short}\nspec:\n"
+            "  rules:\n  - allowAll: true\nYAML\n"
+            "gcloud org-policies set-policy services-exception.yaml",
+            "# 방법 B (상위 조직이 허용 목록(allowedValues) 방식일 때만 — 기존 허용 목록 상속 + 아래 API 추가. "
+            "주의(실환경 확인): 금지 목록 정책에 쓰면 아래 API 외 모든 API 가 차단됩니다):",
             "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/{constraint_short}\nspec:\n"
             "  inheritFromParent: true\n  rules:\n  - values:\n      allowedValues:\n{apis_yaml}\nYAML\n"
             "gcloud org-policies set-policy services-exception.yaml",
@@ -169,7 +175,8 @@ CATALOG = {
             "# 방법 A (조직 정책 관리자): 이 프로젝트만 예외 처리(설치 후 다시 강제 가능 - 재실행/업그레이드는 기존 계정을 재사용)",
             "cat > sa-exception.yaml <<'YAML'\nname: projects/{project}/policies/iam.disableServiceAccountCreation\nspec:\n"
             "  rules:\n  - enforce: false\nYAML\ngcloud org-policies set-policy sa-exception.yaml",
-            "# 방법 B (예외 권한이 있는 관리자): 같은 이름으로 미리 생성 - 설치 스크립트는 이미 있는 계정을 그대로 사용합니다",
+            "# 방법 B: 같은 이름의 계정이 이미 있으면 설치 스크립트가 그대로 사용합니다. 주의(실환경 확인): 정책이 강제된 동안에는 "
+            "프로젝트 소유자도 계정을 만들 수 없습니다. 방법 A 의 예외 기간(또는 태그 조건 예외)에만 아래 명령이 성공합니다",
             "{sa_create_commands}",
         ],
         "verify": ["gcloud iam service-accounts list --project {project} --format='value(email)' | grep ai-usage-caps"],
@@ -237,7 +244,8 @@ CATALOG = {
             "# 사용할 수 있는 리전 목록을 확인한 뒤 재실행 명령의 --region 값을 바꾸세요 (예: asia-northeast3)",
             "gcloud run regions list --project {project} --format='value(locationId)'",
         ],
-        "verify": ["gcloud run regions list --project {project} --format='value(locationId)' | grep -x '<REGION>'"],
+        "verify": ["gcloud run regions list --project {project} --format='value(locationId)' | grep -x {suggest_region}"
+                   "   # 쓰려는 리전 이름이 그대로 출력되면 사용 가능"],
     },
     "preflight_unavailable": {
         "title": ("사전 점검을 실행하지 못함", "The preflight could not run"),
@@ -315,6 +323,26 @@ CATALOG = {
             "# 또는 한 번에: roles/owner (또는 roles/editor + roles/resourcemanager.projectIamAdmin)",
         ],
         "verify": ["gcloud projects get-iam-policy {project} --flatten=bindings[].members "
+                   "--filter=\"bindings.members:{member}\" --format='value(bindings.role)'"],
+    },
+    "caller_missing_org_roles": {
+        # Live finding: this block used the project-role entry, which printed a project binding command with the
+        # organization id and a <ACCOUNT> placeholder, and named the project owner as the person to ask.
+        "title": ("설치 계정에 조직 수준 권한 없음 (--grant-org-roles)", "Installer account lacks organization permissions"),
+        "cause": ("--grant-org-roles 는 조직의 IAM 정책에 역할(Deny Admin / Deny Reviewer / 조직 정책 관리자)을 부여하는데, "
+                  "설치 계정에 조직 IAM 정책을 읽고 바꿀 권한(resourcemanager.organizations.getIamPolicy / setIamPolicy)이 "
+                  "없습니다.",
+                  "--grant-org-roles grants organization roles, but the installer account cannot read or set the "
+                  "organization IAM policy (resourcemanager.organizations.getIamPolicy / setIamPolicy)."),
+        "impact": ("조직 역할을 부여할 수 없어 설치를 시작하지 않았습니다(아무것도 만들지 않음).",
+                   "The organization roles cannot be granted, so nothing was installed."),
+        "owner": "org_admin",
+        "actions": [
+            "# 방법 A (설치자, 권장): 재실행 명령에서 --grant-org-roles 를 빼고 설치하세요. 사용량·한도·알림은 바로 동작하고, "
+            "설치 끝에 출력되는 조직 역할 부여 명령 3줄을 조직 관리자에게 전달하면 차단(HTTP 403)도 켜집니다.",
+            "# 방법 B (조직 관리자): 위 명령으로 설치 계정에 조직 IAM 관리 권한을 준 뒤 같은 명령을 다시 실행",
+        ],
+        "verify": ["gcloud organizations get-iam-policy {org_id} --flatten='bindings[].members' "
                    "--filter=\"bindings.members:{member}\" --format='value(bindings.role)'"],
     },
     "caps_api_unhealthy": {
@@ -498,6 +526,7 @@ CHECK_MAP = [
     ("orgpolicy.cloudbuild.allowedWorkerPools", "build_pool_denied"),
     ("orgpolicy.", "org_policy_denied"),
     ("vpcsc.", "vpcsc_perimeter"),
+    ("iam.deployer.org_permissions", "caller_missing_org_roles"),
     ("iam.deployer", "caller_missing_roles"),
     ("iam.", "permission_denied"),
     ("project.billing", "billing_disabled"),
@@ -534,6 +563,10 @@ def params_from_check(c: dict, pid: str) -> dict:
     roles = data.get("missing_roles") or []
     if roles and cid.startswith("iam.deployer"):
         params["roles"] = " ".join(str(r) for r in roles)
+    if data.get("identity") and ":" in str(data["identity"]) and "YOUR_ACCOUNT" not in str(data["identity"]):
+        params["member"] = str(data["identity"])
+    if data.get("org_id"):
+        params["org_id"] = str(data["org_id"])
     if data.get("denied_required"):
         params["apis"] = " ".join(str(a) for a in data["denied_required"])
     if data.get("services"):
@@ -1146,7 +1179,13 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     args = list(st["args"])
     install_args = [a for a in args if a not in ("--preflight-only", "--dry-run")]
     # WS1-03 / WS1-06: Caps follow-up commands pin the release ref and include --grant-org-roles (unless notify_only).
-    if product == "caps" and "--grant-org-roles" not in install_args:
+    # Live finding: when this very run showed that the installer account cannot set the organization IAM policy, the
+    # follow-up command must not carry --grant-org-roles (it would stop at the same blocker again; the guidance says
+    # to install without it and hand the printed organization commands to an organization administrator).
+    no_org_rights = any(str(it.get("id") or "") == "caller_missing_org_roles" for it in items)
+    if no_org_rights:
+        install_args = [a for a in install_args if a != "--grant-org-roles"]
+    if product == "caps" and "--grant-org-roles" not in install_args and not no_org_rights:
         notify_only = False
         for i, a in enumerate(install_args):
             if a == "--enforcement-backend" and i + 1 < len(install_args) and install_args[i + 1] == "notify_only":

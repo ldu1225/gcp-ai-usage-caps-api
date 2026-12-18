@@ -260,7 +260,11 @@ def _drs(run, pid, pol) -> list[dict]:
                       "%s enforced: an allUsers run.invoker binding (--allow-unauthenticated) is impossible. The "
                       "installer deploys with --no-invoker-iam-check instead; the API itself still requires an API "
                       "key or a Google OIDC token. If granting Log Router writer identities across projects is "
-                      "refused, ask the organization admin for an exception on the hub dataset/topic." % which,
+                      "refused, ask the organization admin for an exception on the hub dataset/topic. [안내] 조치할 것은 "
+                      "없습니다: 설치가 allUsers 바인딩 없이 --no-invoker-iam-check 로 배포합니다(API 키 또는 Google OIDC 토큰은 "
+                      "그대로 필요). 실환경 확인(2026-12): 같은 프로젝트의 로그 싱크 작성자·Google 서비스 에이전트 바인딩은 이 "
+                      "정책에서 거부되지 않았습니다. 다른 프로젝트(스포크) 싱크 작성자 부여가 거부되면 조직 정책 관리자에게 허브 "
+                      "데이터세트/토픽 예외를 요청하세요." % which,
                       impact=["deployment"], docs_url=DOCS["drs"],
                       data={"adapt": {"no_invoker_iam_check": True, "allow_unauthenticated": False}}),
                 ]
@@ -438,6 +442,11 @@ def _sa_creation(run, pid, pol) -> list[dict]:
     data = {"constraint": "constraints/" + which[0], "enforced_by": which, "missing_service_accounts": missing,
             "unknown_service_accounts": unknown}
     create = ["gcloud iam service-accounts create %s --project=%s" % (e.split("@", 1)[0], pid) for e in missing]
+    if create:
+        # Live finding: while the constraint is enforced these commands fail for everyone, the project owner included
+        # (FAILED_PRECONDITION: Service account creation is not allowed on this project). Say so before them.
+        create.insert(0, "# 아래 생성 명령은 조직 정책 예외(방법 A)를 받은 동안에만 성공합니다. 정책이 강제된 상태에서는 프로젝트 "
+                         "소유자도 실패합니다 (these succeed only while the policy exception is in place)")
     if missing_required:
         return [check(cid, "orgpolicy", "fail", *title,
                       "%s is enforced on %s and the service accounts the installer creates do not exist: %s. The "

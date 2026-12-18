@@ -194,7 +194,7 @@ Owner 가 아니어도 됩니다. 사전 점검 `iam.deployer.permissions` 가 `
 bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-log-sinks] [--dry-run] [-y|--yes]
 ```
 
-- 터미널에서는 프로젝트 ID 를 입력해야 진행합니다. `-y`/`--yes` 로 건너뜁니다(AI Control Plane teardown 과 같은 플래그). 터미널이 아닌 실행(CI)은 이전과 같이 확인 없이 진행합니다.
+- 터미널에서는 프로젝트 ID 를 입력해야 진행합니다. `-y`/`--yes` 로 건너뜁니다(AI Control Plane teardown 과 같은 플래그). 터미널이 아닌 실행(CI)은 기존 자동화 호환을 위해 안내 문구를 출력하고 확인 없이 진행하며, `CAPS_API_TEARDOWN_REQUIRE_YES=1` 을 설정하면 AI Control Plane 과 동일하게 `--yes` 없이 중단합니다(향후 릴리스에서 기본값 전환 예정).
 - **지우는 것**: Scheduler 작업 2개, Pub/Sub 구독·토픽, Cloud Run 서비스·Job, 실시간 로그 싱크, (`--keep-log-sinks` 가 없으면) BigQuery 로그 싱크, VPC-SC 용 프라이빗 풀과 네트워크.
 - **남기는 것**: BigQuery 데이터세트, 상태·빌드 버킷, 서비스 계정 3개, 프로젝트·폴더·조직 수준 IAM 바인딩, 부트스트랩 비밀, 이미지 저장소, 커스텀 역할, IAM Deny 정책(차단 중인 사용자는 풀리지 않음), 감사 로그 설정, 추론 요청 로깅, CMEK 키, Cloud Billing 예산. 실행이 끝나면 각각의 삭제 명령(조직 수준 바인딩 회수 명령 포함)을 출력합니다.
 
@@ -214,9 +214,9 @@ bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-
 | 외부 접속 | 설치 PC → GitHub(오프라인 절차로 대체 가능), `*.googleapis.com`. 빌드 → 컨테이너 레지스트리·PyPI(`--image` 로 대체 가능) |
 | 제거 | `scripts/teardown.sh`. 데이터와 IAM 은 남기고 삭제 명령을 출력 |
 
-## 9. 지원하지 않는 환경과 라이브 검증 필요 항목
+## 9. 지원하지 않는 환경과 실환경 검증
 
-지원하지 않거나 사전에 감지하지 못하는 것
+### 지원하지 않거나 사전에 감지하지 못하는 것
 
 | 환경 / 조건 | 상태 |
 |---|---|
@@ -229,6 +229,25 @@ bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-
 | Binary Authorization 정책이 이미지를 허용하는지 | 사전 확인 불가 |
 | Cloud Build 가 외부 레지스트리·PyPI 에 접속할 수 없는 환경에서의 자동 빌드 | 지원하지 않음. `--image` 로 미리 빌드한 이미지 지정 |
 | python3 3.8 이하, bq 없는 환경에서의 설치 | 지원하지 않음(설치 전 중단) |
+| `VERTEX_LOGGING_ENDPOINT` 임의 호스트 | 지원하지 않음(`https://[REGION-]aiplatform[-PSC.p].googleapis.com[:443]/v1beta1` 만 허용) |
 | macOS bash 3.2, python 3.9~3.11 | 코드상 호환이지만 실기 검증하지 않음 |
 
-라이브 검증 필요(코드와 단위 테스트로만 확인한 항목)는 릴리스 QA 보고서의 재현 절차를 따르세요. 대표 항목: `config.region` 의 Cloud Run 리전 목록 조회, `iam.disableServiceAccountCreation` 강제 시 서비스 계정 조회, `cloudbuild.use*ServiceAccount` 강제 하에서 전용 빌드 계정 지정 빌드, DRS 하에서 타 프로젝트 로그 싱크 writer 부여, 결제 계정 `testIamPermissions`.
+### 실환경 검증
+
+2026-12-18 임시 조직 프로젝트(검증 후 전부 삭제)에서 사전 점검과 실제 설치·재실행·삭제를 대조했습니다.
+
+| 시나리오 | 사전 점검 판정 | 실제 설치 결과 | 비고 |
+|---|---|---|---|
+| 기본 환경(DRS 활성) | 설치 가능(DRS 자동 대응) | 성공(재실행 포함) | `--no-invoker-iam-check` 적용, 동일 프로젝트 로그 싱크 작성자 WRITER 부여 성공 |
+| `gcp.resourceLocations` (`in:asia-northeast3-locations`) | 허용 밖 리전(`us-central1`) 및 `US` 데이터세트 차단(exit 2) | 강행 시 실패, `asia-northeast3` 설치 성공 | 허용 밖 위치 대체 없음 |
+| `iam.disableServiceAccountCreation` | 계정 부재 시 차단(exit 2) | 강행 시 실패; 방법 A 예외 적용 후 설치 성공 | 강제 중에는 프로젝트 소유자도 생성 불가 확인(안내 문구 반영) |
+| `gcp.restrictServiceUsage` (`run.googleapis.com` 금지) | 차단(exit 2) | 강행 시 실패; 방법 A(`allowAll: true`) 예외 적용 후 부분 실패 재실행 성공 | 금지 목록 정책에 `allowedValues` 적용 시 타 API 차단 결함 실증·수정, 멱등 재실행 확인 |
+| `run.allowedIngress` (`internal` 전용) | 경고(자동 `--ingress=internal` 대응) | 성공(`run.googleapis.com/ingress: internal` 확인) | 외부 접근 404 및 VPC 내부 호출 안내 출력 |
+| `gcp.restrictNonCmekServices` (CMEK 강제) | `--kms-key` 없이 차단(exit 2); `--kms-key auto` 지정 시 경고로 전환 | `--kms-key` 없이 강행 시 버킷 생성 `HTTPError 412` 실패 | |
+| 결제 계정 미연결 | 차단(exit 2, 활성 결제 계정 ID 자동 탐지·명령 제시) | 설치 시작 전 중단; 강행 시 버킷 생성 `HTTPError 403` 실패; 안내된 `gcloud billing projects link` 실행 후 통과 | |
+| 없는 리전(`asia-northeast9`) | Run API 활성 시 즉시 차단(exit 2); 새 프로젝트는 `[확인 불가]` 후 `confirm_region_live` 가 API 활성화 직후 최대 90초 재확인해 차단 | 데이터세트 등 리전 리소스 0개 생성 상태에서 `region_invalid` 중단 | |
+| 최소 권한 SA 사칭 + `--grant-org-roles` | 조직 IAM 권한 부족 차단(exit 2, 담당자 조직 관리자, `--grant-org-roles` 제외 재실행 명령 제시) | `--grant-org-roles` 제외 설치 성공 | |
+| 새 프로젝트 가상 터미널(PTY, 무입력) | 프롬프트 대기 0건, 미활성 API 리소스 `info`(거짓 `[확인 불가]`/`[주의]` 제거) | 전체 설치 성공 | |
+| `teardown.sh` 비대화형 동작 | 기본 비대화형은 마이그레이션 안내 출력 후 진행(exit 0), `CAPS_API_TEARDOWN_REQUIRE_YES=1` 은 `--yes` 없이 중단(exit 1) | 일치 | |
+
+실환경 검증이 남은 항목(조직 수준 경계·싱크 생성이 필요하거나 별도 환경이 필요한 항목): VPC Service Controls 경계·교차 경계·dry-run 경계, 조직 집계 싱크 중복, Shared VPC 서브넷, 타 조직 스포크, 커스텀 제약 CEL 거부 문구, 결제 계정 `testIamPermissions`(`--spend-caps`), macOS bash 3.2 실기 검증.

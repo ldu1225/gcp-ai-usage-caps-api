@@ -202,6 +202,9 @@ if [[ -n "${CAPS_API_PREFLIGHT_ENV:-}" ]]; then
   export CAPS_API_PREFLIGHT_ENV
 fi
 
+# A region the preflight could not confirm (new project: Cloud Run API still off) is checked against the real list now,
+# before prepare.sh creates the first regional resource.
+[[ "$PREPARE_ONLY" == "1" ]] || confirm_region_live
 "${ROOT_DIR}/scripts/prepare.sh" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"} --skip-preflight
 if [[ "$PREPARE_ONLY" == "1" ]]; then
   exit 0

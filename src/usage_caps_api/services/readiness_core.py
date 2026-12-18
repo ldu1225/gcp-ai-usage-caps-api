@@ -85,7 +85,10 @@ _VPCSC_RE = re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY
                        re.I)
 _DISABLED_RE = re.compile(r"SERVICE_DISABLED|has not been used in project|it is disabled|API has not been used", re.I)
 _SERVICE_NAME_RE = re.compile(r"([a-z0-9-]+\.googleapis\.com)")
-_PROJECT_NUMBER_RE = re.compile(r"project (?:projects/)?([0-9]{6,30})\b")
+# The consumer project named by a SERVICE_DISABLED message. Live (2026-12): "... API has not been used in project
+# my-project-id before or it is disabled. Enable it by visiting https://...?project=my-project-id" - the project ID,
+# not the number (older messages used the number), so both forms are accepted.
+_PROJECT_NUMBER_RE = re.compile(r"(?:in project |[?&]project=)(?:projects/)?([a-z0-9][a-z0-9:.\-]{4,62}|[0-9]{6,30})(?=[\s&.,;]|$)")
 
 
 # ---------------------------------------------------------------------------

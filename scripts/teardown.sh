@@ -19,7 +19,9 @@ sinks and (unless --keep-log-sinks) the BigQuery AI log sinks in the hub and eve
 
   -y, --yes     Do not ask for confirmation (same flag as the AI Control Plane teardown). In a terminal the script
                 asks you to type the hub project id before it deletes anything; without a terminal (CI, pipes) it
-                proceeds without asking, as before, so existing automation keeps working.
+                proceeds without asking, as before, so existing automation keeps working (it prints a notice: a
+                later release will stop without --yes, like the AI Control Plane teardown. Set
+                CAPS_API_TEARDOWN_REQUIRE_YES=1 to get that behaviour now).
   --dry-run     Print what would be removed and change nothing (never asks).
 
 제거: Cloud Scheduler 작업, Pub/Sub 구독·토픽, Cloud Run 서비스·Enforcer Job, 실시간 Pub/Sub 싱크,
@@ -57,8 +59,16 @@ if [[ "$YES" != "1" && "$DRY_RUN" != "1" ]]; then
       exit 1
     fi
     unset _answer
+  elif [[ "${CAPS_API_TEARDOWN_REQUIRE_YES:-0}" == "1" ]]; then
+    # Opt-in strict mode, the behaviour of the AI Control Plane teardown: without a terminal nothing is removed
+    # unless --yes is given. Not the default yet: releases up to v1.6.3 had no --yes flag at all ("Unknown option"),
+    # so automation written for them cannot pass it and would break without a migration window.
+    echo "error: no terminal to confirm on and CAPS_API_TEARDOWN_REQUIRE_YES=1: pass --yes to remove ${SERVICE_NAME} from ${PROJECT_ID} (or --dry-run to see what would be removed). Nothing was removed." >&2
+    echo "  [안내] 터미널이 없는 실행(CI·파이프)이고 CAPS_API_TEARDOWN_REQUIRE_YES=1 이라 확인 없이 삭제하지 않습니다. 삭제하려면 --yes, 삭제 대상만 보려면 --dry-run 을 붙여 다시 실행하세요. 아무것도 삭제하지 않았습니다." >&2
+    exit 1
   else
-    echo "    (터미널이 아니므로 확인 없이 진행합니다. 확인 프롬프트를 명시적으로 건너뛰려면 --yes) no terminal: proceeding without confirmation"
+    echo "    notice: no terminal, proceeding without confirmation (kept for existing automation). Add --yes to your automation now: a later release will require it without a terminal, as the AI Control Plane teardown already does. To get that behaviour today set CAPS_API_TEARDOWN_REQUIRE_YES=1."
+    echo "    [안내] 터미널이 아니므로 확인 없이 진행합니다(기존 자동화 호환). 자동화 스크립트에는 지금 --yes 를 추가하세요: 이후 릴리스에서는 AI Control Plane teardown 처럼 터미널 없이 --yes 가 없으면 중단할 예정입니다. 지금부터 그렇게 동작시키려면 CAPS_API_TEARDOWN_REQUIRE_YES=1 을 설정하세요."
   fi
 fi
 if [[ "$SCOPE_TYPE" != "projects" ]]; then

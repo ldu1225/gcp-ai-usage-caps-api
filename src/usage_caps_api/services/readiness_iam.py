@@ -515,7 +515,7 @@ def deployer_org_permission_check(run) -> list[dict]:
                      "commands to an organization administrator)." % (who, "; ".join(missing)),
                      impact=["deployment", "caps_enforcement", "model_governance"],
                      commands=list(dict.fromkeys(cmds)), blocking=True, auto_fixable=False,
-                     data={"identity": member, "missing": missing})
+                     data={"identity": member, "missing": missing, "org_id": org})
     item["project"] = "organizations/%s" % org
     return [item]
 
@@ -728,6 +728,8 @@ def hub_resource_checks(run) -> list[dict]:
         "job": ("enforcement.cloudrun.job", ("Cloud Run 집행 Job", "Cloud Run Enforcer Job"),
                 "%s/projects/%s/locations/%s/jobs/%s-enforcer" % (RUN_V2, hub, run.region, svc)),
     }
+    probe_api = {"topic": "pubsub.googleapis.com", "sub": "pubsub.googleapis.com",
+                 "sched": "cloudscheduler.googleapis.com", "service": "run.googleapis.com", "job": "run.googleapis.com"}
     res = run.parallel({k: (lambda u=v[2]: run.try_call("GET", u, project_hint=run.hub)) for k, v in probes.items()})
     out = []
     for key, (cid, title, _) in probes.items():
@@ -738,6 +740,14 @@ def hub_resource_checks(run) -> list[dict]:
                 out.append(check(cid, "enforcement", "info", *title,
                                  "Not deployed yet (deploy.sh creates it)." if key != "sched" else
                                  "Not deployed yet; without it enforcement runs only on demand/real-time."))
+            elif disabled_service(err) and run.api_enabled(run.hub, probe_api[key]) is False:
+                # Live finding: on a project where the API of the resource was never enabled the read fails with
+                # SERVICE_DISABLED, not 404. The resource cannot exist there, so this is "not deployed yet" (the
+                # installer enables the API and creates it), not an undecided check.
+                out.append(check(cid, "enforcement", "info", *title,
+                                 "Not deployed yet: %s is not enabled on %s, so this resource cannot exist (the "
+                                 "installer enables the API and creates it). [안내] 아직 배포 전입니다: API 가 꺼져 있어 "
+                                 "이 리소스는 존재할 수 없습니다(설치 시 자동 생성)." % (probe_api[key], run.hub)))
             else:
                 out.append(skipped(cid, "enforcement", *title, err, what=cid.split(".", 1)[1]))
             continue

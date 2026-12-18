@@ -90,6 +90,9 @@ def org_perimeters(run, org: str):
                 "scoped": scoped.get(pname, False),
             })
     err = first_err if (not out and first_err is not None) else None
+    # Some access policies listed their perimeters and at least one did not: a project that is in no perimeter we
+    # could read may still be in one we could not (vpcsc_checks reports that as "could not verify", never as a pass).
+    run.set_fact(key, "perimeters_partial_err", first_err if (out and first_err is not None) else None)
     run.set_fact(key, "perimeters", out)
     run.set_fact(key, "perimeters_err", err)
     return out, err
@@ -155,7 +158,14 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
     run.set_fact(pid, "bridges", loc["bridges"])
     out = []
     used = HUB_SERVICES if run.is_hub(pid) else PRODUCT_SERVICES
-    if loc["enforced"] is None:
+    partial_err = run.fact("org:" + org, "perimeters_partial_err")
+    if loc["enforced"] is None and partial_err is not None:
+        run.set_fact(pid, "perimeter_unknown", True)
+        out.append(skipped(cid, "vpcsc", *title, partial_err,
+                           what="the service perimeters of every access policy of organization %s (the project is in "
+                                "none of the perimeters that could be read, but at least one access policy could not "
+                                "be read)" % org, docs_url=DOCS["vpcsc"]))
+    elif loc["enforced"] is None:
         out.append(check(cid, "vpcsc", "pass", *title, "Project %s is not inside an enforced service perimeter." % pid,
                          data={"perimeter": None, "bridges": loc["bridges"]}))
     else:

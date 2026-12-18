@@ -233,8 +233,8 @@ parse_common_args() {
       --lang) need_value "$@"; PREFLIGHT_LANG="$2"; shift 2 ;;
       --report-format) need_value "$@"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
-      -h|--help) usage 0 ;;
-      *) echo "Unknown option: $1" >&2; usage 2 ;;
+      -h|--help) GUIDE_SKIP_REPORT=1; usage 0 ;;   # printing the help is not an install: no install report
+      *) echo "Unknown option: $1" >&2; GUIDE_SKIP_REPORT=1; usage 2 ;;
     esac
   done
 }
@@ -291,7 +291,12 @@ finalize_args() {
   [[ -z "$MODEL_PUBLISHERS" || "$MODEL_PUBLISHERS" =~ ^[a-z0-9,[:space:]-]+$ ]] || die "invalid MODEL_PUBLISHERS"
   [[ -z "$VERTEX_USER_HEADER_LABEL" || "$VERTEX_USER_HEADER_LABEL" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "invalid --vertex-user-header-label"
   [[ -z "$LONG_CONTEXT_THRESHOLD_TOKENS" || "$LONG_CONTEXT_THRESHOLD_TOKENS" =~ ^[0-9]{1,9}$ ]] || die "LONG_CONTEXT_THRESHOLD_TOKENS must be an integer"
-  [[ "$VERTEX_LOGGING_ENDPOINT" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/v1beta1$ ]] || die "VERTEX_LOGGING_ENDPOINT must be https://HOST/v1beta1"
+  # The installer sends the caller's bearer token to VERTEX_LOGGING_ENDPOINT (enable_vertex_inference_logging) and
+  # passes it to the deployed service, whose config accepts only the Vertex AI API host family: enforce the same host
+  # rule here so a misconfigured or untrusted host fails before any token is sent.
+  local _vle_re='^https://([[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*-)?aiplatform(-[[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*\.p)?\.googleapis\.com(:443)?/v1beta1$'
+  [[ "$VERTEX_LOGGING_ENDPOINT" =~ $_vle_re ]] \
+    || die "VERTEX_LOGGING_ENDPOINT must be https://[REGION-]aiplatform.googleapis.com/v1beta1 (or a Private Service Connect aiplatform-*.p.googleapis.com endpoint)"
   local _vpc_net_norm _vpc_sub_norm
   _vpc_net_norm="$(printf '%s' "$VPC_NETWORK" | xargs 2>/dev/null | tr '[:upper:]' '[:lower:]')"
   _vpc_sub_norm="$(printf '%s' "$VPC_SUBNET" | xargs 2>/dev/null | tr '[:upper:]' '[:lower:]')"
@@ -734,7 +739,12 @@ enable_apis() {
     for api in "${req_todo[@]}"; do
       err="$(gcloud services enable "$api" --project="$project" --quiet 2>&1 >/dev/null)" \
         || die "could not enable required API ${api} on ${project}: $(printf '%s' "$err" | tail -n 3 | tr '\n' ' ')
-  (billing must be linked, and the installer needs serviceusage.services.enable, e.g. roles/serviceusage.serviceUsageAdmin)"
+  (billing must be linked, and the installer needs serviceusage.services.enable, e.g. roles/serviceusage.serviceUsageAdmin)
+  [안내] 필수 API ${api} 를 ${project} 에서 켜지 못했습니다. 위 gcloud 오류 문구로 원인을 구분하세요(설치 리포트가 원인별 담당자와 명령을 다시 정리합니다):
+    - 결제 계정 미연결: gcloud billing projects link ${project} --billing-account=<결제 계정 ID>   (확인: gcloud billing projects describe ${project})
+    - 설치 계정 권한 부족: 프로젝트 소유자에게 roles/serviceusage.serviceUsageAdmin 요청
+    - 조직 정책이 이 API 사용을 금지: 조직 정책 관리자에게 이 프로젝트 예외 요청
+    조치 후 같은 명령을 다시 실행하세요(이어서 진행합니다)."
     done
   fi
   if [[ ${#opt_todo[@]} -gt 0 ]] && ! gcloud services enable "${opt_todo[@]}" --project="$project" --quiet >/dev/null 2>&1; then
@@ -744,6 +754,51 @@ enable_apis() {
     done
   fi
   return 0
+}
+
+# Cloud Run regions as listed live on 2026-12-18 (same list as readiness_project.KNOWN_RUN_REGIONS).
+CAPS_KNOWN_RUN_REGIONS="africa-south1 asia-east1 asia-east2 asia-northeast1 asia-northeast2 asia-northeast3 asia-south1 asia-south2 asia-southeast1 asia-southeast2 asia-southeast3 australia-southeast1 australia-southeast2 europe-central2 europe-north1 europe-north2 europe-southwest1 europe-west1 europe-west10 europe-west12 europe-west2 europe-west3 europe-west4 europe-west6 europe-west8 europe-west9 me-central1 me-central2 me-west1 northamerica-northeast1 northamerica-northeast2 northamerica-south1 southamerica-east1 southamerica-west1 us-central1 us-east1 us-east4 us-east5 us-south1 us-west1 us-west2 us-west3 us-west4"
+
+# confirm_region_live: a real install only. The preflight cannot list the Cloud Run regions of a brand-new project
+# (run.googleapis.com is not enabled yet), so a region it does not know passes as "could not verify". Before anything
+# regional is created (the dataset is the first), enable Cloud Run on the hub and read the real list: a region that is
+# not offered stops here with the closest names. Known regions skip the extra calls; an unreadable list only warns.
+# Live finding: on a project where run.googleapis.com is not enabled, `gcloud run regions list` asks "Would you like
+# to enable and retry? (y/N)" and waits for an answer. With stderr discarded the question is invisible and the
+# installer looks frozen, so every read-only probe runs with prompts disabled and stdin closed.
+_run_regions_noprompt() {
+  CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run regions list --project "$HUB" --format='value(locationId)' 2>/dev/null </dev/null \
+    | tr -d '\r' | grep -E '^[a-z]+(-[a-z]+)+[0-9]+$' || true
+}
+
+confirm_region_live() {
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  [[ " ${CAPS_KNOWN_RUN_REGIONS} " == *" ${REGION} "* ]] && return 0
+  local list near
+  list="$(_run_regions_noprompt)"
+  if [[ "$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')" -lt 5 ]]; then
+    gcloud services enable run.googleapis.com --project="$HUB" --quiet >/dev/null 2>&1 || true
+    # Live finding: right after the API is enabled the list still answers "API not enabled" for a while, so one
+    # immediate read let a mistyped region through to the dataset step. Read again for up to ~90 seconds.
+    local _try
+    for _try in 1 2 3 4 5 6 7 8 9; do
+      list="$(_run_regions_noprompt)"
+      [[ "$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')" -ge 5 ]] && break
+      sleep 10
+    done
+  fi
+  if [[ "$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')" -lt 5 ]]; then
+    warn "region '${REGION}' is not in the list of Cloud Run regions this release knows and the live list could not be read; continuing [안내] '${REGION}' 리전을 확인하지 못했습니다(이 릴리스가 아는 목록에 없고 실제 목록 조회 실패). 오타라면 다음 단계에서 멈춥니다. 확인: gcloud run regions list --project ${HUB}"
+    return 0
+  fi
+  printf '%s\n' "$list" | grep -qx "$REGION" && return 0
+  near="$(printf '%s\n' "$list" | grep -E "^${REGION%%-*}-" | head -n 6 | paste -sd, - || true)"
+  guide_block region_invalid "region ${REGION} is not a Cloud Run location of ${HUB}" "region=${REGION}" "suggest_region=${near%%,*}" 2>/dev/null || true
+  guide_stopped_by_blockers 2>/dev/null || true
+  die "region '${REGION}' is not a Cloud Run region of ${HUB}${near:+ (available e.g.: ${near})}. Nothing regional was created.
+  [안내] '${REGION}' 은(는) 이 프로젝트에서 Cloud Run 을 배포할 수 있는 리전이 아닙니다(오타 또는 미지원 리전)${near:+. 사용 가능한 예: ${near}}. 리전 리소스는 아직 만들지 않았습니다.
+    - 조치: 같은 명령의 --region 값을 고쳐 다시 실행 (예: --region ${near%%,*})
+    - 확인: gcloud run regions list --project ${HUB} --format='value(locationId)'"
 }
 
 # ---------------------------------------------------------------------------
@@ -923,7 +978,12 @@ ensure_dataset() {  # ensure_dataset PROJECT DATASET LOCATION
   [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && kms=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
   run bq --headless --project_id="$project" mk --dataset --location="$location" ${kms[@]+"${kms[@]}"} \
     --description="AI telemetry logs for GCP AI Usage & Spend Caps API" "${project}:${dataset}" \
-    || die "could not create dataset ${project}:${dataset} in ${location} (location policy? use --dataset-location or --reuse-dataset)"
+    || die "could not create dataset ${project}:${dataset} in ${location} (location policy? use --dataset-location or --reuse-dataset)
+  [안내] BigQuery 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못했습니다. 위 bq 오류가 위치 제한 위반이면 조직 정책(리소스 위치 제한)이 이 위치를 막은 것입니다.
+    - 위 bq 오류가 잘못된 위치 값(Invalid value for location)이면 리전 이름 오타입니다: --region 값을 고쳐 다시 실행 (목록: 이 프로젝트에서 Cloud Run API 를 켠 뒤 gcloud run regions list --project ${project})
+    - 허용된 위치로 다시 실행: 같은 명령에 --region <허용 리전> (또는 --dataset-location <허용 위치>)
+    - 허용 위치 확인: gcloud resource-manager org-policies describe gcp.resourceLocations --project ${project} --effective
+    - 이미 있는 데이터세트를 쓰려면: --reuse-dataset PROJECT:DATASET"
 }
 
 # dataset_writer_cmd MEMBER PROJECT DATASET -> portable copy-paste grant (BigQuery DCL; stored as a dataset ACL entry).

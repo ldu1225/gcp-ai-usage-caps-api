@@ -215,6 +215,20 @@ def _billing_link_commands(run, pid: str):
 
 RUN_V1 = "https://run.googleapis.com/v1"
 REGION_RE = re.compile(r"^[a-z]+(-[a-z]+)+[0-9]{1,2}$")
+# Cloud Run regions as listed live on 2026-12-18 (gcloud run regions list). Used only when the live list cannot be read
+# (on a brand-new project run.googleapis.com is not enabled yet, which is the normal first install): a region in this
+# list is then accepted as known, any other one stays "could not verify" and the installer re-checks it right after it
+# enables the API, before anything regional is created.
+KNOWN_RUN_REGIONS = frozenset((
+    "africa-south1", "asia-east1", "asia-east2", "asia-northeast1", "asia-northeast2", "asia-northeast3",
+    "asia-south1", "asia-south2", "asia-southeast1", "asia-southeast2", "asia-southeast3",
+    "australia-southeast1", "australia-southeast2", "europe-central2", "europe-north1", "europe-north2",
+    "europe-southwest1", "europe-west1", "europe-west10", "europe-west12", "europe-west2", "europe-west3",
+    "europe-west4", "europe-west6", "europe-west8", "europe-west9", "me-central1", "me-central2", "me-west1",
+    "northamerica-northeast1", "northamerica-northeast2", "northamerica-south1", "southamerica-east1",
+    "southamerica-west1", "us-central1", "us-east1", "us-east4", "us-east5", "us-south1", "us-west1",
+    "us-west2", "us-west3", "us-west4",
+))
 
 
 def region_check(run) -> dict:
@@ -241,10 +255,29 @@ def region_check(run) -> dict:
         why = reason_of(err) if err is not None else "the location list was empty"
         if run.api_enabled(run.hub, "run.googleapis.com") is False:
             why = "run.googleapis.com is not enabled yet (the installer enables it)"
-        item = check(cid, "config", "skip", *title,
-                     "Region '%s' has a valid form, but the Cloud Run locations of %s could not be listed (%s), so "
-                     "it was not confirmed to exist. [확인 불가] 리전 형식은 맞지만 실제 지원 리전인지 조회하지 못했습니다. "
-                     "아래 명령으로 확인하세요." % (region, run.hub, why), commands=[verify], data={"region": region})
+        # Only when the reason is "the API is not enabled yet" (the normal state of a first install): a list that
+        # cannot be read for any other reason (permission denied, an error) stays "could not verify".
+        if region in KNOWN_RUN_REGIONS and run.api_enabled(run.hub, "run.googleapis.com") is False:
+            item = check(cid, "config", "info", *title,
+                         "Region '%s' is a known Cloud Run region. The live list of %s could not be read (%s); the "
+                         "installer confirms it again right after enabling the API. [안내] 알려진 Cloud Run 리전입니다. "
+                         "이 프로젝트의 실제 목록은 아직 조회할 수 없어(API 미활성 등) 설치가 API 를 켠 직후 다시 확인합니다."
+                         % (region, run.hub, why), data={"region": region, "verified": "known_list"})
+            item["project"] = run.hub
+            return item
+        if region in KNOWN_RUN_REGIONS:
+            item = check(cid, "config", "skip", *title,
+                         "Region '%s' is a known Cloud Run region, but the Cloud Run locations of %s could not be "
+                         "listed (%s), so it was not confirmed live for this project. [확인 불가] 알려진 Cloud Run "
+                         "리전이지만 이 프로젝트의 실제 지원 목록을 조회하지 못했습니다. 아래 명령으로 확인하세요."
+                         % (region, run.hub, why), commands=[verify], data={"region": region})
+        else:
+            item = check(cid, "config", "skip", *title,
+                         "Region '%s' has a valid form, but the Cloud Run locations of %s could not be listed (%s), so "
+                         "it was not confirmed to exist and it is not in the list of regions this release knows. [확인 불가] "
+                         "리전 형식은 맞지만 이 릴리스가 아는 Cloud Run 리전 목록에 없고, 실제 목록도 조회하지 못했습니다. 오타인지 "
+                         "확인하세요(예: asia-northeast3). 설치는 API 를 켠 직후 다시 확인하고, 없는 리전이면 리소스를 만들기 전에 "
+                         "멈춥니다." % (region, run.hub, why), commands=[verify], data={"region": region})
     elif region not in names:
         near = [n for n in names if n.split("-")[0] == region.split("-")[0]][:6]
         item = check(cid, "config", "fail", *title,

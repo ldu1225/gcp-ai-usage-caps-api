@@ -164,7 +164,9 @@ guide__exit() {
   local rc=$?
   set +e
   trap - ERR
-  if [[ "$GUIDE_OWNER" == "1" ]] && guide__on; then
+  # GUIDE_SKIP_REPORT=1: the run only printed the help or rejected an unknown option. That is not an install, so no
+  # report is written (live finding: `prepare.sh --help` used to end with "설치 결과: 완료" and a report file).
+  if [[ "$GUIDE_OWNER" == "1" && "${GUIDE_SKIP_REPORT:-0}" != "1" ]] && guide__on; then
     guide_report "$rc"
   fi
   local c

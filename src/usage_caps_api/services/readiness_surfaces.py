@@ -194,6 +194,14 @@ def vertex_models_check(run) -> dict:
                      "Global endpoint unreachable (%s); regional endpoint %s works: the model catalog uses %s." % (
                          reason_of(err), run.region, run.region), impact=["model_governance"],
                      data={"catalog_location": run.region})
+    if disabled_service(err) and disabled_service(err2) and run.api_enabled(run.hub, "aiplatform.googleapis.com") is not True:
+        # Live finding: a brand-new project answers SERVICE_DISABLED here. That is the state before the install (the
+        # installer enables aiplatform.googleapis.com unless --no-vertex-inference-logging), not a catalog problem.
+        return check("surface.gemini_platform.models", "surfaces", "info", *title,
+                     "aiplatform.googleapis.com is not enabled yet (%s), so the publisher model catalog was not "
+                     "probed. The installer enables the API (unless --no-vertex-inference-logging); until then the "
+                     "model catalog uses the static list. [안내] aiplatform API 가 아직 꺼져 있어 모델 카탈로그 접근은 "
+                     "확인하지 않았습니다(설치 시 자동 활성화)." % run.hub, impact=["model_governance"])
     return check("surface.gemini_platform.models", "surfaces", "warn", *title,
                  "Publisher model catalog unreachable globally (%s) and in %s (%s): the model catalog falls back to the "
                  "static list." % (reason_of(err), run.region, reason_of(err2)), impact=["model_governance"])

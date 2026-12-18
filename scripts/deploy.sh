@@ -96,6 +96,7 @@ HUB_OPTIONAL="cloudbuild.googleapis.com cloudscheduler.googleapis.com cloudbilli
 [[ "$REALTIME" == "1" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} pubsub.googleapis.com"
 [[ "$SPEND_CAPS" == "true" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} billingbudgets.googleapis.com"
 enable_apis "$HUB" "$HUB_REQUIRED" "$HUB_OPTIONAL"
+confirm_region_live
 use_hub_quota_project
 ensure_cmek
 
@@ -471,9 +472,13 @@ if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]
   echo ""
   echo " !! BLOCKING IS NOT ACTIVE YET: usage, costs, caps and alerts work, but IAM Deny blocking (HTTP 403) and model"
   echo " !! org policies need organization roles. Re-run with --grant-org-roles, or have an Organization Admin run:"
+  echo " !! [안내] 차단은 아직 꺼져 있습니다: 사용량·비용·한도·알림은 동작하지만, 한도 초과 사용자 차단(IAM Deny, HTTP 403)과"
+  echo " !!        모델 조직 정책에는 조직 수준 역할이 필요합니다. 조직 IAM 권한이 있는 계정으로 --grant-org-roles 를 붙여 다시"
+  echo " !!        실행하거나, 조직 관리자에게 아래 명령 실행을 요청하세요(실행 후 재설치 불필요, 몇 분 뒤 자동 반영):"
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
     echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
   done
+  echo "    확인(verify): gcloud organizations get-iam-policy ${ORG_ID} --flatten='bindings[].members' --filter='bindings.members:ai-usage-caps' --format='table(bindings.role,bindings.members)'"
   echo ""
 fi
 echo " First call:"
