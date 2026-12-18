@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .gcp import GcpError, _google_error, _kind_for_status, log_safe, quota_project_rejected  # pylint: disable=protected-access
+from .gcp import GcpError, _google_error, _kind_for_status, check_api_url, log_safe, quota_project_rejected  # pylint: disable=protected-access
 
 LOG = logging.getLogger("usage_caps_api.tokengcp")
 
@@ -91,6 +91,7 @@ class StaticTokenGcp:
     def request(self, method: str, url: str, *, quota_project: str = "", params=None, json_body=None, data=None,
                 headers=None, timeout: int = 30, expect_json: bool = True):
         """Same contract as gcp.Gcp.request: returns (payload, headers) or raises GcpError."""
+        check_api_url(url)
         if params:
             query = urllib.parse.urlencode(params, doseq=True)
             url = url + ("&" if "?" in url else "?") + query

@@ -24,8 +24,8 @@ WALK_BATCH = 10
 DISCOVERY_TTL = 1800
 QUICK_SEARCH_TTL = 1800
 
-_FOLDER_RE = re.compile(r"^folders/[0-9]{1,30}$")
-_NUMBER_RE = re.compile(r"^projects/([0-9]{1,30})$")
+_FOLDER_RE = re.compile(r"^folders/[0-9]{1,30}\Z")
+_NUMBER_RE = re.compile(r"^projects/([0-9]{1,30})\Z")
 
 
 def scope_ids(ctx) -> tuple[str, ...]:

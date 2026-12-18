@@ -61,7 +61,7 @@ ERROR_TYPE = {
 MAX_BODY_BYTES = 256 * 1024
 MAX_QUERY_FIELDS = 64
 ALLOWED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
-_PARAM_SEGMENT_RE = re.compile(r"^\{([a-zA-Z_][a-zA-Z0-9_]*)\}$")
+_PARAM_SEGMENT_RE = re.compile(r"^\{([a-zA-Z_][a-zA-Z0-9_]*)\}\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 

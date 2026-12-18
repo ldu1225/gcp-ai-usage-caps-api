@@ -28,7 +28,7 @@ from ..httpkit import ApiError, now_iso
 LOG = logging.getLogger("usage_caps_api.webhooks")
 
 WEBHOOKS_DOC = "webhooks"
-WEBHOOK_ID_RE = re.compile(r"^wh_[0-9a-f]{12}$")
+WEBHOOK_ID_RE = re.compile(r"^wh_[0-9a-f]{12}\Z")
 SUPPORTED_EVENTS = (
     "cap.threshold_reached",
     "cap.exceeded",

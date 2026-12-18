@@ -10,9 +10,9 @@ from .config import COLUMN_SEGMENT_RE, valid_dataset, valid_project, valid_table
 
 LOG = logging.getLogger("usage_caps_api.schema")
 
-SHARD_RE = re.compile(r"^(.+)_(\d{8})$")
-SEGMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d{1,3})\])?$")
-FILTER_PROJECT_RE = re.compile(r"^[a-z0-9.:\-]+$")
+SHARD_RE = re.compile(r"^(.+)_(\d{8})\Z")
+SEGMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d{1,3})\])?\Z")
+FILTER_PROJECT_RE = re.compile(r"^[a-z0-9.:\-]+\Z")
 TYPE_ALIASES = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "RECORD": "STRUCT"}
 TABLES_TTL = 120
 SCHEMA_TTL = 300

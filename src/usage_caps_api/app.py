@@ -321,7 +321,8 @@ class App:
         hub_cfg = self.config.get("hub") or {}
         identity.configure(service_account_subjects=bool(hub_cfg.get("service_account_subjects")),
                            protected=(hub_cfg.get("runtime_service_account"), hub_cfg.get("enforcer_service_account"),
-                                      auth.runtime_service_account(self.environ)))
+                                      auth.runtime_service_account(self.environ)),
+                           uid_hash_key=self.environ.get("UID_HASH_KEY"))
         self.gcp = gcp if gcp is not None else Gcp()
         self.registry = SchemaRegistry(self.gcp)
         self.cache = TTLCache(1024)

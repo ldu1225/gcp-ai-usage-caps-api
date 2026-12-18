@@ -160,6 +160,22 @@ def validate_rule(ctx, body: dict, *, is_default: bool = False) -> dict:
     }
 
 
+def require_block_authority(ctx, rule: dict, previous: dict | None) -> None:
+    """A rule that suspends users (`on_violation: block_service`) may be introduced only by a caller that may also
+    block users directly (`users:write`, implied by `admin`): `models:write` / `quotas:write` alone must not reach a
+    suspension. A rule that already is `block_service` can still be edited with the endpoint's own scope."""
+    if rule.get("on_violation") != "block_service":
+        return
+    if isinstance(previous, dict) and previous.get("on_violation") == "block_service":
+        return
+    caller = getattr(ctx, "caller", None)
+    if caller is None or caller.has_scope("users:write"):
+        return
+    raise ApiError("forbidden", "on_violation=block_service suspends users and requires the 'users:write' scope in "
+                                "addition to this endpoint's scope. Use a key that also has 'users:write', or send "
+                                "on_violation=notify.")
+
+
 # ---------------------------------------------------------------------------
 # Rule resolution & pure evaluation
 # ---------------------------------------------------------------------------
@@ -895,6 +911,7 @@ def put_default_rule(ctx) -> dict:
     rule = validate_rule(ctx, ctx.body or {}, is_default=True)
 
     def save(doc):
+        require_block_authority(ctx, rule, doc.get("default"))
         doc["default"] = rule
         return doc
     ctx.store.mutate(RULES_DOC, save)
@@ -972,6 +989,7 @@ def put_user_rule(ctx) -> dict:
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
+        require_block_authority(ctx, rule, rules.get(email))
         rules[email] = rule
         doc["rules"] = rules
         return doc
@@ -1031,6 +1049,7 @@ def put_user_rate_limits(ctx) -> dict:
         rules = dict(doc.get("rules") or {})
         base = dict(rules.get(email) if isinstance(rules.get(email), dict) else {"mode": "inherit"})
         rule = validate_rule(ctx, dict(base, **patch_fields))
+        require_block_authority(ctx, rule, rules.get(email))
         rules[email] = rule
         doc["rules"] = rules
         return rule

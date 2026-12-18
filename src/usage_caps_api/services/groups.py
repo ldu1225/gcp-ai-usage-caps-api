@@ -35,10 +35,10 @@ from . import audit, webhooks
 LOG = logging.getLogger("usage_caps_api.groups")
 
 GROUPS_DOC = "groups"
-GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
 _RESERVED_GROUP_IDS = frozenset({"discover"})
-_GROUP_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,253}\.[a-z]{2,63}$")
-_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}$")
+_GROUP_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,253}\.[a-z]{2,63}\Z")
+_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}\Z")
 MAX_GROUPS = 500
 MAX_MEMBERS = 5000
 DEFAULT_PRIORITY = 100
@@ -574,29 +574,49 @@ def _runtime_sa_email(ctx) -> str:
     return ""
 
 
-def _resolve_customer_id(ctx) -> str:
-    raw = str(ctx.params.get("customer_id") or "").strip()
-    if raw:
-        if not _CUSTOMER_ID_RE.match(raw):
-            raise ApiError("bad_request", "Parameter 'customer_id' must be a Cloud Identity customer ID (e.g. C012345ab).")
-        return raw
-    org_id = str((ctx.config.get("hub") or {}).get("org_id") or "").strip()
-    if org_id and config.SCOPE_ID_RE.match(org_id):
+def _configured_customer_id(ctx) -> str:
+    """The Cloud Identity customer this deployment belongs to: `hub.customer_id` (env CLOUD_IDENTITY_CUSTOMER_ID) when
+    set, otherwise the `directoryCustomerId` of the configured organization (`hub.org_id`); "" when neither is known."""
+    hub = ctx.config.get("hub") or {}
+    pinned = str(hub.get("customer_id") or "").strip()
+    if pinned and _CUSTOMER_ID_RE.fullmatch(pinned):
+        return pinned
+    org_id = str(hub.get("org_id") or "").strip()
+    if org_id and config.SCOPE_ID_RE.fullmatch(org_id):
         def _load(c):
             try:
                 org = c.rest("GET", "%s/organizations/%s" % (CRM_V3, org_id), timeout=10) or {}
                 cid = str(org.get("directoryCustomerId") or "").strip()
-                return cid if _CUSTOMER_ID_RE.match(cid) else ""
+                return cid if _CUSTOMER_ID_RE.fullmatch(cid) else ""
             except GcpError:
                 return ""
         return str(ctx.memo("crm_customer_id", org_id, _load, ttl=3600) or "")
     return ""
 
 
+def _resolve_customer_id(ctx) -> str:
+    """`customer_id` of the request, checked against the deployment's own customer: a different customer is refused.
+    Without the parameter the deployment's customer is used. When the deployment's customer is not known (no
+    `hub.customer_id`, no resolvable `hub.org_id`) there is nothing to compare with and the parameter is used as is."""
+    raw = str(ctx.params.get("customer_id") or "").strip()
+    if raw and not _CUSTOMER_ID_RE.fullmatch(raw):
+        raise ApiError("bad_request", "Parameter 'customer_id' must be a Cloud Identity customer ID (e.g. C012345ab).")
+    own = _configured_customer_id(ctx)
+    if raw and own and raw != own:
+        raise ApiError("forbidden", "Parameter 'customer_id' does not match the Cloud Identity customer of this "
+                                    "deployment.")
+    return raw or own
+
+
 def discover_cloud_identity_groups(ctx) -> dict:
     """GET /v1/groups/discover — discovers Google / Cloud Identity groups visible to this Caps API service account
     via searchDirectGroups (zero org-admin permissions needed for groups the SA belongs to) and optional
-    groups.list(parent=customers/<customer_id>)."""
+    groups.list(parent=customers/<customer_id>).
+
+    The route is open to `caps:read`; member addresses are returned only to callers that may manage group members
+    (`users:write`, implied by `admin`). Other callers get the group metadata with `members: []`."""
+    customer_id = _resolve_customer_id(ctx)           # refuse a foreign customer before any directory call
+    show_members = ctx.caller is None or ctx.caller.has_scope("users:write")
     existing = load_groups(ctx)
     managed_by_gg: dict[str, str] = {}
     for gid, g in existing.items():
@@ -652,7 +672,6 @@ def discover_cloud_identity_groups(ctx) -> dict:
             errors.append("sa_membership:%s" % exc.kind)
 
     # 2. Organization/customer Cloud Identity groups visible to the SA (when customer_id is passed or resolved).
-    customer_id = _resolve_customer_id(ctx)
     if customer_id:
         try:
             token = None
@@ -690,6 +709,8 @@ def discover_cloud_identity_groups(ctx) -> dict:
             if ok and isinstance(val, list):
                 member_count = len(val)
                 members = val[:DISCOVER_SAMPLE_MEMBERS]
+        if not show_members:
+            members = []
         gid = managed_by_gg.get(email)
         rows.append({
             "email": email,
@@ -1302,6 +1323,7 @@ def put_group_model_rule(ctx) -> dict:
 
     def save(doc):
         sec = dict(doc.get("group_rules") or {})
+        user_model_rules.require_block_authority(ctx, rule, sec.get(gid))
         sec[gid] = rule
         doc["group_rules"] = sec
         return doc

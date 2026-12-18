@@ -38,10 +38,10 @@ MAX_OBSERVED = 5000
 MAX_OBSERVED_PROJECTS = 100
 OBSERVE_WRITE_INTERVAL = dt.timedelta(minutes=15)
 ACTIONS = ("predict", "deploy", "tune")
-PUBLISHER_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{0,62}$")
-MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{0,159}$")
-PATTERN_RE = re.compile(r"^[a-z0-9*?][a-z0-9._@\-*?]{0,159}$")
-RESOURCE_RE = re.compile(r"^publishers/([a-z0-9][a-z0-9\-]{0,62})/models/([a-z0-9*?][a-z0-9._@\-*?]{0,159})(?::([a-z]+))?$")
+PUBLISHER_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{0,62}\Z")
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{0,159}\Z")
+PATTERN_RE = re.compile(r"^[a-z0-9*?][a-z0-9._@\-*?]{0,159}\Z")
+RESOURCE_RE = re.compile(r"^publishers/([a-z0-9][a-z0-9\-]{0,62})/models/([a-z0-9*?][a-z0-9._@\-*?]{0,159})(?::([a-z]+))?\Z")
 LAUNCH_STAGES = {
     "GA": "ga", "PUBLIC_PREVIEW": "preview", "PRIVATE_PREVIEW": "private_preview",
     "EXPERIMENTAL": "experimental", "DEPRECATED": "deprecated", "LAUNCH_STAGE_UNSPECIFIED": None,

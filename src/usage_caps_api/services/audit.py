@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import secrets
+import threading
+import time
 
 from ..gcp import GcpError
 from ..httpkit import now_iso, paginate_list
@@ -13,6 +15,27 @@ LOG = logging.getLogger("usage_caps_api.audit")
 LOGGING_V2 = "https://logging.googleapis.com/v2"
 LOCAL_AUDIT_DOC = "audit_local"
 MAX_LOCAL_ENTRIES = 2000
+# A failed Cloud Logging write is a gap in the durable audit trail: it is logged at WARNING (action name and error
+# class only, never the entry), at most once per WARN_INTERVAL_SECONDS with the number of failures in between.
+WARN_INTERVAL_SECONDS = 60.0
+_WARN = {"at": None, "suppressed": 0}
+_WARN_LOCK = threading.Lock()
+
+
+def _warn_cloud_write_failed(action: str, kind: str, status=None) -> None:
+    now = time.monotonic()
+    with _WARN_LOCK:
+        if _WARN["at"] is not None and now - _WARN["at"] < WARN_INTERVAL_SECONDS:
+            _WARN["suppressed"] += 1
+            return
+        suppressed, _WARN["at"], _WARN["suppressed"] = _WARN["suppressed"], now, 0
+    LOG.warning("Cloud Logging audit write failed action=%s kind=%s status=%s suppressed_since_last_warning=%d "
+                "(the entry is in the bounded local buffer only)", action, kind, status, suppressed)
+
+
+def reset_warning_throttle() -> None:
+    with _WARN_LOCK:
+        _WARN["at"], _WARN["suppressed"] = None, 0
 
 
 def write_audit(ctx, action: str, *, target: str | None = None, details: dict | None = None) -> bool:
@@ -51,9 +74,10 @@ def write_audit(ctx, action: str, *, target: str | None = None, details: dict | 
         ctx.rest("POST", "%s/entries:write" % LOGGING_V2, json_body=body, timeout=10)
         return True
     except GcpError as err:
-        LOG.debug("Cloud Logging audit write skipped kind=%s", err.kind)
+        _warn_cloud_write_failed(action, err.kind, err.status)
         return False
-    except Exception:  # pylint: disable=broad-except
+    except Exception as err:  # pylint: disable=broad-except
+        _warn_cloud_write_failed(action, type(err).__name__)
         return False
 
 

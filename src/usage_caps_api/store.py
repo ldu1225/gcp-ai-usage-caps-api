@@ -27,7 +27,7 @@ from . import config
 
 LOG = logging.getLogger("usage_caps_api.store")
 
-NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}\Z")
 READ_TTL_SECONDS = 15.0
 # Generation probes (cheap metadata reads) are reused this long; status caches key on them so a write on ANY
 # instance invalidates every instance's cached status within ~this many seconds.

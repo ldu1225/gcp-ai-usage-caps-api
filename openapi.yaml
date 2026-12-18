@@ -787,9 +787,16 @@ paths:
       description: |
         Requires `caps:read` or `users:write`. Queries Cloud Identity `memberships:searchDirectGroups` for groups the
         runtime service account belongs to, plus `groups.list` when `customer_id` is passed or resolved from `org_id`.
+
+        `customer_id` must be the Cloud Identity customer of this deployment (`CLOUD_IDENTITY_CUSTOMER_ID`, or the
+        `directoryCustomerId` of the configured organization): any other value is refused with `403`. When the
+        deployment's customer is not known (neither setting resolves) the parameter is used as given.
+
+        Member addresses (`members`) are returned only to callers with `users:write` (or `admin`). A caller with
+        `caps:read` only gets the group metadata and `member_count`, with `members: []`.
       parameters:
-        - { name: customer_id, in: query, schema: { type: string }, description: Optional Cloud Identity customer ID (e.g. C012345ab) }
-        - { name: include_members, in: query, schema: { type: boolean, default: true }, description: Include member count and preview list per group }
+        - { name: customer_id, in: query, schema: { type: string }, description: "Optional Cloud Identity customer ID (e.g. C012345ab); must match the deployment's customer when that is known" }
+        - { name: include_members, in: query, schema: { type: boolean, default: true }, description: Include member count and (with `users:write`) a preview list per group }
       responses:
         "200":
           description: Discovered Cloud Identity groups
@@ -815,10 +822,11 @@ paths:
                         labels: { type: array, items: { type: string } }
                         discovered_via: { type: array, items: { type: string } }
                         member_count: { type: ["integer", "null"] }
-                        members: { type: ["array", "null"], items: { type: string } }
+                        members: { type: ["array", "null"], items: { type: string }, description: "Member address preview. Always `[]` for callers without `users:write`." }
                         already_managed: { type: boolean }
                         group_id: { type: ["string", "null"] }
         "400": { $ref: "#/components/responses/Error" }
+        "403": { description: "`customer_id` is not the Cloud Identity customer of this deployment", $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}:
     get:
@@ -988,6 +996,8 @@ paths:
         Requires `models:write`. Same body as `PUT /v1/users/{email}/model-rules`. Resolution: user rule > group rule
         (priority) > default rule; `mode: inherit` keeps the base list and overrides only limits and actions.
         Violations by members are blocked (default) and always notified via `user.model_violation`.
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters: [{ $ref: "#/components/parameters/GroupId" }]
       requestBody:
         required: true
@@ -996,6 +1006,7 @@ paths:
             schema: { type: object }
       responses:
         "200": { description: Saved group model rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
     delete:
       tags: [Groups, Model Rules]
       summary: Delete the group model rule
@@ -1266,7 +1277,14 @@ paths:
     post:
       tags: [Internal]
       summary: Pub/Sub push receiver for real-time inference log events
-      description: Authenticated via Google OIDC Bearer token from Pub/Sub push subscription.
+      description: |
+        Authenticated via Google OIDC Bearer token from Pub/Sub push subscription (`internal:pubsub`), or `admin`.
+
+        A pushed entry alone does not suspend a user. When a model rule with `on_violation: block_service` is violated
+        and the caller may not block users itself (no `users:write` / `admin`), the entries the violation rests on are
+        read back from Cloud Logging by `insertId` and the decision is taken on the stored entries. If Cloud Logging
+        does not return them (yet), the endpoint answers `429` so that Pub/Sub redelivers; after 120 seconds the
+        violation is recorded and notified once (action `notify`) without a suspension.
       requestBody:
         required: true
         content:
@@ -1283,16 +1301,20 @@ paths:
         "200":
           description: Event acknowledged
         "429":
-          description: Enforcement throttle active (Retry-After); Pub/Sub push redelivers with backoff
+          description: Enforcement throttle active, or the entry is not confirmed in Cloud Logging yet (Retry-After); Pub/Sub push redelivers with backoff
 
   /v1/internal/pricing/sync:
     post:
       tags: [Internal]
       summary: Sync official Cloud Billing Catalog token prices & FX rates
-      description: Requires OIDC scheduler SA or `admin` scope.
+      description: |
+        Requires OIDC scheduler SA or `admin` scope. Writes a `pricing.synced` audit entry. A rate from a secondary FX
+        source (`pricing.fx_sources`) outside 0.01 .. 5,000,000 per USD, or more than x2 / less than x0.5 of the rate
+        stored within the last 30 days, is rejected: the stored rate is kept and the rejection is listed in
+        `fx_rejected`.
       responses:
         "200":
-          description: Pricing sync summary
+          description: Pricing sync summary (`fx_rejected` lists secondary-source rates that failed the sanity check)
 
   /v1/admin/api-keys:
     get:
@@ -1739,12 +1761,17 @@ paths:
     put:
       tags: [Model Rules]
       summary: Set the default model rule
-      description: Requires `models:write`. Default `on_violation=block_service` (block first, always notify).
+      description: |
+        Requires `models:write`. `on_violation` defaults to the deployment's `models.violation_action` (`notify` unless
+        the deployment opted into `block_service`).
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelRuleInput" } } }
       responses:
         "200": { description: Saved rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Model Rules]
@@ -1792,7 +1819,10 @@ paths:
     put:
       tags: [Model Rules]
       summary: Set a user's model rule (overrides the default; mode=inherit keeps default models)
-      description: Requires `models:write`.
+      description: |
+        Requires `models:write`.
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters:
         - $ref: "#/components/parameters/Email"
       requestBody:
@@ -1800,6 +1830,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelRuleInput" } } }
       responses:
         "200": { description: Saved rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Model Rules]
@@ -1845,7 +1876,10 @@ paths:
     put:
       tags: [Rate Limits & Quotas]
       summary: Set per-user per-model limits
-      description: Requires `quotas:write`. Enforced by detection + IAM Deny block (RPM/TPM real-time; daily/monthly every 5 min).
+      description: |
+        Requires `quotas:write`. Enforced by detection + IAM Deny block (RPM/TPM real-time; daily/monthly every 5 min).
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters:
         - $ref: "#/components/parameters/Email"
       requestBody:
@@ -1853,6 +1887,7 @@ paths:
         content: { application/json: { schema: { type: object, required: [limits], properties: { limits: { type: array, items: { $ref: "#/components/schemas/ModelLimit" } }, on_violation: { type: string, enum: [block_service, notify] }, block_minutes: { type: integer }, block_services: { type: array, items: { type: string } } } } } }
       responses:
         "200": { description: Saved }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Rate Limits & Quotas]

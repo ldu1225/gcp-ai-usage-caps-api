@@ -28,7 +28,7 @@ V1BETA1 = "https://aiplatform.googleapis.com/v1beta1"
 
 def _endpoint(ctx) -> str:
     raw = str(((ctx.config.get("caps") or {}).get("vertex_logging_endpoint")) or V1BETA1).rstrip("/")
-    return raw if raw.startswith("https://") and raw.endswith("/v1beta1") else V1BETA1
+    return raw if config.valid_vertex_logging_endpoint(raw) else V1BETA1
 
 
 def _state_of(payload) -> str | None:

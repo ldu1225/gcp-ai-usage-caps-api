@@ -23,7 +23,7 @@ import datetime as dt
 import logging
 
 from .. import config
-from ..gcp import GcpError
+from ..gcp import GcpError, log_safe, upstream_reason_suffix
 from ..httpkit import ApiError, now_iso, paginate_list
 from . import audit, model_registry as reg, operations, webhooks
 
@@ -528,7 +528,11 @@ def apply_policy(ctx, scope: str, req: dict, *, dry_run: bool, if_match: str | N
         if err.kind in ("precondition", "conflict"):
             raise ApiError("precondition_failed", "The policy changed concurrently on %s; re-read and retry." % scope)
         if err.kind == "invalid":
-            raise ApiError("unprocessable", "Organization Policy rejected the change: %s" % (err.message or "invalid")[:300])
+            # The upstream text can name resources of other scopes: it goes to the server log, not the response.
+            LOG.warning("Organization Policy rejected the change scope=%s reason=%s message=%s", scope,
+                        log_safe(err.reason, 80), log_safe(err.message))
+            raise ApiError("unprocessable", "Organization Policy rejected the change on %s as invalid%s. The upstream "
+                           "detail is in the server log." % (scope, upstream_reason_suffix(err)))
         raise ApiError("upstream_error", "Organization Policy update failed on %s (%s)." % (scope, err.kind))
     _save_intent(ctx, scope, None if req["mode"] == "inherit" else intent)
     if getattr(ctx.app, "cache", None) is not None:
@@ -795,8 +799,10 @@ def bulk_apply(ctx) -> dict:
         if ok:
             results.append({k: val.get(k) for k in ("scope", "status", "operation", "expanded_models")})
         else:
+            # ApiError messages are written by this service; anything else (an unclassified upstream failure) is
+            # reported by its code only.
             results.append({"scope": s, "status": "failed", "error": getattr(val, "code", getattr(val, "kind", "error")),
-                            "message": getattr(val, "message", "")[:300]})
+                            "message": val.message[:300] if isinstance(val, ApiError) else "Upstream call failed."})
     counts = {k: sum(1 for r in results if r["status"] == k) for k in ("applied", "unchanged", "failed")}
     planned = sum(1 for r in results if r["status"] == "dry_run")
     audit.write_audit(ctx, "model_policy.bulk_applied", target="bulk",
