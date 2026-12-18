@@ -125,6 +125,12 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | 싱크 writer identity | 감사 **데이터세트에만** WRITER, 허브 토픽에만 publisher | 프로젝트 수준 BigQuery 권한 |
 | Pub/Sub 서비스 에이전트 | 런타임 SA에 대한 `iam.serviceAccountTokenCreator`(푸시 OIDC) | — |
 
+- 위 표의 런타임 SA 역할 외에 허브 프로젝트에는 사전 점검(readiness)용 읽기 역할 `roles/browser`,
+  `roles/monitoring.viewer`, `roles/serviceusage.serviceUsageConsumer`, `roles/compute.networkViewer`,
+  `roles/pubsub.viewer`, `roles/cloudscheduler.viewer`, `roles/run.viewer`가 부여됩니다(`terraform/main.tf`의
+  `api_roles`). 집행 Job 실행을 위해 런타임 SA는 해당 Job에 `roles/run.jobsExecutor`·`roles/run.viewer`를 가집니다.
+- 선택 기능: Cloud Billing 예산 기반 지출 캡(`spend_caps_enabled` + `billing_account_id` + `grant_billing_roles`)을
+  켜면 런타임 SA에 결제 계정의 `roles/billing.costsManager`가 추가됩니다. 기본값에서는 결제 계정 권한이 없습니다.
 - SA 키를 만들지 않습니다(`iam.disableServiceAccountKeyCreation` 강제 환경과 호환).
 - 상태 버킷: 균일 버킷 수준 접근, 공개 액세스 차단, 버전 관리. 두 SA에만 `roles/storage.objectAdmin`(버킷 범위).
 - IAM Deny 정책은 제품이 관리하는 정책 ID(`gcp-ai-caps-` 접두사, 기본 `gcp-ai-caps-managed`)만 다루며, 다른 정책이나
@@ -183,8 +189,16 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 
 ## 5. 감사 로깅
 
-- 모든 변경 작업이 `write_audit()`로 기록됩니다: Cloud Logging 로그 `projects/<HUB>/logs/<caps.audit_log_name>`
-  (기본 `gcp-ai-usage-caps-audit`, 심각도 `NOTICE`, `jsonPayload`) + 상태 버킷 링 버퍼.
+- API를 통한 변경 작업은 `write_audit()`로 기록됩니다: Cloud Logging 로그 `projects/<HUB>/logs/<caps.audit_log_name>`
+  (기본 `gcp-ai-usage-caps-audit`, 심각도 `NOTICE`, `jsonPayload`) + 상태 버킷 링 버퍼(`audit_local.json`, 최근 2,000건).
+- 한계(코드 기준): (1) 링 버퍼는 2,000건을 넘으면 오래된 항목부터 밀려납니다. (2) Cloud Logging 기록은 best-effort이며
+  실패해도 요청은 성공하고 DEBUG 로그만 남습니다(`services/audit.py`). 장기·무결성 보관이 필요하면 해당 로그를 보존 잠금
+  버킷/싱크로 보내고 기록 실패를 별도로 모니터링하세요. (3) CLI(`python -m usage_caps_api.cli keys create/revoke`)로 한 키
+  발급·폐기와 가격 동기화(`POST /v1/internal/pricing/sync`)는 `write_audit()`를 호출하지 않습니다(키 레코드의
+  `created_by`/`revoked_by`에 `cli`로 남음).
+- `webhook.created` 항목의 `details.url`은 스킴과 호스트만 남깁니다(`https://host/***`). 감사 로그는 `caps:read`로
+  읽을 수 있지만 웹훅 목록은 `admin` 전용이고, 웹훅 URL의 경로·쿼리에는 수신 서비스의 자격 증명이 들어 있을 수 있기 때문입니다.
+- 감사 항목을 수정·삭제하는 API는 없습니다(`GET /v1/audit-logs`만 제공).
 - 필드: `id`(`aud_…`), `timestamp`, `action`, `actor`(키 ID `key:<id>` / OIDC 이메일 / `bootstrap-admin` / `system`),
   `auth_type`, `target`, `details`.
 - 대표 액션: `api_key.created`, `api_key.revoked`, `webhook.created`, `webhook.deleted`, `user.blocked`,
@@ -200,8 +214,10 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 
 | 단계 | 검사 (`config.valid_https_url`) |
 |---|---|
-| 등록 시 (`POST /v1/admin/webhooks`) | `https` 스킴만, 길이 ≤ 2048, 제어 문자 금지, 호스트 `localhost`/`metadata.google.internal`/`*.local`/`*.internal` 금지, IP 리터럴이면 사설·루프백·링크로컬·예약·멀티캐스트 금지, 점 없는 호스트명 금지 |
-| 전송 시 | 위 검사 + **DNS 해석 결과 모든 주소가 공인 IP**인지(`check_dns=True`) |
+| 등록 시 (`POST /v1/admin/webhooks`) | `https` 스킴만, 길이 ≤ 2048, 제어 문자 금지, URL 내 사용자 정보(`user:pass@`) 금지, 호스트 `localhost`/`metadata.google.internal`/`*.local`/`*.internal`/`*.localhost` 금지, IP 리터럴이면 사설·루프백·링크로컬·예약·멀티캐스트 금지, 축약·8진·16진 IPv4 표기 금지, 점 없는 호스트명 금지. 등록 시점에도 DNS를 해석해 비공인 주소면 거부(해석 불가 호스트는 경고와 함께 등록) |
+| 전송 시 | 위 검사 + DNS를 한 번 해석해 **모든 주소가 공인 IP**일 때만 진행(`config.resolve_public_ips`) |
+| 연결 | 검사한 IP로 **직접 연결**(`_PinnedHTTPSConnection`: 검사와 연결 사이에 DNS를 다시 조회하지 않음). TLS 인증서는 원래 호스트 이름으로 검증 |
+| 리디렉션 | HTTP 3xx 응답은 따라가지 않고 전송 실패로 처리 |
 | 전송 | 단발 POST, 타임아웃 5초, 재시도 없음 |
 
 서명: `X-Signature-256: sha256=HMAC_SHA256(secret, "{X-Webhook-Timestamp}.{body}")`. 시크릿(`whsec_…`)은 생성 시 한 번만
@@ -209,10 +225,14 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 이벤트 형식은 [webhooks.md](webhooks.md).
 
 > [!CAUTION]
-> 남은 위험: (1) 표준 `urllib` 오프너는 HTTP 리디렉션을 따르므로, 공인 주소가 내부 주소로 리디렉션하면 최초 검사를
-> 우회할 수 있습니다. (2) DNS 검사와 실제 연결 사이의 DNS 리바인딩. 완화책으로 Cloud Run egress를 VPC + Cloud NAT로
-> 보내고 방화벽으로 사설 대역·메타데이터 서버(169.254.169.254) 송신을 차단하는 구성을 권장합니다. 웹훅 시크릿은 서명을
-> 위해 상태 버킷에 평문으로 저장되므로 버킷 접근을 최소화하세요.
+> 남은 위험: 웹훅 시크릿은 HMAC 서명에 쓰이는 대칭 키라서 상태 버킷(`webhooks.json`)에 평문으로 저장됩니다. 버킷 접근을
+> 두 서비스 계정과 운영 관리자로 제한하세요. 재전송 방지는 수신 측 책임입니다: 서명에 포함된 `X-Webhook-Timestamp`의
+> 허용 오차와 이벤트 ID(`evt_…`) 중복 제거를 수신 측에서 구현해야 합니다. 추가 방어로 Cloud Run egress를 VPC + Cloud NAT로
+> 보내고 방화벽으로 사설 대역·메타데이터 서버(169.254.169.254) 송신을 차단하는 구성을 권장합니다.
+>
+> 환율 보조 소스(`pricing.fx_sources`, 기본 `https://open.er-api.com/v6/latest/USD`; Cloud Billing Catalog에서 환율을
+> 얻지 못할 때만 사용, `services/pricing_sync.py`)는 URL·DNS 검사 뒤 리디렉션 없이 표준 `urllib`로 연결하므로 웹훅과 달리
+> IP 고정이 없습니다(서비스 계정 토큰은 전송되지 않음, 응답은 512 KiB까지만 읽음).
 
 ## 7. 레이트 리밋과 요청 제한
 
@@ -220,8 +240,16 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
   `usage_event` 6000/분. 초과 시 `429 rate_limited` + `Retry-After`.
 - 버킷은 **인스턴스 메모리**에 있으므로 실효 한도는 인스턴스 수(기본 최대 5)에 비례합니다. 엄격한 전역 제한이 필요하면
   앞단(API Gateway/Cloud Armor)에서 추가하세요.
-- 요청 본문 최대 256 KiB, Pub/Sub 푸시 데이터 최대 60 KiB.
-- 응답 보안 헤더: `X-Content-Type-Options: nosniff`, HTTPS에서 `Strict-Transport-Security`, `X-Request-Id`.
+- 인증 실패 잠금: 잘못된 자격 증명이 한 IP에서 분당 30회(`auth_fail`)를 넘으면 그 IP의 **잘못된** 자격 증명 요청은
+  `429`로 거부되고 키 문서를 다시 읽지 않습니다. 같은 IP의 유효한 키는 계속 동작합니다. Cloud Run에서는 IP를
+  `X-Forwarded-For`의 마지막 항목(Google 프런트엔드가 덧붙인 값)으로 판단합니다. 인증 헤더가 없는 요청은 IP별 `general`
+  버킷을 사용합니다.
+- 요청 본문 최대 256 KiB, 쿼리 파라미터 최대 64개(키 64자·값 512자), Pub/Sub 푸시 데이터 최대 60 KiB. 본문은 JSON
+  객체만 허용하며 `NaN`/`Infinity` 상수와 과도하게 중첩된 JSON은 `400`으로 거부합니다. `Content-Length` 없는 청크 본문은 거부합니다.
+- 응답 보안 헤더(모든 응답): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`, `X-Request-Id`,
+  HTTPS(`X-Forwarded-Proto: https`)에서 `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
+- 처리되지 않은 예외는 `500 internal`과 고정 메시지만 반환하고 스택은 서버 로그에만 남깁니다.
 
 ## 8. 네트워크 노출 옵션
 
@@ -250,7 +278,10 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | 로그 데이터 노출 | 감사 데이터세트에 로그 전체 복사 | 데이터세트 수준 writer 권한, SA는 읽기만 | 데이터세트 IAM 최소화, 보존 기간·CMEK 고려 |
 | 서비스 거부 | 과도한 요청 | 호출자별 레이트 리밋, 본문 크기 제한, 최대 인스턴스 5 | 인스턴스별 버킷 → 앞단 WAF/Cloud Armor |
 | 재전송 (웹훅) | 캡처한 웹훅 재전송 | 타임스탬프 포함 서명, 이벤트 ID | 수신 측 허용 오차·`evt_` ID 중복 제거 구현 |
-| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`) | 다이제스트 고정 배포 권장 |
+| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`). 컨테이너는 비루트 사용자(UID 10001)로 실행, 직접 의존성 5개는 버전 고정(`requirements.txt`) | 베이스 이미지(`python:3.12-slim`)는 태그 참조이고 전이 의존성·해시는 고정하지 않음 → 다이제스트 고정 배포, 해시 고정 설치 권장 |
+| 사용량 귀속 위조 | Gemini Platform 호출 권한이 있는 사용자가 헤더 `x-goog-agent-platform-observability-label-user`에 다른 사람의 이메일/`uid`를 넣어 호출 → 그 사람의 사용량으로 집계되어 캡 소진·정지 유발 | 헤더 라벨은 호출자가 넣는 값이며 인증된 주체와 대조하지 않음(`services/usage.py` `resolve_user_label`). 정지는 안전 게이트·감사 로그·수동 해제 대상 | 관리 대상 프로젝트의 `aiplatform.endpoints.predict` 권한을 포털(게이트웨이) 서비스 계정으로 제한하고, 사용자에게 직접 부여하지 않음 |
+| 스코프 교차 | `quotas:write` 키의 사용자 레이트 리밋(`on_violation`), `models:write` 키의 모델 규칙 + 평가가 `users:write` 없이 사용자 정지를 유발 (`models.violation_action=block_service`일 때) | 각 쓰기 스코프 필요, 감사 로그, 웹훅 | 세 쓰기 스코프를 모두 "사용자 정지 가능"한 권한으로 취급해 발급 |
+| 디렉터리 열람 | `caps:read` 키로 `GET /v1/groups/discover` 호출 → 런타임 SA(Groups Reader)가 볼 수 있는 Cloud Identity 그룹과 멤버 샘플 조회 | 읽기 전용, 스코프 필요 | Groups Reader를 부여했다면 `caps:read` 키도 디렉터리 열람 권한으로 취급 |
 
 ## 10. 보안 점검 체크리스트
 

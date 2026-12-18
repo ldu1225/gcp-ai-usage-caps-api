@@ -77,6 +77,24 @@ def public_webhook_view(rec: dict) -> dict:
     }
 
 
+def audit_url(url: str) -> str:
+    """`url` reduced to scheme and host for the audit log: "https://hooks.example.com/***" (path, query and
+    fragment withheld; "https://hooks.example.com" when the URL has none)."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or ""))
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return "***"
+    if not host:
+        return "***"
+    if ":" in host:
+        host = "[%s]" % host
+    origin = "%s://%s%s" % (parsed.scheme or "https", host, ":%d" % port if port else "")
+    rest = (parsed.path or "").strip("/") or parsed.query or parsed.fragment
+    return origin + "/***" if rest else origin
+
+
 def list_webhooks(ctx) -> dict:
     doc, _ = ctx.store.load(WEBHOOKS_DOC)
     items = [public_webhook_view(w) for w in (doc.get("webhooks") or []) if isinstance(w, dict) and w.get("id")]
@@ -143,7 +161,10 @@ def create_webhook(ctx) -> dict:
 
     ctx.store.mutate(WEBHOOKS_DOC, add)
     from . import audit
-    audit.write_audit(ctx, "webhook.created", target=wh_id, details={"url": url, "events": clean_events})
+    # The audit log is readable with the caps:read scope, webhooks only with admin: the entry names the receiving
+    # host, not the full URL (webhook URLs of chat and automation services carry their credential in the path or query).
+    audit.write_audit(ctx, "webhook.created", target=wh_id,
+                      details={"url": audit_url(url), "events": clean_events})
     # Return secret once on creation (never returned on GET).
     return dict(public_webhook_view(record), secret=secret)
 

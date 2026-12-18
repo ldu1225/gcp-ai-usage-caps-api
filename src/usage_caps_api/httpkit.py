@@ -175,6 +175,10 @@ def parse_json_object(raw: bytes) -> dict:
         obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         raise ApiError("bad_request", "Request body must be valid JSON.")
+    except RecursionError:
+        # Thousands of nested brackets fit in a small body; the parser gives up with RecursionError (not a
+        # ValueError), which used to surface as HTTP 500 with a stack trace in the log.
+        raise ApiError("bad_request", "Request body is nested too deeply.")
     if not isinstance(obj, dict):
         raise ApiError("bad_request", "Request body must be a JSON object.")
     return obj
