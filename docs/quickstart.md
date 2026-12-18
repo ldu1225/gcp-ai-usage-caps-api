@@ -519,6 +519,7 @@ CAPS_API_REF=v1.6.3 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 | [README §12 설치](../README.md#12-설치-원클릭--terraform) | 옵션 전체, Terraform, 조직 정책이 강한 환경 |
 | [멀티 프로젝트 배포](multi-project-deployment.md) | 허브·스포크 구조, 서비스 계정별 권한, 폴더 스코프 |
 | [사전 점검 체크리스트](preflight-checklist.md) | 점검 항목별 의미와 고치는 방법 |
+| [설치 전 환경 요구사항 및 제약 환경 가이드](install-environment-guide.md) | 최소 권한, 조직 정책별 대응, 오프라인/사내망 설치, 지원하지 않는 환경 |
 | [차단 로직](enforcement-logic.md) | 안전 게이트 G1~G7, 정지·복원 규칙 |
 | [비용 산정 방식](cost-methodology.md) | 금액이 어떻게 계산되는지 |
 | [운영 런북](operations-runbook.md) | 장애 대응 |

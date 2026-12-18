@@ -468,7 +468,7 @@ curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN
 
 Every installer run (success, preflight blockers or an error in the middle) leaves **`install-report-YYYYMMDD-HHMM.md`** in the starting directory: status, what was handled automatically, each blocker with cause, impact, owner (installer, project owner, organization policy admin, VPC-SC admin, network admin, billing admin), the exact fix and how to verify it, **request mail drafts grouped by owner**, the re-run command (secrets masked) and how far the run got (`scripts/teardown.sh`). `--preflight-only` writes the same report (exit 0 ready, 1 warnings, 2 blocked, 3 could not run); failures the installer fixes itself (APIs, sinks, grants) are listed as handled automatically, not as blockers. `--report-format json` and `--lang en` are supported; `INSTALL_GUIDE=0` turns it off.
 
-See [docs/preflight-checklist.md](docs/preflight-checklist.md) for every check.
+See [docs/preflight-checklist.md](docs/preflight-checklist.md) for every check. For constrained environments (organization policies, VPC Service Controls, split permissions, no GitHub access) read [docs/install-environment-guide.md](docs/install-environment-guide.md) first (Korean): local requirements, least-privilege roles, per-constraint behaviour, the offline install procedure (release tarball + checksum) and unsupported environments. Conditions the preflight could not read are reported as `[UNVERIFIED]`, never as a pass.
 
 ## 12. Installation (one-click, Terraform)
 
@@ -555,7 +555,7 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 
 ### 12.4 Uninstall
 
-`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them).
+`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them). In a terminal it asks for the project id; `-y`/`--yes` skips the question (non-interactive runs proceed as before, `--dry-run` never asks). It ends with what was removed, what is kept and the commands to remove the rest, including organization-level bindings.
 Use the same scope flags as the install (`--scope-type folder --scope-ids ID --aggregated-sink`) so the aggregated sink and the
 Pub/Sub sinks of every project under the scope are removed too. Cloud Billing spend cap budgets created by
 `PUT /v1/caps/projects/{project_id}` (display name `GCP AI Cap: <project>`) are kept; delete them in Cloud Billing > Budgets.

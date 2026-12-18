@@ -55,6 +55,12 @@ flowchart TD
 | `skip` | 권한·API 미활성·VPC-SC 등으로 **판단 불가** (오류 아님, 사유가 `detail`에 기록) |
 | `info` | 참고 정보 (해당 기능이 이 프로젝트에서 사용되지 않음 등) |
 
+> **`skip` 은 통과가 아닙니다.** 권한 부족·API 미활성·VPC-SC 로 조회하지 못한 조건입니다. 텍스트 출력은 `[확인 불가]` 로 표시하고
+> 마지막에 "확인 불가 - 통과로 보지 마세요" 목록을 따로 출력하며, 설치 리포트에도 "확인 불가 항목" 절이 생깁니다. 조직이 없어 적용되지
+> 않는 항목처럼 `data.not_applicable=true` 인 `skip` 만 목록에서 제외됩니다. `PREFLIGHT_UNVERIFIED` 환경 값에 개수가 들어갑니다.
+>
+> 제약 환경 전체 대응표와 최소 권한, 오프라인 설치 절차는 [install-environment-guide.md](install-environment-guide.md) 를 보세요.
+
 ### 1.2 종합 판정 (`overall`)
 
 `summarize()` / `overall_of()` 기준:
@@ -356,9 +362,13 @@ curl -s -H "Authorization: Bearer $KEY" "$API/v1/projects/team-a/capabilities" \
 | `orgpolicy.storage.uniformBucketLevelAccess` | H | 강제 시에만 출력 | `info` | — | 준수 | 없음 |
 | `orgpolicy.iam.disableServiceAccountKeyCreation` | H | 강제 시에만 출력 | `info` | — | 준수(SA 키 미사용) | 없음 |
 | `orgpolicy.iam.automaticIamGrantsForDefaultServiceAccounts` | H | 강제 시에만 출력 | `info` | — | 준수(전용 SA + 명시적 최소 권한) | 없음 |
-| `orgpolicy.gcp.restrictNonCmekServices` | H, M | CMEK 강제 대상 서비스 중 제품이 만드는 서비스(허브: storage, bigquery, secretmanager, artifactregistry, run, logging, cloudbuild, pubsub / 프로젝트별 모드 관리 프로젝트: bigquery) | `pass` / `info`(대상 아님) / `warn`(`--kms-key` 지정) / `fail`(`--kms-key` 없음) / `skip` | 예 | `cmek_required=[...]`. `--kms-key auto`(허브 리전에 키 링 `ai-usage-caps`/키 `ai-usage-caps-cmek` 생성) 또는 `--kms-key projects/P/locations/L/keyRings/R/cryptoKeys/K`로 데이터세트·버킷·시크릿·Artifact Registry·Pub/Sub·Cloud Run을 CMEK로 생성하고 서비스 에이전트에 `roles/cloudkms.cryptoKeyEncrypterDecrypter` 부여 | `--kms-key auto` 로 재실행(필요 권한: `roles/cloudkms.admin`) |
+| `orgpolicy.gcp.restrictNonCmekServices` | H, M | CMEK 강제 대상 서비스 중 제품이 만드는 서비스(허브: storage, bigquery, secretmanager, artifactregistry, run, logging, pubsub, cloudscheduler / 프로젝트별 모드 관리 프로젝트: bigquery. cloudbuild 는 이 제약의 유효한 값이 아니어서 대상이 아님) | `pass` / `info`(대상 아님) / `warn`(`--kms-key` 지정) / `fail`(`--kms-key` 없음) / `skip` | 예 | `cmek_required=[...]`. `--kms-key auto`(허브 리전에 키 링 `ai-usage-caps`/키 `ai-usage-caps-cmek` 생성) 또는 `--kms-key projects/P/locations/L/keyRings/R/cryptoKeys/K`로 데이터세트·버킷·시크릿·Artifact Registry·Pub/Sub·Cloud Run을 CMEK로 생성하고 서비스 에이전트에 `roles/cloudkms.cryptoKeyEncrypterDecrypter` 부여 | `--kms-key auto` 로 재실행(필요 권한: `roles/cloudkms.admin`) |
 | `orgpolicy.gcp.restrictServiceUsage` | H, M | 제품이 쓰는 API가 거부되는지 | `pass` / `warn`(optional/surface API만 거부) / `fail`(required 거부) / `skip` | 예 | deployment | 조직 관리자에게 허용 요청 |
 | `orgpolicy.serviceuser.services` | H, M | 레거시 서비스 제한 (위와 동일 규칙) | 위와 동일 | 예 | deployment | 위와 동일 |
+| `orgpolicy.iam.disableServiceAccountCreation` | H | 서비스 계정 생성 금지(레거시 + `iam.managed.disableServiceAccountCreation`)와 필요한 계정(`ai-usage-caps-api`, `ai-usage-caps-enforcer`, `ai-usage-caps-build`)의 존재 여부 | `pass` / `info`(강제지만 계정 있음) / `warn`(빌드 계정만 없음) / `fail`(실행 계정 없음) / `skip`(계정 조회 불가) | 예 | deployment | 조직 정책 관리자 예외 또는 같은 이름으로 미리 생성 |
+| `orgpolicy.gcp.restrictCmekCryptoKeyProjects` | H | `--kms-key` 의 키 프로젝트가 허용 목록(`under:projects/…`, `under:folders/…`, `under:organizations/…`)에 드는지 | `pass` / `info`(`--kms-key` 없음) / `fail` / `skip`(판정 불가) | 예 | deployment | 허용된 프로젝트의 키 사용 또는 허용 목록 추가 |
+| `orgpolicy.compute.restrictVpcPeering` | X | VPC 피어링 제한. VPC-SC 경계 안 허브의 자동 프라이빗 풀(Service Networking 피어링)에만 해당 | `info`(해당 없음) / `warn` / `skip` | — | deployment | `--worker-pool` 또는 `--image`, 또는 예외 |
+| `orgpolicy.cloudbuild.disableCreateDefaultServiceAccount`, `orgpolicy.cloudbuild.useBuildServiceAccount`, `orgpolicy.cloudbuild.useComputeServiceAccount`, `orgpolicy.iam.managed.disableServiceAccountKeyCreation`, `orgpolicy.iam.managed.preventPrivilegedBasicRolesForDefaultServiceAccounts` | H | 강제 시에만 출력 | `info` | — | 준수(전용 빌드·실행 서비스 계정, 키 미사용) | 없음 |
 | `orgpolicy.vertexai.allowedModels` | H, M | 모델 거버넌스 제약의 현재 유효값·상속 | `info` / `skip` | — | `data`: `effective`, `project_policy`, `inherit_from_parent`, `set_at_ancestor`. 상위 정책이 있으면 `inheritFromParent=true`일 때 병합(상위 deny 우선), false면 대체 | [model-governance.md](model-governance.md) 참고 |
 | `orgpolicy.customConstraints` | X | 조직 커스텀 제약 중 제품이 만드는 리소스 유형(run, iam, bigquery, logging, pubsub, storage, cloudscheduler, secretmanager, artifactregistry, orgpolicy, cloudquotas, discoveryengine)을 겨냥한 것 | `pass` / `warn` / `skip`(조직 없음·권한 없음) | — | deployment | 해당 제약 조건 검토 |
 
@@ -536,6 +546,7 @@ Cloud Scheduler v1 `jobs.get`, Cloud Run v2 `services.get`/`jobs.get`.
 | `config.dataset_mode` | 중앙 vs 프로젝트별 데이터세트 토폴로지 | `info` | — |
 | `config.service_accounts` | SA를 명시하지 않아 설치 기본 SA 사용 | `info` | — |
 | `config.project_limit` | 점검 대상이 200개 이상 → 앞 200개만 점검 | `warn` | — |
+| `config.region` | `--region` 이 리전 이름 형식인지, 허브의 Cloud Run 리전 목록에 있는지 (CLI 점검에서만) | `pass` / `fail` / `skip`(목록 조회 불가 = 확인 불가) | 예 |
 
 ### 3.13 내부 오류
 

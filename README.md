@@ -447,6 +447,8 @@ HMAC-SHA256 서명(`X-Signature-256`), 이벤트별 중복 방지, 23종 이벤�
 
 고객 환경은 제각각입니다. BigQuery가 이미 있을 수도, Gemini Enterprise 앱이 없을 수도, VPC-SC 경계 안일 수도 있습니다. 설치 스크립트는 **아무것도 만들기 전에** 전수 검사를 하고, 가능한 것은 자동으로 적응하며, 불가능한 것은 수정 명령어를 출력하고 멈춥니다.
 
+> 조직 정책·VPC-SC·권한 분리·사내망 제약이 있는 환경이라면 설치 전에 **[설치 전 환경 요구사항 및 제약 환경 가이드](docs/install-environment-guide.md)** 를 먼저 보세요: 실행 환경 요구사항, 필요한 최소 권한 표, 조직 정책별 대응, 오프라인/사내망 설치 절차(릴리스 tarball + 체크섬), 보안팀 사전 승인용 요약, 지원하지 않는 환경. 조회하지 못한 조건은 통과가 아니라 `[확인 불가]` 로 표시됩니다.
+
 | 카테고리 | 주요 점검 |
 |---|---|
 | project | 프로젝트 존재/상태, 조직·폴더 계층, 결제 연결 |
@@ -559,6 +561,7 @@ terraform init && terraform apply
 ### 12.4 삭제
 
 `scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (모든 프로젝트의 싱크까지 정리, `--keep-log-sinks` 옵션).
+터미널에서는 프로젝트 ID 를 입력해야 진행하며 `-y`/`--yes` 로 건너뜁니다(터미널이 아닌 실행은 이전처럼 확인 없이 진행, `--dry-run` 은 묻지 않음). 실행이 끝나면 지운 것과 남긴 것(데이터세트·버킷·서비스 계정·IAM 바인딩·비밀·저장소·IAM Deny 정책 등), 조직 수준 바인딩 회수 명령을 출력합니다.
 설치와 같은 스코프 플래그(`--scope-type folder --scope-ids ID --aggregated-sink`)를 주면 집계 싱크와 스코프 아래 모든 프로젝트의
 Pub/Sub 싱크도 삭제됩니다. `PUT /v1/caps/projects/{project_id}`로 만든 Cloud Billing 지출 한도 예산(표시 이름
 `GCP AI Cap: <project>`)은 남으므로 Cloud Billing > 예산에서 삭제하세요.
