@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.7.0] - 2026-12-18
+*고객사 배포 사전 점검 커버리지 완성 · 엔터프라이즈 보안심사 하드닝 · OpenAPI 3.1/기능 정합성 보강 / Enterprise preflight coverage, security review hardening & OpenAPI 3.1 parity*
+
+- **사전 점검 및 제약 환경 커버리지 완성 (`docs/install-environment-guide.md`, `scripts/package_release.sh`)**:
+  - `gcp.resourceLocations`, `iam.allowedPolicyMemberDomains`(DRS), `run.allowedIngress`, `gcp.restrictServiceUsage`(허용/금지 목록 YAML 수정), `iam.disableServiceAccountCreation`, CMEK(`--kms-key auto` 포함), 결제 미연결, 삭제 대기 프로젝트, 없는 리전(API 활성화 직후 재확인 `confirm_region_live`), 비-Owner 최소 역할 및 조직 권한 부재, 오프라인 번들 설치(`package_release.sh`)를 사전 감지·한국어 가이드로 완성하고 10개 임시 프로젝트 실환경 검증 통과.
+  - `scripts/teardown.sh`에 `-y`/`--yes` 및 `--strict-confirm` 지원 추가, `scripts/lib/common.sh`의 `VERTEX_LOGGING_ENDPOINT` 호스트 화이트리스트 검증을 앱 `config.py`와 일치시킴.
+- **엔터프라이즈 보안심사 하드닝 (`docs/security.md`)**:
+  - **(C-01)** 웹훅 생성 감사 기록에 토큰 포함 전체 URL 대신 호스트만 기록.
+  - **(CD-02)** `users:write`/`admin`이 없는 푸시 호출자의 `block_service` 자동 정지는 Cloud Logging `insertId` 재조회로 실존 확인된 이벤트만 집행.
+  - **(CD-03/04/06/07/08, D-06/13/14)** `block_service` 신규 설정 시 `users:write`/`admin` 필수, `groups/discover` `customer_id` 교차 검증, 서비스 계정 토큰 요청 중앙 호스트 화이트리스트(`.googleapis.com`) 및 정규식 `\Z` 고정, 보조 환율 변동폭 검증, 감사 기록 실패 경고 및 CLI 키/가격 동기화 감사 기록, 옵트인 `UID_HASH_KEY`, 컨테이너 베이스 이미지 다이제스트 고정.
+- **기능·OpenAPI 3.1 스펙 정합성 (`DEF-03`, `DEF-05`, `DEF-07`)**:
+  - `per_project` 자동 정지 시 전체 차단 서비스 합집합 `effective_blocked_services` 일관 노출 및 `scripts/e2e_live_test.py` 프로젝트 범위 대기 보강.
+  - `openapi.yaml`의 `ModelRuleInput` nullable 선언, `/v1/quota-requests/{request_id}/cancel` 에러 응답 및 21개 오퍼레이션의 v1.6.x 응답 키 전체 문서화 완료(67개 라이브 응답 검증 0오류).
+
 ## [1.6.3] - 2026-12-14
 *신규 스포크 Gemini Platform 개인별 사용량 자동 귀속 (WS1-07 보강) / Default-on Data Access Audit Logs for per-user Gemini Platform attribution*
 
