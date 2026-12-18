@@ -82,6 +82,27 @@ flowchart TD
 > 내부 엔드포인트를 호출해야 한다면 `config.yaml`의 `auth.oidc_internal_service_accounts`에 명시하세요(전용 환경변수는
 > 없음). `deploy.sh`/Terraform은 `RUNTIME_SERVICE_ACCOUNT`를 항상 설정하므로 레거시 동작(3)은 적용되지 않습니다.
 
+`internal:pubsub`을 가진 주체는 푸시 메시지의 **내용**을 정합니다. 토픽에 게시할 수 있는 주체가 넣은 메시지도 Pub/Sub이
+같은 OIDC 토큰으로 전달합니다. 그래서 `/v1/internal/usage-event`는 푸시된 로그 항목만으로 사용자를 정지하지 않습니다
+(`services/usage_events.py` `confirm_items`, `services/user_model_rules.py` `check_event`):
+
+| 상황 | 동작 |
+|---|---|
+| 모델 규칙 위반이고 규칙이 `on_violation: block_service`, 호출자에게 `users:write`/`admin`이 없음(Pub/Sub 푸시) | 위반 근거가 된 항목(해당 이벤트 + RPM/TPM이면 최근 1분 창의 항목)을 Cloud Logging에서 `insertId`로 다시 읽습니다. 같은 관리 대상 프로젝트의 같은 로그에 있고 같은 사용자의 항목일 때만 인정하며, 모델·프로젝트·토큰 수는 **다시 읽은 항목**의 값으로 판정합니다 |
+| 다시 읽은 항목으로도 위반 | 기존과 같이 즉시 정지 + 알림(`model_violation_blocked`) |
+| Cloud Logging이 항목을 돌려주지 않음 / 읽기 실패 / `insertId` 없음 | 정지하지 않고 `429`(Retry-After 10초)로 응답해 Pub/Sub이 재전송. 처음 본 시각(또는 항목 타임스탬프)에서 120초가 지나면 위반을 `notify`로 기록·알림(사용자·유형·모델·일 단위 1회)하고 정지하지 않음 |
+| 호출자가 `users:write` 또는 `admin` 보유 | 재조회 없이 기존 동작(이 호출자는 `POST /v1/users/{email}/block`으로 직접 정지할 수 있음) |
+| 규칙이 `notify`이거나 배포가 `models.violation_action=notify` | 재조회 없음(정지가 일어나지 않음) |
+
+재조회는 인스턴스당 분당 30회로 제한됩니다(초과분은 "읽기 실패"와 같이 처리). 지출 캡 경로는 푸시 내용으로 정지하지
+않습니다: 캡 초과로 보이면 집행 주기를 시작할 뿐이고, 집행 주기는 사용량을 사용량 소스에서 다시 집계합니다. 임계치 웹훅
+(`cap.threshold_reached`, `cap.exceeded`, `group.cap_*`)은 푸시 내용으로 계산되므로 위조 메시지로 알림이 발생할 수는 있습니다.
+
+> [!NOTE]
+> 재조회가 막는 것은 "Cloud Logging에 없는 요청"을 근거로 한 정지입니다. 관리 대상 프로젝트에 로그 항목을 **쓸 수 있는**
+> 주체(`logging.logEntries.create`)가 추론 로그와 같은 이름의 로그에 항목을 써 넣는 경우는 구분하지 못합니다(정기 집행
+> 주기도 같은 로그를 읽습니다). 관리 대상 프로젝트의 로그 쓰기 권한과 토픽 게시 권한을 최소화하세요.
+
 ### 1.3 부트스트랩 관리자 키
 
 - `deploy.sh`가 `gcpai_…` 형식 키를 생성해 Secret Manager `<service>-bootstrap-key`에 저장하고, Cloud Run에
@@ -109,6 +130,25 @@ flowchart TD
 | `quotas:write` | `PATCH /v1/projects/{id}/rate-limits/{limit_id}`, `POST /v1/quota-requests`, `/cancel`, 사용자 레이트 리밋 쓰기 |
 | `admin` | 위 모든 스코프 포함 + `/v1/admin/api-keys`, `/v1/admin/webhooks`, `/v1/admin/readiness`, `POST /v1/projects/{id}/vertex-logging/enable`, `POST /v1/vertex-logging/enable` |
 | `internal:pubsub` (OIDC 전용, 키에 부여 불가) | `POST /v1/internal/usage-event`, `/v1/internal/pricing/sync` (또는 `admin`) — 런타임 SA와 `auth.oidc_internal_service_accounts`만 보유 |
+
+스코프를 넘나드는 두 가지 규칙(코드: `user_model_rules.require_block_authority`, `groups.discover_cloud_identity_groups`):
+
+- **사용자 정지를 유발하는 설정은 `users:write`도 필요합니다.** 모델 규칙(`PUT /v1/model-rules/default`,
+  `/v1/users/{email}/model-rules`, `/v1/groups/{id}/model-rules`)과 사용자 레이트 리밋(`PUT /v1/rate-limits/users/{email}`)에서
+  `on_violation: block_service`를 **새로** 설정하려면(규칙이 없었거나 `notify`였던 대상) 엔드포인트 스코프에 더해
+  `users:write` 또는 `admin`이 있어야 하며, 없으면 `403 forbidden`입니다. 배포 기본값이 `models.violation_action=block_service`
+  일 때 `on_violation`을 생략한 요청도 여기에 해당합니다. 이미 `block_service`인 규칙의 다른 필드 변경, `notify` 규칙,
+  조회·삭제는 엔드포인트 스코프만으로 그대로 동작합니다. 따라서 `models:write`/`quotas:write`만 가진 키는 **이미
+  `block_service`인 규칙의 대상 모델·한도를 바꿀 수는 있습니다**(그 규칙을 만든 쪽이 `users:write`를 가졌던 것).
+  `POST /v1/model-rules/evaluate`(`models:write`)는 저장된 규칙을 평가할 뿐 규칙을 바꾸지 않습니다.
+- **`GET /v1/groups/discover`의 멤버 주소는 `users:write`(또는 `admin`)에만 반환됩니다.** `caps:read`만 있는 키는 그룹
+  메타데이터와 `member_count`를 받고 `members`는 빈 목록입니다. `customer_id` 파라미터는 이 배포의 Cloud Identity 고객
+  (`CLOUD_IDENTITY_CUSTOMER_ID` = `hub.customer_id`, 없으면 `ORG_ID` 조직의 `directoryCustomerId`)과 다르면 `403`으로
+  거부합니다. 둘 다 알 수 없는 배포에서는 대조할 값이 없어 파라미터를 그대로 사용하므로, 조직 없이 쓰는 배포는
+  `CLOUD_IDENTITY_CUSTOMER_ID`를 설정하세요.
+- `POST /v1/caps/projects/{id}/lift`(`caps:write`)는 결제 예산 방식에서 대상 프로젝트가 현재 관리 범위(`all_projects`)에
+  있는지 확인하지 않습니다. 이 제품이 만든 예산(프로젝트·서비스 필터 일치)만 해제하며, 관리 범위에서 빠진 프로젝트의
+  캡을 해제할 수 없게 되는 것을 피하려는 동작입니다(`services/spend_caps.py` `lift_project_cap`, `_not_owned`).
 
 키 발급 시 업무별로 최소 스코프만 부여하세요. 예: 사용량 대시보드 `usage:read`, 사내 포털 `usage:read,caps:read,
 caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
@@ -176,6 +216,14 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 > [!NOTE]
 > 포털이 보내는 헤더 `x-goog-agent-platform-observability-label-user`의 값은 고객 프로젝트의 Cloud Logging에 기록됩니다.
 > 이메일 노출을 줄이려면 이 API가 반환하는 가명 `uid`(16자리 해시)를 값으로 보내세요(이 API가 이미 아는 사용자만 해석됨).
+>
+> 기본 `uid`는 이메일과 소스에 있는 상수의 SHA-256이라 **이메일을 아는 사람은 누구나 계산할 수 있습니다**(식별자일 뿐
+> 비밀이 아님). 환경변수 `UID_HASH_KEY`(배포별 비밀, 32자 이상, Secret Manager 권장)를 설정하면 `uid`가
+> `HMAC-SHA256(key, email)` 앞 16자로 바뀌어 키 없이는 계산할 수 없습니다(`identity.py` `uid_for`). 설정 시 주의:
+> (1) API 응답의 `uid` 값이 모두 바뀌므로 `uid`를 저장해 둔 클라이언트는 다시 받아야 합니다. (2) 기존 `uid`를 헤더
+> 라벨로 보내는 게이트웨이와 이미 기록된 로그는 계속 해석됩니다(기존 값도 입력으로 인정). (3) API 서비스와 집행 Job에
+> 같은 값을 넣어야 합니다. (4) 설치 스크립트·Terraform에는 이 변수를 주입하는 옵션이 아직 없습니다(수동 설정).
+> 32자 미만이면 경고를 남기고 기존 방식으로 동작합니다.
 
 ### 4.2 고객 환경에 남는 것 (제품 외부)
 
@@ -192,10 +240,14 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 - API를 통한 변경 작업은 `write_audit()`로 기록됩니다: Cloud Logging 로그 `projects/<HUB>/logs/<caps.audit_log_name>`
   (기본 `gcp-ai-usage-caps-audit`, 심각도 `NOTICE`, `jsonPayload`) + 상태 버킷 링 버퍼(`audit_local.json`, 최근 2,000건).
 - 한계(코드 기준): (1) 링 버퍼는 2,000건을 넘으면 오래된 항목부터 밀려납니다. (2) Cloud Logging 기록은 best-effort이며
-  실패해도 요청은 성공하고 DEBUG 로그만 남습니다(`services/audit.py`). 장기·무결성 보관이 필요하면 해당 로그를 보존 잠금
-  버킷/싱크로 보내고 기록 실패를 별도로 모니터링하세요. (3) CLI(`python -m usage_caps_api.cli keys create/revoke`)로 한 키
-  발급·폐기와 가격 동기화(`POST /v1/internal/pricing/sync`)는 `write_audit()`를 호출하지 않습니다(키 레코드의
-  `created_by`/`revoked_by`에 `cli`로 남음).
+  실패해도 요청은 성공합니다. 실패는 서버 로그에 **WARNING**으로 남습니다(`usage_caps_api.audit`, 문구
+  `Cloud Logging audit write failed action=… kind=… status=…`; 액션 이름과 오류 종류만 담고 감사 항목 내용은 담지 않음.
+  분당 1줄로 제한하고 그 사이 실패 횟수를 `suppressed_since_last_warning`으로 표시). 이 문구로 로그 기반 알림을 만들어
+  기록 실패를 감시하고, 장기·무결성 보관이 필요하면 감사 로그를 보존 잠금 버킷/싱크로 보내세요.
+- CLI(`python -m usage_caps_api.cli keys create/revoke`)로 한 키 발급·폐기도 HTTP 엔드포인트와 같은 `api_key.created`/
+  `api_key.revoked` 항목을 남깁니다(`actor`·`auth_type`이 `cli`, `details.operator`는 명령을 실행한 OS 사용자 이름. 키
+  평문은 기록하지 않음). 가격 동기화(`POST /v1/internal/pricing/sync`)는 `pricing.synced` 항목을 남깁니다(스캔·실패
+  서비스 수, 모델 수, 통화, 거부된 환율).
 - `webhook.created` 항목의 `details.url`은 스킴과 호스트만 남깁니다(`https://host/***`). 감사 로그는 `caps:read`로
   읽을 수 있지만 웹훅 목록은 `admin` 전용이고, 웹훅 URL의 경로·쿼리에는 수신 서비스의 자격 증명이 들어 있을 수 있기 때문입니다.
 - 감사 항목을 수정·삭제하는 API는 없습니다(`GET /v1/audit-logs`만 제공).
@@ -206,7 +258,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
   `ge_models.bulk_updated`, `user_model_rule.violation`, `quota_request.created`, `quota_request.status_changed`,
   `quota_request.cancelled`, `group.created`, `group.deleted`, `group.members.updated`, `group.exclusions.updated`,
   `group.synced`, `group.sync_failed`, `group.blocked`, `group.unblocked`, `caps.group.updated`, `caps.group.deleted`,
-  `group_model_rule.updated`, `group_model_rule.deleted`.
+  `group_model_rule.updated`, `group_model_rule.deleted`, `pricing.synced`.
 - 조회: `GET /v1/audit-logs`(`caps:read` 또는 `admin`). 장기 보관은 Cloud Logging 버킷 보존 기간/싱크로 설정하세요.
 - 추가로 Google Cloud 자체 감사 로그(Admin Activity)에 IAM Deny·조직 정책·쿼터 변경이 런타임/집행 SA 이름으로 남습니다.
 
@@ -232,12 +284,17 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 >
 > 환율 보조 소스(`pricing.fx_sources`, 기본 `https://open.er-api.com/v6/latest/USD`; Cloud Billing Catalog에서 환율을
 > 얻지 못할 때만 사용, `services/pricing_sync.py`)는 URL·DNS 검사 뒤 리디렉션 없이 표준 `urllib`로 연결하므로 웹훅과 달리
-> IP 고정이 없습니다(서비스 계정 토큰은 전송되지 않음, 응답은 512 KiB까지만 읽음).
+> IP 고정이 없습니다(서비스 계정 토큰은 전송되지 않음, 응답은 512 KiB까지만 읽음). 이 소스에서 받은 환율은 타당성 검사를
+> 통과해야 저장됩니다(`pricing_sync.fx_rate_problem`): 1 USD당 0.01~5,000,000 범위, 그리고 30일 안에 저장된 직전 환율의
+> 0.5배~2배 이내. 실패하면 직전 값을 그대로 두고 WARNING 로그와 동기화 응답·감사 항목의 `fx_rejected`에 남깁니다. 직전
+> 값이 없으면 범위 검사만 적용됩니다. Cloud Billing Catalog에서 받은 환율에는 이 검사를 적용하지 않습니다.
 
 ## 7. 레이트 리밋과 요청 제한
 
 - 호출자별(`key:<id>`, `oidc:<email>`) 토큰 버킷: `general` 300/분, `write` 60/분, `enforce` 20/분,
   `usage_event` 6000/분. 초과 시 `429 rate_limited` + `Retry-After`.
+- `/v1/internal/usage-event`는 두 경우에 `429` + `Retry-After`로 Pub/Sub 재전송을 요청합니다: 집행 스로틀(30초)과,
+  정지로 이어질 모델 규칙 위반이 Cloud Logging에서 아직 확인되지 않은 경우(최대 120초, §1.2).
 - 버킷은 **인스턴스 메모리**에 있으므로 실효 한도는 인스턴스 수(기본 최대 5)에 비례합니다. 엄격한 전역 제한이 필요하면
   앞단(API Gateway/Cloud Armor)에서 추가하세요.
 - 인증 실패 잠금: 잘못된 자격 증명이 한 IP에서 분당 30회(`auth_fail`)를 넘으면 그 IP의 **잘못된** 자격 증명 요청은
@@ -250,6 +307,16 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
   `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`, `X-Request-Id`,
   HTTPS(`X-Forwarded-Proto: https`)에서 `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 - 처리되지 않은 예외는 `500 internal`과 고정 메시지만 반환하고 스택은 서버 로그에만 남깁니다.
+- 조직 정책·Cloud Quotas가 요청을 거부했을 때(`422 unprocessable`) 응답에는 고정 문구와 상위 API의 상태 코드
+  (`INVALID_ARGUMENT` 등)만 넣고, 상위 API의 오류 문장은 서버 로그(`usage_caps_api.model_access`, `usage_caps_api.quotas`,
+  이메일·따옴표 안 문자열은 가림)에만 남깁니다. 일괄 적용(`bulk-apply`) 결과의 실패 항목도 같습니다.
+- 서비스 계정 토큰을 싣는 모든 요청(`Gcp.request`, 설치·사전 점검용 `StaticTokenGcp.request`)은 자격 증명을 붙이기 전에
+  대상 URL을 검사합니다(`gcp.check_api_url`): `https`, 포트 443, 사용자 정보 없음, 호스트가 `*.googleapis.com`. 그 밖의
+  호스트(에뮬레이터, googleapis.com 밖 이름의 사설 엔드포인트)는 환경변수 `GCP_API_EXTRA_HOSTS`(쉼표로 구분한 정확한
+  호스트 이름)에 적어야 하며, 평문 `http`는 그 호스트가 루프백 이름일 때만 허용됩니다. `VERTEX_LOGGING_ENDPOINT`는
+  `https://[REGION-]aiplatform.googleapis.com/v1beta1` 형태만 받고, 그 밖의 값은 경고와 함께 기본값을 씁니다. 웹훅·환율
+  소스·공개 가격 페이지는 이 경로를 쓰지 않으며 §6의 검사를 따릅니다.
+- 식별자 검증 정규식은 문자열 끝(`\Z`)에 고정되어 끝에 붙은 개행을 허용하지 않습니다.
 
 ## 8. 네트워크 노출 옵션
 
@@ -270,6 +337,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | API 키 유출 | 포털 설정·로그에서 키 노출 | 스코프 최소화, 만료일, 폐기, `last_used_at`, 감사 로그, 해시 저장 | 키별 용도 분리, 정기 교체, 유출 시 즉시 `DELETE /v1/admin/api-keys/{id}` |
 | 상태 버킷 접근 | 버킷 읽기 권한자가 키 해시·웹훅 시크릿 획득 | 해시만 저장, 버킷 범위 IAM, 균일 접근·공개 차단 | 웹훅 시크릿은 평문 → 버킷 IAM을 두 SA로 제한, 데이터 액세스 감사 로그 활성화 |
 | OIDC 위조/오용 | 다른 audience용 토큰 재사용, 허용되지 않은 SA, 외부 SA의 내부 엔드포인트 호출(가짜 사용 이벤트 주입) | RS256·발급자·`email_verified`·audience·허용 목록 검증. `internal:pubsub`은 런타임 SA와 `auth.oidc_internal_service_accounts`에만 부여 | 허용 SA도 `oidc_default_scopes`(기본 `caps:write` 포함)를 받음 → 신뢰 워크로드만 등록하고, 필요 시 `auth.oidc_default_scopes`를 축소. `RUNTIME_SERVICE_ACCOUNT` 미설정(레거시) 배포는 모든 허용 SA에 `internal:pubsub`이 부여되므로 반드시 설정 |
+| 위조 사용 이벤트로 사용자 정지 | `internal:pubsub` 주체(또는 토픽 게시 권한자)가 다른 사용자의 금지 모델 호출·과다 호출 로그 항목을 꾸며 푸시 | 정지 전 Cloud Logging `insertId` 재조회, 다시 읽은 항목으로 판정, 확인 불가 시 재전송 요청 후 알림만(§1.2) | 관리 대상 프로젝트에 로그를 쓸 수 있는 주체는 구분 불가. 위조 메시지로 임계치·미확인 위반 **알림**은 발생 가능. `auth.oidc_default_scopes`에 `users:write`를 넣으면 푸시 주체도 재조회 없이 신뢰되므로 넣지 말 것 |
 | 대량 오차단 (가용성) | 텔레메트리·가격 급변으로 다수 사용자 자동 정지 | 안전 게이트 G1–G7(서지 가드, 변경 예산), 기본 `manual` 모드, 드라이런 | Break-glass 절차 숙지 ([operations-runbook.md §4](operations-runbook.md#4-긴급-해제--break-glass)) |
 | 권한 남용 (집행 SA) | 집행 SA 탈취 시 조직 전체 deny 정책 변경 | `iam.denyAdmin`은 집행 SA만, SA 키 없음, Job 실행은 런타임 SA·스케줄러만 | 조직 정책/감사 로그로 SA 사용 모니터링 |
 | 그룹을 통한 대량 차단 | `users:write` 키로 대규모 그룹 차단, 또는 Google Group 멤버 변경으로 그룹 정책 대상이 갑자기 확대 | 그룹 차단·멤버십 변경 감사 로그, `group.blocked`·`group.membership_changed` 웹훅, 사용자 수준 `allow`가 그룹 차단보다 우선, 그룹 해제는 그룹 때문에 생긴 차단만 제거 | `users:write` 키 최소화, Google Group 관리 권한자 관리, 웹훅으로 멤버십 변경 모니터링 |
@@ -278,10 +346,12 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | 로그 데이터 노출 | 감사 데이터세트에 로그 전체 복사 | 데이터세트 수준 writer 권한, SA는 읽기만 | 데이터세트 IAM 최소화, 보존 기간·CMEK 고려 |
 | 서비스 거부 | 과도한 요청 | 호출자별 레이트 리밋, 본문 크기 제한, 최대 인스턴스 5 | 인스턴스별 버킷 → 앞단 WAF/Cloud Armor |
 | 재전송 (웹훅) | 캡처한 웹훅 재전송 | 타임스탬프 포함 서명, 이벤트 ID | 수신 측 허용 오차·`evt_` ID 중복 제거 구현 |
-| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`). 컨테이너는 비루트 사용자(UID 10001)로 실행, 직접 의존성 5개는 버전 고정(`requirements.txt`) | 베이스 이미지(`python:3.12-slim`)는 태그 참조이고 전이 의존성·해시는 고정하지 않음 → 다이제스트 고정 배포, 해시 고정 설치 권장 |
+| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`). 컨테이너는 비루트 사용자(UID 10001)로 실행, 직접 의존성 5개는 버전 고정(`requirements.txt`) | 베이스 이미지는 다이제스트로 고정(`Dockerfile`의 `python:3.12-slim@sha256:…`; 갱신 방법은 파일 주석). 다이제스트는 저절로 갱신되지 않으므로 베이스 이미지 보안 패치를 받으려면 주기적으로 다이제스트를 올려야 함. 전이 의존성과 pip 해시(`--require-hashes`)는 고정하지 않음 → 해시 고정 설치와 CI 취약점 스캔 권장 |
 | 사용량 귀속 위조 | Gemini Platform 호출 권한이 있는 사용자가 헤더 `x-goog-agent-platform-observability-label-user`에 다른 사람의 이메일/`uid`를 넣어 호출 → 그 사람의 사용량으로 집계되어 캡 소진·정지 유발 | 헤더 라벨은 호출자가 넣는 값이며 인증된 주체와 대조하지 않음(`services/usage.py` `resolve_user_label`). 정지는 안전 게이트·감사 로그·수동 해제 대상 | 관리 대상 프로젝트의 `aiplatform.endpoints.predict` 권한을 포털(게이트웨이) 서비스 계정으로 제한하고, 사용자에게 직접 부여하지 않음 |
-| 스코프 교차 | `quotas:write` 키의 사용자 레이트 리밋(`on_violation`), `models:write` 키의 모델 규칙 + 평가가 `users:write` 없이 사용자 정지를 유발 (`models.violation_action=block_service`일 때) | 각 쓰기 스코프 필요, 감사 로그, 웹훅 | 세 쓰기 스코프를 모두 "사용자 정지 가능"한 권한으로 취급해 발급 |
-| 디렉터리 열람 | `caps:read` 키로 `GET /v1/groups/discover` 호출 → 런타임 SA(Groups Reader)가 볼 수 있는 Cloud Identity 그룹과 멤버 샘플 조회 | 읽기 전용, 스코프 필요 | Groups Reader를 부여했다면 `caps:read` 키도 디렉터리 열람 권한으로 취급 |
+| 스코프 교차 | `quotas:write`/`models:write`만 가진 키가 `on_violation: block_service` 규칙을 만들어 `users:write` 없이 사용자 정지를 유발 (`models.violation_action=block_service`일 때) | `block_service`를 새로 설정하려면 `users:write`/`admin` 필요(§2), 감사 로그, 웹훅 | 이미 `block_service`인 규칙의 대상 모델·한도는 `models:write`/`quotas:write`만으로 넓힐 수 있음 → 이 두 스코프도 정지 범위에 영향을 주는 권한으로 취급해 발급 |
+| 디렉터리 열람 | `caps:read` 키로 `GET /v1/groups/discover` 호출 → 런타임 SA(Groups Reader)가 볼 수 있는 Cloud Identity 그룹 조회 | 읽기 전용, 스코프 필요. 멤버 주소는 `users:write`/`admin`에만, 다른 고객의 `customer_id`는 `403`(§2) | `caps:read` 키는 그룹 이름·이메일·멤버 수는 볼 수 있음. 배포의 고객 ID를 알 수 없으면 `customer_id` 대조가 적용되지 않으므로 `CLOUD_IDENTITY_CUSTOMER_ID` 또는 `ORG_ID` 설정 |
+| 토큰의 타 호스트 전송 | 잘못된 엔드포인트 설정이나 코드 변경으로 서비스 계정 토큰이 Google API가 아닌 호스트로 전송 | 중앙 호스트 허용 목록(`*.googleapis.com`, §7), `VERTEX_LOGGING_ENDPOINT` 호스트 검증, 리디렉션 미추적 | `GCP_API_EXTRA_HOSTS`에 넣은 호스트는 토큰을 받게 되므로 에뮬레이터·검증된 사설 엔드포인트만 등록 |
+| 부트스트랩 키·공개 메타데이터 | 부트스트랩 관리자 키 유출 시 전체 권한. 인증 없는 `GET /v1/health`가 서비스 이름·버전을 반환하고 `/openapi.yaml`·`/openapi.json`(및 `/v1/…`)은 인증 없이 제공됨 | 부트스트랩 키는 Secret Manager에만 있고 서버는 해시만 메모리에 둠. 인증 없는 health 응답은 상태·서비스·버전·시각뿐(상세는 인증 필요) | 부트스트랩 키는 만료가 없고 스코프를 줄일 수 없음 → 전용 `admin` 키 발급 후 제거(§1.3). 버전·API 명세 노출이 문제되는 환경은 앞단(LB/IAP)에서 해당 경로를 제한 |
 
 ## 10. 보안 점검 체크리스트
 
