@@ -111,6 +111,22 @@ paths:
                   enforcer_service_account: { type: ["string", "null"], description: "Caps API enforcer service account email (included when authenticated)" }
                   audit_project: { type: ["string", "null"], description: "BigQuery audit dataset project ID (included when authenticated)" }
                   audit_dataset: { type: ["string", "null"], description: "BigQuery audit dataset ID (included when authenticated)" }
+                  storage:
+                    type: object
+                    description: "State storage backend summary (included when authenticated)"
+                    properties:
+                      backend: { type: string, example: gcs }
+                      durable: { type: boolean }
+                  enforcement:
+                    type: object
+                    description: "Enforcement configuration and last run summary (included when authenticated)"
+                    properties:
+                      mode: { type: string, enum: [manual, auto] }
+                      backend: { type: string, enum: [iam_deny, notify_only] }
+                      deny_policy_id: { type: ["string", "null"] }
+                      deny_attachment: { type: string }
+                      last_run: { type: ["object", "null"] }
+                  spend_caps_enabled: { type: boolean, description: "Whether optional Cloud Billing spend-cap sync is enabled (included when authenticated)" }
 
   /v1/openapi.yaml:
     get:
@@ -582,6 +598,17 @@ paths:
                       over_cap: { type: integer }
                       suspended: { type: integer }
                       blocked: { type: integer }
+                  deny_read:
+                    type: object
+                    description: "Freshness of the IAM Deny v2 policy read behind this snapshot"
+                    properties:
+                      stale: { type: boolean }
+                      stale_attachments:
+                        type: array
+                        items: { type: string }
+                  warnings:
+                    type: array
+                    items: { $ref: "#/components/schemas/Warning" }
 
   /v1/caps/users/{email}:
     get:
@@ -787,9 +814,16 @@ paths:
       description: |
         Requires `caps:read` or `users:write`. Queries Cloud Identity `memberships:searchDirectGroups` for groups the
         runtime service account belongs to, plus `groups.list` when `customer_id` is passed or resolved from `org_id`.
+
+        `customer_id` must be the Cloud Identity customer of this deployment (`CLOUD_IDENTITY_CUSTOMER_ID`, or the
+        `directoryCustomerId` of the configured organization): any other value is refused with `403`. When the
+        deployment's customer is not known (neither setting resolves) the parameter is used as given.
+
+        Member addresses (`members`) are returned only to callers with `users:write` (or `admin`). A caller with
+        `caps:read` only gets the group metadata and `member_count`, with `members: []`.
       parameters:
-        - { name: customer_id, in: query, schema: { type: string }, description: Optional Cloud Identity customer ID (e.g. C012345ab) }
-        - { name: include_members, in: query, schema: { type: boolean, default: true }, description: Include member count and preview list per group }
+        - { name: customer_id, in: query, schema: { type: string }, description: "Optional Cloud Identity customer ID (e.g. C012345ab); must match the deployment's customer when that is known" }
+        - { name: include_members, in: query, schema: { type: boolean, default: true }, description: Include member count and (with `users:write`) a preview list per group }
       responses:
         "200":
           description: Discovered Cloud Identity groups
@@ -815,10 +849,11 @@ paths:
                         labels: { type: array, items: { type: string } }
                         discovered_via: { type: array, items: { type: string } }
                         member_count: { type: ["integer", "null"] }
-                        members: { type: ["array", "null"], items: { type: string } }
+                        members: { type: ["array", "null"], items: { type: string }, description: "Member address preview. Always `[]` for callers without `users:write`." }
                         already_managed: { type: boolean }
                         group_id: { type: ["string", "null"] }
         "400": { $ref: "#/components/responses/Error" }
+        "403": { description: "`customer_id` is not the Cloud Identity customer of this deployment", $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}:
     get:
@@ -902,7 +937,10 @@ paths:
               schema:
                 type: object
                 properties:
+                  object: { type: string, enum: [group_sync] }
+                  group: { type: string }
                   synced: { type: boolean }
+                  reason: { type: ["string", "null"] }
                   members: { type: integer }
                   added: { type: array, items: { type: string } }
                   removed: { type: array, items: { type: string } }
@@ -938,6 +976,12 @@ paths:
                 properties:
                   object: { type: string, enum: [group_block] }
                   group: { type: string }
+                  status: { type: string, enum: [blocked] }
+                  blocked_services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+                  projects: { type: ["array", "null"], items: { type: string } }
+                  scope: { type: string, enum: [all, projects] }
+                  reason: { type: ["string", "null"] }
+                  until: { type: ["string", "null"], format: date-time }
                   members_blocked: { type: array, items: { type: string } }
                   members_not_affected: { type: array, items: { type: string } }
                   enforcement: { type: object }
@@ -988,6 +1032,8 @@ paths:
         Requires `models:write`. Same body as `PUT /v1/users/{email}/model-rules`. Resolution: user rule > group rule
         (priority) > default rule; `mode: inherit` keeps the base list and overrides only limits and actions.
         Violations by members are blocked (default) and always notified via `user.model_violation`.
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters: [{ $ref: "#/components/parameters/GroupId" }]
       requestBody:
         required: true
@@ -996,6 +1042,7 @@ paths:
             schema: { type: object }
       responses:
         "200": { description: Saved group model rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
     delete:
       tags: [Groups, Model Rules]
       summary: Delete the group model rule
@@ -1025,6 +1072,7 @@ paths:
                   - type: object
                     properties:
                       data: { type: array, items: { $ref: "#/components/schemas/GroupCap" } }
+                      period: { type: object }
 
   /v1/caps/groups/{group_id}:
     get:
@@ -1266,7 +1314,14 @@ paths:
     post:
       tags: [Internal]
       summary: Pub/Sub push receiver for real-time inference log events
-      description: Authenticated via Google OIDC Bearer token from Pub/Sub push subscription.
+      description: |
+        Authenticated via Google OIDC Bearer token from Pub/Sub push subscription (`internal:pubsub`), or `admin`.
+
+        A pushed entry alone does not suspend a user. When a model rule with `on_violation: block_service` is violated
+        and the caller may not block users itself (no `users:write` / `admin`), the entries the violation rests on are
+        read back from Cloud Logging by `insertId` and the decision is taken on the stored entries. If Cloud Logging
+        does not return them (yet), the endpoint answers `429` so that Pub/Sub redelivers; after 120 seconds the
+        violation is recorded and notified once (action `notify`) without a suspension.
       requestBody:
         required: true
         content:
@@ -1283,16 +1338,20 @@ paths:
         "200":
           description: Event acknowledged
         "429":
-          description: Enforcement throttle active (Retry-After); Pub/Sub push redelivers with backoff
+          description: Enforcement throttle active, or the entry is not confirmed in Cloud Logging yet (Retry-After); Pub/Sub push redelivers with backoff
 
   /v1/internal/pricing/sync:
     post:
       tags: [Internal]
       summary: Sync official Cloud Billing Catalog token prices & FX rates
-      description: Requires OIDC scheduler SA or `admin` scope.
+      description: |
+        Requires OIDC scheduler SA or `admin` scope. Writes a `pricing.synced` audit entry. A rate from a secondary FX
+        source (`pricing.fx_sources`) outside 0.01 .. 5,000,000 per USD, or more than x2 / less than x0.5 of the rate
+        stored within the last 30 days, is rejected: the stored rate is kept and the rejection is listed in
+        `fx_rejected`.
       responses:
         "200":
-          description: Pricing sync summary
+          description: Pricing sync summary (`fx_rejected` lists secondary-source rates that failed the sanity check)
 
   /v1/admin/api-keys:
     get:
@@ -1456,7 +1515,7 @@ paths:
       summary: Refresh the Model Garden catalog now
       description: Requires `models:write`. Also runs automatically (catalog TTL, hourly reconcile).
       responses:
-        "200": { description: Sync summary, content: { application/json: { schema: { type: object, properties: { discovered: { type: integer }, publishers: { type: array, items: { type: string } }, errors: { type: object }, fetched_at: { type: string }, added: { type: array, items: { type: string } }, delisted: { type: array, items: { type: string } } } } } } }
+        "200": { description: Sync summary, content: { application/json: { schema: { type: object, properties: { object: { type: string, enum: [model_catalog_sync] }, discovered: { type: integer }, publishers: { type: array, items: { type: string } }, errors: { type: object }, fetched_at: { type: string }, added: { type: array, items: { type: string } }, delisted: { type: array, items: { type: string } } } } } } }
         default: { $ref: "#/components/responses/Error" }
 
   /v1/models/{model_id}:
@@ -1505,7 +1564,7 @@ paths:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
       responses:
-        "200": { description: Page of per-model usage rows, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/ListEnvelope" }, { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/ModelUsage" } }, range: { $ref: "#/components/schemas/DateRangeMeta" } } } ] } } } }
+        "200": { description: Page of per-model usage rows, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/ListEnvelope" }, { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/ModelUsage" } }, range: { $ref: "#/components/schemas/DateRangeMeta" }, pricing_source: { type: object }, telemetry: { $ref: "#/components/schemas/Telemetry" }, telemetry_ok: { type: boolean } } } ] } } } }
         default: { $ref: "#/components/responses/Error" }
 
   # ===========================================================================
@@ -1565,6 +1624,7 @@ paths:
         - $ref: "#/components/parameters/ScopeId"
       responses:
         "200": { description: Policy, content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessPolicy" } } } }
+        "400": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     put:
       tags: [Model Access]
@@ -1583,6 +1643,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessPolicyInput" } } }
       responses:
         "200": { description: Change result, content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessChange" } } } }
+        "400": { $ref: "#/components/responses/Error" }
         "412": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
@@ -1611,6 +1672,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessPolicyInput" } } }
       responses:
         "200": { description: Dry-run change incl. impact, content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessChange" } } } }
+        "400": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
 
   /v1/model-access/{scope_type}/{scope_id}/models/{model_id}/allow:
@@ -1739,12 +1801,17 @@ paths:
     put:
       tags: [Model Rules]
       summary: Set the default model rule
-      description: Requires `models:write`. Default `on_violation=block_service` (block first, always notify).
+      description: |
+        Requires `models:write`. `on_violation` defaults to the deployment's `models.violation_action` (`notify` unless
+        the deployment opted into `block_service`).
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelRuleInput" } } }
       responses:
         "200": { description: Saved rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Model Rules]
@@ -1792,7 +1859,10 @@ paths:
     put:
       tags: [Model Rules]
       summary: Set a user's model rule (overrides the default; mode=inherit keeps default models)
-      description: Requires `models:write`.
+      description: |
+        Requires `models:write`.
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters:
         - $ref: "#/components/parameters/Email"
       requestBody:
@@ -1800,6 +1870,7 @@ paths:
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelRuleInput" } } }
       responses:
         "200": { description: Saved rule }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Model Rules]
@@ -1845,7 +1916,10 @@ paths:
     put:
       tags: [Rate Limits & Quotas]
       summary: Set per-user per-model limits
-      description: Requires `quotas:write`. Enforced by detection + IAM Deny block (RPM/TPM real-time; daily/monthly every 5 min).
+      description: |
+        Requires `quotas:write`. Enforced by detection + IAM Deny block (RPM/TPM real-time; daily/monthly every 5 min).
+
+        Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters:
         - $ref: "#/components/parameters/Email"
       requestBody:
@@ -1853,6 +1927,7 @@ paths:
         content: { application/json: { schema: { type: object, required: [limits], properties: { limits: { type: array, items: { $ref: "#/components/schemas/ModelLimit" } }, on_violation: { type: string, enum: [block_service, notify] }, block_minutes: { type: integer }, block_services: { type: array, items: { type: string } } } } } }
       responses:
         "200": { description: Saved }
+        "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
     delete:
       tags: [Rate Limits & Quotas]
@@ -1946,7 +2021,9 @@ paths:
         - { name: request_id, in: path, required: true, schema: { type: string, pattern: "^qr_[0-9a-f]{16}$" } }
       responses:
         "200": { description: Quota request, content: { application/json: { schema: { $ref: "#/components/schemas/QuotaRequest" } } } }
+        "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
 
   /v1/quota-requests/{request_id}/cancel:
     post:
@@ -1957,7 +2034,10 @@ paths:
         - { name: request_id, in: path, required: true, schema: { type: string } }
       responses:
         "200": { description: Cancelled, content: { application/json: { schema: { $ref: "#/components/schemas/QuotaRequest" } } } }
+        "400": { description: "Invalid quota request id", $ref: "#/components/responses/Error" }
+        "404": { description: "Quota request not found", $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
 
   # ===========================================================================
   # Environment readiness (preflight)
@@ -2003,7 +2083,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ProjectId"
       responses:
-        "200": { description: Capabilities, content: { application/json: { schema: { type: object, properties: { object: { type: string, enum: [capabilities] }, project_id: { type: string }, role: { type: string }, source: { type: string, enum: [cache, probe] }, gemini_platform: { type: object }, gemini_enterprise: { type: object }, antigravity: { type: object }, org_policy_writable: { type: [boolean, "null"] }, quotas_api: { type: [boolean, "null"] }, deny_writable: { type: [boolean, "null"] }, allowed_models_policy: { type: [object, "null"] } } } } } }
+        "200": { description: Capabilities, content: { application/json: { schema: { type: object, properties: { object: { type: string, enum: [capabilities] }, project_id: { type: string }, role: { type: string }, source: { type: string, enum: [cache, probe] }, generated_at: { type: ["string", "null"], format: date-time }, gemini_platform: { type: object }, gemini_enterprise: { type: object }, antigravity: { type: object }, org_policy_writable: { type: [boolean, "null"] }, quotas_api: { type: [boolean, "null"] }, deny_writable: { type: [boolean, "null"] }, allowed_models_policy: { type: [object, "null"] } } } } } }
         "403": { $ref: "#/components/responses/Error" }
 
   # ===========================================================================
@@ -2047,8 +2127,14 @@ paths:
                         managed: { type: boolean }
                         used: { type: boolean }
                         requests: { type: integer }
+                        input_tokens: { type: integer }
+                        output_tokens: { type: integer }
+                        cached_tokens: { type: integer }
+                        cache_write_tokens: { type: integer }
+                        thoughts_tokens: { type: integer }
                         total_tokens: { type: integer }
                         estimated_cost: { type: ["number", "null"] }
+                        cost_partial: { type: boolean }
                         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
                         models: { type: array, items: { type: object } }
                         cap: { type: object }
@@ -2311,6 +2397,13 @@ components:
                   message: { type: string }
 
   schemas:
+    Warning:
+      type: object
+      properties:
+        source: { type: string }
+        code: { type: string }
+        message: { type: string }
+
     Surface:
       type: string
       description: "AI surface. `vertex_ai` is accepted as a legacy alias of `gemini_platform`."
@@ -2352,6 +2445,7 @@ components:
         cap_rule: { oneOf: [{ $ref: "#/components/schemas/GroupCapRule" }, { type: "null" }] }
         block: { type: ["object", "null"] }
         model_rule: { type: ["object", "null"] }
+        enforcement: { type: ["object", "null"], description: "Present on mutating group endpoints when enforcement was evaluated or triggered" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         updated_by: { type: string }
@@ -2469,6 +2563,8 @@ components:
               input_tokens: { type: integer }
               output_tokens: { type: integer }
               cached_tokens: { type: integer }
+              cache_write_tokens: { type: integer }
+              thoughts_tokens: { type: integer }
               total_tokens: { type: integer }
               estimated_cost: { type: ["number", "null"] }
               cost_partial: { type: boolean }
@@ -2879,6 +2975,22 @@ components:
         cycle_start: { type: string }
         enforcement_mode: { type: string, enum: [manual, auto] }
         enforcement_backend: { type: string, enum: [iam_deny, notify_only] }
+        surge_guard_ratio: { type: number, description: "Max fraction of population auto-suspended in one run before G7 surge guard triggers" }
+        surge_guard_min: { type: integer, description: "Minimum headcount threshold for G7 surge guard" }
+        change_budget_ratio: { type: number, description: "Max fraction of population suspended per cycle before deferring excess" }
+        change_budget_min: { type: integer, description: "Minimum headcount threshold for per-cycle change budget" }
+        enforcement_latency_hint_seconds: { type: integer, description: "Worst-case expected time (seconds) until an automatic cap suspension blocks requests" }
+        enforcement_latency:
+          type: object
+          description: "Detailed breakdown of enforcement and unblock propagation latency (seconds)"
+          properties:
+            scheduler_interval_seconds: { type: integer }
+            iam_propagation_seconds: { type: integer }
+            realtime_events: { type: boolean }
+            typical_block_seconds: { type: integer }
+            max_block_seconds: { type: integer }
+            unblock_seconds: { type: integer }
+            max_unblock_seconds: { type: integer }
         default_block_services:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
@@ -2929,6 +3041,10 @@ components:
         wtu_location: { type: string }
         enforcement_mode: { type: string, enum: [manual, auto] }
         enforcement_backend: { type: string, enum: [iam_deny, notify_only] }
+        surge_guard_ratio: { type: number, minimum: 0, maximum: 1 }
+        surge_guard_min: { type: integer, minimum: 1 }
+        change_budget_ratio: { type: number, minimum: 0, maximum: 1 }
+        change_budget_min: { type: integer, minimum: 1 }
         default_block_services:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
@@ -2958,6 +3074,7 @@ components:
     UserCap:
       type: object
       properties:
+        object: { type: string, enum: [user_cap], description: "Included on single-user GET /v1/caps/users/{email}" }
         email: { type: string }
         uid: { type: string }
         status: { type: string, enum: [active, over_cap, suspended, blocked] }
@@ -2967,11 +3084,16 @@ components:
           description: "all = every managed project; projects = only some projects (see projects[] / blocked_projects)"
         blocked_services:
           type: array
+          description: "Effective workspace-wide (global) blocked services; project-scoped blocks appear in blocked_projects and effective_blocked_services"
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
         blocked_projects:
           type: object
           description: "Effective project-scoped blocks {project_id: [services]} (includes blocks currently propagating to IAM Deny v2)"
           additionalProperties: { type: array, items: { type: string } }
+        effective_blocked_services:
+          type: array
+          description: "Union of workspace-wide blocked_services and all services present in blocked_projects"
+          items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
         enforcement_status:
           type: string
           enum: [none, propagating, enforced, notify_only, restoring]
@@ -3034,6 +3156,11 @@ components:
         remaining: { type: object }
         restore_at: { type: ["string", "null"], format: date-time }
         rule: { type: ["object", "null"] }
+        period: { type: object, description: "Active cap period window metadata (included on single-user snapshots)" }
+        warnings:
+          type: array
+          description: "Non-fatal degradation notices attached when an upstream read was partial or stale"
+          items: { $ref: "#/components/schemas/Warning" }
 
     UserBlockResponse:
       type: object
@@ -3231,6 +3358,7 @@ components:
         state: { type: ["string", "null"], description: "ENABLED | DISABLED | STATE_UNSPECIFIED" }
         readable: { type: boolean }
         action: { type: string, enum: [none, would_enable, enabled, failed] }
+        detail: { type: ["string", "null"] }
         error: { type: ["string", "null"] }
         note: { type: string }
 
@@ -3282,6 +3410,7 @@ components:
         object: { type: string, enum: [model_access_change] }
         scope: { type: string }
         status: { type: string, enum: [applied, unchanged, dry_run] }
+        detail: { type: ["string", "null"] }
         dry_run: { type: boolean }
         before: { $ref: "#/components/schemas/ModelAccessPolicy" }
         after: { $ref: "#/components/schemas/ModelAccessPolicy" }
@@ -3307,6 +3436,7 @@ components:
       properties:
         object: { type: string }
         id: { type: string, example: my-project/global/corp-assistant }
+        path_id: { type: string, example: my-project~global~corp-assistant, description: "URL-safe path identifier (project~location~engine_id)" }
         project_id: { type: string }
         location: { type: string }
         engine_id: { type: string }
@@ -3335,9 +3465,9 @@ components:
         surfaces: { type: array, items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] } }
         limits: { type: array, items: { $ref: "#/components/schemas/ModelLimit" } }
         on_violation: { type: string, enum: [block_service, notify], default: block_service }
-        block_services: { type: array, items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }, description: Default = surfaces where the violation occurred }
-        block_minutes: { type: integer, minimum: 0, description: "Auto-lift after N minutes (0/omitted: model violations stay blocked until unblock; limit violations lift at window reset)" }
-        until: { type: string, format: date-time }
+        block_services: { type: ["array", "null"], items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }, description: Default = surfaces where the violation occurred }
+        block_minutes: { type: ["integer", "null"], minimum: 0, description: "Auto-lift after N minutes (0/null/omitted: model violations stay blocked until unblock; limit violations lift at window reset)" }
+        until: { type: ["string", "null"], format: date-time }
         note: { type: string }
         force: { type: boolean }
 
@@ -3347,7 +3477,7 @@ components:
         - type: object
           properties:
             updated_at: { type: string, format: date-time }
-            updated_by: { type: string }
+            updated_by: { type: ["string", "null"] }
 
     ModelViolation:
       type: object
@@ -3357,13 +3487,18 @@ components:
         email: { type: string }
         type: { type: string, enum: [model_not_allowed, model_denied, limit_exceeded] }
         model: { type: [string, "null"] }
+        publisher: { type: [string, "null"] }
         surface: { type: [string, "null"] }
+        projects: { type: [array, "null"], items: { type: string } }
+        rule_source: { type: [string, "null"] }
+        window_id: { type: [string, "null"] }
         metric: { type: [string, "null"] }
         limit: { type: [number, "null"] }
         observed: { type: [number, "null"] }
         action: { type: string, enum: [block_service, notify, deferred] }
         action_note: { type: [string, "null"] }
         block_services: { type: array, items: { type: string } }
+        block_projects: { type: [array, "null"], items: { type: string } }
         block_until: { type: [string, "null"], format: date-time }
         trigger: { type: string, enum: [usage_event, scheduler, api] }
         detected_at: { type: string, format: date-time }
@@ -3423,6 +3558,7 @@ components:
         service: { type: string }
         quota_id: { type: string }
         limit_id: { type: string }
+        metric_kind: { type: ["string", "null"] }
         dimensions: { type: object }
         model: { type: [string, "null"] }
         location: { type: [string, "null"] }
@@ -3438,6 +3574,7 @@ components:
         operation_id: { type: string }
         history: { type: array, items: { type: object, properties: { at: { type: string }, status: { type: string }, granted_value: { type: [integer, "null"] } } } }
         created_at: { type: string }
+        created_by: { type: ["string", "null"] }
         updated_at: { type: string }
         idempotent_replay: { type: boolean }
 
@@ -3451,6 +3588,7 @@ components:
         status: { type: string, enum: [propagating, succeeded, failed] }
         detail: { type: string }
         created_at: { type: string }
+        created_by: { type: ["string", "null"] }
         updated_at: { type: string }
         expected_effective_by: { type: string }
         result: { type: object }
@@ -3509,3 +3647,18 @@ components:
         remediation_script: { type: string }
         cached: { type: boolean }
         cache_age_seconds: { type: [number, "null"] }
+        categories:
+          type: array
+          items: { type: string }
+          description: "Readiness check categories executed in this report"
+        scope:
+          type: object
+          description: "Project discovery scope metadata for this readiness run"
+          properties:
+            scope_type: { type: string }
+            total_projects: { type: integer }
+            project_limit: { type: integer }
+            project_limit_truncated: { type: boolean }
+            truncated: { type: boolean }
+            errors: { type: array, items: { type: string } }
+        duration_ms: { type: integer, description: "Total execution time of the readiness checks in milliseconds" }

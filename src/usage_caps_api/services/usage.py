@@ -51,7 +51,7 @@ _LOGNAME_PROJECT_RE = re.compile(r"^projects/([^/]+)/")
 _LABEL_SAFE_PUNCT = frozenset(".-:/+=~!$&'()*,;%")
 _MODEL_RES_RE = re.compile(r"publishers/([a-z0-9][a-z0-9\-]{0,62})/models/([^/:@\s]+)", re.IGNORECASE)
 _MODEL_ONLY_RE = re.compile(r"models/([^/:@\s]+)", re.IGNORECASE)
-_SAFE_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{0,159}$")
+_SAFE_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{0,159}\Z")
 _HEADER_SAFE_RE = re.compile(r"[^a-z0-9_\-]")
 
 # Antigravity Gemini 1P overage / pay-as-you-go calls are served through the customer project's Gemini Platform
@@ -69,8 +69,8 @@ DEFAULT_AGY_ORIGIN_SERVICE_IDS = ("a153-a454-6272",)
 INCLUDED_QUOTA_TRAFFIC = pricing_svc.INCLUDED_QUOTA_TRAFFIC
 OVERAGE_TRAFFIC = pricing_svc.OVERAGE_TRAFFIC
 DEFAULT_AGY_INCLUDED_QUOTA_VALUES = ("REGULAR_QUOTA",)
-_ORIGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,99}$")
-_QUOTA_VALUE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+_ORIGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,99}\Z")
+_QUOTA_VALUE_RE = re.compile(r"^[A-Z0-9_]{1,64}\Z")
 
 # Counter schema shared by every bucket (user / model / surface / project / unattributed).
 PUBLIC_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
@@ -86,7 +86,7 @@ ATTRIBUTION_KINDS = ("log_identity", "header_label", "audit_correlated", "unattr
 MODALITIES = ("text", "image", "audio", "video", "document")
 EXTRA_COUNTERS = tuple("%s_%s_tokens" % (m, d) for m in MODALITIES for d in ("input", "output")) + (
     "cache_write_5m_tokens", "cache_write_1h_tokens", "latency_ms_sum", "latency_samples")
-_DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)s\s*$")
+_DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)s\s*\Z")
 
 
 def duration_ms(raw) -> int:
@@ -1438,12 +1438,19 @@ def user_directory(ctx, extra: set | None = None) -> dict:
         for section in ("rules", "blocks", "suspensions"):
             for em in (caps_doc.get(section) or {}):
                 if identity.is_person_key(em):
-                    out[identity.uid_for(em)] = em
+                    for uid in identity.uid_candidates(em):
+                        out[uid] = em
     except Exception:  # pylint: disable=broad-except
         pass
     for em in extra or ():
         if identity.is_person_key(em):
-            out[identity.uid_for(em)] = em
+            for uid in identity.uid_candidates(em):
+                out[uid] = em
+    if identity.uid_for("") != identity.legacy_uid_for(""):
+        # UID_HASH_KEY is set: people remembered under their keyed uid stay resolvable by the legacy one too (header
+        # labels of existing gateways, entries logged before the switch).
+        for em in list(out.values()):
+            out.setdefault(identity.legacy_uid_for(em), em)
     return out
 
 

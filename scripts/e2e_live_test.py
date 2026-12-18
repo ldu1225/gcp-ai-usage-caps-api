@@ -132,11 +132,11 @@ class Run:
         return body if st == 200 else {}
 
     def wait_denied(self, timeout: int) -> tuple[bool, float, dict]:
-        """Polls the cap snapshot until the IAM Deny entry is visible. With result=job_started the Enforcer Job
-        writes it asynchronously (seen live: up to ~1 minute after the on-demand run)."""
+        """Polls the cap snapshot until the IAM Deny entry is visible (global or project-scoped). With
+        result=job_started the Enforcer Job writes it asynchronously (seen live: up to ~1 minute)."""
         t0 = time.time()
         snap = self.user_cap()
-        while not (snap.get("status") in ("suspended", "blocked") and snap.get("blocked_services")):
+        while not is_snap_denied(snap, project=self.a.project):
             if time.time() - t0 >= timeout:
                 return False, round(time.time() - t0, 1), snap
             time.sleep(max(self.a.poll_seconds, 5))
@@ -334,7 +334,9 @@ def phase_user_cap(r: Run):
     r.step("A5 enforce suspends the identity", member_enforced(run, snap, r.a.test_sa) or denied,
            "result=%s gates=%s" % (run.get("result"), [(g["id"], g["status"]) for g in run.get("gates") or []]))
     r.step("A6 IAM Deny entry present", denied,
-           "status=%s blocked_services=%s after %.0fs" % (snap.get("status"), snap.get("blocked_services"), secs))
+           "status=%s scope=%s blocked_services=%s blocked_projects=%s after %.0fs" % (
+               snap.get("status"), snap.get("status_scope"),
+               snap.get("blocked_services"), snap.get("blocked_projects"), secs))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")
     r.step("A7 model call denied (HTTP 403)", ok, "after %.0fs (last HTTP %d)" % (secs, last), deny_propagation_s=secs)
     r.api("DELETE", "/v1/caps/users/%s" % sa)   # avoid re-suspension by the 5-minute scheduler
@@ -342,6 +344,35 @@ def phase_user_cap(r: Run):
     r.step("A8 unblock accepted", st == 200 and res.get("status") == "active", "status=%s" % res.get("status"))
     ok, secs, last = r.wait_model(200, r.a.propagation_wait, "restore")
     r.step("A9 model call allowed again", ok, "after %.0fs (last HTTP %d)" % (secs, last), restore_propagation_s=secs)
+
+
+def snap_blocked_services(snap: dict, project: str | None = None) -> list[str]:
+    """Effective blocked services for a cap snapshot (global blocked_services plus project-scoped blocked_projects)."""
+    if not isinstance(snap, dict):
+        return []
+    svcs = {s for s in (snap.get("blocked_services") or ()) if isinstance(s, str)}
+    bproj = snap.get("blocked_projects")
+    if isinstance(bproj, dict) and bproj:
+        if project:
+            svcs.update(s for s in (bproj.get(project) or ()) if isinstance(s, str))
+        else:
+            for vals in bproj.values():
+                if isinstance(vals, list):
+                    svcs.update(s for s in vals if isinstance(s, str))
+    elif not project:
+        svcs.update(s for s in (snap.get("effective_blocked_services") or ()) if isinstance(s, str))
+    return sorted(svcs)
+
+
+def is_snap_denied(snap: dict, project: str | None = None) -> bool:
+    """True once the snapshot reports suspended/blocked with a live (non-propagating) deny entry."""
+    if not isinstance(snap, dict):
+        return False
+    if snap.get("status") not in ("suspended", "blocked"):
+        return False
+    if snap.get("enforcement_status") == "propagating":
+        return False
+    return bool(snap_blocked_services(snap, project=project))
 
 
 def member_enforced(run: dict, snap: dict, sa: str) -> bool:

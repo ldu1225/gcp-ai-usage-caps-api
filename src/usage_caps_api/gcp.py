@@ -20,6 +20,58 @@ _QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 
 
+# Hosts a request carrying the service account's access token may go to. Every Google Cloud API this service calls is
+# `<name>.googleapis.com` (regional and Private Service Connect names included). Webhooks, the FX source and the pricing
+# page never go through `Gcp.request` and have their own checks.
+API_HOST_SUFFIXES = (".googleapis.com",)
+EXTRA_API_HOSTS_ENV = "GCP_API_EXTRA_HOSTS"
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+_REASON_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def extra_api_hosts(environ=None) -> frozenset:
+    """Explicit opt-in (env GCP_API_EXTRA_HOSTS, comma-separated exact host names) for emulators or a private endpoint
+    whose name is not under googleapis.com. Empty by default."""
+    env = os.environ if environ is None else environ
+    return frozenset(h.strip().lower() for h in str(env.get(EXTRA_API_HOSTS_ENV) or "").split(",") if h.strip())
+
+
+def api_url_allowed(url: str, environ=None) -> bool:
+    """True when `url` is an https URL (no userinfo, port 443) of a Google API host, or of a host named in
+    GCP_API_EXTRA_HOSTS (any port; plain http only when that host is a loopback name)."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return False
+    if not host or parts.username is not None or parts.password is not None or "\\" in parts.netloc:
+        return False
+    if any(ord(c) < 0x21 or ord(c) == 0x7f for c in str(url)):
+        return False
+    if host in extra_api_hosts(environ):
+        return parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)
+    return parts.scheme == "https" and port in (None, 443) and host.endswith(API_HOST_SUFFIXES)
+
+
+def check_api_url(url: str) -> None:
+    """Central guard of every authenticated request: refuse before any credential is attached."""
+    if not api_url_allowed(url):
+        try:
+            host = urllib.parse.urlsplit(str(url or "")).hostname or ""
+        except ValueError:
+            host = ""
+        LOG.error("refused authenticated request to a host outside the API allowlist host=%s", log_safe(host, 120))
+        raise GcpError("invalid", message="request host is not an allowed Google API host")
+
+
+def upstream_reason_suffix(err) -> str:
+    """` (REASON)` when the upstream error carries a single status / reason code, else an empty string. Codes are
+    enumerations (INVALID_ARGUMENT, FAILED_PRECONDITION, ...), safe to return to an API client; messages are not."""
+    reason = str(getattr(err, "reason", "") or "")
+    return " (%s)" % reason if _REASON_RE.fullmatch(reason) else ""
+
+
 def log_safe(message, limit: int = 200) -> str:
     """Scrubs quoted literals and email addresses from upstream error strings before logging."""
     text = _QUOTED_RE.sub("\x00", str(message or "").replace("\x00", ""))
@@ -215,6 +267,7 @@ class Gcp:
 
     def request(self, method: str, url: str, *, quota_project: str, params=None, json_body=None, data=None,
                 headers=None, timeout: int = 30, expect_json: bool = True):
+        check_api_url(url)
         import requests  # type: ignore
         host = urllib.parse.urlsplit(url).hostname or ""
         if quota_project and (quota_project, host) in self._quota_rejected:

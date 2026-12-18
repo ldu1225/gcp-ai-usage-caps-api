@@ -187,7 +187,7 @@ class PriceTable:
             return self.prices[target]
         best = None
         for cand in self.prices:
-            if key.startswith(cand + "-") and re.match(r"^[0-9][0-9\-]*$", key[len(cand) + 1:]):
+            if key.startswith(cand + "-") and re.match(r"^[0-9][0-9\-]*\Z", key[len(cand) + 1:]):
                 if best is None or len(cand) > len(best):
                     best = cand
         return self.prices[best] if best else None

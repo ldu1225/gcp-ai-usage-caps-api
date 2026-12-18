@@ -160,6 +160,22 @@ def validate_rule(ctx, body: dict, *, is_default: bool = False) -> dict:
     }
 
 
+def require_block_authority(ctx, rule: dict, previous: dict | None) -> None:
+    """A rule that suspends users (`on_violation: block_service`) may be introduced only by a caller that may also
+    block users directly (`users:write`, implied by `admin`): `models:write` / `quotas:write` alone must not reach a
+    suspension. A rule that already is `block_service` can still be edited with the endpoint's own scope."""
+    if rule.get("on_violation") != "block_service":
+        return
+    if isinstance(previous, dict) and previous.get("on_violation") == "block_service":
+        return
+    caller = getattr(ctx, "caller", None)
+    if caller is None or caller.has_scope("users:write"):
+        return
+    raise ApiError("forbidden", "on_violation=block_service suspends users and requires the 'users:write' scope in "
+                                "addition to this endpoint's scope. Use a key that also has 'users:write', or send "
+                                "on_violation=notify.")
+
+
 # ---------------------------------------------------------------------------
 # Rule resolution & pure evaluation
 # ---------------------------------------------------------------------------
@@ -391,14 +407,19 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
         email = item["email"]
         rule = item["rule"] or {}
         for v in item["violations"]:
-            key = _violation_key(email, v, item["window_id"])
+            unverified = item.get("unverified")
+            key = _violation_key(email, v, item["window_id"]) + ("|unverified" if unverified else "")
             seen = actioned.get(key)
             count = int(v.get("requests") or v.get("observed") or 0)
-            if seen and (v["type"] not in ("model_not_allowed", "model_denied") or count <= int(seen.get("count") or 0)):
+            if seen and (unverified or v["type"] not in ("model_not_allowed", "model_denied")
+                         or count <= int(seen.get("count") or 0)):
                 continue
             action = rule.get("on_violation") or "notify"
             reason = None
-            if action == "block_service":
+            if unverified:
+                # The event could not be compared with the authoritative log: record + notify, never suspend.
+                action, reason = "notify", "usage event not confirmed in Cloud Logging (%s)" % unverified
+            elif action == "block_service":
                 if not blocking_enabled(ctx):
                     action, reason = "notify", "model-rule blocking disabled (models.violation_action=notify)"
                 elif backend == "notify_only":
@@ -635,26 +656,12 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
     return dict({"object": "model_rule_evaluation", "evaluated": len(people), "telemetry_ok": day_usage.ok}, **res)
 
 
-def check_event(ctx, item: dict, recent_items: list[dict]) -> dict | None:
-    """Real-time check for one Antigravity inference event. recent_items: the user's events seen in the last minutes."""
-    now = utcnow()
-    state = load_rules(ctx)
-    if not _has_rules(state):
-        return None
-    email = item["person"]
-    rule, source = effective_rule(state, email, now)
-    if not rule:
-        return None
-    _warm_publisher_hints(ctx, (rule,))
-    from . import caps as caps_svc
-    caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+def _event_violations(rule: dict, item: dict, recent_items: list[dict]) -> tuple[list[dict], str | None, list[dict]]:
+    """Violations of one event against a rule -> (violations, access violation type, the minute window used)."""
     surface = item.get("surface") or "antigravity"
     project = item.get("project")
-    blk = (caps_doc.get("blocks") or {}).get(email)
-    if isinstance(blk, dict) and surface in (blk.get("services") or []) and not _expired(blk, now) and \
-            (blk.get("projects") is None or project in (blk.get("projects") or [])):
-        return None
     violations = []
+    window: list[dict] = []
     kind = access_violation(rule, item["model"], surface, item.get("publisher"))
     if kind:
         violations.append({"type": kind, "model": item["model"], "publisher": item.get("publisher"),
@@ -674,18 +681,71 @@ def check_event(ctx, item: dict, recent_items: list[dict]) -> dict | None:
                 s["publisher"] = it["publisher"]
         violations += [dict(v, surface=surface, projects=[project] if project else [])
                        for v in limit_violations(rule, stats, metrics=REALTIME_METRICS)]
+    return violations, kind, window
+
+
+def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, final: bool = True) -> dict | None:
+    """Real-time check for one inference event. recent_items: the user's events seen in the last minutes.
+
+    `confirm` (items -> {key: item as stored in the authoritative log}; raises on failure) is given when the caller
+    may not block users itself, i.e. the event content is only a claim. A violation whose rule would suspend the user
+    is then decided on the confirmed items alone. What cannot be confirmed never suspends: while `final` is false the
+    result is `{"pending": True}` (the caller has the event redelivered); once `final`, the violation is recorded and
+    notified with action `notify` (at most once per user, type, model and day) and the result carries `unverified`."""
+    now = utcnow()
+    state = load_rules(ctx)
+    if not _has_rules(state):
+        return None
+    email = item["person"]
+    rule, source = effective_rule(state, email, now)
+    if not rule:
+        return None
+    _warm_publisher_hints(ctx, (rule,))
+    from . import caps as caps_svc
+    caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+    surface = item.get("surface") or "antigravity"
+    project = item.get("project")
+    blk = (caps_doc.get("blocks") or {}).get(email)
+    if isinstance(blk, dict) and surface in (blk.get("services") or []) and not _expired(blk, now) and \
+            (blk.get("projects") is None or project in (blk.get("projects") or [])):
+        return None
+    violations, kind, window = _event_violations(rule, item, recent_items)
     if not violations:
         return None
+    unverified = None
+    if confirm is not None and (rule.get("on_violation") or "notify") == "block_service" and blocking_enabled(ctx):
+        try:
+            known = confirm([item] + [it for it in window if it.get("key") != item.get("key")])
+        except Exception as err:  # pylint: disable=broad-except
+            known, unverified = {}, "source_unavailable:%s" % (str(err)[:40] or type(err).__name__)
+        real = known.get(item.get("key"))
+        if real is not None:
+            real_violations, real_kind, _ = _event_violations(
+                rule, real, [known[it["key"]] for it in recent_items if it.get("key") in known])
+            if real_violations:
+                item, violations, kind = real, real_violations, real_kind
+                surface, project = item.get("surface") or "antigravity", item.get("project")
+            else:
+                unverified = "not_a_violation_in_source"
+        elif unverified is None:
+            unverified = "entry_not_found"
+        if unverified and not final:
+            return {"pending": True, "unverified": unverified, "violations": [], "blocked": [], "deferred": []}
     _, day_id = _day_window(ctx, now)
     window_id = day_id if not any(v.get("metric") in REALTIME_METRICS for v in violations) else \
         now.strftime("%Y-%m-%dT%H:%M")
+    if unverified:
+        window_id = day_id
     found = [{"email": email, "rule": rule, "rule_source": source, "violations": violations,
-              "surface_hits": {surface}, "window_id": window_id}]
-    if kind:
+              "surface_hits": {surface}, "window_id": window_id, "unverified": unverified}]
+    if kind and not unverified:
         # Count-based dedupe: every new disallowed request after an admin unblock is a new violation.
         state_led = state["actioned"].get(_violation_key(email, violations[0], window_id)) or {}
         violations[0]["requests"] = violations[0]["observed"] = int(state_led.get("count") or 0) + 1
-    return apply_violations(ctx, found, trigger="usage_event", population=1)
+    res = apply_violations(ctx, found, trigger="usage_event", population=1)
+    if unverified:
+        res["unverified"] = unverified
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +911,7 @@ def put_default_rule(ctx) -> dict:
     rule = validate_rule(ctx, ctx.body or {}, is_default=True)
 
     def save(doc):
+        require_block_authority(ctx, rule, doc.get("default"))
         doc["default"] = rule
         return doc
     ctx.store.mutate(RULES_DOC, save)
@@ -928,6 +989,7 @@ def put_user_rule(ctx) -> dict:
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
+        require_block_authority(ctx, rule, rules.get(email))
         rules[email] = rule
         doc["rules"] = rules
         return doc
@@ -987,6 +1049,7 @@ def put_user_rate_limits(ctx) -> dict:
         rules = dict(doc.get("rules") or {})
         base = dict(rules.get(email) if isinstance(rules.get(email), dict) else {"mode": "inherit"})
         rule = validate_rule(ctx, dict(base, **patch_fields))
+        require_block_authority(ctx, rule, rules.get(email))
         rules[email] = rule
         doc["rules"] = rules
         return rule

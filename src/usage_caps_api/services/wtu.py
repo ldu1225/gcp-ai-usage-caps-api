@@ -55,11 +55,11 @@ FORECAST_HORIZON_HOURS = 24 * 14
 CANDIDATE_POOL_TIERS = tuple("agentic_wtu_tier_enterprise_%s_pp_weekly_regional" % e for e in EDITIONS)
 CANDIDATE_USER_TIERS = tuple("agentic_wtu_tier_enterprise_%s_%s_weekly_regional" % (e, s)
                              for e in EDITIONS for s in ("pppu", "ppu"))
-_TIER_RE = re.compile(r"^(agentic_wtu_tier_[a-z0-9_]+)$")
+_TIER_RE = re.compile(r"^(agentic_wtu_tier_[a-z0-9_]+)\Z")
 _EDITION_RE = re.compile(r"enterprise_(plus|standard)")
 _SCOPE_RE = re.compile(r"_(pp|pppu|ppu)_")
-_EPOCH_RE = re.compile(r"^\d{9,13}(\.\d+)?$")
-_LOCATION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+_EPOCH_RE = re.compile(r"^\d{9,13}(\.\d+)?\Z")
+_LOCATION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}\Z")
 
 
 def utcnow() -> dt.datetime:

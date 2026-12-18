@@ -33,7 +33,7 @@ LOG = logging.getLogger("usage_caps_api.auth")
 
 API_KEYS_DOC = "api_keys"
 KEY_PREFIX = "gcpai"
-KEY_ID_RE = re.compile(r"^[0-9a-f]{8,16}$")
+KEY_ID_RE = re.compile(r"^[0-9a-f]{8,16}\Z")
 ALL_SCOPES = ("usage:read", "caps:read", "caps:write", "users:write",
               "models:read", "models:write", "quotas:read", "quotas:write", "admin")
 ALL_SCOPES_SET = frozenset(ALL_SCOPES)

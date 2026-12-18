@@ -127,7 +127,7 @@ def quota_status_handler(ctx) -> dict:
             for pool in status.get("pools") or []:
                 pools.append(_pool_view(p, pool))
             for u in ((status.get("users") or {}).get("data") or []):
-                if u.get("user") in (email, identity.uid_for(email)):
+                if u.get("user") in (email, *identity.uid_candidates(email)):
                     personal_wtu.append(_pool_view(p, u))
 
     status = snap.get("status") or "active"

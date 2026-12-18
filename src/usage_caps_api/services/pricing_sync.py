@@ -13,11 +13,14 @@ import json
 import re
 import logging
 import statistics
+import urllib.parse
 import urllib.request
 
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
+from .. import timeutil
+from . import audit
 from . import models_catalog as mc
 from . import pricing
 from .base import to_float
@@ -170,6 +173,32 @@ def live_catalog_prices(ctx, currency: str = "USD"):
     return _collapse(candidates, fx_rate=fx_rate), usd_rate, effective
 
 
+# Sanity bounds for a rate taken from a secondary FX source (`pricing.fx_sources`, a third party). Units of the
+# currency per 1 USD: the strongest currency is about 0.3, the weakest in the low millions.
+FX_MIN_RATE = 0.01
+FX_MAX_RATE = 5_000_000.0
+# Largest accepted change against the rate stored by the previous sync (x0.5 .. x2). Not applied when the stored rate
+# is older than FX_BAND_MAX_AGE_DAYS, so that a genuine devaluation cannot pin a stale rate forever.
+FX_MAX_CHANGE_FACTOR = 2.0
+FX_BAND_MAX_AGE_DAYS = 30
+
+
+def fx_rate_problem(rate, previous: dict | None, now=None) -> str | None:
+    """Why a secondary-source FX rate is not plausible (None = accept). `previous`: the stored `{rate, as_of}`."""
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool) or rate != rate or rate in (float("inf"),):
+        return "not_a_number"
+    if not FX_MIN_RATE <= rate <= FX_MAX_RATE:
+        return "out_of_range"
+    prev = to_float((previous or {}).get("rate")) if isinstance(previous, dict) else None
+    if prev and prev > 0:
+        as_of = timeutil.parse_rfc3339((previous or {}).get("as_of"))
+        now_dt = timeutil.parse_rfc3339(now) if isinstance(now, str) else now
+        fresh = as_of is not None and now_dt is not None and (now_dt - as_of).days < FX_BAND_MAX_AGE_DAYS
+        if fresh and not (prev / FX_MAX_CHANGE_FACTOR <= rate <= prev * FX_MAX_CHANGE_FACTOR):
+            return "change_too_large"
+    return None
+
+
 def sync_pricing(ctx) -> dict:
     """POST /v1/internal/pricing/sync: refreshes official Cloud Billing Catalog SKU prices & FX in `pricing`."""
     from . import caps as caps_svc
@@ -199,6 +228,9 @@ def sync_pricing(ctx) -> dict:
         if c and c != "USD" and c not in currencies:
             currencies.append(c)
     rates: dict = {}
+    prev_fx, _ = ctx.store.load("pricing", fresh=True)
+    prev_rates = ((prev_fx.get("fx") or {}).get("rates") or {}) if isinstance(prev_fx.get("fx"), dict) else {}
+    fx_rejected: list = []
     for cur in currencies:
         if services:
             try:
@@ -224,10 +256,21 @@ def sync_pricing(ctx) -> dict:
                         payload = json.loads(resp.read(512 * 1024).decode("utf-8"))
                     r = to_float((payload.get("rates") or {}).get(cur))
                     if r and r > 0:
+                        problem = fx_rate_problem(r, prev_rates.get(cur), now)
+                        if problem:
+                            # A third-party rate that is implausible must not move cost caps: keep what we had.
+                            host = urllib.parse.urlsplit(url).hostname or "?"
+                            LOG.warning("FX rate from secondary source rejected currency=%s host=%s reason=%s; "
+                                        "keeping the previous rate", cur, host, problem)
+                            fx_rejected.append({"currency": cur, "source_host": host, "reason": problem})
+                            continue
                         rates[cur] = {"rate": round(r, 6), "source": url, "as_of": now}
                         break
                 except Exception:
                     continue
+            if cur not in rates and any(f["currency"] == cur for f in fx_rejected) and \
+                    isinstance(prev_rates.get(cur), dict):
+                rates[cur] = dict(prev_rates[cur])       # previous value, with its own source and as_of
 
     def save(doc):
         doc["synced_at"] = now
@@ -241,7 +284,7 @@ def sync_pricing(ctx) -> dict:
     ctx.store.mutate("pricing", save)
     if getattr(ctx.app, "cache", None) is not None:
         ctx.app.cache.clear("token_prices")
-    return {
+    out = {
         "synced_at": now,
         "services_scanned": len(services),
         "services_failed": len(failures),
@@ -249,7 +292,13 @@ def sync_pricing(ctx) -> dict:
         "models_with_tiers": sum(1 for v in models_out.values() if v.get("tiers")),
         "families_learned": learned,
         "currencies_synced": sorted(rates.keys()),
+        "fx_rejected": fx_rejected,
     }
+    # Prices and FX feed every cost cap: the sync is a change like any other and is audited.
+    audit.write_audit(ctx, "pricing.synced", target="pricing", details={
+        k: out[k] for k in ("services_scanned", "services_failed", "models_synced", "currencies_synced",
+                            "fx_rejected")})
+    return out
 
 
 def _catalog_model_ids_by_key(ctx) -> dict[str, list[str]]:

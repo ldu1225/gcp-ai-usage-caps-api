@@ -42,7 +42,7 @@ GRANULARITIES = {"hour": dt.timedelta(hours=1), "day": dt.timedelta(days=1)}
 MAX_WINDOW = {"hour": dt.timedelta(days=31), "day": dt.timedelta(days=400)}
 SETTLE_DELAY = dt.timedelta(minutes=15)       # Cloud Logging -> BigQuery sink delivery delay we treat as "not final"
 EXPORT_MAX_AGE_DAYS = 400
-EXPORT_ID_RE = re.compile(r"^usage-facts-hourly-(\d{4}-\d{2}-\d{2})$")
+EXPORT_ID_RE = re.compile(r"^usage-facts-hourly-(\d{4}-\d{2}-\d{2})\Z")
 REASONING_RE = re.compile(r"-(minimal|low|medium|high|max)$")
 LONG_RENAMES = {"long_requests": "long_context_requests", "long_input_tokens": "long_context_input_tokens",
                 "long_output_tokens": "long_context_output_tokens", "long_cached_tokens": "long_context_cached_tokens"}

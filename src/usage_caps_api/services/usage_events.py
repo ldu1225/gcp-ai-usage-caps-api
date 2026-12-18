@@ -10,6 +10,12 @@ entries to Pub/Sub, which pushes each entry to this endpoint with a Google OIDC 
 Per event: per-user model rules (allow/deny list, RPM/TPM) are checked first (default action: block + notify), then
 the user's total cap and the cap of the project the request ran in. Threshold webhooks fire in real time; in `auto`
 mode an over-cap triggers an immediate enforcement cycle (or the Cloud Run Enforcer Job).
+
+A pushed message is not proof that the request happened: whoever can publish to the topic (or mint the push identity's
+token) chooses its content. A model-rule violation therefore suspends a user only after the entries it rests on were
+read back from Cloud Logging by `insertId` (`confirm_items`), and the decision is taken on the stored entries, not the
+pushed ones. Callers that may block a user directly anyway (`users:write` / `admin`) skip the read-back. Spend caps
+need no read-back: an over-cap event only starts an enforcement cycle, which recomputes usage from the usage source.
 """
 
 from __future__ import annotations
@@ -20,7 +26,9 @@ import collections
 import datetime as dt
 import json
 import logging
+import re
 import threading
+import time
 import urllib.parse
 
 from .. import identity, timeutil
@@ -37,6 +45,18 @@ SNAPSHOT_TTL = dt.timedelta(seconds=60)
 MIN_TRIGGER_INTERVAL = dt.timedelta(seconds=30)
 SEEN_TTL = dt.timedelta(minutes=30)
 SEEN_MAX = 20000
+# Read-back of pushed entries from Cloud Logging before a model-rule suspension (see module docstring).
+CONFIRM_GRACE = dt.timedelta(seconds=120)      # how long an entry Cloud Logging does not return yet is retried (429)
+CONFIRM_RETRY_AFTER = 10                       # seconds, Retry-After of that 429
+CONFIRM_SLACK = dt.timedelta(minutes=10)       # timestamp window around the pushed entries in the read-back filter
+CONFIRM_CHUNK = 100                            # insertIds per entries:list call
+CONFIRM_MAX_ITEMS = 1000                       # more entries than this in one decision -> not confirmable
+CONFIRM_READS_PER_MINUTE = 30                  # per instance; forged events must not drain the Logging read quota
+_INSERT_ID_RE = re.compile(r"[A-Za-z0-9._:/+=\-]{1,256}")
+
+
+class ConfirmUnavailable(Exception):
+    """The pushed entries could not be compared with Cloud Logging (read failed, read budget used up, too many)."""
 
 
 def decode_push(body: dict) -> dict | None:
@@ -53,10 +73,11 @@ def decode_push(body: dict) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
-def _item(person, project, ts, key, model, publisher, surface, counts) -> dict:
+def _item(person, project, ts, key, model, publisher, surface, counts, *, insert_id: str = "",
+          log_project: str = "", log_id: str = "") -> dict:
     return {
         "person": person, "project": project, "ts": ts, "key": key, "model": model, "publisher": publisher,
-        "surface": surface, "counts": counts,
+        "surface": surface, "counts": counts, "insert_id": insert_id, "log_project": log_project, "log_id": log_id,
         "total_tokens": counts["total_tokens"], "input_tokens": counts["input_tokens"],
         "output_tokens": counts["output_tokens"], "cached_tokens": counts["cached_tokens"],
     }
@@ -87,7 +108,8 @@ def entry_usage(entry: dict, log_id: str, projects: list[str], *, vertex_log_id:
                or str(((entry.get("labels") or {}).get("request_id")) or "").strip()
                or "%s|%s|%s|%d" % (project, parsed["person"], iso(ts), parsed["counts"]["total_tokens"]))
         return _item(parsed["person"], project, ts, key, parsed["model"], parsed["publisher"], "antigravity",
-                     parsed["counts"])
+                     parsed["counts"], insert_id=str(entry.get("insertId") or "").strip(), log_project=project,
+                     log_id=str(log_id))
     if vertex_log_id and lid == urllib.parse.unquote(vertex_log_id):
         parsed = usage_svc.parse_vertex_entry(entry, header_label=header_label, long_ctx=long_ctx, agy_ids=agy_ids)
         if parsed is None or parsed.get("agy_origin"):
@@ -99,7 +121,8 @@ def entry_usage(entry: dict, log_id: str, projects: list[str], *, vertex_log_id:
             return None
         key = parsed["key"] or "%s|%s|%s|%d" % (project, person, iso(parsed["ts"]), parsed["counts"]["total_tokens"])
         return _item(person, parsed["project"] or project, parsed["ts"], key, parsed["model"], parsed["publisher"],
-                     "gemini_platform", parsed["counts"])
+                     "gemini_platform", parsed["counts"], insert_id=str(entry.get("insertId") or "").strip(),
+                     log_project=project, log_id=str(vertex_log_id))
     return None
 
 
@@ -124,14 +147,35 @@ class RealtimeTracker:
         self.seen: collections.OrderedDict = collections.OrderedDict()
         self.snap = None
         self.last_trigger: dt.datetime | None = None
+        self.confirm_reads: collections.deque = collections.deque()
 
-    def remember(self, item: dict, now: dt.datetime):
+    def remember(self, item: dict, now: dt.datetime) -> dt.datetime:
+        """Records the item; returns when this instance first saw it (redeliveries keep the first time)."""
         with self.lock:
             if item["key"] not in self.seen:
-                self.seen[item["key"]] = item
+                self.seen[item["key"]] = dict(item, seen_at=now)
+            first = self.seen[item["key"]].get("seen_at") or now
             floor = now - SEEN_TTL
             while self.seen and (len(self.seen) > SEEN_MAX or next(iter(self.seen.values()))["ts"] < floor):
                 self.seen.popitem(last=False)
+            return first
+
+    def confirmed(self, real: dict):
+        """Replaces a pushed item with the one normalized from the entry Cloud Logging returned."""
+        with self.lock:
+            cur = self.seen.get(real["key"])
+            if cur is not None:
+                self.seen[real["key"]] = dict(real, seen_at=cur.get("seen_at"), confirmed=True)
+
+    def take_confirm_read(self) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            while self.confirm_reads and now - self.confirm_reads[0] >= 60.0:
+                self.confirm_reads.popleft()
+            if len(self.confirm_reads) >= CONFIRM_READS_PER_MINUTE:
+                return False
+            self.confirm_reads.append(now)
+            return True
 
     def unseen(self, person: str, after: dt.datetime | None, since: dt.datetime | None, item: dict,
                surface: str | None = None) -> list[dict]:
@@ -173,6 +217,58 @@ def _last_counted(usage_res, person: str, surface: str):
     return rec.get("last_active")
 
 
+def confirm_items(ctx, items: list[dict], normalize) -> dict:
+    """Reads the pushed entries back from Cloud Logging; returns {key: item normalized from the stored entry}.
+
+    An item is confirmed when Cloud Logging holds an entry with its `insertId` in the same log of the same managed
+    project, and that entry is an inference entry of the same person. The returned item carries the stored entry's
+    model, project and token counts: what the push said about them is not used. Items without a usable `insertId`, or
+    that Cloud Logging does not return, are simply absent from the result. Raises ConfirmUnavailable when the comparison
+    itself could not be made."""
+    out: dict = {}
+    groups: dict = {}
+    for it in items:
+        if it.get("confirmed"):
+            out[it["key"]] = it
+            continue
+        iid = str(it.get("insert_id") or "")
+        if not iid or it.get("key") != iid or not _INSERT_ID_RE.fullmatch(iid):
+            continue
+        if it.get("log_project") not in ctx.all_projects or not it.get("log_id"):
+            continue
+        groups.setdefault((it["log_project"], it["log_id"]), {})[iid] = it
+    if sum(len(g) for g in groups.values()) > CONFIRM_MAX_ITEMS:
+        raise ConfirmUnavailable("too_many_entries")
+    for (project, log_id), wanted in sorted(groups.items()):
+        log_name = "projects/%s/logs/%s" % (project, urllib.parse.quote(urllib.parse.unquote(log_id), safe=""))
+        ids = sorted(wanted)
+        for pos in range(0, len(ids), CONFIRM_CHUNK):
+            chunk = ids[pos:pos + CONFIRM_CHUNK]
+            times = [wanted[i]["ts"] for i in chunk]
+            flt = 'logName="%s" AND insertId=(%s) AND timestamp>="%s" AND timestamp<="%s"' % (
+                log_name, " OR ".join('"%s"' % i for i in chunk),
+                iso(min(times) - CONFIRM_SLACK), iso(max(times) + CONFIRM_SLACK))
+            if not TRACKER.take_confirm_read():
+                raise ConfirmUnavailable("read_budget")
+            try:
+                data = ctx.rest("POST", "%s/entries:list" % usage_svc.LOGGING_V2, timeout=20, json_body={
+                    "resourceNames": ["projects/%s" % project], "filter": flt, "pageSize": 1000})
+            except GcpError as err:
+                raise ConfirmUnavailable("logging_%s" % (err.kind or "error")) from err
+            for entry in (data or {}).get("entries") or []:
+                if not isinstance(entry, dict) or entry.get("logName") != log_name:
+                    continue
+                pushed = wanted.get(str(entry.get("insertId") or ""))
+                if pushed is None or pushed["key"] in out:
+                    continue
+                real = normalize(entry)
+                if real is None or real["key"] != pushed["key"] or real["person"] != pushed["person"]:
+                    continue
+                out[real["key"]] = dict(real, confirmed=True)
+                TRACKER.confirmed(real)
+    return out
+
+
 def handle_usage_event(ctx) -> dict:
     """POST /v1/internal/usage-event: processes one Pub/Sub push inference log message."""
     if not (ctx.caller.has_scope(INTERNAL_SCOPE) or ctx.caller.has_scope("admin")):
@@ -186,25 +282,45 @@ def handle_usage_event(ctx) -> dict:
     vertex_log = caps_cfg.get("vertex_inference_log") or usage_svc.DEFAULT_VERTEX_LOG
     directory = usage_svc.user_directory(ctx) if usage_svc.log_id_of(entry.get("logName")) != \
         urllib.parse.unquote(log_id) else {}
-    item = entry_usage(entry, log_id, ctx.all_projects, vertex_log_id=vertex_log,
-                       header_label=usage_svc.header_label_key(ctx), directory=directory,
-                       long_ctx=int((ctx.config.get("pricing") or {}).get("long_context_threshold_tokens") or 200000),
-                       included_values=usage_svc.agy_included_quota_values(ctx), agy_ids=usage_svc.agy_origin_ids(ctx))
+    long_ctx = int((ctx.config.get("pricing") or {}).get("long_context_threshold_tokens") or 200000)
+    header_label = usage_svc.header_label_key(ctx)
+    included_values = usage_svc.agy_included_quota_values(ctx)
+    agy_ids = usage_svc.agy_origin_ids(ctx)
+
+    def normalize(raw: dict) -> dict | None:
+        return entry_usage(raw, log_id, ctx.all_projects, vertex_log_id=vertex_log, header_label=header_label,
+                           directory=directory, long_ctx=long_ctx, included_values=included_values, agy_ids=agy_ids)
+
+    item = normalize(entry)
     if item is None:
         return _ack("ignored", reason="not_matching_inference_entry")
 
-    TRACKER.remember(item, now)
+    first_seen = TRACKER.remember(item, now)
 
     # Per-user model rules (allow/deny lists, RPM/TPM): evaluated on every event, independent of spend caps.
+    # A caller that may block users directly (users:write / admin) is taken at its word; the Pub/Sub push identity
+    # (internal:pubsub only) is not: its entries are read back from Cloud Logging before anybody is suspended.
+    confirm = None if ctx.caller.has_scope("users:write") else (lambda its: confirm_items(ctx, its, normalize))
+    final = (now - min(first_seen, item["ts"])) >= CONFIRM_GRACE
     try:
         recent = TRACKER.unseen(item["person"], None, now - dt.timedelta(minutes=2), item)
-        model_res = user_model_rules.check_event(ctx, item, recent)
+        model_res = user_model_rules.check_event(ctx, item, recent, confirm=confirm, final=final)
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("model rule check failed: %s", type(err).__name__)
         model_res = None
     if model_res and model_res.get("blocked"):
         TRACKER.drop_snapshot()
         return _ack("model_violation_blocked", violations=len(model_res.get("violations") or []))
+    if model_res and model_res.get("pending"):
+        # Cloud Logging does not return the entry (yet): let Pub/Sub redeliver instead of suspending on the push alone
+        # or dropping the violation. After CONFIRM_GRACE the violation is recorded and notified without a suspension.
+        LOG.info("usage event held: model-rule violation not confirmed in Cloud Logging yet (%s)",
+                 model_res.get("unverified"))
+        raise ApiError("rate_limited", "Usage event not confirmed in Cloud Logging yet; retry shortly.", status=429,
+                       headers=[("Retry-After", str(CONFIRM_RETRY_AFTER))])
+    if model_res and model_res.get("unverified"):
+        LOG.warning("usage event not confirmed in Cloud Logging (%s): model-rule violation recorded without a "
+                    "suspension", model_res.get("unverified"))
 
     try:
         snap = TRACKER.snapshot(ctx, now)

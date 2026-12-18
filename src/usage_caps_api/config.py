@@ -18,17 +18,17 @@ from .timeutil import PERIODS, RESET_TIME_RE, WINDOWS, valid_timezone
 
 LOG = logging.getLogger("usage_caps_api.config")
 
-PROJECT_RE = re.compile(r"^[a-z][a-z0-9.\-:]{4,99}$")
-DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
-TABLE_RE = re.compile(r"^[A-Za-z0-9_\-$]{1,1024}$")
-COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,299}$")
-SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}$")
-LOCATION_RE = re.compile(r"^[a-z][a-z0-9\-]{1,30}$")
-LOG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-%/]{1,256}$")
-MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}$")
-CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-ACCOUNT_RE = re.compile(r"^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$")
-DENY_POLICY_ID_RE = re.compile(r"^gcp-ai-caps-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
+PROJECT_RE = re.compile(r"^[a-z][a-z0-9.\-:]{4,99}\Z")
+DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z")
+TABLE_RE = re.compile(r"^[A-Za-z0-9_\-$]{1,1024}\Z")
+COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,299}\Z")
+SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}\Z")
+LOCATION_RE = re.compile(r"^[a-z][a-z0-9\-]{1,30}\Z")
+LOG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-%/]{1,256}\Z")
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}\Z")
+CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
+ACCOUNT_RE = re.compile(r"^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\Z")
+DENY_POLICY_ID_RE = re.compile(r"^gcp-ai-caps-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?\Z")
 ENFORCEMENT_JOB_RE = re.compile(
     r"^(projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/locations/[a-z][a-z0-9-]{1,30}/jobs/"
     r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$"
@@ -177,6 +177,9 @@ DEFAULTS = {
         # enforcer service accounts are always protected.
         "service_account_subjects": False,
         "org_id": "",
+        # Cloud Identity customer ID (e.g. C012345ab) of this deployment. Optional: when empty it is read from the
+        # organization (`org_id`). GET /v1/groups/discover refuses any other `customer_id`.
+        "customer_id": "",
         "vpc_network": "",
         "vpc_subnet": "",
         "vpc_egress": "",
@@ -304,8 +307,31 @@ def is_public_ip(host: str) -> bool:
     return True
 
 
-_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}$")
-_DOTTED_QUAD_RE = re.compile(r"^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$")
+# The endpoint receives the runtime service account's token: only the Agent Platform API host (global, regional or a
+# Private Service Connect name of it) qualifies, with the exact /v1beta1 path.
+_VERTEX_ENDPOINT_RE = re.compile(
+    r"https://(?:[a-z0-9]+(?:-[a-z0-9]+)*-)?aiplatform(?:-[a-z0-9\-]+\.p)?\.googleapis\.com(?::443)?/v1beta1")
+
+
+def valid_vertex_logging_endpoint(url, environ=None) -> bool:
+    """True for https://[REGION-]aiplatform.googleapis.com/v1beta1. A host outside googleapis.com is accepted only
+    when the operator opted in by naming it in GCP_API_EXTRA_HOSTS (emulator / private endpoint)."""
+    if not isinstance(url, str):
+        return False
+    if _VERTEX_ENDPOINT_RE.fullmatch(url):
+        return True
+    from .gcp import api_url_allowed, extra_api_hosts
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    return (host in extra_api_hosts(environ) and api_url_allowed(url, environ) and parts.path == "/v1beta1"
+            and not parts.query and not parts.fragment)
+
+
+_NUMERIC_HOST_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}\Z")
+_DOTTED_QUAD_RE = re.compile(r"^(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}\Z")
 # Webhook / outbound HTTPS ports: the standard TLS ports only (no probing of SSH / internal admin ports).
 ALLOWED_HTTPS_PORTS = frozenset((None, 443, 8443))
 
@@ -512,14 +538,18 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     if env.get("ANTIGRAVITY_INCLUDED_QUOTA_VALUES") is not None:
         raw_qv = env["ANTIGRAVITY_INCLUDED_QUOTA_VALUES"]
         caps["antigravity_included_quota_values"] = [
-            v.upper() for v in _split_csv(raw_qv) if re.match(r"^[A-Z0-9_]{1,64}$", v.upper())
+            v.upper() for v in _split_csv(raw_qv) if re.match(r"^[A-Z0-9_]{1,64}\Z", v.upper())
         ]
     if get("CAP_SCOPE") in ("total", "per_project"):
         caps["cap_scope"] = get("CAP_SCOPE")
     if get("VERTEX_USER_HEADER_LABEL"):
         caps["vertex_user_header_label"] = re.sub(r"[^a-z0-9_\-]", "", get("VERTEX_USER_HEADER_LABEL").lower())[:40] or "user"
-    if get("VERTEX_LOGGING_ENDPOINT") and re.match(r"^https://[a-z0-9.\-]+(:[0-9]+)?/v1beta1$", get("VERTEX_LOGGING_ENDPOINT")):
-        caps["vertex_logging_endpoint"] = get("VERTEX_LOGGING_ENDPOINT")
+    if get("VERTEX_LOGGING_ENDPOINT"):
+        if valid_vertex_logging_endpoint(get("VERTEX_LOGGING_ENDPOINT"), env):
+            caps["vertex_logging_endpoint"] = get("VERTEX_LOGGING_ENDPOINT")
+        else:
+            LOG.warning("Ignoring VERTEX_LOGGING_ENDPOINT: expected https://[REGION-]aiplatform.googleapis.com/v1beta1 "
+                        "(another host must also be listed in GCP_API_EXTRA_HOSTS); using the default endpoint")
     if get("METERED_SURFACES"):
         ms = [x for x in _split_csv(get("METERED_SURFACES")) if x in VALID_SERVICES]
         if ms:
@@ -544,6 +574,11 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         hub["org_id"] = org_id
     elif org_id:
         LOG.warning("Ignoring invalid ORG_ID (expected the numeric organization id)")
+    customer_id = get("CLOUD_IDENTITY_CUSTOMER_ID") or ""
+    if customer_id and re.fullmatch(r"C[A-Za-z0-9]{4,32}", customer_id):
+        hub["customer_id"] = customer_id
+    elif customer_id:
+        LOG.warning("Ignoring invalid CLOUD_IDENTITY_CUSTOMER_ID (expected a customer id such as C012345ab)")
 
     models = out["models"]
     if get("MODEL_VIOLATION_ACTION") in MODEL_VIOLATION_ACTIONS:
@@ -559,7 +594,7 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     if get("MODEL_VIOLATION_BLOCK_SCOPE") in ("project", "all"):
         models["violation_block_scope"] = get("MODEL_VIOLATION_BLOCK_SCOPE")
     if get("MODEL_PUBLISHERS"):
-        pubs = [x.lower() for x in _split_csv(get("MODEL_PUBLISHERS")) if re.match(r"^[a-z0-9][a-z0-9\-]{0,62}$", x.lower())]
+        pubs = [x.lower() for x in _split_csv(get("MODEL_PUBLISHERS")) if re.match(r"^[a-z0-9][a-z0-9\-]{0,62}\Z", x.lower())]
         if pubs:
             models["publishers"] = pubs
     if get("MODEL_PROTECTED_PRINCIPALS"):

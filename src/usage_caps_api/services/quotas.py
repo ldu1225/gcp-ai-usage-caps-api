@@ -22,7 +22,7 @@ import re
 import secrets
 
 from .. import config
-from ..gcp import GcpError
+from ..gcp import GcpError, log_safe, upstream_reason_suffix
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
 from . import audit, operations, webhooks
 
@@ -31,8 +31,8 @@ LOG = logging.getLogger("usage_caps_api.quotas")
 CLOUDQUOTAS = "https://cloudquotas.googleapis.com/v1"
 MONITORING = "https://monitoring.googleapis.com/v3"
 REQUESTS_DOC = "quota_requests"
-REQUEST_ID_RE = re.compile(r"^qr_[0-9a-f]{16}$")
-LIMIT_ID_RE = re.compile(r"^rl_[0-9a-f]{16}$")
+REQUEST_ID_RE = re.compile(r"^qr_[0-9a-f]{16}\Z")
+LIMIT_ID_RE = re.compile(r"^rl_[0-9a-f]{16}\Z")
 AI_QUOTA_RE = re.compile(r"(?i)(generate_?content|prediction|predict|token|base_model|maas|anthropic|llama|gemini|"
                          r"online_prediction|global_)")
 MAX_REQUESTS = 2000
@@ -512,7 +512,10 @@ def _submit(ctx, row: dict, body: dict) -> dict:
             raise ApiError("forbidden", "The service account lacks cloudquotas.quotas.update on %s "
                            "(grant roles/cloudquotas.admin)." % project)
         if err.kind == "invalid":
-            raise ApiError("unprocessable", "Cloud Quotas rejected the request: %s" % (err.message or "invalid")[:300])
+            LOG.warning("Cloud Quotas rejected the request project=%s reason=%s message=%s", project,
+                        log_safe(err.reason, 80), log_safe(err.message))
+            raise ApiError("unprocessable", "Cloud Quotas rejected the request as invalid%s. The upstream detail is in "
+                           "the server log." % upstream_reason_suffix(err))
         raise ApiError("upstream_error", "Cloud Quotas request failed (%s)." % err.kind)
     now = now_iso()
     rec = dict(preview, id="qr_" + secrets.token_hex(8), justification=justification or None,

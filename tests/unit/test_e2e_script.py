@@ -108,6 +108,29 @@ class E2EScriptHarnessTests(unittest.TestCase):
             ok, _, snap = run.wait_denied(0)
         self.assertFalse(ok)
 
+    def test_a6_accepts_per_project_blocked_projects_and_waits_for_propagation(self):
+        mod = _load_script()
+        args = argparse.Namespace(api_url=self.srv.base_url, admin_key=ADMIN, project="test-ai-project",
+                                  location="global", test_sa=SA, model="gemini-test-pro", cap=3, log_wait=5,
+                                  propagation_wait=60, poll_seconds=0, skip_group=False, quick=False,
+                                  stop_on_fail=False, report=os.devnull)
+        run = mod.Run(args)
+        # DEF-03: per_project scope populates blocked_projects while top-level blocked_services is [].
+        snaps = iter([
+            {"status": "suspended", "status_scope": "projects", "blocked_services": [],
+             "blocked_projects": {"other-project": ["gemini_platform"]}, "enforcement_status": "enforced"},
+            {"status": "suspended", "status_scope": "projects", "blocked_services": [],
+             "blocked_projects": {"test-ai-project": ["gemini_platform"]}, "enforcement_status": "propagating"},
+            {"status": "suspended", "status_scope": "projects", "blocked_services": [],
+             "blocked_projects": {"test-ai-project": ["gemini_platform"]}, "enforcement_status": "enforced"},
+        ])
+        with mock.patch.object(mod.Run, "user_cap", lambda _self: next(snaps)), \
+                mock.patch.object(mod.time, "sleep", lambda _s: None):
+            ok, _, snap = run.wait_denied(60)
+        self.assertTrue(ok)
+        self.assertEqual(snap["blocked_projects"], {"test-ai-project": ["gemini_platform"]})
+        self.assertEqual(snap["enforcement_status"], "enforced")
+
     def test_b4_accepts_an_identity_already_denied_by_the_realtime_path(self):
         mod = _load_script()
         self.assertTrue(mod.member_enforced({"result": "job_started"}, {"status": "blocked"}, SA))

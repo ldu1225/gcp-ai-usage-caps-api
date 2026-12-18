@@ -16,10 +16,12 @@ end-to-end verification with a dedicated test service account. Groups, domains a
 from __future__ import annotations
 
 import hashlib
+import hmac
+import logging
 import re
 from dataclasses import dataclass
 
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+\Z")
 GOOGLE_USER = "google_user"
 WORKFORCE = "workforce"
 SERVICE_ACCOUNT = "service_account"
@@ -29,22 +31,30 @@ WORKFORCE_PREFIX = "principal://iam.googleapis.com/locations/global/workforcepoo
 WORKFORCE_URI_PREFIX = "principal://iam.googleapis.com/locations/global/workforcePools/"
 GOOGLE_SUBJECT_PREFIX = "principal://goog/subject/"
 SA_PRINCIPAL_PREFIX = "principal://iam.googleapis.com/projects/-/serviceAccounts/"
-_SA_EMAIL_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{4,61}@[a-z0-9\-.]+\.gserviceaccount\.com$")
-_STATE = {"service_account_subjects": False, "protected": frozenset()}
+_SA_EMAIL_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{4,61}@[a-z0-9\-.]+\.gserviceaccount\.com\Z")
+_STATE = {"service_account_subjects": False, "protected": frozenset(), "uid_key": b""}
+UID_KEY_MIN_CHARS = 32
+LOG = logging.getLogger("usage_caps_api.identity")
 
 
-def configure(*, service_account_subjects: bool = False, protected=()) -> None:
+def configure(*, service_account_subjects: bool = False, protected=(), uid_hash_key: str | None = None) -> None:
     """Process-wide identity options (set once from config at App start). `protected` service accounts (the hub's
-    runtime / enforcer identities) are never subjects."""
+    runtime / enforcer identities) are never subjects. `uid_hash_key` (env UID_HASH_KEY, a per-deployment secret of at
+    least 32 characters) switches `uid_for` to a keyed HMAC; without it the `uid` is the unkeyed hash it always was."""
     _STATE["service_account_subjects"] = bool(service_account_subjects)
     _STATE["protected"] = frozenset(str(p).strip().lower() for p in protected or () if p)
+    key = str(uid_hash_key or "").strip()
+    if key and len(key) < UID_KEY_MIN_CHARS:
+        LOG.warning("UID_HASH_KEY ignored: it must be at least %d characters; uids stay unkeyed", UID_KEY_MIN_CHARS)
+        key = ""
+    _STATE["uid_key"] = key.encode("utf-8")
 
 
 def service_account_subjects() -> bool:
     return bool(_STATE["service_account_subjects"])
 WORKFORCE_RE = re.compile(
     r"^principal://iam\.googleapis\.com/locations/global/workforcePools/([A-Za-z0-9][A-Za-z0-9\-]{1,62})"
-    r"/subject/([^\s\x00-\x1f\x7f]{1,512})$",
+    r"/subject/([^\s\x00-\x1f\x7f]{1,512})\Z",
     re.IGNORECASE,
 )
 _USER_PREFIX_RE = re.compile(r"^user:", re.IGNORECASE)
@@ -174,8 +184,24 @@ def principal_uri(value) -> str | None:
     return None
 
 
-def uid_for(email: str) -> str:
+def legacy_uid_for(email: str) -> str:
+    """The unkeyed `uid` (SHA-256 of the address and a constant in this source). Anyone can compute it for an address
+    they guess, so it identifies but does not hide. Still accepted as a header label value after UID_HASH_KEY is set."""
     return hashlib.sha256(((email or "").strip().lower() + UID_SALT).encode("utf-8")).hexdigest()[:16]
+
+
+def uid_for(email: str) -> str:
+    """The `uid` returned by the API: HMAC-SHA256 under UID_HASH_KEY when configured, else the unkeyed legacy value."""
+    key = _STATE["uid_key"]
+    if not key:
+        return legacy_uid_for(email)
+    return hmac.new(key, (email or "").strip().lower().encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def uid_candidates(email: str) -> tuple[str, ...]:
+    """Every `uid` under which `email` may arrive from outside (header labels written before the key was set)."""
+    cur, old = uid_for(email), legacy_uid_for(email)
+    return (cur,) if cur == old else (cur, old)
 
 
 def sql_person_key(user_expr: str) -> str:

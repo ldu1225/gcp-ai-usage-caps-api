@@ -38,6 +38,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _audit(app: App, action: str, target: str, details: dict) -> None:
+    """Same audit entry as the HTTP key endpoints (actor `cli`, auth_type `cli`). Never fails the command."""
+    try:
+        from .services import audit, base as svc_base
+        caller = auth.Caller(id="cli", name="Administration CLI", auth_type="cli", scopes=frozenset(),
+                             rate_key="cli")
+        audit.write_audit(svc_base.Ctx(app, app.config, caller), action, target=target,
+                          details=dict(details, operator=_operator()))
+    except Exception as err:  # pylint: disable=broad-except
+        sys.stderr.write("warning: audit entry for %s could not be written (%s)\n" % (action, type(err).__name__))
+
+
+def _operator() -> str:
+    try:
+        import getpass
+        return getpass.getuser()[:64]
+    except Exception:  # pylint: disable=broad-except
+        return "unknown"
+
+
 def main(argv=None, *, app: App | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -49,6 +69,7 @@ def main(argv=None, *, app: App | None = None) -> int:
                 created = auth.create_api_key(
                     app.store, name=args.name, scopes=scopes, created_by="cli", expires_at=args.expires_at,
                 )
+                _audit(app, "api_key.created", created["id"], {"name": created["name"], "scopes": created["scopes"]})
                 print(json.dumps(created, indent=2, ensure_ascii=False))
                 return 0
             if args.keys_action == "list":
@@ -56,6 +77,7 @@ def main(argv=None, *, app: App | None = None) -> int:
                 return 0
             if args.keys_action == "revoke":
                 revoked = auth.revoke_api_key(app.store, args.key_id, revoked_by="cli")
+                _audit(app, "api_key.revoked", args.key_id, {})
                 print(json.dumps(revoked, indent=2, ensure_ascii=False))
                 return 0
     except ApiError as err:

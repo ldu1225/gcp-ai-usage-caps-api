@@ -18,7 +18,7 @@ from ..httpkit import ApiError, iso_z, now_iso, paginate_list
 from ..timeutil import parse_rfc3339
 
 OPERATIONS_DOC = "operations"
-OPERATION_ID_RE = re.compile(r"^op_[0-9a-f]{16}$")
+OPERATION_ID_RE = re.compile(r"^op_[0-9a-f]{16}\Z")
 MAX_OPERATIONS = 1000
 PROPAGATION = {
     "model_access": dt.timedelta(minutes=15),
