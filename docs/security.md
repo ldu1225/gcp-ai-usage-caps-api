@@ -194,6 +194,38 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 > [!NOTE]
 > Google Group 동기화를 쓰지 않으면(명시적 `members`만 사용) Cloud Identity API와 Groups Reader 역할은 필요 없습니다. 권한이 없으면 동기화는 실패하고 `sync_error`에 오류가 기록되며, 기존 동기화 멤버는 그대로 유지됩니다.
 
+### 3.2 실제 배포에서 확인한 값 (검증 환경, v1.6.3 배포, 2026-12-18 읽기 조회)
+
+`gcloud projects get-iam-policy`, `gcloud organizations get-iam-policy`와 리소스별 `get-iam-policy`로 읽은 두 서비스 계정의
+바인딩입니다(허브 1개 + 관리 대상 프로젝트 1개 구성). 조건부 바인딩과 사용자 관리 키는 없었습니다. 결제 계정의 IAM은
+조회하지 않았습니다(이 배포는 지출 캡이 꺼져 있음).
+
+| 주체 | 범위 | 부여된 역할 | 판정 |
+|---|---|---|---|
+| 런타임 SA | 허브 프로젝트 | `browser`, `logging.viewer`, `logging.privateLogViewer`, `logging.logWriter`, `monitoring.viewer`, `bigquery.dataViewer`, `bigquery.jobUser`, `serviceusage.serviceUsageConsumer`, `compute.networkViewer`, `pubsub.viewer`, `cloudscheduler.viewer`, `run.viewer` | 읽기와 감사 로그 쓰기. 위 표와 일치 |
+| 런타임 SA | 허브 프로젝트 | `cloudquotas.admin` | 쿼터 조회·요청 기능용. 쿼터 기능을 쓰지 않으면 `cloudquotas.viewer`로 충분 |
+| 런타임 SA | 허브 프로젝트 | `discoveryengine.editor` | Gemini Enterprise 앱의 모델 설정 변경용. 넓음: 그 기능에 필요한 권한만 담은 커스텀 역할로 좁힐 수 있음 |
+| 런타임 SA | 허브 프로젝트 | 커스텀 `gcpAiCapsVertexLoggingReader` | 권한 1개(`aiplatform.endpoints.fetchPublisherModelConfig`): 추론 로그 설정 조회 |
+| 런타임 SA | 관리 대상 프로젝트 | `browser`, `logging.viewer`, `logging.privateLogViewer`, `monitoring.viewer`, `bigquery.dataViewer`, `serviceusage.serviceUsageConsumer`, `cloudquotas.admin`, `discoveryengine.editor`, 커스텀 `gcpAiCapsVertexLoggingReader` | 허브와 같은 기준 |
+| 런타임 SA | 조직 | `iam.denyReviewer` | 거부 정책 읽기 |
+| 런타임 SA | 조직 | `orgpolicy.policyAdmin` | 모델 조직 정책 쓰기용. **조직의 모든 조직 정책을 바꿀 수 있는 역할**이므로 모델 거버넌스를 쓰지 않으면 제거하고 `ALLOW_ORG_POLICY_WRITES=false`로 두세요 |
+| 런타임 SA | 상태 버킷 | `storage.objectAdmin`, `storage.legacyBucketReader` | 버킷 범위 |
+| 런타임 SA | 부트스트랩 키 시크릿 | `secretmanager.secretAccessor` | 시크릿 범위 |
+| 런타임 SA | 집행 Job | `run.jobsExecutor`, `run.viewer` | Job 범위 |
+| 집행 SA | 조직 | `iam.denyAdmin` | 거부 정책 쓰기. 이 계정만 보유 |
+| 집행 SA | 허브 프로젝트 | `browser`, `logging.viewer`, `logging.privateLogViewer`, `logging.logWriter`, `monitoring.viewer`, `bigquery.dataViewer`, `bigquery.jobUser`, `serviceusage.serviceUsageConsumer`, `cloudquotas.viewer` | 읽기와 로그 쓰기 |
+| 집행 SA | 관리 대상 프로젝트 | `browser`, `logging.viewer`, `logging.privateLogViewer`, `monitoring.viewer`, `bigquery.dataViewer`, `cloudquotas.viewer` | 읽기 |
+| 집행 SA | 상태 버킷 | `storage.objectAdmin`, `storage.legacyBucketReader` | 버킷 범위 |
+| Pub/Sub 서비스 에이전트 | 런타임 SA | `iam.serviceAccountTokenCreator` | 푸시 구독의 OIDC 토큰 발급 |
+| Cloud Logging 서비스 에이전트(허브, 관리 대상 프로젝트) | 사용량 이벤트 토픽 | `pubsub.publisher` | 토픽 수준 게시자는 이 둘뿐. 프로젝트 수준 Pub/Sub 권한을 가진 주체도 게시할 수 있음 |
+| `allUsers` | API Cloud Run 서비스 | `run.invoker` | 기본 배포(공개 엣지 + API 키 인증, [8장](#8-네트워크-노출-옵션)) |
+
+같은 조회에서 확인한 것: 푸시 구독은 `/v1/internal/usage-event`로 보내며 런타임 SA의 OIDC 토큰과 audience를 사용합니다.
+실시간 사용량 이벤트의 Cloud Logging 재조회([1.2](#12-google-oidc-서비스-간-호출))에 쓰는 `entries:list` 필터
+(`logName="…" AND insertId=("…")`)는 Gemini Platform 추론 로그에서 실제 항목 1건을 돌려주었고, 반환된 `logName`이 코드가
+비교하는 형식(`projects/PROJECT/logs/aiplatform.googleapis.com%2Finference_request`)과 같았습니다. Antigravity 추론 로그는
+조회 기간(14일)에 항목이 없어 확인하지 못했습니다.
+
 ## 4. 처리하는 데이터
 
 ### 4.1 제품이 읽고 저장하는 것

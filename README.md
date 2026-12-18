@@ -547,7 +547,10 @@ terraform init && terraform apply
 | `CAP_SCOPE` | `total` | `total` 또는 `per_project` |
 | `METERED_SURFACES` | 3개 모두 | 캡 계산 대상 서비스(`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform 사용자 헤더 라벨 접미사 |
-| `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | 추론 로그 설정 API 엔드포인트 재정의(`https://host[:port]/v1beta1` 형식) |
+| `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | 추론 로그 설정 API 엔드포인트 재정의. `https://[REGION-]aiplatform.googleapis.com/v1beta1` 형식만 받습니다(다른 호스트는 `GCP_API_EXTRA_HOSTS`에도 있어야 하며, 아니면 경고 후 기본값 사용) |
+| `GCP_API_EXTRA_HOSTS` | (없음) | 서비스 계정 토큰을 보낼 수 있는 추가 호스트(쉼표로 구분한 정확한 호스트 이름). 기본은 `*.googleapis.com`만 허용. 에뮬레이터나 사설 엔드포인트에만 사용 |
+| `CLOUD_IDENTITY_CUSTOMER_ID` | (없음) | `GET /v1/groups/discover`가 조회할 수 있는 Cloud Identity 고객 ID 고정(예: `C012345ab`). 없으면 `ORG_ID` 조직의 고객 ID와 대조 |
+| `UID_HASH_KEY` | (없음) | 설정하면(32자 이상의 배포별 비밀) API가 돌려주는 `uid`를 이 키의 HMAC-SHA256으로 만듭니다. API 서비스와 집행 Job에 같은 값이 필요하며, 켜면 `uid` 값이 모두 바뀝니다 |
 | `MODEL_VIOLATION_ACTION` | `notify` | 모든 모델 규칙의 위반 동작 상한. `notify`(알림만) 또는 `block_service`(IAM Deny 차단, 명시적 opt-in) |
 | `MODEL_VIOLATION_BLOCK_SCOPE` | `project` | 모델 규칙 위반 차단 범위 `project` 또는 `all` |
 | `MODEL_PUBLISHERS` | `google` 및 파트너 publisher | Model Garden 조회 대상 **publisher 목록**(모델 목록 아님) |

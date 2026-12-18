@@ -544,7 +544,10 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 | `CAP_SCOPE` | `total` | `total` or `per_project` |
 | `METERED_SURFACES` | all three | Services counted toward caps (`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform user header label suffix |
-| `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | Override of the inference-logging configuration endpoint (`https://host[:port]/v1beta1`) |
+| `VERTEX_LOGGING_ENDPOINT` | `https://aiplatform.googleapis.com/v1beta1` | Override of the inference-logging configuration endpoint. Only `https://[REGION-]aiplatform.googleapis.com/v1beta1` is accepted (another host must also be listed in `GCP_API_EXTRA_HOSTS`; otherwise a warning is logged and the default is used) |
+| `GCP_API_EXTRA_HOSTS` | (none) | Additional hosts the service account token may be sent to (comma-separated exact host names). By default only `*.googleapis.com` is allowed. For emulators or a private endpoint only |
+| `CLOUD_IDENTITY_CUSTOMER_ID` | (none) | Pins the Cloud Identity customer `GET /v1/groups/discover` may read (for example `C012345ab`). Without it the request is compared with the customer of the `ORG_ID` organization |
+| `UID_HASH_KEY` | (none) | When set (a per-deployment secret of at least 32 characters), the `uid` returned by the API is an HMAC-SHA256 under this key. The API service and the enforcer job need the same value, and turning it on changes every `uid` |
 | `MODEL_VIOLATION_ACTION` | `notify` | Violation-action ceiling for all model rules: `notify` (alert only) or `block_service` (IAM Deny blocks, explicit opt-in) |
 | `MODEL_VIOLATION_BLOCK_SCOPE` | `project` | Model-rule violation block scope: `project` or `all` |
 | `MODEL_PUBLISHERS` | `google` plus partner publishers | **Publisher list** queried in Model Garden (not a model list) |
