@@ -155,8 +155,16 @@ POLICY_PERIODS = timeutil.PERIODS + (wtu_svc.PERIOD,)
 WTU_EDITIONS = ("auto",) + wtu_svc.EDITIONS
 
 
+def _effective_workspace_tz(ctx, policy: dict | None = None) -> str:
+    raw_wtz = (policy or {}).get("workspace_timezone")
+    pol_wtz = raw_wtz.strip() if isinstance(raw_wtz, str) else ""
+    if pol_wtz and config.valid_timezone(pol_wtz):
+        return pol_wtz
+    return ctx.tz_name
+
+
 def _period_info(ctx, policy: dict, now: dt.datetime | None = None) -> dict:
-    tz = policy.get("reset_timezone") or ctx.tz_name
+    tz = policy.get("reset_timezone") or _effective_workspace_tz(ctx, policy)
     period = policy.get("period") or "monthly"
     if period == wtu_svc.PERIOD:
         # Caps reset together with the Gemini Enterprise WTU pool (window_start_time + 7 d) of the anchor project;
@@ -182,6 +190,7 @@ def _period_info(ctx, policy: dict, now: dt.datetime | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dict:
+    effective_ws_tz = _effective_workspace_tz(ctx, policy)
     win = _period_info(ctx, policy, now)
     return {
         "object": "cap_policy",
@@ -191,7 +200,8 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
         "currency": str(policy.get("currency") or "USD").upper(),
         "period": policy.get("period") or "monthly",
         "window": policy.get("window") or "calendar",
-        "reset_timezone": policy.get("reset_timezone") or ctx.tz_name,
+        "workspace_timezone": effective_ws_tz,
+        "reset_timezone": policy.get("reset_timezone") or effective_ws_tz,
         "reset_day": int(policy.get("reset_day") or 1),
         "reset_weekday": int(policy.get("reset_weekday") or 0),
         "reset_time": str(policy.get("reset_time") or "00:00"),
@@ -220,7 +230,7 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
             "source": win.get("source") or "calendar",
             "anchor_project": win.get("anchor_project"),
             "anchor_edition": win.get("anchor_edition"),
-            "timezone": win.get("timezone") or policy.get("reset_timezone") or ctx.tz_name,
+            "timezone": win.get("timezone") or policy.get("reset_timezone") or effective_ws_tz,
         },
         # Worst case from "over cap" to "actually denied" for the UI ("실제 차단까지 최대 약 N분"): one scheduler interval
         # (the installer schedules the Enforcer Job every 5 minutes; the Pub/Sub real-time path is usually faster)
@@ -310,6 +320,17 @@ def update_policy(ctx) -> dict:
         if body["window"] not in timeutil.WINDOWS:
             raise ApiError("bad_request", "Field 'window' must be 'calendar' or 'rolling'.")
         updates["window"] = body["window"]
+    if "workspace_timezone" in body:
+        raw_wtz = body["workspace_timezone"]
+        if raw_wtz is None:
+            wtz = ""
+        elif not isinstance(raw_wtz, str):
+            raise ApiError("bad_request", "Field 'workspace_timezone' must be a valid IANA timezone.")
+        else:
+            wtz = raw_wtz.strip()
+        if wtz and not config.valid_timezone(wtz):
+            raise ApiError("bad_request", "Field 'workspace_timezone' must be a valid IANA timezone.")
+        updates["workspace_timezone"] = wtz
     if "reset_timezone" in body:
         tz = str(body["reset_timezone"] or "").strip()
         if tz and not timeutil.valid_timezone(tz):
@@ -414,8 +435,11 @@ def update_policy(ctx) -> dict:
     before = effective_policy(ctx)
     ctx.store.mutate(POLICY_DOC, save)
     _invalidate_caps_caches(ctx)
-    audit.write_audit(ctx, "caps.policy.updated", target="global", details={"fields": sorted(updates.keys())})
     after = effective_policy(ctx)
+    audit_details = {"fields": sorted(updates.keys())}
+    if "workspace_timezone" in updates:
+        audit_details["workspace_timezone"] = _effective_workspace_tz(ctx, after)
+    audit.write_audit(ctx, "caps.policy.updated", target="global", details=audit_details)
     out = public_policy_view(ctx, after)
     enforcement = None
     backend_after = after.get("enforcement_backend") or "iam_deny"
@@ -441,12 +465,16 @@ def update_policy(ctx) -> dict:
 # shortened): an immediate restore-only reconcile runs after the update.
 _RELAX_FIELDS = frozenset(("cost_cap", "token_cap", "request_cap", "cap_scope", "project_defaults", "metered_surfaces",
                            "exclude_included_quota", "antigravity_included_quota_values", "period", "window",
-                           "reset_timezone", "reset_day", "reset_weekday", "reset_time", "cycle_days", "cycle_start",
-                           "enforcement_mode", "wtu_anchor_project", "wtu_edition", "wtu_location"))
+                           "workspace_timezone", "reset_timezone", "reset_day", "reset_weekday", "reset_time",
+                           "cycle_days", "cycle_start", "enforcement_mode", "wtu_anchor_project", "wtu_edition",
+                           "wtu_location"))
 
 
 def _invalidate_caps_caches(ctx):
+    if hasattr(ctx, "invalidate_tz_cache"):
+        ctx.invalidate_tz_cache()
     if getattr(ctx.app, "cache", None) is not None:
+        ctx.app.cache.clear("workspace_timezone")
         ctx.app.cache.clear("caps_status")
         ctx.app.cache.clear("deny_policy")
         ctx.app.cache.clear("usage")
@@ -1034,6 +1062,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         # Enforcer Job process, and a cached copy showed live IAM Deny entries as status=blocked (no suspension,
         # no over_cap_reasons) right after an automatic suspension.
         ctx.store.clear_cache()
+        if hasattr(ctx, "invalidate_tz_cache"):
+            ctx.invalidate_tz_cache()
     policy = effective_policy(ctx)
     win = _period_info(ctx, policy, now)
     state = _load_user_caps_state(ctx)
@@ -1458,6 +1488,8 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
     if changed and hasattr(ctx.store, "clear_cache"):
         for name in _STATUS_DOCS:
             ctx.store.clear_cache(name)
+        if hasattr(ctx, "invalidate_tz_cache"):
+            ctx.invalidate_tz_cache()
     cache.set(last_key, gens, 3600)
 
     def _ttl_for(item) -> float:

@@ -126,6 +126,7 @@ DEFAULTS = {
         "default_block_services": list(VALID_SERVICES),
         "period": "monthly",
         "window": "calendar",
+        "workspace_timezone": "",
         "reset_timezone": "",
         "reset_weekday": 0,
         "reset_day": 1,

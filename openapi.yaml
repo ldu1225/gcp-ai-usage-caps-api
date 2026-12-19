@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.7.1
+  version: 1.7.2
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,9 +95,10 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.7.1 }
+                  version: { type: string, example: 1.7.2 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
+                  workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
                   scan_all_projects: { type: boolean, description: "Included when authenticated" }
                   managed_projects:
                     type: array
@@ -2967,6 +2968,7 @@ components:
         currency: { type: string }
         period: { type: string, enum: [daily, weekly, monthly, custom, all, wtu_cycle], description: "wtu_cycle = reset together with the Gemini Enterprise WTU pool of wtu_anchor_project (window_start_time + 7 days); falls back to the calendar week while no pool clock is known" }
         window: { type: string, enum: [calendar, rolling] }
+        workspace_timezone: { type: string, description: "Effective workspace IANA time zone for usage date ranges, reports, and default reset_timezone (runtime policy override or WORKSPACE_TIMEZONE default)" }
         reset_timezone: { type: string }
         reset_day: { type: integer }
         reset_weekday: { type: integer }
@@ -3032,6 +3034,7 @@ components:
         currency: { type: string }
         period: { type: string, enum: [daily, weekly, monthly, custom, all, wtu_cycle], description: "wtu_cycle = reset together with the Gemini Enterprise WTU pool of wtu_anchor_project (window_start_time + 7 days); falls back to the calendar week while no pool clock is known" }
         window: { type: string, enum: [calendar, rolling] }
+        workspace_timezone: { type: string, description: "Runtime override for workspace IANA time zone (e.g. Asia/Seoul, UTC); pass empty string to clear back to WORKSPACE_TIMEZONE env/config default" }
         reset_timezone: { type: string }
         reset_day: { type: integer, minimum: 1, maximum: 31 }
         reset_weekday: { type: integer, minimum: 0, maximum: 6 }

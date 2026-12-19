@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.2] - 2026-12-19
+*시간대 정합성 및 런타임 `workspace_timezone` 동기화 · 리전 기반 기본 시간대 추론 / Timezone alignment, runtime `workspace_timezone` override, and region-aware install default*
+
+- **인증된 `GET /v1/health`에 `workspace_timezone` 노출 (`src/usage_caps_api/app.py`, `openapi.yaml`)**:
+  - 인증된 `GET /v1/health` 응답에 현재 적용 중인 워크스페이스 시간대(`workspace_timezone`)를 포함해 대시보드·포털이 시간대 불일치를 정확히 감지할 수 있습니다(미인증 `/v1/health`는 `status`, `service`, `version`, `timestamp` 최소 응답 유지). `?fresh=true` 시 정책 및 시간대 캐시도 즉시 갱신합니다.
+- **런타임 `workspace_timezone` 재정의 (`PUT /v1/caps/policy`, `src/usage_caps_api/services/caps.py`, `base.py`, `app.py`, `enforce_job.py`)**:
+  - `PUT /v1/caps/policy`(`caps:write`)에서 선택적 `workspace_timezone` 필드를 지원합니다. 유효한 IANA 시간대(`config.valid_timezone`)를 검증해 GCS `policy.json`에 영속 저장하며(빈 문자열 `""`로 초기화해 환경변수/설정 기본값으로 복원 가능, 잘못된 값은 HTTP 400 `bad_request`), `GET`/`PUT /v1/caps/policy` 응답과 `caps.policy.updated` 감사 로그에 `workspace_timezone`을 포함합니다.
+  - `Ctx.tz_name`이 저장된 정책의 `workspace_timezone`을 요청 내 메모이제이션 및 `app.cache`로 추가 GCS 왕복 없이 반영하고(`PUT /v1/caps/policy` 시 즉시 무효화), `/v1/health`, `/v1/usage/*`, `/v1/caps/*`, `/v1/billing/users`, `enforce_job.py` 전체에 자동 전파됩니다.
+- **신규 설치 시 리전 기반 스마트 기본 시간대 (`scripts/lib/common.sh`, `scripts/deploy.sh`)**:
+  - bash 3.2 호환 `default_timezone_for_region` 헬퍼를 추가했습니다(`asia-northeast3` -> `Asia/Seoul`, `asia-northeast1|2` -> `Asia/Tokyo`, `asia-east1` -> `Asia/Taipei`, `asia-east2` -> `Asia/Hong_Kong`, `asia-southeast1` -> `Asia/Singapore`, `asia-southeast2` -> `Asia/Jakarta`, `asia-south1|2` -> `Asia/Kolkata`, `australia-southeast1|2` -> `Australia/Sydney`, `europe-west2` -> `Europe/London`, 주요 유럽/미주 리전 매핑, 그 외 `UTC`).
+  - `--timezone` / `WORKSPACE_TIMEZONE`이 명시되지 않았고 기존 Cloud Run 서비스에도 `WORKSPACE_TIMEZONE`이 설정되어 있지 않으면 리전 기본 시간대를 자동 설정해 Cloud Run API 서비스와 Enforcer Job(`gcp-ai-usage-caps-api-enforcer`) 양쪽에 동일하게 적용합니다. 명시적 `--timezone UTC`나 기존 서비스의 `WORKSPACE_TIMEZONE`은 덮어쓰지 않고 보존합니다.
+
 ## [1.7.1] - 2026-12-18
 *깡통 프로젝트 실전 설치 Lessons Learned 수정 (P0/P1): API 전파 지연 재시도, 안전한 `--grant-org-roles` 추천, 오류 분류·리포트 정제 및 동일 커밋 이미지 재사용 / Blank-project pilot Lessons Learned fixes (P0/P1)*
 

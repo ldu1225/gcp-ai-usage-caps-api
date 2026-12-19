@@ -222,6 +222,7 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
                 while True:
                     cycles += 1
                     app.store.clear_cache()
+                    ctx.invalidate_tz_cache()
                     out = caps.enforce_cycle(ctx, trigger=args.trigger, dry_run=args.dry_run,
                                              use_job_if_configured=False, skip_noop_audit=(cycles > 1))
                     merged = _merge_summary(merged, summarize(out))

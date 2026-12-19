@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.1" src="https://img.shields.io/badge/API-1.7.1-1A73E8">
+  <img alt="API 1.7.2" src="https://img.shields.io/badge/API-1.7.2-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -522,7 +522,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.7.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.1/scripts/install.sh) \
+CAPS_API_REF=v1.7.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.2/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -541,6 +541,7 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `WORKSPACE_TIMEZONE` | Region default (`asia-northeast3` -> `Asia/Seoul`, fallback `UTC`) | Default IANA time zone for usage date ranges, reports, and reset windows. Inferred from `--region` on fresh install (override with `--timezone`), and can also be updated at runtime via `PUT /v1/caps/policy` (`workspace_timezone`) |
 | `CAP_SCOPE` | `total` | `total` or `per_project` |
 | `METERED_SURFACES` | all three | Services counted toward caps (`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform user header label suffix |
@@ -636,7 +637,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7.1, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7.2, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|

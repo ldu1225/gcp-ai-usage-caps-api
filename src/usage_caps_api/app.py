@@ -55,6 +55,11 @@ def _configure_logging():
 # ---------------------------------------------------------------------------
 
 def _health(ctx) -> dict:
+    if ctx.caller is not None and str(ctx.params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
+        scope_svc.invalidate_discovery(ctx)
+        if hasattr(ctx.store, "clear_cache"):
+            ctx.store.clear_cache(caps.POLICY_DOC)
+        ctx.invalidate_tz_cache()
     pol = caps.effective_policy(ctx)
     doc, _ = ctx.store.load(caps.USER_CAPS_DOC)
     base = {
@@ -64,8 +69,6 @@ def _health(ctx) -> dict:
         "timestamp": now_iso(),
     }
     if ctx.caller is not None:
-        if str(ctx.params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
-            scope_svc.invalidate_discovery(ctx)
         hub_cfg = ctx.config.get("hub") or {}
         runtime_sa = (hub_cfg.get("runtime_service_account") or "").strip() or (
             "ai-usage-caps-api@%s.iam.gserviceaccount.com" % ctx.project if ctx.project else ""
@@ -75,6 +78,7 @@ def _health(ctx) -> dict:
         )
         base.update({
             "workspace_configured": config.workspace_configured(ctx.config),
+            "workspace_timezone": ctx.tz_name,
             "scan_all_projects": bool(ctx.ws.get("scan_all_projects", True)),
             "managed_projects": list(ctx.all_projects),
             "hub_project": ctx.project or None,
@@ -419,14 +423,16 @@ class App:
                                 raise ApiError("bad_request", "Content-Type must be application/json.")
                             body = parse_json_object(raw)
 
-                    rng = None
-                    if opts.get("range"):
-                        ws = app.config["workspace"]
-                        rng = timeutil.parse_range(params, ws.get("timezone") or "UTC", ws.get("default_range_days", 14))
-
                     fwd_headers = {name: self.headers.get(name) for name in ("If-Match", "Idempotency-Key")}
-                    ctx = svc_base.Ctx(app, app.config, caller, params=params, path_params=path_params, body=body, rng=rng,
+                    ctx = svc_base.Ctx(app, app.config, caller, params=params, path_params=path_params, body=body,
                                        headers=fwd_headers)
+                    if opts.get("range"):
+                        if str(params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
+                            if hasattr(ctx.store, "clear_cache"):
+                                ctx.store.clear_cache(caps.POLICY_DOC)
+                            ctx.invalidate_tz_cache()
+                        ws = app.config["workspace"]
+                        ctx.range = timeutil.parse_range(params, ctx.tz_name, ws.get("default_range_days", 14))
                     result = fn(ctx)
                 except StoreConflict:
                     raise ApiError("conflict", "Concurrent state update conflict; retry the request.", status=409)

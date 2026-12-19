@@ -182,7 +182,7 @@ Owner 가 아니어도 됩니다. 사전 점검 `iam.deployer.permissions` 가 `
 |---|---|---|
 | 중간 실패 후 재실행 | 멱등(describe → create/update). 신규 활성화 API 전파 지연(`SERVICE_DISABLED`) 시 자동 백오프 재시도(최대 4회). 리포트가 어느 단계까지 만들었는지와 재실행 명령을 제시 | `common.sh:_run_retry_exec`, `install_guide.py:progress_of` |
 | 동일 커밋 재실행 시 이미지 재사용 | 깨끗한 git 체크아웃의 `<버전>-<short-sha>` 이미지가 Artifact Registry 에 이미 있으면 재빌드를 생략하고 기존 이미지를 재사용(`--rebuild` 또는 `FORCE_REBUILD=1` 로 강제 재빌드) | `common.sh:git_clean_short_sha`, `deploy.sh` |
-| 옵션을 빼고 재실행 | 실행 중인 서비스의 설정(관리 프로젝트, 모드, 지출 한도, 시간대, VPC 이그레스 등)을 유지 | `common.sh:inherit_service_settings` |
+| 옵션을 빼고 재실행 | 실행 중인 서비스의 설정(관리 프로젝트, 모드, 지출 한도, 시간대, VPC 이그레스 등)을 유지. 신규 설치 또는 기존 서비스에 `WORKSPACE_TIMEZONE` 이 비어 있으면 `--region` 기준 기본 시간대(`asia-northeast3` -> `Asia/Seoul` 등)를 API 서비스와 Enforcer Job 에 자동 적용(명시적 `--timezone` 은 항상 우선) | `common.sh:inherit_service_settings`, `common.sh:default_timezone_for_region`, `deploy.sh` |
 | 다른 리전에 이미 배포됨 | **중단**: 같은 리전 재실행, 이전(teardown 후 재설치), 강제(`CAPS_API_ALLOW_SECOND_REGION=1`) 중 선택 안내 | `common.sh:check_existing_deployment` |
 | 다운그레이드 | 경고 후 진행(롤백은 정당한 작업). 실행 중 버전과 설치 버전을 표시 | 동일 |
 | 수동으로 바꾼 환경변수 | 스크립트가 아는 설정만 유지하고 **나머지는 덮어씀**(`--set-env-vars`) | `common.sh:inherit_service_settings` 주석 |

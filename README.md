@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.1" src="https://img.shields.io/badge/API-1.7.1-1A73E8">
+  <img alt="API 1.7.2" src="https://img.shields.io/badge/API-1.7.2-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -527,7 +527,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.7.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.1/scripts/install.sh) \
+CAPS_API_REF=v1.7.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.2/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -546,6 +546,7 @@ terraform init && terraform apply
 
 | 변수 | 기본값 | 의미 |
 |---|---|---|
+| `WORKSPACE_TIMEZONE` | 리전 기본값(`asia-northeast3` → `Asia/Seoul`, 미매핑 `UTC`) | 사용량 날짜 범위·리포트·기본 정산 시간대(IANA). 신규 설치 시 `--region`에서 자동 추론되며(`--timezone`으로 명시 지정 가능), 배포 후에도 `PUT /v1/caps/policy`의 `workspace_timezone`으로 런타임 변경 가능 |
 | `CAP_SCOPE` | `total` | `total` 또는 `per_project` |
 | `METERED_SURFACES` | 3개 모두 | 캡 계산 대상 서비스(`antigravity`, `gemini_platform`, `gemini_enterprise`) |
 | `VERTEX_USER_HEADER_LABEL` | `user` | Gemini Platform 사용자 헤더 라벨 접미사 |
@@ -641,7 +642,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.7.1, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.7.2, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|

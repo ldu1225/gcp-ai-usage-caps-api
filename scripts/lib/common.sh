@@ -176,6 +176,8 @@ init_defaults() {
   MODEL_PUBLISHERS="${MODEL_PUBLISHERS:-}"
   LONG_CONTEXT_THRESHOLD_TOKENS="${LONG_CONTEXT_THRESHOLD_TOKENS:-}"
   PROVISIONED_THROUGHPUT_COST="${PROVISIONED_THROUGHPUT_COST:-}"
+  WORKSPACE_TIMEZONE_EXPLICIT=0
+  [[ -n "${WORKSPACE_TIMEZONE:-}" ]] && WORKSPACE_TIMEZONE_EXPLICIT=1
   WORKSPACE_TIMEZONE="${WORKSPACE_TIMEZONE:-}"
   PRICING_SYNC_SCHEDULE="${PRICING_SYNC_SCHEDULE:-17 3 * * *}"
   PRICING_SYNC_TIME_ZONE="${PRICING_SYNC_TIME_ZONE:-Etc/UTC}"
@@ -189,8 +191,9 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
                                 Govern every project under folders / an organization (discovered by preflight)
   --aggregated-sink             With --scope-type: one folder/org-level sink (includeChildren) instead of per-project
   --region REGION               Hub region (default asia-northeast3)
-  --timezone TZ                 IANA time zone for usage days and reports, e.g. Asia/Seoul (default UTC;
-                                env WORKSPACE_TIMEZONE). Use the AI Control Plane workspace time zone
+  --timezone TZ                 IANA time zone for usage days and reports, e.g. Asia/Seoul (default: inferred
+                                from --region, e.g. asia-northeast3 -> Asia/Seoul, fallback UTC; env
+                                WORKSPACE_TIMEZONE). Use the AI Control Plane workspace time zone
   --service-name NAME           Cloud Run service name (default gcp-ai-usage-caps-api)
   --dataset NAME                Audit dataset id (default ge_analytics)
   --dataset-location LOC        BigQuery location (default: --region)
@@ -245,7 +248,7 @@ parse_common_args() {
       --scope-ids) need_value "$@"; SCOPE_IDS="$2"; shift 2 ;;
       --aggregated-sink) AGGREGATED_SINK=1; shift ;;
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
-      --timezone) need_value "$@"; WORKSPACE_TIMEZONE="$2"; shift 2 ;;
+      --timezone) need_value "$@"; WORKSPACE_TIMEZONE="$2"; WORKSPACE_TIMEZONE_EXPLICIT=1; shift 2 ;;
       --service-name) need_value "$@"; SERVICE_NAME="$2"; shift 2 ;;
       --dataset) need_value "$@"; DATASET="$2"; shift 2 ;;
       --dataset-location) need_value "$@"; DATASET_LOCATION="$2"; shift 2 ;;
@@ -290,6 +293,34 @@ parse_common_args() {
       *) echo "Unknown option: $1" >&2; GUIDE_SKIP_REPORT=1; usage 2 ;;
     esac
   done
+}
+
+# Smart region -> IANA time zone default for fresh installs when --timezone / WORKSPACE_TIMEZONE is not set.
+# Pure bash 3.2 case syntax (macOS default bash compatible).
+default_timezone_for_region() {
+  local reg
+  reg="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$reg" in
+    asia-northeast3) printf '%s\n' "Asia/Seoul" ;;
+    asia-northeast1|asia-northeast2) printf '%s\n' "Asia/Tokyo" ;;
+    asia-east1) printf '%s\n' "Asia/Taipei" ;;
+    asia-east2) printf '%s\n' "Asia/Hong_Kong" ;;
+    asia-southeast1) printf '%s\n' "Asia/Singapore" ;;
+    asia-southeast2) printf '%s\n' "Asia/Jakarta" ;;
+    asia-south1|asia-south2) printf '%s\n' "Asia/Kolkata" ;;
+    australia-southeast1|australia-southeast2) printf '%s\n' "Australia/Sydney" ;;
+    europe-west2) printf '%s\n' "Europe/London" ;;
+    europe-west1|europe-west3|europe-west4|europe-west6|europe-west8|europe-west9|europe-west10|europe-west12|europe-central2|europe-southwest1)
+      printf '%s\n' "Europe/Berlin" ;;
+    europe-north1) printf '%s\n' "Europe/Helsinki" ;;
+    us-west1|us-west2) printf '%s\n' "America/Los_Angeles" ;;
+    us-west3|us-west4) printf '%s\n' "America/Denver" ;;
+    us-central1|us-south1) printf '%s\n' "America/Chicago" ;;
+    us-east1|us-east4|us-east5|northamerica-northeast1|northamerica-northeast2)
+      printf '%s\n' "America/New_York" ;;
+    southamerica-east1) printf '%s\n' "America/Sao_Paulo" ;;
+    *) printf '%s\n' "UTC" ;;
+  esac
 }
 
 # Validates arguments and derives HUB / dataset / service-account variables.

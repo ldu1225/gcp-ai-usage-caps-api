@@ -47,6 +47,10 @@ check_build_path
 # Upgrade / re-run: keep the managed projects, mode, spend caps, time zone, VPC egress, ... of the running service.
 load_current_service_env
 inherit_service_settings
+if [[ -z "$WORKSPACE_TIMEZONE" && "${WORKSPACE_TIMEZONE_EXPLICIT:-0}" != "1" ]]; then
+  WORKSPACE_TIMEZONE="$(default_timezone_for_region "$REGION")"
+  info "using default time zone ${WORKSPACE_TIMEZONE} for region ${REGION} (pass --timezone to override)"
+fi
 load_project_arrays
 guide_ctx managed_projects "$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 detect_org_id
@@ -302,7 +306,8 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 [[ -n "$QUOTA_CONTACT_EMAIL" ]] && ENV_PAIRS+=("QUOTA_CONTACT_EMAIL=${QUOTA_CONTACT_EMAIL}")
 [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && ENV_PAIRS+=("BIGQUERY_KMS_KEY=${DATASET_KMS_KEY_EFFECTIVE}")
 [[ -n "$BILLING_ACCOUNT" ]] && ENV_PAIRS+=("BILLING_ACCOUNT_ID=${BILLING_ACCOUNT}")
-# A re-run without --timezone keeps the time zone the running service already has (inherit_service_settings).
+# A re-run without --timezone keeps the time zone the running service already has (inherit_service_settings);
+# fresh installs (or legacy services without WORKSPACE_TIMEZONE) infer a default via default_timezone_for_region.
 # Optional v1.2 runtime settings (costs = log token counts x Cloud Billing Catalog SKU prices; no billing export).
 for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS \
            LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT \

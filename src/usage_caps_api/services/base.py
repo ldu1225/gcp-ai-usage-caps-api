@@ -117,6 +117,7 @@ class Ctx:
         self.deny_quota_patience = False
         self._lock = threading.Lock()
         self._dataset_failed: dict[str, bool] = {}
+        self._tz_name: str | None = None
 
     def child(self, *, params=None, path_params=None, body=None, rng=None) -> "Ctx":
         return Ctx(
@@ -161,9 +162,51 @@ class Ctx:
     def quota_project(self) -> str:
         return config.quota_project(self.config)
 
+    def invalidate_tz_cache(self) -> None:
+        self._tz_name = None
+        cache = getattr(self.app, "cache", None)
+        if cache is not None:
+            cache.clear("workspace_timezone")
+
     @property
     def tz_name(self) -> str:
-        return self.ws.get("timezone") or "UTC"
+        cached = self._tz_name
+        if cached is not None:
+            return cached
+        fallback = self.ws.get("timezone") or "UTC"
+        store = getattr(self.app, "store", None)
+        if store is None:
+            self._tz_name = fallback
+            return fallback
+        cache = getattr(self.app, "cache", None)
+        cache_key = ("workspace_timezone", self.version)
+        gens_map = getattr(store, "_gens", None)
+        gen_entry = gens_map.get("policy") if isinstance(gens_map, dict) else None
+        local_gen = gen_entry[0] if isinstance(gen_entry, tuple) and gen_entry else None
+        override = None
+        if cache is not None:
+            hit, val = cache.get(cache_key)
+            if hit and isinstance(val, tuple) and len(val) == 2:
+                cached_gen, cached_override = val
+                if local_gen is None or cached_gen == local_gen:
+                    override = cached_override
+        if override is None:
+            override = ""
+            try:
+                doc, gen = store.load("policy")
+                pol = doc.get("policy") if isinstance(doc, dict) and isinstance(doc.get("policy"), dict) else {}
+                raw_override = pol.get("workspace_timezone")
+                cand = raw_override.strip() if isinstance(raw_override, str) else ""
+                if cand and config.valid_timezone(cand):
+                    override = cand
+                if cache is not None:
+                    ttl = float(getattr(store, "read_ttl", 15.0) or 15.0)
+                    cache.set(cache_key, (gen, override), ttl)
+            except Exception:  # pylint: disable=broad-except
+                override = ""
+        tz = override if (override and config.valid_timezone(override)) else fallback
+        self._tz_name = tz
+        return tz
 
     @property
     def audit_dataset(self) -> str:
