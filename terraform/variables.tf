@@ -213,8 +213,91 @@ variable "deny_attachment" {
 }
 
 variable "deny_policy_id" {
-  type    = string
-  default = "gcp-ai-caps-managed"
+  type        = string
+  default     = "gcp-ai-caps-managed"
+  description = "Base IAM Deny v2 policy ID (prefix gcp-ai-caps-, max 59 chars to leave room for -s<N> shards, not gcp-ai-caps-project-cap)."
+  validation {
+    condition     = can(regex("^gcp-ai-caps-[a-z0-9]([a-z0-9-]{0,45}[a-z0-9])?$", var.deny_policy_id)) && var.deny_policy_id != "gcp-ai-caps-project-cap"
+    error_message = "deny_policy_id must start with 'gcp-ai-caps-', be at most 59 characters, and not equal 'gcp-ai-caps-project-cap'."
+  }
+}
+
+variable "deny_overflow" {
+  type        = bool
+  default     = true
+  description = "Enable tag-conditioned overflow to folders/organization (and downward in scope/auto mode) beyond 2,500 principals or ~300 KiB per resource."
+}
+
+variable "deny_overflow_tag_key" {
+  type        = string
+  default     = ""
+  description = "Optional custom namespaced tag key (<org_id>/<short_name>) for overflow deny conditions. Defaults to <organization_id>/gcp-ai-caps."
+  validation {
+    condition     = var.deny_overflow_tag_key == "" || can(regex("^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$", var.deny_overflow_tag_key))
+    error_message = "deny_overflow_tag_key must be empty or '<numeric_org_id>/<tag_short_name>'."
+  }
+}
+
+variable "deny_shard_principals" {
+  type        = number
+  default     = 400
+  description = "Target max principals per IAM Deny policy shard (25..2500)."
+  validation {
+    condition     = var.deny_shard_principals >= 25 && var.deny_shard_principals <= 2500
+    error_message = "deny_shard_principals must be between 25 and 2500."
+  }
+}
+
+variable "deny_shard_bytes" {
+  type        = number
+  default     = 45000
+  description = "Target max estimated JSON bytes per IAM Deny policy shard (8000..250000)."
+  validation {
+    condition     = var.deny_shard_bytes >= 8000 && var.deny_shard_bytes <= 250000
+    error_message = "deny_shard_bytes must be between 8000 and 250000."
+  }
+}
+
+variable "deny_resource_bytes" {
+  type        = number
+  default     = 280000
+  description = "Proactive total serialized byte budget across all deny policies on one resource (50000..350000, below GCP's ~300 KiB limit)."
+  validation {
+    condition     = var.deny_resource_bytes >= 50000 && var.deny_resource_bytes <= 350000
+    error_message = "deny_resource_bytes must be between 50000 and 350000."
+  }
+}
+
+variable "deny_capacity_reserve" {
+  type        = number
+  default     = 0
+  description = "Optional principals reserved per resource for non-managed/foreign deny policies (0..2500)."
+  validation {
+    condition     = var.deny_capacity_reserve >= 0 && var.deny_capacity_reserve <= 2500
+    error_message = "deny_capacity_reserve must be between 0 and 2500."
+  }
+}
+
+variable "create_deny_overflow_tag_key" {
+  type        = bool
+  default     = true
+  description = "Create the org-wide deny overflow TagKey. Set false when the tag key already exists in the organization (avoids 409 ALREADY_EXISTS and prevents destroy from deleting a shared org tag key)."
+}
+
+variable "existing_deny_overflow_tag_key" {
+  type        = string
+  default     = ""
+  description = "Optional existing TagKey resource name ('tagKeys/<id>') or numeric ID when create_deny_overflow_tag_key = false. If empty, looked up by short name via data.google_tags_tag_key."
+  validation {
+    condition     = var.existing_deny_overflow_tag_key == "" || can(regex("^(tagKeys/)?[0-9]+$", var.existing_deny_overflow_tag_key))
+    error_message = "existing_deny_overflow_tag_key must be empty, a numeric ID, or 'tagKeys/<numeric_id>'."
+  }
+}
+
+variable "create_tag_binder_role" {
+  type        = bool
+  default     = true
+  description = "Create the org-level custom role gcpAiCapsTagBinder. Set false if the role already exists in the organization."
 }
 
 variable "organization_id" {

@@ -179,6 +179,13 @@ init_defaults() {
   WORKSPACE_TIMEZONE_EXPLICIT=0
   [[ -n "${WORKSPACE_TIMEZONE:-}" ]] && WORKSPACE_TIMEZONE_EXPLICIT=1
   WORKSPACE_TIMEZONE="${WORKSPACE_TIMEZONE:-}"
+  DENY_POLICY_ID="${DENY_POLICY_ID:-}"
+  DENY_OVERFLOW="${DENY_OVERFLOW:-}"
+  DENY_OVERFLOW_TAG_KEY="${DENY_OVERFLOW_TAG_KEY:-}"
+  DENY_SHARD_PRINCIPALS="${DENY_SHARD_PRINCIPALS:-}"
+  DENY_SHARD_BYTES="${DENY_SHARD_BYTES:-}"
+  DENY_RESOURCE_BYTES="${DENY_RESOURCE_BYTES:-}"
+  DENY_CAPACITY_RESERVE="${DENY_CAPACITY_RESERVE:-}"
   PRICING_SYNC_SCHEDULE="${PRICING_SYNC_SCHEDULE:-17 3 * * *}"
   PRICING_SYNC_TIME_ZONE="${PRICING_SYNC_TIME_ZONE:-Etc/UTC}"
 }
@@ -323,6 +330,14 @@ default_timezone_for_region() {
   esac
 }
 
+_norm_bool() {
+  case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) printf '%s\n' "true" ;;
+    0|false|no|off) printf '%s\n' "false" ;;
+    *) return 1 ;;
+  esac
+}
+
 # Validates arguments and derives HUB / dataset / service-account variables.
 finalize_args() {
   command -v gcloud >/dev/null || die "gcloud CLI is required"
@@ -375,6 +390,23 @@ finalize_args() {
   [[ -z "$MODEL_PUBLISHERS" || "$MODEL_PUBLISHERS" =~ ^[a-z0-9,[:space:]-]+$ ]] || die "invalid MODEL_PUBLISHERS"
   [[ -z "$VERTEX_USER_HEADER_LABEL" || "$VERTEX_USER_HEADER_LABEL" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || die "invalid --vertex-user-header-label"
   [[ -z "$LONG_CONTEXT_THRESHOLD_TOKENS" || "$LONG_CONTEXT_THRESHOLD_TOKENS" =~ ^[0-9]{1,9}$ ]] || die "LONG_CONTEXT_THRESHOLD_TOKENS must be an integer"
+  if [[ -n "$DENY_POLICY_ID" ]]; then
+    [[ "$DENY_POLICY_ID" != "gcp-ai-caps-project-cap" && "$DENY_POLICY_ID" =~ ^gcp-ai-caps-[a-z0-9]([a-z0-9-]{0,45}[a-z0-9])?$ ]] \
+      || die "DENY_POLICY_ID must match gcp-ai-caps-* (<= 59 chars, not gcp-ai-caps-project-cap)"
+  fi
+  if [[ -n "$DENY_OVERFLOW" ]]; then
+    DENY_OVERFLOW="$(_norm_bool "$DENY_OVERFLOW")" || die "DENY_OVERFLOW must be true or false"
+  fi
+  [[ -z "$DENY_OVERFLOW_TAG_KEY" || "$DENY_OVERFLOW_TAG_KEY" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] \
+    || die "DENY_OVERFLOW_TAG_KEY must be <org_id>/<tag_short_name>"
+  [[ -z "$DENY_SHARD_PRINCIPALS" || ( "$DENY_SHARD_PRINCIPALS" =~ ^[0-9]{1,4}$ && "$DENY_SHARD_PRINCIPALS" -ge 25 && "$DENY_SHARD_PRINCIPALS" -le 2500 ) ]] \
+    || die "DENY_SHARD_PRINCIPALS must be an integer between 25 and 2500"
+  [[ -z "$DENY_SHARD_BYTES" || ( "$DENY_SHARD_BYTES" =~ ^[0-9]{1,6}$ && "$DENY_SHARD_BYTES" -ge 8000 && "$DENY_SHARD_BYTES" -le 250000 ) ]] \
+    || die "DENY_SHARD_BYTES must be an integer between 8000 and 250000"
+  [[ -z "$DENY_RESOURCE_BYTES" || ( "$DENY_RESOURCE_BYTES" =~ ^[0-9]{1,6}$ && "$DENY_RESOURCE_BYTES" -ge 50000 && "$DENY_RESOURCE_BYTES" -le 350000 ) ]] \
+    || die "DENY_RESOURCE_BYTES must be an integer between 50000 and 350000"
+  [[ -z "$DENY_CAPACITY_RESERVE" || ( "$DENY_CAPACITY_RESERVE" =~ ^[0-9]{1,4}$ && "$DENY_CAPACITY_RESERVE" -ge 0 && "$DENY_CAPACITY_RESERVE" -le 2500 ) ]] \
+    || die "DENY_CAPACITY_RESERVE must be an integer between 0 and 2500"
   # The installer sends the caller's bearer token to VERTEX_LOGGING_ENDPOINT (enable_vertex_inference_logging) and
   # passes it to the deployed service, whose config accepts only the Vertex AI API host family: enforce the same host
   # rule here so a misconfigured or untrusted host fails before any token is sent.
@@ -611,16 +643,33 @@ inherit_service_settings() {
   fi
   for var in WORKSPACE_TIMEZONE CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE \
              MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST SERVICE_ACCOUNT_SUBJECTS \
-             OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS; do
+             OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS \
+             DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES \
+             DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
     [[ -z "${!var:-}" ]] || continue
     v="$(current_service_env "$var")"
     _inheritable "$v" || continue
+    case "$var" in
+      WORKSPACE_TIMEZONE)
+        [[ "$v" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] || continue ;;
+      DENY_POLICY_ID)
+        [[ "$v" != "gcp-ai-caps-project-cap" && "$v" =~ ^gcp-ai-caps-[a-z0-9]([a-z0-9-]{0,45}[a-z0-9])?$ ]] || continue ;;
+      DENY_OVERFLOW_TAG_KEY)
+        [[ "$v" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] || continue ;;
+      DENY_OVERFLOW)
+        v="$(_norm_bool "$v")" || continue ;;
+      DENY_SHARD_PRINCIPALS)
+        [[ "$v" =~ ^[0-9]{1,4}$ && "$v" -ge 25 && "$v" -le 2500 ]] || continue ;;
+      DENY_SHARD_BYTES)
+        [[ "$v" =~ ^[0-9]{1,6}$ && "$v" -ge 8000 && "$v" -le 250000 ]] || continue ;;
+      DENY_RESOURCE_BYTES)
+        [[ "$v" =~ ^[0-9]{1,6}$ && "$v" -ge 50000 && "$v" -le 350000 ]] || continue ;;
+      DENY_CAPACITY_RESERVE)
+        [[ "$v" =~ ^[0-9]{1,4}$ && "$v" -ge 0 && "$v" -le 2500 ]] || continue ;;
+    esac
     printf -v "$var" '%s' "$v"
     kept+=("${var}=${v}")
   done
-  if [[ "$WORKSPACE_TIMEZONE" != "" && ! "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]]; then
-    WORKSPACE_TIMEZONE=""
-  fi
   if [[ ${#kept[@]} -gt 0 ]]; then
     log "keeping the settings of the running service ${SERVICE_NAME} (flags on this run win):"
     for v in "${kept[@]}"; do info "  ${v}"; done
@@ -648,7 +697,8 @@ load_preflight_env() {
 
 preflight_args() {
   local -a args=(--project "$HUB" --quota-project "$HUB" --region "$REGION" --dataset "$DATASET"
-                 --service-name "$SERVICE_NAME" --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT")
+                 --service-name "$SERVICE_NAME" --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT"
+                 --enforcement-backend "$ENFORCEMENT_BACKEND")
   [[ -n "$DATASET_LOCATION" ]] && args+=(--dataset-location "$DATASET_LOCATION")
   [[ -n "$KMS_KEY" ]] && args+=(--kms-key "$KMS_KEY")
   [[ -n "$MANAGED_PROJECTS" ]] && args+=(--managed-projects "$MANAGED_PROJECTS")
@@ -659,6 +709,15 @@ preflight_args() {
   [[ -n "$VPC_EGRESS" ]] && args+=(--vpc-egress "$VPC_EGRESS")
   [[ -n "$ORG_ID" ]] && args+=(--org-id "$ORG_ID")
   [[ "${GRANT_ORG_ROLES:-0}" == "1" ]] && args+=(--grant-org-roles)
+  local d_ov="${DENY_OVERFLOW:-}" d_tkey="${DENY_OVERFLOW_TAG_KEY:-}"
+  if [[ ( -z "$d_ov" || -z "$d_tkey" ) && "${DRY_RUN:-0}" != "1" ]]; then
+    [[ -n "$CURRENT_SERVICE_ENV" ]] || load_current_service_env
+    [[ -z "$d_ov" ]] && d_ov="$(current_service_env DENY_OVERFLOW)"
+    [[ -z "$d_tkey" ]] && d_tkey="$(current_service_env DENY_OVERFLOW_TAG_KEY)"
+  fi
+  [[ -n "$d_ov" ]] && d_ov="$(_norm_bool "$d_ov" 2>/dev/null || true)"
+  [[ "$d_ov" == "true" || "$d_ov" == "false" ]] && args+=(--deny-overflow "$d_ov")
+  [[ "$d_tkey" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] && args+=(--deny-overflow-tag-key "$d_tkey")
   # The preflight must judge the SAME install: billingbudgets.googleapis.com and the billing-account grant are only
   # part of it with --spend-caps (otherwise the report claimed "handled automatically" for an API never enabled).
   [[ "${SPEND_CAPS:-false}" == "true" ]] && args+=(--spend-caps)
@@ -1482,20 +1541,33 @@ ensure_vertex_reader_org_role() {
 DENY_OVERFLOW_TAG_SHORT="gcp-ai-caps"
 TAG_BINDER_ROLE_ID="gcpAiCapsTagBinder"
 TAG_BINDER_PERMISSIONS="resourcemanager.hierarchyNodes.createTagBinding,resourcemanager.hierarchyNodes.deleteTagBinding,resourcemanager.hierarchyNodes.listTagBindings,resourcemanager.projects.get"
+resolve_deny_overflow_tag_key() {
+  local fallback_org="$1"
+  if [[ -n "${DENY_OVERFLOW_TAG_KEY:-}" && "${DENY_OVERFLOW_TAG_KEY}" == */* ]]; then
+    DENY_TAG_ORG="${DENY_OVERFLOW_TAG_KEY%%/*}"
+    DENY_TAG_SHORT="${DENY_OVERFLOW_TAG_KEY#*/}"
+  else
+    DENY_TAG_ORG="$fallback_org"
+    DENY_TAG_SHORT="$DENY_OVERFLOW_TAG_SHORT"
+  fi
+}
+
 ensure_deny_overflow_setup() {
-  local org="$1" member="$2" hub="$3" api_member="${4:-}" key="" deleted=""
+  local org="$1" member="$2" hub="$3" api_member="${4:-}" key="" deleted="" cur_perms="" perm="" needs_update=0
+  resolve_deny_overflow_tag_key "$org"
+  local tag_org="$DENY_TAG_ORG" tag_short="$DENY_TAG_SHORT"
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry-run] ensure tag key ${org}/${DENY_OVERFLOW_TAG_SHORT}, tagAdmin+tagUser on it for ${member}${api_member:+, tagViewer on it for ${api_member}}, and ${TAG_BINDER_ROLE_ID} on organization ${org} for ${member}"
+    echo "[dry-run] ensure tag key ${tag_org}/${tag_short}, tagAdmin+tagUser on it for ${member}${api_member:+, tagViewer on it for ${api_member}}, and ${TAG_BINDER_ROLE_ID} on organization ${org} for ${member}"
     return 0
   fi
-  key="$(gcloud resource-manager tags keys describe "${org}/${DENY_OVERFLOW_TAG_SHORT}" --format='value(name)' 2>/dev/null || true)"
+  key="$(gcloud resource-manager tags keys describe "${tag_org}/${tag_short}" --format='value(name)' 2>/dev/null || true)"
   if [[ -z "$key" ]]; then
-    run_quiet gcloud resource-manager tags keys create "$DENY_OVERFLOW_TAG_SHORT" --parent="organizations/${org}" \
+    run_quiet gcloud resource-manager tags keys create "$tag_short" --parent="organizations/${tag_org}" \
       --description="GCP AI Usage Caps API: scopes overflow deny rules to one project" --quiet || true
-    key="$(gcloud resource-manager tags keys describe "${org}/${DENY_OVERFLOW_TAG_SHORT}" --format='value(name)' 2>/dev/null || true)"
+    key="$(gcloud resource-manager tags keys describe "${tag_org}/${tag_short}" --format='value(name)' 2>/dev/null || true)"
   fi
   if [[ -z "$key" ]]; then
-    warn "could not create tag key ${org}/${DENY_OVERFLOW_TAG_SHORT} (needs roles/resourcemanager.tagAdmin on the organization): deny entries beyond 2,500 people per project cannot spill to the organization"
+    warn "could not create tag key ${tag_org}/${tag_short} (needs roles/resourcemanager.tagAdmin on the organization): deny entries beyond 2,500 people per project cannot spill to the organization"
     return 0
   fi
   for role in roles/resourcemanager.tagAdmin roles/resourcemanager.tagUser; do
@@ -1510,7 +1582,7 @@ ensure_deny_overflow_setup() {
   if ! probe gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org"; then
     run_quiet gcloud iam roles create "$TAG_BINDER_ROLE_ID" --organization="$org" \
       --title="GCP AI Caps tag binder" \
-      --description="Bind the gcp-ai-caps tag to managed projects and read their ancestry (GCP AI Usage Caps API)" \
+      --description="Bind the ${tag_short} tag to managed projects and read their ancestry (GCP AI Usage Caps API)" \
       --permissions="$TAG_BINDER_PERMISSIONS" --stage=GA --quiet \
       || run_quiet gcloud iam roles undelete "$TAG_BINDER_ROLE_ID" --organization="$org" --quiet \
       || { warn "could not create organization custom role ${TAG_BINDER_ROLE_ID} (needs roles/iam.organizationRoleAdmin)"; return 0; }
@@ -1518,6 +1590,20 @@ ensure_deny_overflow_setup() {
     deleted="$(gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org" --format='value(deleted)' 2>/dev/null || true)"
     if [[ "$deleted" == "True" || "$deleted" == "true" ]]; then
       run_quiet gcloud iam roles undelete "$TAG_BINDER_ROLE_ID" --organization="$org" --quiet || true
+    fi
+  fi
+  cur_perms="$(gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org" --format='value(includedPermissions)' 2>/dev/null || true)"
+  if [[ -n "$cur_perms" ]]; then
+    for perm in ${TAG_BINDER_PERMISSIONS//,/ }; do
+      if [[ ";${cur_perms//,/;};" != *";${perm};"* ]]; then
+        needs_update=1
+        break
+      fi
+    done
+    if [[ "$needs_update" == "1" ]]; then
+      run_quiet gcloud iam roles update "$TAG_BINDER_ROLE_ID" --organization="$org" \
+        --permissions="$TAG_BINDER_PERMISSIONS" --stage=GA --quiet \
+        || warn "could not update permissions on custom role ${TAG_BINDER_ROLE_ID}"
     fi
   fi
   grant_org_role "$org" "$member" "organizations/${org}/roles/${TAG_BINDER_ROLE_ID}"

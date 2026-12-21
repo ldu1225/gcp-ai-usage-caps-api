@@ -126,14 +126,15 @@ SUMMARY
   echo "       gcloud projects remove-iam-policy-binding <PROJECT> --member=serviceAccount:<SA> --role=<ROLE> --condition=None"
   echo "       # 조직 수준 (--grant-org-roles 로 부여한 경우): Deny Admin / Deny Reviewer / Organization Policy Administrator"
   local o="${org:-<ORGANIZATION_ID>}"
+  resolve_deny_overflow_tag_key "$o"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=roles/iam.denyAdmin --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/iam.denyReviewer --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/orgpolicy.policyAdmin --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=organizations/${o}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
-  echo "       # 대규모 차단 태그 키 바인딩 (${o}/${DENY_OVERFLOW_TAG_SHORT}):"
-  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagAdmin"
-  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagUser"
-  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${API_SA} --role=roles/resourcemanager.tagViewer"
+  echo "       # 대규모 차단 태그 키 바인딩 (${DENY_TAG_ORG}/${DENY_TAG_SHORT}):"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagAdmin"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagUser"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${API_SA} --role=roles/resourcemanager.tagViewer"
   if [[ "$SCOPE_TYPE" != "projects" ]]; then
     echo "       # 폴더/조직 스코프에 부여한 역할: 아래로 확인 후 회수"
     for sa in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
@@ -147,8 +148,19 @@ SUMMARY
   [[ -z "$org" ]] && echo "       (조직 ID 를 확인하지 못했습니다: gcloud projects get-ancestors ${HUB} 로 확인하세요. 조직이 없는 프로젝트라면 조직 수준 바인딩은 없습니다.)"
   cat <<SUMMARY
   5) IAM Deny 정책(차단 중인 사용자): 제거 스크립트는 차단을 풀지 않습니다. 차단을 해제하려면 삭제 전에 API(DELETE /v1/caps/...)로
-     해제하거나, 남은 정책을 직접 삭제하세요
+     해제하거나, 프로젝트·폴더·조직에 남은 정책(샤드·오버플로 포함)을 직접 삭제하세요
        gcloud iam policies list --kind=denypolicies --attachment-point=cloudresourcemanager.googleapis.com%2Fprojects%2F${HUB} --format='value(name)'
+       gcloud iam policies list --kind=denypolicies --attachment-point=cloudresourcemanager.googleapis.com%2Forganizations%2F${o} --format='value(name)'
+SUMMARY
+  for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do
+    echo "       gcloud iam policies list --kind=denypolicies --attachment-point=cloudresourcemanager.googleapis.com%2Fprojects%2F${pid} --format='value(name)'"
+  done
+  if [[ "$SCOPE_TYPE" == "folder" ]]; then
+    for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
+      echo "       gcloud iam policies list --kind=denypolicies --attachment-point=cloudresourcemanager.googleapis.com%2Ffolders%2F${sid} --format='value(name)'"
+    done
+  fi
+  cat <<SUMMARY
   6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
        gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --project=<PROJECT>
        gcloud iam roles delete ${TAG_BINDER_ROLE_ID} --organization=${o}

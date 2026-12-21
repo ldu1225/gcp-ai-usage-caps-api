@@ -492,14 +492,25 @@ def deployer_org_permission_check(run) -> list[dict]:
     needed = [("organizations/%s" % org, "%s/organizations/%s:testIamPermissions" % (CRM_V1, org),
                ["resourcemanager.organizations.getIamPolicy", "resourcemanager.organizations.setIamPolicy"],
                "roles/resourcemanager.organizationAdmin")]
-    if run.ws.get("scope_type") in ("folder", "organization"):
+    caps_cfg = (getattr(run, "cfg", None) or {}).get("caps") or {}
+    overflow_on = (getattr(run, "enforcement_backend", "iam_deny") == "iam_deny"
+                   and bool(caps_cfg.get("deny_overflow", True)))
+    need_org_role_create = (run.ws.get("scope_type") in ("folder", "organization")) or overflow_on
+    if need_org_role_create:
         needed.append(("organizations/%s" % org, "%s/organizations/%s:testIamPermissions" % (CRM_V1, org),
                        ["iam.roles.create"], "roles/iam.organizationRoleAdmin"))
-        if run.ws.get("scope_type") == "folder":
-            for sid in [str(x) for x in run.ws.get("scope_ids") or [] if config.SCOPE_ID_RE.match(str(x))][:10]:
-                needed.append(("folders/%s" % sid, "%s/folders/%s:testIamPermissions" % (CRM_V3, sid),
-                               ["resourcemanager.folders.getIamPolicy", "resourcemanager.folders.setIamPolicy"],
-                               "roles/resourcemanager.folderIamAdmin"))
+    if overflow_on:
+        raw_tkey = str(caps_cfg.get("deny_overflow_tag_key") or "").strip()
+        tag_org = (raw_tkey.split("/", 1)[0]
+                   if (raw_tkey and config.DENY_OVERFLOW_TAG_KEY_RE.fullmatch(raw_tkey)) else org)
+        needed.append(("organizations/%s" % tag_org, "%s/organizations/%s:testIamPermissions" % (CRM_V1, tag_org),
+                       ["resourcemanager.tagKeys.create", "resourcemanager.tagKeys.setIamPolicy"],
+                       "roles/resourcemanager.tagAdmin"))
+    if run.ws.get("scope_type") == "folder":
+        for sid in [str(x) for x in run.ws.get("scope_ids") or [] if config.SCOPE_ID_RE.match(str(x))][:10]:
+            needed.append(("folders/%s" % sid, "%s/folders/%s:testIamPermissions" % (CRM_V3, sid),
+                           ["resourcemanager.folders.getIamPolicy", "resourcemanager.folders.setIamPolicy"],
+                           "roles/resourcemanager.folderIamAdmin"))
     missing, cmds = [], []
     for res, url, perms, role in needed:
         try:
@@ -677,8 +688,9 @@ TAG_BINDER_PERMISSIONS_CSV = (
 
 
 def _deny_scale_remediation(org: str, key: str, enforcer_member: str, api_member: str) -> list[str]:
+    tag_org, tag_short = key.split("/", 1) if "/" in key else (org, "gcp-ai-caps")
     return [
-        "gcloud resource-manager tags keys create gcp-ai-caps --parent=organizations/%s" % org,
+        "gcloud resource-manager tags keys create %s --parent=organizations/%s" % (tag_short, tag_org),
         "gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagAdmin"
         % (key, enforcer_member),
         "gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagUser"
@@ -717,13 +729,26 @@ def deny_scale_check(run) -> list[dict]:
     if run.enforcement_backend != "iam_deny":
         return []
     title = ("대규모 차단 준비 (2,500명 초과)", "Large-scale deny readiness (more than 2,500 people)")
+    caps_cfg = run.cfg.get("caps") or {}
+    if not bool(caps_cfg.get("deny_overflow", True)):
+        return [check("enforcement.deny_scale", "enforcement", "info", *title,
+                      "DENY_OVERFLOW=false: tag-conditioned overflow is disabled; each resource can deny at most "
+                      "2,500 people at once.", docs_url=DOCS["iam_quotas"],
+                      data={"overflow_enabled": False})]
     org = run.org_of(run.hub)
     if not org:
         return [check("enforcement.deny_scale", "enforcement", "warn", *title,
                       "No organization: each project can deny at most 2,500 people at once (tag-conditioned overflow "
                       "to the organization is unavailable).", impact=["caps_enforcement"], blocking=False,
                       docs_url=DOCS["iam_quotas"])]
-    key = "%s/gcp-ai-caps" % org
+    raw_tkey = str(caps_cfg.get("deny_overflow_tag_key") or "").strip()
+    if raw_tkey and config.DENY_OVERFLOW_TAG_KEY_RE.fullmatch(raw_tkey):
+        key = raw_tkey
+        tag_org, tag_short = key.split("/", 1)
+    else:
+        tag_org, tag_short = org, "gcp-ai-caps"
+        key = "%s/%s" % (tag_org, tag_short)
+    will_grant_org = str((run.env or {}).get("CAPS_API_GRANT_ORG_ROLES") or "") == "1"
     enforcer_member = sa_member(run.enforcer_sa)
     api_member = sa_member(run.runtime_sa)
     key_doc, err = run.try_call("GET", "%s/tagKeys/namespaced" % CRM_V3,
@@ -731,16 +756,16 @@ def deny_scale_check(run) -> list[dict]:
     if err is not None and err.kind == "denied":
         # GCP CRM v3 /tagKeys/namespaced returns HTTP 403 PERMISSION_DENIED ('or it may not exist') even for Org
         # Owners when the tag key does not exist yet. Opportunistically list org tag keys to distinguish missing key
-        # (warn, auto_fixable) from a least-privilege caller lacking roles/resourcemanager.tagViewer (skip).
-        listed, lerr = _list_org_tag_keys(run, org)
+        # (warn) from a least-privilege caller lacking roles/resourcemanager.tagViewer (skip).
+        listed, lerr = _list_org_tag_keys(run, tag_org)
         if lerr is None and listed is not None:
             match = next((k for k in listed
-                          if k.get("namespacedName") == key or k.get("shortName") == "gcp-ai-caps"), None)
+                          if k.get("namespacedName") == key or k.get("shortName") == tag_short), None)
             if match is not None:
                 key_doc, err = match, None
             else:
                 err = GcpError("not_found", status=404,
-                               message="tag key %s not present in organizations/%s" % (key, org))
+                               message="tag key %s not present in organizations/%s" % (key, tag_org))
     if err is None:
         key_name = str((key_doc or {}).get("name") or "")
         # Opportunistically verify tag-key and org-level tag-binder bindings when getIamPolicy is readable (e.g.
@@ -772,7 +797,11 @@ def deny_scale_check(run) -> list[dict]:
         if org_err is None and isinstance(org_pol, dict):
             bindings_checked = True
             binder_role = "organizations/%s/roles/%s" % (org, TAG_BINDER_ROLE_ID)
-            if not (enf_org_roles & {binder_role, "roles/resourcemanager.tagUser", "roles/owner"}):
+            # roles/resourcemanager.tagUser alone lacks resourcemanager.projects.get (needed to resolve project numbers).
+            has_binding = bool(enf_org_roles & {binder_role, "roles/resourcemanager.tagUser", "roles/owner"})
+            has_proj_get = bool(enf_org_roles & {binder_role, "roles/owner", "roles/editor",
+                                                 "roles/viewer", "roles/browser"})
+            if not (has_binding and has_proj_get):
                 missing_notes.append("%s lacks %s on organizations/%s" % (run.enforcer_sa, TAG_BINDER_ROLE_ID, org))
                 cmds.append("gcloud iam roles create %s --organization=%s --title=\"GCP AI Caps tag binder\" "
                             "--permissions=%s --stage=GA" % (TAG_BINDER_ROLE_ID, org, TAG_BINDER_PERMISSIONS_CSV))
@@ -781,7 +810,7 @@ def deny_scale_check(run) -> list[dict]:
             return [check("enforcement.deny_scale", "enforcement", "warn", *title,
                           "Tag key %s exists, but overflow IAM grants are incomplete (%s): re-run the installer "
                           "with --grant-org-roles or run the commands below." % (key, "; ".join(missing_notes)),
-                          impact=["caps_enforcement"], blocking=False, auto_fixable=True,
+                          impact=["caps_enforcement"], blocking=False, auto_fixable=will_grant_org,
                           commands=list(dict.fromkeys(cmds)), docs_url=DOCS["iam_quotas"],
                           data={"tag_key": key, "tag_key_name": key_name or None,
                                 "bindings_checked": True, "missing": missing_notes})]
@@ -796,9 +825,9 @@ def deny_scale_check(run) -> list[dict]:
         return [check("enforcement.deny_scale", "enforcement", "warn", *title,
                       "Tag key %s is missing: a project can deny at most 2,500 people at once until it exists "
                       "(re-run the installer with --grant-org-roles)." % key, impact=["caps_enforcement"],
-                      blocking=False, auto_fixable=True,
+                      blocking=False, auto_fixable=will_grant_org,
                       commands=_deny_scale_remediation(org, key, enforcer_member, api_member),
-                      docs_url=DOCS["iam_quotas"])]
+                      docs_url=DOCS["iam_quotas"], data={"tag_key": key, "org_id": org})]
     grant_viewer = (
         ["gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagViewer"
          % (key, api_member)] if err.kind == "denied" else []

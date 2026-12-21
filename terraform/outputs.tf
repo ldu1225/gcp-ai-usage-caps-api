@@ -29,12 +29,22 @@ output "state_bucket" {
 }
 
 output "org_iam_commands" {
-  value = var.grant_org_roles ? [] : [
-    "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/iam.denyAdmin --condition=None",
-    "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/iam.denyReviewer --condition=None",
-    "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/orgpolicy.policyAdmin --condition=None",
-  ]
-  description = "Commands for an Organization Admin (IAM Deny v2 enforcement + model governance org policies) when grant_org_roles=false."
+  value = var.grant_org_roles ? [] : concat(
+    [
+      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/iam.denyAdmin --condition=None",
+      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/iam.denyReviewer --condition=None",
+      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/orgpolicy.policyAdmin --condition=None",
+    ],
+    var.enforcement_backend == "iam_deny" && var.deny_overflow ? [
+      "gcloud resource-manager tags keys create ${local.deny_overflow_tag_short} --parent=organizations/${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}",
+      "gcloud resource-manager tags keys add-iam-policy-binding ${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}/${local.deny_overflow_tag_short} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/resourcemanager.tagAdmin",
+      "gcloud resource-manager tags keys add-iam-policy-binding ${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}/${local.deny_overflow_tag_short} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/resourcemanager.tagUser",
+      "gcloud resource-manager tags keys add-iam-policy-binding ${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}/${local.deny_overflow_tag_short} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/resourcemanager.tagViewer",
+      "gcloud iam roles create gcpAiCapsTagBinder --organization=${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --title=\"GCP AI Caps tag binder\" --permissions=resourcemanager.hierarchyNodes.createTagBinding,resourcemanager.hierarchyNodes.deleteTagBinding,resourcemanager.hierarchyNodes.listTagBindings,resourcemanager.projects.get --stage=GA",
+      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=organizations/${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"}/roles/gcpAiCapsTagBinder --condition=None",
+    ] : []
+  )
+  description = "Commands for an Organization Admin (IAM Deny v2 enforcement, large-scale overflow tags, and model governance org policies) when grant_org_roles=false."
 }
 
 output "managed_projects" {

@@ -701,8 +701,9 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
     # can deny its own resource's capacity plus every usable ancestor's (deny_capacity.estimated_capacity).
     capacity_held = []
     if backend == "iam_deny":
-        cap_limit = int(deny_meta.get("capacity") or enforcers.DENY_PRINCIPAL_LIMIT)
-        warn_at = int(cap_limit * 0.8)
+        raw_cap = deny_meta.get("capacity")
+        cap_limit = int(raw_cap) if raw_cap is not None else enforcers.DENY_PRINCIPAL_LIMIT
+        warn_at = max(1, int(cap_limit * 0.8)) if cap_limit > 0 else 0
         cur_count = int(deny_meta.get("current_principals") or 0)
         fresh_adds = [em for em in block_list + suspend_list]
         after = max(0, cur_count - len(restore_list)) + len(fresh_adds)
@@ -2377,8 +2378,24 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
             except GcpError as err:
                 return {"backend": "notify_only", "applied": False, "error": err.kind}
         per_ap = {}
+        scope_kept: dict[str, set[str]] = {}
+        for st in usable:
+            if enforcers.attachment_project(st.attachment) is not None:
+                continue
+            m = {}
+            for uri, svcs in st.by_principal.items():
+                person = identity.person_key(uri)
+                if person in full:
+                    continue
+                if svcs:
+                    fs = frozenset(svcs)
+                    m[uri] = fs
+                    scope_kept.setdefault(uri, set()).update(fs)
+            per_ap[st.attachment] = m
         for st in usable:
             pid = enforcers.attachment_project(st.attachment)
+            if pid is None:
+                continue
             m = {}
             for uri, svcs in st.by_principal.items():
                 person = identity.person_key(uri)
@@ -2386,13 +2403,19 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
                     continue
                 if restore_projects and person in restore_projects and pid in restore_projects[person]:
                     continue
-                if svcs:
-                    m[uri] = frozenset(svcs)
+                rem = frozenset(svcs) - frozenset(scope_kept.get(uri) or ())
+                if rem:
+                    m[uri] = rem
             per_ap[st.attachment] = m
         res = enforcers.apply(ctx, enforcers.DenyState(usable, physical=deny_state.physical), {}, dry_run=False,
                               client=deny_client, per_attachment=per_ap)
-        return {"backend": "notify_only", "applied": bool(res.get("applied")), "items": res.get("items") or [],
-                "note": "Existing IAM deny entry removed (break-glass unblock in notify_only mode)."}
+        out_n = {"backend": "notify_only", "applied": bool(res.get("applied")), "items": res.get("items") or [],
+                 "note": "Existing IAM deny entry removed (break-glass unblock in notify_only mode)."}
+        if res.get("layout") is not None:
+            out_n["layout"] = res["layout"]
+        if res.get("retried_items"):
+            out_n["retried_items"] = res["retried_items"]
+        return out_n
     # If an external Cloud Run Enforcer Job is configured and no explicit direct client is injected, trigger it.
     # Explicit lifts are queued first: the job's own cycle would otherwise treat them as usage-based restores and
     # withhold them while telemetry is unhealthy (G3), leaving an unblocked person denied.
@@ -2422,6 +2445,10 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
         "items": res.get("items") or [],
         "note": "IAM Deny v2 changes propagate within ~1-2 minutes (eventually consistent).",
     }
+    if res.get("layout") is not None:
+        out["layout"] = res["layout"]
+    if res.get("retried_items"):
+        out["retried_items"] = res["retried_items"]
     unresolvable = _report_unresolvable(ctx, res, trigger="direct_change")
     if unresolvable:
         out["unresolvable_principals"] = unresolvable

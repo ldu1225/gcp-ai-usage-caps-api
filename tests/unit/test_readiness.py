@@ -1260,11 +1260,15 @@ class DenyScaleAndShardsReadinessTests(unittest.TestCase):
         report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
         c = one(report, "enforcement.deny_scale")
         self.assertEqual(c["status"], "warn")
-        self.assertTrue(c["auto_fixable"])
+        self.assertFalse(c["auto_fixable"])
         cmds = "\n".join(c["remediation"]["commands"])
         self.assertIn("tags keys create gcp-ai-caps", cmds)
         self.assertIn("roles/resourcemanager.tagViewer", cmds)
         self.assertIn("gcpAiCapsTagBinder", cmds)
+        with mock.patch.dict(os.environ, {"CAPS_API_GRANT_ORG_ROLES": "1"}):
+            c_grant = one(readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"]),
+                          "enforcement.deny_scale")
+        self.assertTrue(c_grant["auto_fixable"])
 
     def test_deny_scale_state_c_no_org_warns_non_blocking(self):
         cloud = FakeCloud()
@@ -1297,10 +1301,14 @@ class DenyScaleAndShardsReadinessTests(unittest.TestCase):
         report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
         c = one(report, "enforcement.deny_scale")
         self.assertEqual(c["status"], "warn", c)
-        self.assertTrue(c["auto_fixable"])
+        self.assertFalse(c["auto_fixable"])
         cmds = "\n".join(c["remediation"]["commands"])
         self.assertIn("tags keys create gcp-ai-caps", cmds)
         self.assertIn("roles/resourcemanager.tagViewer", cmds)
+        with mock.patch.dict(os.environ, {"CAPS_API_GRANT_ORG_ROLES": "1"}):
+            c_grant = one(readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"]),
+                          "enforcement.deny_scale")
+        self.assertTrue(c_grant["auto_fixable"])
 
     def test_deny_scale_real_gcp_403_namespaced_and_403_list_keeps_skip(self):
         # Least-privilege SA_API without tagViewer: both /tagKeys/namespaced and /tagKeys return 403 -> State D skip.
@@ -1326,11 +1334,15 @@ class DenyScaleAndShardsReadinessTests(unittest.TestCase):
         report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
         c = one(report, "enforcement.deny_scale")
         self.assertEqual(c["status"], "warn", c)
-        self.assertTrue(c["auto_fixable"])
+        self.assertFalse(c["auto_fixable"])
         cmds = "\n".join(c["remediation"]["commands"])
         self.assertIn("roles/resourcemanager.tagAdmin", cmds)
         self.assertIn("roles/resourcemanager.tagUser", cmds)
         self.assertIn("gcpAiCapsTagBinder", cmds)
+        with mock.patch.dict(os.environ, {"CAPS_API_GRANT_ORG_ROLES": "1"}):
+            c_grant = one(readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"]),
+                          "enforcement.deny_scale")
+        self.assertTrue(c_grant["auto_fixable"])
 
     def test_deny_state_checks_state_e_recognizes_managed_shards_and_project_cap(self):
         cloud = FakeCloud()

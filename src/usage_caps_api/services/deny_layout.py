@@ -39,23 +39,43 @@ DEFAULT_RESERVE = 0                     # foreign usage is learned exactly from 
 DEFAULT_SHARD_PRINCIPALS = 400          # conservative: live max was ~487 for Entra-oid style workforce subjects
 DEFAULT_SHARD_BYTES = 45000             # estimated JSON bytes per shard (live rejection started around 63-82 KB)
 MIN_SHARD_PRINCIPALS = 25
-MAX_PROJECTS_PER_CONDITION = 10
+MAX_PROJECTS_PER_CONDITION = 10         # safely below live GCP CEL limit of 13 clauses (12 '||' logical operators)
 MAX_SHARDS_PER_HOST = 60
 
-_MATCH_RE = re.compile(r"resource\.matchTag\(\s*'([^']+)'\s*,\s*'([^']+)'\s*\)")
-_HAS_RE = re.compile(r"^\s*resource\.hasTagKey\(\s*'([^']+)'\s*\)\s*$")
+_TAG_KEY_RE = re.compile(r"^[0-9]{1,30}/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?\Z")
+_TAG_VAL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?\Z")
+_MATCH_RE = re.compile(
+    r"resource\.matchTag\(\s*'([0-9]{1,30}/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)'\s*,"
+    r"\s*'([A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)'\s*\)"
+)
+_HAS_RE = re.compile(r"^\s*resource\.hasTagKey\(\s*'([0-9]{1,30}/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)'\s*\)\s*$")
 
 
 # ---------------------------------------------------------------------------
 # Conditions
 # ---------------------------------------------------------------------------
 
+def valid_tag_key(tag_key) -> bool:
+    return isinstance(tag_key, str) and bool(_TAG_KEY_RE.fullmatch(tag_key))
+
+
+def valid_tag_value(value) -> bool:
+    return isinstance(value, str) and bool(_TAG_VAL_RE.fullmatch(value))
+
+
 def condition_expression(cond, tag_key: str) -> str | None:
     if cond is None:
         return None
+    if not valid_tag_key(tag_key):
+        raise ValueError("invalid overflow tag key for CEL condition")
     if cond[0] == "tagkey":
         return "resource.hasTagKey('%s')" % tag_key
     projects = sorted(cond[1])
+    if not projects:
+        raise ValueError("empty project set for CEL condition")
+    for p in projects:
+        if not valid_tag_value(p):
+            raise ValueError("invalid project tag value for CEL condition")
     return " || ".join("resource.matchTag('%s', '%s')" % (tag_key, p) for p in projects)
 
 
@@ -71,7 +91,7 @@ def parse_condition(expression, tag_key: str):
     """Returns the condition tuple for an expression written by this module, or False when it is foreign."""
     if expression in (None, ""):
         return None
-    if not isinstance(expression, str) or not tag_key:
+    if not isinstance(expression, str) or not valid_tag_key(tag_key):
         return False
     m = _HAS_RE.match(expression)
     if m:
@@ -80,7 +100,7 @@ def parse_condition(expression, tag_key: str):
     projects = set()
     for part in parts:
         mm = _MATCH_RE.fullmatch(part)
-        if not mm or mm.group(1) != tag_key:
+        if not mm or mm.group(1) != tag_key or not valid_tag_value(mm.group(2)):
             return False
         projects.add(mm.group(2))
     return ("projects", frozenset(projects)) if projects else False
@@ -178,6 +198,7 @@ class PlanInput:
     current: dict                    # {host_ap: Host}
     capacity: dict                   # {host_ap: int} max principals our policies may use on that host
     bytes_capacity: dict | None = None  # {host_ap: int} max estimated serialized bytes our policies may use on host
+    rule_capacity: dict | None = None   # {host_ap: int} max rules our policies may use on host (<= 500 - foreign)
     tag_key: str = ""
     tagged: frozenset = frozenset()  # projects whose tag binding exists (overflow may target them)
     managed: frozenset = frozenset() # every managed project (kept for callers; overflow uses explicit matchTag only)
@@ -212,6 +233,11 @@ def plan_layout(inp: PlanInput) -> PlanResult:
             return IAM_RESOURCE_BYTES_LIMIT
         return int(inp.bytes_capacity.get(host, IAM_RESOURCE_BYTES_LIMIT))
 
+    def _rule_cap(host) -> int:
+        if inp.rule_capacity is None:
+            return IAM_RESOURCE_RULE_LIMIT
+        return int(inp.rule_capacity.get(host, IAM_RESOURCE_RULE_LIMIT))
+
     def _conds_cost(host, svcs, conds, principal) -> int:
         h_rules = hosts.get(host) or {}
         svcs_f = frozenset(svcs)
@@ -243,7 +269,15 @@ def plan_layout(inp: PlanInput) -> PlanResult:
         bcap = _byte_cap(host)
         if bcap <= 0:
             return False
+        rcap = _rule_cap(host)
+        if rcap <= 0:
+            return False
         if svcs is not None and conds:
+            h_rules = hosts.get(host) or {}
+            svcs_f = frozenset(svcs)
+            new_rules = len({(svcs_f, c) for c in conds if (svcs_f, c) not in h_rules})
+            if len(h_rules) + new_rules > rcap:
+                return False
             added = _conds_cost(host, svcs, conds, principal)
         else:
             added = 0 if principal in used.get(host, set()) else (len(principal) + 4)
@@ -265,7 +299,7 @@ def plan_layout(inp: PlanInput) -> PlanResult:
                 origin.setdefault(key, []).append(lap)
                 spilled[lap] = spilled.get(lap, 0) + 1
 
-    # 2. Overflow placement on ancestors with tag conditions (greedy cover, sticky host first).
+    # 2. Overflow placement on ancestors with tag conditions (greedy cover, sticky overflow users & sticky host first).
     subtree: dict = {}
     for proj, ancestors in inp.hierarchy.items():
         for anc in ancestors or ():
@@ -282,7 +316,11 @@ def plan_layout(inp: PlanInput) -> PlanResult:
                 cur_host_of.setdefault(p, set()).add(hap)
     tagged_set = set(inp.tagged or ())
 
-    for (p, svcs), projects in sorted(overflow.items(), key=lambda kv: kv[0][0]):
+    def _overflow_sort_key(kv):
+        (p, svcs), _projs = kv
+        return (0 if p in cur_host_of else 1, p, sorted(svcs))
+
+    for (p, svcs), projects in sorted(overflow.items(), key=_overflow_sort_key):
         uncovered = set(projects)
         if not uncovered:
             held.append((p, origin[(p, svcs)][0], []))
@@ -304,10 +342,13 @@ def plan_layout(inp: PlanInput) -> PlanResult:
                     cover = raw_cover
                     conds = (None,)
                 else:
-                    for proj in raw_cover:
+                    if not valid_tag_key(inp.tag_key):
+                        continue
+                    valid_raw = {proj for proj in raw_cover if valid_tag_value(proj)}
+                    for proj in valid_raw:
                         if proj not in tagged_set:
                             untagged.add(proj)
-                    cover = (raw_cover & tagged_set) if inp.require_tagged else raw_cover
+                    cover = (valid_raw & tagged_set) if inp.require_tagged else valid_raw
                     if not cover:
                         continue
                     ordered = sorted(cover)
@@ -342,42 +383,60 @@ def shard_ids(base_id: str, n: int) -> list:
 
 
 def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str,
-              max_principals: int = DEFAULT_SHARD_PRINCIPALS, max_bytes: int = DEFAULT_SHARD_BYTES) -> dict:
+              max_principals: int = DEFAULT_SHARD_PRINCIPALS, max_bytes: int = DEFAULT_SHARD_BYTES,
+              max_rules: int = IAM_RESOURCE_RULE_LIMIT, unpacked: list | None = None) -> dict:
     """{policy_id: {(svcs, cond): set(principals)}} for one host. Empty shards are returned as {} (to delete).
 
     IAM counts principals once per POLICY (verified live: the same 200 people in 3 rules of one policy count 200) but
     again in every other policy of the resource. So all rule entries of one person always go to the SAME shard, and a
-    person stays in the shard that already holds them while it fits (fewer writes, no double counting)."""
+    person stays in the shard that already holds them while it fits (fewer writes, no double counting).
+    Pending people are grouped by rule signature and prefer shards that already contain their rule keys so shared
+    rules are not duplicated across shards, while strictly obeying max_principals, max_bytes, max_rules, and
+    MAX_SHARDS_PER_HOST."""
     max_principals = max(MIN_SHARD_PRINCIPALS, int(max_principals))
+    max_rules = max(0, int(max_rules))
     cur_shards = dict((current.shards if current is not None else {}) or {})
     out: dict = {pid: {} for pid in cur_shards}
     load: dict = {pid: [set(), 0] for pid in cur_shards}   # [principals, estimated bytes]
+    total_rules = 0
 
     by_person: dict = {}
     for key, ps in desired.items():
         for principal in ps:
             by_person.setdefault(principal, set()).add(key)
 
+    def new_rules_for(pid, keys) -> int:
+        cur_map = out.get(pid) or {}
+        return sum(1 for key in keys if key not in cur_map)
+
     def cost(pid, principal, keys) -> int:
         b = 0
+        cur_map = out.get(pid) or {}
         for key in keys:
             b += len(principal) + 4
-            if key not in out.get(pid, {}):
+            if key not in cur_map:
                 b += estimate_rule_bytes(key[0], key[1], (), tag_key)
         return b
 
     def fits(pid, principal, keys) -> bool:
         ps, b = load[pid]
         newp = 0 if principal in ps else 1
-        return len(ps) + newp <= max_principals and b + cost(pid, principal, keys) <= max_bytes
+        nr = new_rules_for(pid, keys)
+        return (len(ps) + newp <= max_principals
+                and b + cost(pid, principal, keys) <= max_bytes
+                and total_rules + nr <= max_rules)
 
     def place(pid, principal, keys):
+        nonlocal total_rules
         if pid not in out:
             out[pid] = {}
             load[pid] = [set(), 0]
         load[pid][1] += cost(pid, principal, keys)
         for key in keys:
-            out[pid].setdefault(key, set()).add(principal)
+            if key not in out[pid]:
+                out[pid][key] = set()
+                total_rules += 1
+            out[pid][key].add(principal)
         load[pid][0].add(principal)
 
     pending = []
@@ -392,23 +451,38 @@ def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str
             place(home, principal, keys)
         else:
             pending.append(principal)
+
+    # Group pending people by their exact rule signature so identical (svcs, cond) rules land in the same shard.
+    def _sig(principal):
+        return (tuple(sorted((tuple(sorted(k[0])), repr(k[1])) for k in by_person[principal])), principal)
+
     ids = shard_ids(base_id, MAX_SHARDS_PER_HOST)
-    for principal in pending:
+    id_rank = {pid: idx for idx, pid in enumerate(ids)}
+    for principal in sorted(pending, key=_sig):
         keys = by_person[principal]
         target = None
+        best_score = None
         for pid in ids:
             if pid in out and fits(pid, principal, keys):
-                target = pid
-                break
-        if target is None:
-            for pid in ids:
-                if pid not in out:
-                    out[pid] = {}
-                    load[pid] = [set(), 0]
+                # Prefer existing shards that already hold these rule keys (minimizing cross-shard rule duplication).
+                score = (new_rules_for(pid, keys), id_rank[pid])
+                if best_score is None or score < best_score:
+                    best_score = score
                     target = pid
-                    break
         if target is None:
-            raise ValueError("deny layout exceeds %d shards per resource" % MAX_SHARDS_PER_HOST)
+            empty_cost = sum(len(principal) + 4 + estimate_rule_bytes(k[0], k[1], (), tag_key) for k in keys)
+            if 1 <= max_principals and empty_cost <= max_bytes and total_rules + len(keys) <= max_rules:
+                for pid in ids:
+                    if pid not in out:
+                        out[pid] = {}
+                        load[pid] = [set(), 0]
+                        target = pid
+                        break
+        if target is None:
+            if unpacked is not None:
+                unpacked.append((principal, sorted(keys, key=lambda k: (sorted(k[0]), repr(k[1])))))
+                continue
+            raise ValueError("deny layout exceeds %d shards or rule/byte budget per resource" % MAX_SHARDS_PER_HOST)
         place(target, principal, keys)
     return out
 

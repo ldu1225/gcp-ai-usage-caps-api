@@ -2,7 +2,7 @@
 no current record justifies (orphans left by concurrent Enforcer runs), concurrent runs are single-flight (lease with
 coalesced reruns), writes retry 412 / 429 with a live re-read, and status reports an honest 'restoring' state.
 
-Live repro (duleetest, deny_attachment=auto with an organization): project-scoped group block -> unblock -> user
+Live repro (hub-proj, deny_attachment=auto with an organization): project-scoped group block -> unblock -> user
 block -> unblock, several Enforcer Job executions at once. Two deny rules survived in projects/<p> policy
 gcp-ai-caps-managed while every status said active/none, and POST /v1/caps/enforce planned restore=[] because the
 project attachment point was never read again.

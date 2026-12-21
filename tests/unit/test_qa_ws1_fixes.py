@@ -23,7 +23,7 @@ from usage_caps_api.tokengcp import StaticTokenGcp
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 HUB = "hub-proj"
 SPOKE = "spoke-proj"
-ORG = "218141629506"
+ORG = "123456789012"
 
 
 def _ctx(app):

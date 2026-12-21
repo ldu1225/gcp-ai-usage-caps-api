@@ -153,14 +153,22 @@ fi
 log "4/9 Organization roles (IAM Deny v2 + model governance org policies)"
 ORG_ROLES_PENDING=0
 ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
+[[ -n "${DENY_OVERFLOW:-}" ]] && DENY_OVERFLOW="$(_norm_bool "$DENY_OVERFLOW" 2>/dev/null || printf '%s' "$DENY_OVERFLOW")"
+OVERFLOW_SETUP_ACTIVE=0
+[[ "$ENFORCEMENT_BACKEND" == "iam_deny" && "${DENY_OVERFLOW:-true}" != "false" ]] && OVERFLOW_SETUP_ACTIVE=1
+resolve_deny_overflow_tag_key "${ORG_ID:-ORGANIZATION_ID}"
 if [[ "$GRANT_ORG_ROLES" == "1" && -n "$ORG_ID" ]]; then
   for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "$ORG_ID" "${pair%%|*}" "${pair#*|}"; done
-  ensure_deny_overflow_setup "$ORG_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+  if [[ "$OVERFLOW_SETUP_ACTIVE" == "1" ]]; then
+    ensure_deny_overflow_setup "$ORG_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+  fi
 elif [[ "$DRY_RUN" == "1" && -z "$ORG_ID" && -z "${PREFLIGHT_OVERALL:-}" ]]; then
   if [[ "$GRANT_ORG_ROLES" == "1" ]]; then
     info "organization ID could not be resolved offline during --dry-run (pass --org-id ID to preview exact ID):"
     for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "ORGANIZATION_ID" "${pair%%|*}" "${pair#*|}"; done
-    ensure_deny_overflow_setup "ORGANIZATION_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+    if [[ "$OVERFLOW_SETUP_ACTIVE" == "1" ]]; then
+      ensure_deny_overflow_setup "ORGANIZATION_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+    fi
   else
     info "organization ID not resolved during --dry-run (pass --org-id ID to preview exact org-role commands)."
   fi
@@ -174,13 +182,15 @@ else
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
     info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
   done
-  info "  # more than 2,500 people per project (tag-conditioned overflow to the organization):"
-  info "  gcloud resource-manager tags keys create ${DENY_OVERFLOW_TAG_SHORT} --parent=organizations/${ORG_ID:-ORGANIZATION_ID}"
-  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
-  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
-  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
-  info "  gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID:-ORGANIZATION_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
-  info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID:-ORGANIZATION_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
+  if [[ "$OVERFLOW_SETUP_ACTIVE" == "1" ]]; then
+    info "  # more than 2,500 people per project (tag-conditioned overflow to the organization):"
+    info "  gcloud resource-manager tags keys create ${DENY_TAG_SHORT} --parent=organizations/${DENY_TAG_ORG}"
+    info "  gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
+    info "  gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
+    info "  gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
+    info "  gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID:-ORGANIZATION_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
+    info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID:-ORGANIZATION_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
+  fi
 fi
 if [[ "$SPEND_CAPS" == "true" && -n "$BILLING_ACCOUNT" ]]; then
   grant_billing_account_role "$BILLING_ACCOUNT" "$API_MEMBER" "roles/billing.costsManager" || true
@@ -327,7 +337,9 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 # Optional v1.2 runtime settings (costs = log token counts x Cloud Billing Catalog SKU prices; no billing export).
 for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS \
            LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT \
-           SERVICE_ACCOUNT_SUBJECTS OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE; do
+           SERVICE_ACCOUNT_SUBJECTS OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE \
+           DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES \
+           DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
   if [[ -n "${!var:-}" ]]; then ENV_PAIRS+=("${var}=${!var// /}"); fi
 done
 ENV_VARS="^|^$(IFS='|'; echo "${ENV_PAIRS[*]}")"
@@ -564,13 +576,15 @@ if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
     echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
   done
-  echo "      # more than 2,500 people per project (tag-conditioned overflow to the organization):"
-  echo "      gcloud resource-manager tags keys create ${DENY_OVERFLOW_TAG_SHORT} --parent=organizations/${ORG_ID}"
-  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
-  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
-  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
-  echo "      gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
-  echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
+  if [[ "$OVERFLOW_SETUP_ACTIVE" == "1" ]]; then
+    echo "      # more than 2,500 people per project (tag-conditioned overflow to the organization):"
+    echo "      gcloud resource-manager tags keys create ${DENY_TAG_SHORT} --parent=organizations/${DENY_TAG_ORG}"
+    echo "      gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
+    echo "      gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
+    echo "      gcloud resource-manager tags keys add-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
+    echo "      gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
+    echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
+  fi
   echo "    확인(verify): gcloud organizations get-iam-policy ${ORG_ID} --flatten='bindings[].members' --filter='bindings.members:ai-usage-caps' --format='table(bindings.role,bindings.members)'"
   echo ""
 fi

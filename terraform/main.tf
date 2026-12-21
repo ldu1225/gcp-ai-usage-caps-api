@@ -198,6 +198,13 @@ locals {
   vertex_logging_reader_role_id = "gcpAiCapsVertexLoggingReader"
   vertex_reader_projects        = var.create_vertex_logging_reader_role ? toset(concat([var.project_id], var.grant_managed_roles ? local.managed_projects : [])) : toset([])
 
+  deny_overflow_active       = var.grant_org_roles && var.organization_id != "" && var.enforcement_backend == "iam_deny" && var.deny_overflow
+  deny_overflow_tag_parts    = var.deny_overflow_tag_key != "" ? split("/", var.deny_overflow_tag_key) : []
+  deny_overflow_tag_org      = length(local.deny_overflow_tag_parts) == 2 ? local.deny_overflow_tag_parts[0] : var.organization_id
+  deny_overflow_tag_short    = length(local.deny_overflow_tag_parts) == 2 ? local.deny_overflow_tag_parts[1] : "gcp-ai-caps"
+  deny_overflow_tag_key_name = var.create_deny_overflow_tag_key ? (length(google_tags_tag_key.deny_overflow) > 0 ? google_tags_tag_key.deny_overflow[0].name : "") : (var.existing_deny_overflow_tag_key != "" ? trimprefix(var.existing_deny_overflow_tag_key, "tagKeys/") : (length(data.google_tags_tag_key.existing_deny_overflow) > 0 ? data.google_tags_tag_key.existing_deny_overflow[0].name : ""))
+  tag_binder_role_name       = var.create_tag_binder_role ? (length(google_organization_iam_custom_role.tag_binder) > 0 ? google_organization_iam_custom_role.tag_binder[0].name : "") : "organizations/${var.organization_id}/roles/gcpAiCapsTagBinder"
+
   common_env = {
     HOST                           = "0.0.0.0"
     PROJECT_ID                     = var.project_id
@@ -226,6 +233,12 @@ locals {
     ENFORCEMENT_MODE               = var.enforcement_mode
     DENY_ATTACHMENT                = var.deny_attachment
     DENY_POLICY_ID                 = var.deny_policy_id
+    DENY_OVERFLOW                  = var.deny_overflow ? "true" : "false"
+    DENY_OVERFLOW_TAG_KEY          = var.deny_overflow_tag_key
+    DENY_SHARD_PRINCIPALS          = tostring(var.deny_shard_principals)
+    DENY_SHARD_BYTES               = tostring(var.deny_shard_bytes)
+    DENY_RESOURCE_BYTES            = tostring(var.deny_resource_bytes)
+    DENY_CAPACITY_RESERVE          = tostring(var.deny_capacity_reserve)
     ENFORCEMENT_JOB                = local.enforcer_job_ref
     USAGE_EVENTS_TOPIC             = var.realtime_enforcement ? local.usage_topic_name : ""
     USAGE_EVENTS_SUBSCRIPTION      = var.realtime_enforcement ? local.usage_sub_ref : ""
@@ -339,45 +352,57 @@ resource "google_organization_iam_member" "org_roles" {
 # Enforcer shards policies and spills extra people to the organization in rules conditioned on this tag
 # (<org>/gcp-ai-caps=<project>), so they are denied only in their own project.
 resource "google_tags_tag_key" "deny_overflow" {
-  count       = var.grant_org_roles && var.organization_id != "" ? 1 : 0
-  parent      = "organizations/${var.organization_id}"
-  short_name  = "gcp-ai-caps"
+  count       = local.deny_overflow_active && var.create_deny_overflow_tag_key ? 1 : 0
+  parent      = "organizations/${local.deny_overflow_tag_org}"
+  short_name  = local.deny_overflow_tag_short
   description = "GCP AI Usage Caps API: scopes overflow deny rules to one project"
+  depends_on  = [google_project_service.apis]
+}
+
+data "google_tags_tag_key" "existing_deny_overflow" {
+  count      = local.deny_overflow_active && !var.create_deny_overflow_tag_key && var.existing_deny_overflow_tag_key == "" ? 1 : 0
+  parent     = "organizations/${local.deny_overflow_tag_org}"
+  short_name = local.deny_overflow_tag_short
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_tags_tag_key_iam_member" "deny_overflow_enforcer" {
-  for_each = var.grant_org_roles && var.organization_id != "" ? toset(["roles/resourcemanager.tagAdmin", "roles/resourcemanager.tagUser"]) : toset([])
-  tag_key  = google_tags_tag_key.deny_overflow[0].name
-  role     = each.value
-  member   = local.enforcer_sa_member
+  for_each   = local.deny_overflow_active ? toset(["roles/resourcemanager.tagAdmin", "roles/resourcemanager.tagUser"]) : toset([])
+  tag_key    = local.deny_overflow_tag_key_name
+  role       = each.value
+  member     = local.enforcer_sa_member
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_tags_tag_key_iam_member" "deny_overflow_api" {
-  count   = var.grant_org_roles && var.organization_id != "" ? 1 : 0
-  tag_key = google_tags_tag_key.deny_overflow[0].name
-  role    = "roles/resourcemanager.tagViewer"
-  member  = local.api_sa_member
+  count      = local.deny_overflow_active ? 1 : 0
+  tag_key    = local.deny_overflow_tag_key_name
+  role       = "roles/resourcemanager.tagViewer"
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_organization_iam_custom_role" "tag_binder" {
-  count       = var.grant_org_roles && var.organization_id != "" ? 1 : 0
+  count       = local.deny_overflow_active && var.create_tag_binder_role ? 1 : 0
   org_id      = var.organization_id
   role_id     = "gcpAiCapsTagBinder"
   title       = "GCP AI Caps tag binder"
-  description = "Bind the gcp-ai-caps tag to managed projects and read their ancestry (GCP AI Usage Caps API)"
+  description = "Bind the ${local.deny_overflow_tag_short} tag to managed projects and read their ancestry (GCP AI Usage Caps API)"
   permissions = [
     "resourcemanager.hierarchyNodes.createTagBinding",
     "resourcemanager.hierarchyNodes.deleteTagBinding",
     "resourcemanager.hierarchyNodes.listTagBindings",
     "resourcemanager.projects.get",
   ]
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_organization_iam_member" "tag_binder" {
-  count  = var.grant_org_roles && var.organization_id != "" ? 1 : 0
-  org_id = var.organization_id
-  role   = google_organization_iam_custom_role.tag_binder[0].name
-  member = local.enforcer_sa_member
+  count      = local.deny_overflow_active ? 1 : 0
+  org_id     = var.organization_id
+  role       = local.tag_binder_role_name
+  member     = local.enforcer_sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # Optional Billing Account role for project-level Cloud Billing hard spend caps (requires roles/billing.admin)

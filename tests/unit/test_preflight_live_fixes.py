@@ -122,12 +122,12 @@ class OrgPermissionGuideTest(tph.EngineCase):
 
     def test_guidance_names_the_organization_administrator_and_no_placeholder(self):
         c = {"id": "iam.deployer.org_permissions", "detail": "d", "title_ko": "t",
-             "data": {"identity": "serviceAccount:inst@p.iam.gserviceaccount.com", "org_id": "218141629506"}}
-        guide = install_guide.guide_for_check(c, "organizations/218141629506", {}, "ko")
+             "data": {"identity": "serviceAccount:inst@p.iam.gserviceaccount.com", "org_id": "123456789012"}}
+        guide = install_guide.guide_for_check(c, "organizations/123456789012", {}, "ko")
         text = "\n".join([guide["cause"], guide["impact"]] + guide["actions"] + guide["verify"])
         self.assertEqual(guide["owner_label"], "조직 관리자")
         self.assertIn("--grant-org-roles 를 빼고", text)
-        self.assertIn("gcloud organizations get-iam-policy 218141629506", text)
+        self.assertIn("gcloud organizations get-iam-policy 123456789012", text)
         self.assertIn("serviceAccount:inst@p.iam.gserviceaccount.com", text)
         # The live output had a project binding command with the organization id, roles/owner and <ACCOUNT>.
         self.assertNotIn("gcloud projects add-iam-policy-binding", text)

@@ -488,6 +488,21 @@ CATALOG = {
         "actions": ["# 위 메시지대로 인자를 고친 뒤 다시 실행 (도움말: scripts/install.sh --help)"],
         "verify": ["# 같은 명령에 --preflight-only 를 붙여 점검"],
     },
+    "deny_scale_not_ready": {
+        "title": ("대규모 차단 준비 미완료 (2,500명 초과 오버플로)", "Large-scale deny overflow not configured"),
+        "cause": ("조직 태그 키({tag_key}) 또는 대규모 차단용 태그 바인딩 권한(tagAdmin/tagUser/tagViewer, gcpAiCapsTagBinder)이 "
+                  "준비되지 않아 프로젝트당 2,500명을 넘는 사용자 차단이 상위 폴더·조직으로 자동 확장되지 않습니다.",
+                  "The organization tag key ({tag_key}) or overflow IAM grants (tagAdmin/tagUser/tagViewer, "
+                  "gcpAiCapsTagBinder) are missing, so blocks beyond 2,500 people per project cannot overflow to "
+                  "folders or the organization."),
+        "impact": ("프로젝트당 최대 2,500명(또는 ~300 KiB)까지는 정상 동작하지만, 그 이상은 오버플로가 보류됩니다.",
+                   "Enforcement works up to 2,500 principals (~300 KiB) per resource; overflow beyond that is held."),
+        "owner": "org_admin",
+        "actions": [
+            "# 조직 관리자: --grant-org-roles 로 설치를 다시 실행하거나, 사전 점검 출력의 태그 키 생성·IAM 부여 명령을 실행하세요.",
+        ],
+        "verify": ["gcloud resource-manager tags keys describe {tag_key} --format='value(name)'"],
+    },
     "preflight_check_failed": {
         "title": ("사전 점검 실패 항목", "Preflight check failed"),
         "cause": ("{message}", "{message}"),
@@ -526,6 +541,7 @@ CHECK_MAP = [
     ("orgpolicy.cloudbuild.allowedWorkerPools", "build_pool_denied"),
     ("orgpolicy.", "org_policy_denied"),
     ("vpcsc.", "vpcsc_perimeter"),
+    ("enforcement.deny_scale", "deny_scale_not_ready"),
     ("iam.deployer.org_permissions", "caller_missing_org_roles"),
     ("iam.deployer", "caller_missing_roles"),
     ("iam.", "permission_denied"),
@@ -567,6 +583,8 @@ def params_from_check(c: dict, pid: str) -> dict:
         params["member"] = str(data["identity"])
     if data.get("org_id"):
         params["org_id"] = str(data["org_id"])
+    if data.get("tag_key"):
+        params["tag_key"] = str(data["tag_key"])
     if data.get("denied_required"):
         params["apis"] = " ".join(str(a) for a in data["denied_required"])
     if data.get("services"):

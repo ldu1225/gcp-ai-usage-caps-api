@@ -89,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quota-contact-email", default=None,
                    help="QUOTA_CONTACT_EMAIL the deployment will use (given or kept from the running service)")
     p.add_argument("--deny-attachment", choices=("projects", "scope", "auto"), default=None)
+    p.add_argument("--deny-overflow", choices=("true", "false"), default=None)
+    p.add_argument("--deny-overflow-tag-key", default=None)
     p.add_argument("--enforcement-backend", choices=config.ENFORCEMENT_BACKENDS, default=None)
     p.add_argument("--discovery-locations", default="", help="extra Discovery Engine locations (comma-separated)")
     p.add_argument("--config", default=None, help="optional YAML config file merged over the defaults")
@@ -156,6 +158,12 @@ def build_config(args) -> dict:
         hub["org_id"] = args.org_id.strip()
     if args.deny_attachment:
         caps["deny_attachment"] = args.deny_attachment
+    deny_ov = getattr(args, "deny_overflow", None) or os.environ.get("DENY_OVERFLOW")
+    if deny_ov not in (None, ""):
+        caps["deny_overflow"] = config._parse_bool(deny_ov)  # pylint: disable=protected-access
+    deny_tkey = (getattr(args, "deny_overflow_tag_key", None) or os.environ.get("DENY_OVERFLOW_TAG_KEY") or "").strip()
+    if deny_tkey:
+        caps["deny_overflow_tag_key"] = deny_tkey
     if args.enforcement_backend:
         caps["enforcement_backend"] = args.enforcement_backend
     if getattr(args, "spend_caps", False):

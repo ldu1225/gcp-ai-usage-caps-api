@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.8.2] - 2026-12-21
+*무자비 버그 제로 7-Gate 레드팀 감사 · 18,300회 상태기계 카오스 퍼징 · 4단 중첩 폴더 실환경 검증 하드닝*
+
+- **보안·입력 검증 하드닝 (`config.py`, `deny_layout.py`, `enforcers.py`)**:
+  - `config.finalize()`·`tag_key()`·`condition_expression()`·`parse_condition()`에 엄격한 정규식 검증을 적용해 YAML 기반 `deny_overflow_tag_key` CEL 인젝션을 원천 차단.
+  - 실환경 프로브로 확정된 GCP 정책 ID 최대 63자 제약에 맞춰 기본 `DENY_POLICY_ID` 상한을 59자(`-s1..s60` 포함 63자 이내)로 제한하고 `gcp-ai-caps-project-cap` 충돌을 거부. (GCP CEL `matchTag` OR 최대 13개/12연산자 실측 확인, 기본 10개 안전 범위 유지.)
+- **Make-Before-Break · 카오스 복원력 · 500규칙/폴더 이동 정합성 (`deny_capacity.py`, `deny_layout.py`, `enforcers.py`, `caps.py`)**:
+  - `(principal, service, project)` 단위의 다단계 위상 Make-Before-Break 실행기(동일 호스트 축소-후-확장 순차 실행, 3단계 데드락 브레이커, 미완료 LRO `pending` 및 보류 제거 `status="deferred"` 처리, 레거시 다중 부착점 2-Wave MBB)로 18,300회 중간 쓰기에서 차단 공백 0건 달성.
+  - 일시적 상위 폴더/조직 `503` 발생 시 하위 건강한 프로젝트 정책을 삭제하지 않고 `protected_aps`/`preserved_rules`로 fail-closed 보호하며, 하향·상향 넘침 호스트 읽기 오류를 모두 부모 스코프 상태로 전파.
+  - `DELETE` `status="pending"` 시 원장에서 조기 제거하지 않고 `applied`만 확정해 고아 샤드 방지; 크래시 유령 샤드 자동 정리; 409 충돌 재시도 시 `parse_shard`로 고객 소유 정책 덮어쓰기 차단; `GET /denypolicies` 일시 429 시 전역 `learned.resource_bytes` 오염 방지; 429와 비-429 재시도 카운터 분리; 쓰기 클라이언트(`read_only=False`) `fresh=True` 조회 시 쿼터 압박 캐시 우회 보장.
+  - `IAM_RESOURCE_RULE_LIMIT(500)`을 `plan_layout`·`pack_host`·`rule_capacity_for`에 통합 적용(외부 정책 규칙 수 차감), 폴더 이동(`F1 -> F2`) 시 `HIERARCHY_TTL=15분` 및 `allowed_hosts(include_recorded=True)`로 이전 폴더 고아 정책 자동 정리, `scope`/`auto` 조건부 base 정책 추적 유지, `_logical_view`에서 프로젝트 조건부 넘침과 조직 전체 규칙 엄격 분리, G6 `capacity == 0` falsy 버그 수정, `apply_project_cap` 429 백오프 보강, 직접 차단 응답에 `layout`/`retried_items` 포함.
+- **설치기 업그레이드 보존 · Terraform 실환경 정합성 (`common.sh`, `deploy.sh`, `teardown.sh`, `readiness_iam.py`, `terraform/*`)**:
+  - `deploy.sh` 업그레이드 재실행 시 7개 `DENY_*` 환경변수(`DENY_POLICY_ID`, `DENY_OVERFLOW`, `DENY_OVERFLOW_TAG_KEY`, `DENY_SHARD_PRINCIPALS`, `DENY_SHARD_BYTES`, `DENY_RESOURCE_BYTES`, `DENY_CAPACITY_RESERVE`) 보존·정규화(`_norm_bool`) 및 API·Enforcer 양쪽 전달 보장; `DENY_OVERFLOW=false` 및 커스텀 태그 키 존중; `gcpAiCapsTagBinder` 권한 업그레이드; `teardown.sh` 넘침 상위 호스트 조회.
+  - Terraform에 6개 `deny_*` 변수·`deny_policy_id` 검증·기존 태그 키/커스텀 역할 재사용 토글(`create_deny_overflow_tag_key`, `existing_deny_overflow_tag_key`, `create_tag_binder_role`)·`depends_on`·`outputs.tf` 수동 명령 6종 완비.
+- **검증 (Zero-Mercy 7-Gate 전 게이트 통과)**:
+  - 단위 테스트 **776/776 PASS** (`RandomizedStateMachineInvariantTests` CI 영구 편입, `terraform validate` 통과, 테스트 내 실제 GCP ID 0건, 공식 문서 이모지 0건).
+  - 상태기계 카오스 퍼징: **124개 시드 · 1,490회 전이 · 18,300회 중간 IAM 쓰기 + `T1..T8l` = 6대 절대 불변 조건 위반 0건**.
+  - 2차 실환경 검증 (`R2-LIVE-1..8`, 첫 시도 **8/8 PASS · 라이브 버그 0건**): 10/12-clause CEL 청킹, **4단 중첩 폴더(`Org -> F_PARENT -> F_CHILD -> P_DEEP`) 4계층 캐스케이드**, `gcp-ai-caps-project-cap` 공존, 넘침 부분 서비스 해제, 동일인 2개 프로젝트 서로 다른 서비스 넘침, v1.7.2 레거시->2,506->축소->전체 해제, `preflight.sh`·`deploy.sh` 환경변수 보존·실제 `terraform apply`/`destroy`, 테스트 한정 클린업 잔여 0건·묘비 0건 확인.
+
 ## [1.8.1] - 2026-12-21
 *대규모 IAM Deny 실환경 전수 검증 하드닝 (34/34 무워크어라운드 실증, 리소스당 300 KiB 총 바이트 한도 대응, CRM v3 403 수정, PoLP·레거시 승격·Make-Before-Break 보강)*
 

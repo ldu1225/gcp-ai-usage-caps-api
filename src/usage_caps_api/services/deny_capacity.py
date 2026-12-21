@@ -33,7 +33,7 @@ LOG = logging.getLogger("usage_caps_api.deny_capacity")
 LAYOUT_DOC = "deny_layout"
 CRM_V1 = "https://cloudresourcemanager.googleapis.com/v1"
 CRM_V3 = "https://cloudresourcemanager.googleapis.com/v3"
-HIERARCHY_TTL = 24 * 3600
+HIERARCHY_TTL = 15 * 60
 TAG_TTL = 6 * 3600
 TAG_KEY_SHORT = "gcp-ai-caps"
 RATE_LIMIT_ATTEMPTS = 10
@@ -41,6 +41,7 @@ MAX_APPLY_ATTEMPTS = 5
 _LIMIT_RE = re.compile(r"Maximum principals:\s*([0-9,]+)\.\s*Principals after proposed change:\s*([0-9,]+)", re.I)
 _TAG_VALUE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 _FOREIGN_PID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_LEGACY_MAX_RULES = 7
 
 
 # ---------------------------------------------------------------------------
@@ -77,9 +78,13 @@ def tag_key(ctx) -> str:
     from . import enforcers
     raw = str(_caps_cfg(ctx).get("deny_overflow_tag_key") or "").strip()
     if raw:
-        return raw
+        if config.DENY_OVERFLOW_TAG_KEY_RE.fullmatch(raw):
+            return raw
+        LOG.warning("Ignoring invalid deny_overflow_tag_key (expected <org_id>/<tag_short_name>)")
+        return ""
     org = enforcers.configured_org_id(getattr(ctx, "config", None) or {})
-    return "%s/%s" % (org, TAG_KEY_SHORT) if org else ""
+    candidate = "%s/%s" % (org, TAG_KEY_SHORT) if org else ""
+    return candidate if (candidate and config.DENY_OVERFLOW_TAG_KEY_RE.fullmatch(candidate)) else ""
 
 
 def _overflow_flag(ctx) -> bool:
@@ -124,6 +129,12 @@ def bytes_capacity_for(ctx, ap: str, doc: dict | None = None) -> int:
     doc = layout_doc(ctx) if doc is None else doc
     foreign_b = int((doc.get("foreign_bytes") or {}).get(ap) or 0)
     return max(0, resource_bytes_limit(ctx, doc) - foreign_b)
+
+
+def rule_capacity_for(ctx, ap: str, doc: dict | None = None) -> int:
+    doc = layout_doc(ctx) if doc is None else doc
+    foreign_r = int((doc.get("foreign_rules") or {}).get(ap) or 0)
+    return max(0, dl.IAM_RESOURCE_RULE_LIMIT - foreign_r)
 
 
 def ledger_active(ctx, doc: dict | None = None) -> bool:
@@ -205,7 +216,13 @@ def read_host(ctx, client, ap: str, base_pid: str, extra_ids, *, fresh: bool = F
 
 
 def _logical_view(ap: str, physical: dict, hierarchy: dict, scope_targets: dict) -> dict:
-    """{principal: services} effective at one logical attachment point."""
+    """{principal: services} effective at one logical attachment point.
+
+    For a project attachment point (`pid is not None`), returns:
+      (a) rules attached to `project_ap` itself, plus
+      (b) ONLY project-conditioned overflow rules (`cond is not None` covering `pid`) on ancestors — NEVER
+          unconditional org/folder-wide scope rules (`cond is None`). This keeps `services_at(project_ap)`
+          consistent whether `hierarchy` is empty or populated and prevents copying org rules onto child projects."""
     from . import enforcers
     pid = enforcers.attachment_project(ap)
     out: dict = {}
@@ -215,7 +232,10 @@ def _logical_view(ap: str, physical: dict, hierarchy: dict, scope_targets: dict)
             if host is None or host.error or host.foreign:
                 continue
             for p, svcs, cond in host.entries():
-                if dl._covers(cond, pid, hap == ap):  # pylint: disable=protected-access
+                if hap == ap:
+                    if dl._covers(cond, pid, True):  # pylint: disable=protected-access
+                        out[p] = frozenset(out.get(p, frozenset()) | svcs)
+                elif cond is not None and dl._covers(cond, pid, False):  # pylint: disable=protected-access
                     out[p] = frozenset(out.get(p, frozenset()) | svcs)
         return out
     host = physical.get(ap)
@@ -289,6 +309,8 @@ def rebuild(ctx, state, physical: dict, doc: dict | None = None):
     aps = [st.attachment for st in state.attachments]
     targets = scope_targets(ctx, aps, hierarchy)
     atts = []
+    recorded_hosts = set(doc.get("hosts") or ()) | set((doc.get("shards") or {}).keys())
+    org_ap = enforcers.org_attachment(enforcers.configured_org_id(ctx.config))
     for st in state.attachments:
         host = physical.get(st.attachment)
         if st.error is not None or host is None:
@@ -296,10 +318,27 @@ def rebuild(ctx, state, physical: dict, doc: dict | None = None):
             continue
         err = host.error
         pid = enforcers.attachment_project(st.attachment)
-        for hap in (hierarchy.get(pid) or ()) if pid else ():
-            h = physical.get(hap)
-            if h is not None and h.error and not err:
-                err = h.error
+        if pid:
+            for hap in (hierarchy.get(pid) or ()):
+                h = physical.get(hap)
+                if h is not None and h.error and not err:
+                    err = h.error
+        else:
+            # Scope point (org/folder): propagate errors from any recorded related overflow host (both downward
+            # project/child-folder hosts AND upward ancestor overflow hosts in `doc["hosts"]`/`doc["shards"]`)
+            # so unreadable overflow hosts are never silently skipped during status/clear/reconcile.
+            tprojs = targets.get(st.attachment) or frozenset()
+            related_aps = {enforcers.project_attachment(tp) for tp in tprojs if enforcers.project_attachment(tp)}
+            for tp in tprojs:
+                ancs = hierarchy.get(tp) or ()
+                if st.attachment in ancs or (org_ap and st.attachment == org_ap):
+                    related_aps.update(ancs)
+            for hap in sorted(related_aps & recorded_hosts):
+                if hap == st.attachment:
+                    continue
+                h = physical.get(hap)
+                if h is not None and h.error and not err:
+                    err = h.error
         foreign = bool(host.foreign)
         base_sh = host.shards.get(enforcers.policy_id(ctx.config))
         view = _logical_view(st.attachment, physical, hierarchy, targets)
@@ -310,8 +349,11 @@ def rebuild(ctx, state, physical: dict, doc: dict | None = None):
     return enforcers.DenyState(atts, list(state.skipped), physical=physical)
 
 
-def allowed_hosts(ctx, doc: dict | None = None, *, hierarchy: dict | None = None) -> list:
-    """Logical allowlist + ancestors of managed projects (folders / organization) as overflow hosts."""
+def allowed_hosts(ctx, doc: dict | None = None, *, hierarchy: dict | None = None,
+                  include_recorded: bool = True) -> list:
+    """Logical allowlist + ancestors of managed projects (folders / organization) as overflow hosts.
+    When `include_recorded=True`, also includes previously-recorded overflow hosts from the ledger so stale
+    policies on an old folder can be read and deleted cleanly after a project moves between folders."""
     from . import enforcers
     doc = layout_doc(ctx) if doc is None else doc
     out = list(enforcers.allowed_attachments(ctx))
@@ -326,6 +368,10 @@ def allowed_hosts(ctx, doc: dict | None = None, *, hierarchy: dict | None = None
     org_ap = enforcers.org_attachment(enforcers.configured_org_id(ctx.config))
     if org_ap and org_ap not in out:
         out.append(org_ap)
+    if include_recorded:
+        for h in doc.get("hosts") or ():
+            if isinstance(h, str) and enforcers._ATTACHMENT_RE.fullmatch(h) and h not in out:  # pylint: disable=protected-access
+                out.append(h)
     return out
 
 
@@ -348,8 +394,11 @@ def ensure_hierarchy(ctx, projects, *, persist: bool = True) -> dict:
         except GcpError as err:
             LOG.warning("getAncestry failed project=%s kind=%s", proj, err.kind)
             continue
+        raw_anc = (payload or {}).get("ancestor") if isinstance(payload, dict) else None
+        if not isinstance(raw_anc, list) or not raw_anc:
+            continue
         ancestors = []
-        for item in (payload or {}).get("ancestor") or []:
+        for item in raw_anc:
             rid = (item or {}).get("resourceId") or {}
             kind, ident = rid.get("type"), str(rid.get("id") or "")
             if kind == "folder" and ident.isdigit():
@@ -464,7 +513,7 @@ def _list_tag_bindings(ctx, parent: str) -> list[dict]:
 def ensure_tags(ctx, projects) -> set:
     """Makes sure every project carries <org>/gcp-ai-caps=<project>. Returns the projects that are tagged."""
     tkey = tag_key(ctx)
-    if not tkey:
+    if not tkey or not dl.valid_tag_key(tkey):
         return set()
     doc = layout_doc(ctx)
     have = doc.get("tags") or {}
@@ -613,18 +662,25 @@ def _policy_byte_size(policy: dict | None) -> int:
     return dl.json_size(subset) if subset else 0
 
 
-def _measure_foreign_principals(ctx, ap: str, base_pid: str,
-                                cached_meta: dict | None = None) -> tuple[int | None, int | None, dict]:
-    """Counts exact principals AND serialized bytes held by non-managed deny policies on `ap` via IAM v2 list+get.
+def _policy_rule_count(policy: dict | None) -> int:
+    rules = (policy or {}).get("rules") if isinstance(policy, dict) else None
+    return len(rules) if isinstance(rules, list) else 0
 
-    Returns (count, bytes, meta) where meta maps {policy_id: {etag, count, bytes}} so unchanged foreign policies do not
-    need repeated GETs on later checks. Returns (None, None, cached_meta) when listing or reading fails."""
+
+def _measure_foreign_principals(ctx, ap: str, base_pid: str,
+                                cached_meta: dict | None = None) -> tuple[int | None, int | None, int | None, dict]:
+    """Counts exact principals, serialized bytes, AND rules held by non-managed deny policies on `ap` via IAM v2
+    list+get.
+
+    Returns (count, bytes, rules, meta) where meta maps {policy_id: {etag, count, bytes, rules}} so unchanged foreign
+    policies do not need repeated GETs on later checks. Returns (None, None, None, cached_meta) when listing or reading
+    fails."""
     from . import enforcers
     prev = dict(cached_meta or {}) if isinstance(cached_meta, dict) else {}
     try:
         coll_url = enforcers._collection_url(ap)  # pylint: disable=protected-access
     except ValueError:
-        return None, None, prev
+        return None, None, None, prev
     listed: list[dict] = []
     token = None
     try:
@@ -636,9 +692,10 @@ def _measure_foreign_principals(ctx, ap: str, base_pid: str,
             if not token:
                 break
     except GcpError:
-        return None, None, prev
+        return None, None, None, prev
     total = 0
     total_bytes = 0
+    total_rules = 0
     meta: dict = {}
     for item in listed:
         pid = str(item.get("name") or "").rsplit("/", 1)[-1]
@@ -648,16 +705,20 @@ def _measure_foreign_principals(ctx, ap: str, base_pid: str,
         if isinstance(item.get("rules"), list):
             cnt = _policy_principal_count(item)
             bsize = _policy_byte_size(item)
-            meta[pid] = {"etag": etag, "count": cnt, "bytes": bsize}
+            rcnt = _policy_rule_count(item)
+            meta[pid] = {"etag": etag, "count": cnt, "bytes": bsize, "rules": rcnt}
             total += cnt
             total_bytes += bsize
+            total_rules += rcnt
             continue
         cached = prev.get(pid) if isinstance(prev.get(pid), dict) else None
         if (etag and cached and cached.get("etag") == etag
-                and isinstance(cached.get("count"), int) and isinstance(cached.get("bytes"), int)):
-            meta[pid] = {"etag": etag, "count": cached["count"], "bytes": cached["bytes"]}
+                and isinstance(cached.get("count"), int) and isinstance(cached.get("bytes"), int)
+                and isinstance(cached.get("rules"), int)):
+            meta[pid] = {"etag": etag, "count": cached["count"], "bytes": cached["bytes"], "rules": cached["rules"]}
             total += cached["count"]
             total_bytes += cached["bytes"]
+            total_rules += cached["rules"]
             continue
         try:
             pol = ctx.rest("GET", "%s/%s" % (coll_url, urllib.parse.quote(pid, safe="")),
@@ -665,14 +726,16 @@ def _measure_foreign_principals(ctx, ap: str, base_pid: str,
         except GcpError as err:
             if err.kind == "not_found":
                 continue
-            return None, None, prev
+            return None, None, None, prev
         cnt = _policy_principal_count(pol)
         bsize = _policy_byte_size(pol)
+        rcnt = _policy_rule_count(pol)
         pol_etag = pol.get("etag") if isinstance(pol.get("etag"), str) else etag
-        meta[pid] = {"etag": pol_etag, "count": cnt, "bytes": bsize}
+        meta[pid] = {"etag": pol_etag, "count": cnt, "bytes": bsize, "rules": rcnt}
         total += cnt
         total_bytes += bsize
-    return total, total_bytes, meta
+        total_rules += rcnt
+    return total, total_bytes, total_rules, meta
 
 
 # ---------------------------------------------------------------------------
@@ -738,22 +801,27 @@ def _principals_of(rules: dict | None) -> set:
 
 
 def _refresh_cached_foreign(ctx, doc: dict, base: str, target_aps) -> dict:
-    """Re-measures any host with cached foreign > 0 so deleted customer policies reclaim count & byte capacity."""
+    """Re-measures any host with cached foreign > 0 so deleted customer policies reclaim count, byte & rule capacity."""
     prev_foreign = dict(doc.get("foreign") or {})
     prev_bytes = dict(doc.get("foreign_bytes") or {})
+    prev_rules = dict(doc.get("foreign_rules") or {})
     prev_meta = dict(doc.get("foreign_meta") or {})
     check_aps = sorted(ap for ap in target_aps
-                       if int(prev_foreign.get(ap) or 0) > 0 or int(prev_bytes.get(ap) or 0) > 0)
+                       if int(prev_foreign.get(ap) or 0) > 0
+                       or int(prev_bytes.get(ap) or 0) > 0
+                       or int(prev_rules.get(ap) or 0) > 0)
     if not check_aps:
         return doc
     updated_foreign: dict = {}
     updated_bytes: dict = {}
+    updated_rules: dict = {}
     updated_meta: dict = {}
     for ap in check_aps:
-        measured, measured_bytes, meta = _measure_foreign_principals(ctx, ap, base, prev_meta.get(ap))
+        measured, measured_bytes, measured_rules, meta = _measure_foreign_principals(ctx, ap, base, prev_meta.get(ap))
         if measured is not None:
             updated_foreign[ap] = measured
             updated_bytes[ap] = int(measured_bytes or 0)
+            updated_rules[ap] = int(measured_rules or 0)
             updated_meta[ap] = meta
     if not updated_foreign:
         return doc
@@ -761,6 +829,7 @@ def _refresh_cached_foreign(ctx, doc: dict, base: str, target_aps) -> dict:
     def _mut(d):
         fr = dict(d.get("foreign") or {})
         fb = dict(d.get("foreign_bytes") or {})
+        frules = dict(d.get("foreign_rules") or {})
         fm = dict(d.get("foreign_meta") or {})
         for ap, cnt in updated_foreign.items():
             if cnt > 0:
@@ -772,12 +841,18 @@ def _refresh_cached_foreign(ctx, doc: dict, base: str, target_aps) -> dict:
                 fb[ap] = b
             else:
                 fb.pop(ap, None)
+            rc = updated_rules.get(ap, 0)
+            if rc > 0:
+                frules[ap] = rc
+            else:
+                frules.pop(ap, None)
             if updated_meta.get(ap):
                 fm[ap] = updated_meta[ap]
             else:
                 fm.pop(ap, None)
         d["foreign"] = fr
         d["foreign_bytes"] = fb
+        d["foreign_rules"] = frules
         d["foreign_meta"] = fm
         return d
     _mutate(ctx, _mut)
@@ -795,6 +870,7 @@ def record_legacy_escalation(ctx, triggers: list[dict], base: str, *, desired_by
     learned_res_bytes = 0
     learned_foreign: dict = {}
     learned_foreign_bytes: dict = {}
+    learned_foreign_rules: dict = {}
     learned_foreign_meta: dict = {}
 
     for r in triggers:
@@ -805,24 +881,27 @@ def record_legacy_escalation(ctx, triggers: list[dict], base: str, *, desired_by
             shrunk = max(dl.MIN_SHARD_PRINCIPALS, int(max(1, n) * 0.7))
             learned_shard = shrunk if not learned_shard else min(learned_shard, shrunk)
         elif kind == "resource_limit" and ap:
-            exact_cnt, exact_bytes, meta = _measure_foreign_principals(ctx, ap, base, prev_meta_map.get(ap))
+            exact_cnt, exact_bytes, exact_rules, meta = _measure_foreign_principals(ctx, ap, base, prev_meta_map.get(ap))
             if exact_cnt is not None:
                 learned_foreign[ap] = exact_cnt
                 learned_foreign_bytes[ap] = int(exact_bytes or 0)
+                learned_foreign_rules[ap] = int(exact_rules or 0)
                 learned_foreign_meta[ap] = meta
             after = int(r.get("over_limit") or 0)
             max_limit = int(r.get("max_limit") or dl.IAM_RESOURCE_PRINCIPAL_LIMIT)
             byte_limit_hit = (after <= max_limit) or (exact_cnt is not None and n + exact_cnt <= max_limit)
             if byte_limit_hit:
-                m = (desired_by_ap or {}).get(ap) or {}
-                ours_b = _estimated_logical_bytes(m) if m else n * 100
-                avg_b = int(sum(len(p) + 4 for p in m) / len(m)) if m else 100
-                total_b = max(ours_b + int(exact_bytes or 0), after * max(50, avg_b))
-                prev_fb = int(prev_fbytes_map.get(ap) or 0)
-                # Avoid shrinking global resource_bytes when newly discovered foreign policy bytes alone explain 429.
-                if not (exact_bytes is not None and exact_bytes > prev_fb and total_b > cur_res_bytes):
-                    shrunk_b = max(dl.MIN_RESOURCE_BYTES, min(cur_res_bytes - 10000, int(total_b * 0.85)))
-                    learned_res_bytes = shrunk_b if not learned_res_bytes else min(learned_res_bytes, shrunk_b)
+                # Never shrink global resource_bytes when foreign policies could not be measured (e.g. transient 429).
+                if exact_bytes is not None:
+                    m = (desired_by_ap or {}).get(ap) or {}
+                    ours_b = _estimated_logical_bytes(m) if m else n * 100
+                    avg_b = int(sum(len(p) + 4 for p in m) / len(m)) if m else 100
+                    total_b = max(ours_b + int(exact_bytes), after * max(50, avg_b))
+                    prev_fb = int(prev_fbytes_map.get(ap) or 0)
+                    # Avoid shrinking global resource_bytes when newly discovered foreign policy bytes alone explain 429.
+                    if not (exact_bytes > prev_fb and total_b > cur_res_bytes):
+                        shrunk_b = max(dl.MIN_RESOURCE_BYTES, min(cur_res_bytes - 10000, int(total_b * 0.85)))
+                        learned_res_bytes = shrunk_b if not learned_res_bytes else min(learned_res_bytes, shrunk_b)
             elif exact_cnt is None:
                 learned_foreign[ap] = max(0, after - n)
 
@@ -837,11 +916,12 @@ def record_legacy_escalation(ctx, triggers: list[dict], base: str, *, desired_by
                 cur_b = int(ln.get("resource_bytes") or cur_res_bytes)
                 ln["resource_bytes"] = max(dl.MIN_RESOURCE_BYTES, min(cur_b, learned_res_bytes))
             d["learned"] = ln
-        if learned_foreign or learned_foreign_bytes:
+        if learned_foreign or learned_foreign_bytes or learned_foreign_rules:
             fr = dict(d.get("foreign") or {})
             fb = dict(d.get("foreign_bytes") or {})
+            frules = dict(d.get("foreign_rules") or {})
             fm = dict(d.get("foreign_meta") or {})
-            for ap in set(learned_foreign) | set(learned_foreign_bytes):
+            for ap in set(learned_foreign) | set(learned_foreign_bytes) | set(learned_foreign_rules):
                 if ap in learned_foreign:
                     cnt = int(learned_foreign[ap] or 0)
                     if cnt > 0:
@@ -854,16 +934,33 @@ def record_legacy_escalation(ctx, triggers: list[dict], base: str, *, desired_by
                         fb[ap] = b
                     else:
                         fb.pop(ap, None)
+                if ap in learned_foreign_rules:
+                    rc = int(learned_foreign_rules[ap] or 0)
+                    if rc > 0:
+                        frules[ap] = rc
+                    else:
+                        frules.pop(ap, None)
                 if learned_foreign_meta.get(ap):
                     fm[ap] = learned_foreign_meta[ap]
                 elif ap in learned_foreign_meta:
                     fm.pop(ap, None)
             d["foreign"] = fr
             d["foreign_bytes"] = fb
+            d["foreign_rules"] = frules
             d["foreign_meta"] = fm
         d["active"] = True
         return d
     _mutate(ctx, _mut)
+
+
+def _needs_ledger_host(ap: str, rules: dict | None, scope_points: set[str]) -> bool:
+    """True when `ap`'s base policy must stay tracked in `deny_layout.hosts` so `read_state()` invokes `augment()`
+    (`parse_shard`) instead of legacy `_state_of()` (which rejects `denialCondition` or >7 rules as foreign)."""
+    if not rules:
+        return False
+    if ap not in scope_points:
+        return True
+    return len(rules) > _LEGACY_MAX_RULES or any(cond is not None for (_svcs, cond) in rules)
 
 
 def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_run: bool, client,
@@ -887,8 +984,9 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
         doc = _refresh_cached_foreign(ctx, doc, base, set(logical) | set(physical))
     capacity = {ap: capacity_for(ctx, ap, doc) for ap in logical}
     bytes_capacity = {ap: bytes_capacity_for(ctx, ap, doc) for ap in logical}
+    rule_capacity = {ap: rule_capacity_for(ctx, ap, doc) for ap in logical}
     over = [ap for ap, m in logical.items()
-            if len(m) > capacity[ap] or _estimated_logical_bytes(m) > bytes_capacity[ap]]
+            if len(m) > capacity[ap] or _estimated_logical_bytes(m) > bytes_capacity[ap] or rule_capacity[ap] <= 0]
     hierarchy = hierarchy_map(doc)
     managed = [p for p in dict.fromkeys(getattr(ctx, "all_projects", None) or ()) if config.valid_project(p)]
     doc_hosts = set(doc.get("hosts") or ())
@@ -908,6 +1006,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
             for anc in anc_set:
                 capacity.setdefault(anc, capacity_for(ctx, anc, doc))
                 bytes_capacity.setdefault(anc, bytes_capacity_for(ctx, anc, doc))
+                rule_capacity.setdefault(anc, rule_capacity_for(ctx, anc, doc))
             allowed = set(allowed_hosts(ctx, doc, hierarchy=hierarchy))
             for anc in list(capacity):
                 if anc not in physical and anc in allowed:
@@ -916,6 +1015,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
             for a in unreadable:
                 capacity[a] = 0
                 bytes_capacity[a] = 0
+                rule_capacity[a] = 0
             tagged = set(ensure_tags(ctx, managed)) if not dry_run else {p for p in (doc.get("tags") or {})}
     targets = {}
     for ap in logical:
@@ -942,28 +1042,108 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
             if pap:
                 capacity.setdefault(pap, capacity_for(ctx, pap, doc))
                 bytes_capacity.setdefault(pap, bytes_capacity_for(ctx, pap, doc))
+                rule_capacity.setdefault(pap, rule_capacity_for(ctx, pap, doc))
+
+    bad_aps = {st.attachment for st in bad}
+    tracked_hosts = doc_hosts | set((doc.get("shards") or {}).keys())
+    unreadable_tracked = {
+        ap for ap, h in physical.items()
+        if h.error and (ap in bad_aps or ap in tracked_hosts or ap in logical)
+    }
+    bad_scope_targets = scope_targets(ctx, sorted(bad_aps | unreadable_tracked), hierarchy)
+    protected_projects: set[str] = set()
+    for ap in bad_aps | unreadable_tracked:
+        apid = enforcers.attachment_project(ap)
+        if apid:
+            protected_projects.add(apid)
+        protected_projects |= set(bad_scope_targets.get(ap) or ())
+    for proj, ancs in hierarchy.items():
+        if any(a in (bad_aps | unreadable_tracked) for a in (ancs or ())):
+            protected_projects.add(proj)
+    protected_aps: set[str] = set(bad_aps | unreadable_tracked)
+    for proj in protected_projects:
+        pap = enforcers.project_attachment(proj)
+        if pap:
+            protected_aps.add(pap)
+    # Fail-closed preservation: if a tracked host or ancestor failed to read (e.g., transient 503 on folders/302),
+    # NEVER delete or shrink `protected_aps` AND preserve every existing rule covering `protected_projects` on
+    # shared healthy ancestors (e.g., ORG_AP) so transient read failures can NEVER mass-unblock blocked users.
+    preserved_rules: dict[str, dict] = {}
+    if protected_projects:
+        allowed_write_pre = set(allowed_hosts(ctx, doc, hierarchy=hierarchy, include_recorded=False))
+        for hap, h in physical.items():
+            if hap in protected_aps or h.error or h.foreign:
+                continue
+            if enforcers.attachment_project(hap) is not None:
+                continue
+            hap_covers_prot = any(hap in (hierarchy.get(pp) or ()) for pp in protected_projects)
+            pres: dict = {}
+            uncond_hit = False
+            for sh in h.shards.values():
+                if not sh.exists:
+                    continue
+                for (svcs, cond), ps in sh.rules.items():
+                    if not ps or not svcs:
+                        continue
+                    if cond is None or cond[0] == "tagkey":
+                        if hap_covers_prot:
+                            uncond_hit = True
+                    elif cond[0] == "projects":
+                        hit = frozenset(cond[1] & protected_projects)
+                        if hit:
+                            pres.setdefault((frozenset(svcs), ("projects", hit)), set()).update(ps)
+            if (uncond_hit and hap not in logical) or (pres and hap not in allowed_write_pre):
+                protected_aps.add(hap)
+            elif pres:
+                preserved_rules[hap] = pres
+    for ap in list(protected_aps):
+        logical.pop(ap, None)
+        capacity[ap] = 0
+        bytes_capacity[ap] = 0
+        rule_capacity[ap] = 0
+    # Reserve principal/byte/rule budget on shared healthy ancestors for preserved rules BEFORE planning!
+    plan_capacity = dict(capacity)
+    plan_bytes_capacity = dict(bytes_capacity)
+    plan_rule_capacity = dict(rule_capacity)
+    for hap, pres in preserved_rules.items():
+        if hap in plan_capacity:
+            plan_capacity[hap] = max(0, plan_capacity[hap] - len(_principals_of(pres)))
+        if hap in plan_bytes_capacity:
+            plan_bytes_capacity[hap] = max(0, plan_bytes_capacity[hap] - _rules_estimated_bytes(pres, tkey))
+        if hap in plan_rule_capacity:
+            plan_rule_capacity[hap] = max(0, plan_rule_capacity[hap] - len(pres))
 
     def _plan():
-        return dl.plan_layout(dl.PlanInput(logical=logical, targets=targets, hierarchy=hierarchy_for_plan,
-                                           current=physical, capacity=capacity, bytes_capacity=bytes_capacity,
-                                           tag_key=tkey, tagged=frozenset(tagged), managed=frozenset(managed),
-                                           project_hosts=frozenset(project_hosts),
-                                           require_tagged=not dry_run))
+        p_res = dl.plan_layout(dl.PlanInput(logical=logical, targets=targets, hierarchy=hierarchy_for_plan,
+                                            current=physical, capacity=plan_capacity, bytes_capacity=plan_bytes_capacity,
+                                            rule_capacity=plan_rule_capacity, tag_key=tkey, tagged=frozenset(tagged),
+                                            managed=frozenset(managed), project_hosts=frozenset(project_hosts),
+                                            require_tagged=not dry_run))
+        for hap, pres in preserved_rules.items():
+            h_rules = p_res.hosts.setdefault(hap, {})
+            for rk, rps in pres.items():
+                h_rules.setdefault(rk, set()).update(rps)
+        return p_res
     plan = _plan()
     if _overflow_flag(ctx):
         need = {proj for _p, lap, prs in plan.held if lap in scope_aps for proj in prs
-                if config.valid_project(proj)} - project_hosts
+                if config.valid_project(proj) and proj not in protected_projects} - project_hosts
         if need:
             for pid in sorted(need):
                 pap = enforcers.project_attachment(pid)
-                if not pap:
+                if not pap or pap in protected_aps:
                     continue
                 if pap not in physical:
                     physical[pap] = read_host(ctx, client, pap, base, ledger_shard_ids(doc, pap))
                 h = physical[pap]
-                capacity[pap] = 0 if (h.error or h.foreign) else capacity.get(pap, capacity_for(ctx, pap, doc))
-                bytes_capacity[pap] = (0 if (h.error or h.foreign)
-                                       else bytes_capacity.get(pap, bytes_capacity_for(ctx, pap, doc)))
+                cap_p = 0 if (h.error or h.foreign) else capacity.get(pap, capacity_for(ctx, pap, doc))
+                bcap_p = (0 if (h.error or h.foreign)
+                          else bytes_capacity.get(pap, bytes_capacity_for(ctx, pap, doc)))
+                rcap_p = (0 if (h.error or h.foreign)
+                          else rule_capacity.get(pap, rule_capacity_for(ctx, pap, doc)))
+                capacity[pap] = plan_capacity[pap] = cap_p
+                bytes_capacity[pap] = plan_bytes_capacity[pap] = bcap_p
+                rule_capacity[pap] = plan_rule_capacity[pap] = rcap_p
                 project_hosts.add(pid)
             plan = _plan()
     host_aps = set(plan.hosts) | {ap for ap, h in physical.items() if h.entries() or len(h.shards) > 1}
@@ -971,12 +1151,28 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
     limit = shard_limit(ctx)
     budget = shard_bytes(ctx)
     ops = []
+    pack_held: list = []
+    packed_hosts: dict[str, dict] = {}
     for hap in sorted(host_aps):
         host = physical.get(hap) or dl.Host(attachment=hap)
-        if host.error or host.foreign:
+        if hap in protected_aps or host.error or host.foreign:
             continue
+        unpacked_host: list = []
+        rcap_host = rule_capacity.get(hap, rule_capacity_for(ctx, hap, doc))
         packed = dl.pack_host(plan.hosts.get(hap) or {}, host, base, tag_key=tkey, max_principals=limit,
-                              max_bytes=budget)
+                              max_bytes=budget, max_rules=rcap_host, unpacked=unpacked_host)
+        packed_hosts[hap] = packed
+        for p_u, keys_u in unpacked_host:
+            projs_u: set[str] = set()
+            hap_pid = enforcers.attachment_project(hap)
+            for _svcs_u, cond_u in keys_u:
+                if hap_pid is not None:
+                    projs_u.add(hap_pid)
+                elif cond_u is not None and cond_u[0] == "projects":
+                    projs_u.update(cond_u[1])
+                else:
+                    projs_u.update(targets.get(hap) or ())
+            pack_held.append((p_u, hap, sorted(projs_u)))
         for pid in sorted(set(packed) | set(host.shards)):
             want = {k: set(v) for k, v in (packed.get(pid) or {}).items() if v}
             sh = host.shards.get(pid) or dl.Shard(policy_id=pid)
@@ -992,11 +1188,14 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
                             "etag": sh.etag})
     # invariants
     violations = []
-    allowed_all = set(allowed_hosts(ctx, layout_doc(ctx), hierarchy=hierarchy))
+    cur_doc = layout_doc(ctx)
+    allowed_write = set(allowed_hosts(ctx, cur_doc, hierarchy=hierarchy, include_recorded=False))
+    allowed_delete = set(allowed_hosts(ctx, cur_doc, hierarchy=hierarchy, include_recorded=True))
     for o in ops:
-        if o["attachment"] not in allowed_all:
+        allow_set = allowed_delete if o["op"] == "delete" else allowed_write
+        if o["attachment"] not in allow_set:
             violations.append("Attachment point '%s' is outside configured allowlist." % o["attachment"])
-        if not config.DENY_POLICY_ID_RE.fullmatch(o["policy_id"]):
+        if not (config.DENY_SHARD_ID_RE.fullmatch(o["policy_id"]) and _is_our_shard(o["policy_id"], base)):
             violations.append("Invalid shard id '%s'." % o["policy_id"])
         n = len(_principals_of(o["want"]))
         if n > dl.IAM_RESOURCE_PRINCIPAL_LIMIT:
@@ -1013,10 +1212,11 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
         host = physical.get(hap)
         total = sum(per.values()) + sum(len(sh.rules) for pid, sh in (host.shards.items() if host else [])
                                         if pid not in per)
-        if total > dl.IAM_RESOURCE_RULE_LIMIT:
-            violations.append("%d deny rules exceed the IAM limit of %d at '%s'." % (total, dl.IAM_RESOURCE_RULE_LIMIT,
-                                                                                    hap))
-    summary = {"held": [{"principal": p, "attachment": ap, "projects": pr} for p, ap, pr in plan.held],
+        rcap_host = rule_capacity.get(hap, rule_capacity_for(ctx, hap, cur_doc))
+        if total > rcap_host:
+            violations.append("%d deny rules exceed the IAM limit of %d at '%s'." % (total, rcap_host, hap))
+    all_held = list(plan.held) + pack_held
+    summary = {"held": [{"principal": p, "attachment": ap, "projects": pr} for p, ap, pr in all_held],
                "spilled": plan.spilled, "untagged": sorted(plan.untagged), "shard_principals": limit,
                "hosts": {h: len(_principals_of(r)) for h, r in plan.hosts.items()}}
     if violations:
@@ -1025,7 +1225,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
         return {"items": [_item(o, "skipped") for o in ops], "applied": False, "violations": [], "missing": [],
                 "layout": summary}
 
-    # ledger first: every shard / host that is about to hold a rule
+    # ledger first: every shard / host that is about to hold a rule (including scope points with conditional/>7 rules)
     adds = [o for o in ops if o["op"] in ("create", "update")]
     scope_points = set(enforcers.attachment_points(ctx))
 
@@ -1037,7 +1237,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
                 lst = shards.setdefault(o["attachment"], [])
                 if o["policy_id"] not in lst:
                     lst.append(o["policy_id"])
-            if o["attachment"] not in scope_points and o["attachment"] not in hosts:
+            if _needs_ledger_host(o["attachment"], o["want"], scope_points) and o["attachment"] not in hosts:
                 hosts.append(o["attachment"])
         d["shards"] = shards
         d["hosts"] = hosts
@@ -1047,42 +1247,71 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
         _mutate(ctx, _pre)
     enforcers.ledger_update(ctx, add=[o["attachment"] for o in adds if o["policy_id"] == base])
 
+    subtree: dict[str, set[str]] = {}
+    for proj, ancs in hierarchy.items():
+        for anc in ancs or ():
+            subtree.setdefault(anc, set()).add(proj)
+    for lap, tprojs in targets.items():
+        if enforcers.attachment_project(lap) is None and tprojs:
+            subtree.setdefault(lap, set()).update(tprojs)
+    org_ap_all = enforcers.org_attachment(enforcers.configured_org_id(cfg))
+    if org_ap_all and managed:
+        subtree.setdefault(org_ap_all, set()).update(managed)
+
     cur_res_bytes = resource_bytes_limit(ctx, doc)
     (results, learned_shard, learned_res_bytes, learned_foreign, learned_foreign_bytes,
-     learned_foreign_meta, missing) = _execute_ops(
+     learned_foreign_rules, learned_foreign_meta, missing, extra_ops) = _execute_ops(
         ctx, client, ops, tkey, base=base, physical=physical, limit=limit, budget=budget,
         resource_bytes=cur_res_bytes, cached_foreign_meta=dict(doc.get("foreign_meta") or {}),
-        prev_foreign_bytes=dict(doc.get("foreign_bytes") or {}),
+        prev_foreign_bytes=dict(doc.get("foreign_bytes") or {}), subtree=subtree,
+        rule_capacity=rule_capacity, scope_points=scope_points,
     )
+    all_ops = list(ops) + list(extra_ops)
     has_failed = any(r.get("status") == "failed" for r in results)
     prev_foreign_map = doc.get("foreign") or {}
     prev_fbytes_map = doc.get("foreign_bytes") or {}
+    prev_frules_map = doc.get("foreign_rules") or {}
     foreign_changed = (
         any(int(learned_foreign.get(ap) or 0) != int(prev_foreign_map.get(ap) or 0) for ap in learned_foreign)
         or any(int(learned_foreign_bytes.get(ap) or 0) != int(prev_fbytes_map.get(ap) or 0)
                for ap in learned_foreign_bytes)
+        or any(int(learned_foreign_rules.get(ap) or 0) != int(prev_frules_map.get(ap) or 0)
+               for ap in learned_foreign_rules)
     )
+    shard_changed = bool(learned_shard and learned_shard < limit)
     res_bytes_changed = bool(learned_res_bytes and learned_res_bytes < cur_res_bytes)
-    needs_retry = bool(learned_shard or res_bytes_changed or foreign_changed or (missing and has_failed))
+    gone_exec = {
+        (r["attachment"], r["policy_id"])
+        for r in results
+        if r.get("op") == "delete" and r.get("status") == "applied"
+    }
+    has_unreverted_bridge = any(
+        o.get("is_bridge") and o.get("applied") and (o["attachment"], o["policy_id"]) not in gone_exec
+        for o in extra_ops
+    )
+    needs_retry = bool(shard_changed or res_bytes_changed or foreign_changed
+                       or (missing and has_failed) or has_unreverted_bridge)
     if needs_retry and _attempt < MAX_APPLY_ATTEMPTS:
-        _post_ledger(ctx, ops, results, base, physical=physical, plan_hosts=plan.hosts)
+        _post_ledger(ctx, all_ops, results, base, physical=physical, plan_hosts=plan.hosts,
+                     packed_hosts=packed_hosts, scope_points=scope_points)
         _record_lifts(ctx, ops, results)
 
         def _learn(d):
-            if learned_shard or learned_res_bytes:
+            if shard_changed or res_bytes_changed:
                 ln = dict(d.get("learned") or {})
-                if learned_shard:
-                    cur = int(ln.get("shard_principals") or dl.DEFAULT_SHARD_PRINCIPALS)
+                if shard_changed:
+                    cur = int(ln.get("shard_principals") or limit)
                     ln["shard_principals"] = max(dl.MIN_SHARD_PRINCIPALS, min(cur, learned_shard))
-                if learned_res_bytes:
+                if res_bytes_changed:
                     cur_b = int(ln.get("resource_bytes") or cur_res_bytes)
                     ln["resource_bytes"] = max(dl.MIN_RESOURCE_BYTES, min(cur_b, learned_res_bytes))
                 d["learned"] = ln
-            if learned_foreign or learned_foreign_bytes:
+            if learned_foreign or learned_foreign_bytes or learned_foreign_rules:
                 fr = dict(d.get("foreign") or {})
                 fb = dict(d.get("foreign_bytes") or {})
+                frules = dict(d.get("foreign_rules") or {})
                 fm = dict(d.get("foreign_meta") or {})
-                for ap in set(learned_foreign) | set(learned_foreign_bytes):
+                for ap in set(learned_foreign) | set(learned_foreign_bytes) | set(learned_foreign_rules):
                     if ap in learned_foreign:
                         cnt = int(learned_foreign[ap] or 0)
                         if cnt > 0:
@@ -1095,12 +1324,19 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
                             fb[ap] = b
                         else:
                             fb.pop(ap, None)
+                    if ap in learned_foreign_rules:
+                        rc = int(learned_foreign_rules[ap] or 0)
+                        if rc > 0:
+                            frules[ap] = rc
+                        else:
+                            frules.pop(ap, None)
                     if learned_foreign_meta.get(ap):
                         fm[ap] = learned_foreign_meta[ap]
                     elif ap in learned_foreign_meta:
                         fm.pop(ap, None)
                 d["foreign"] = fr
                 d["foreign_bytes"] = fb
+                d["foreign_rules"] = frules
                 d["foreign_meta"] = fm
             return d
         _mutate(ctx, _learn)
@@ -1125,10 +1361,20 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
         if superseded or retry.get("retried_items"):
             retry["retried_items"] = superseded + list(retry.get("retried_items") or [])
         return retry
-    _post_ledger(ctx, ops, results, base, physical=physical, plan_hosts=plan.hosts)
+    _post_ledger(ctx, all_ops, results, base, physical=physical, plan_hosts=plan.hosts,
+                 packed_hosts=packed_hosts, scope_points=scope_points)
     _record_lifts(ctx, ops, results)
-    items = results + [{"attachment": st.attachment, "op": "none", "status": "failed",
-                        "error": st.error or "foreign_policy", "add": [], "remove": [], "count": 0} for st in bad]
+    reported_bad = {st.attachment for st in bad}
+    extra_bad_items = [
+        {"attachment": hap, "op": "none", "status": "failed",
+         "error": physical[hap].error or "foreign_policy", "add": [], "remove": [], "count": 0}
+        for hap in sorted((set(host_aps) | tracked_hosts) & set(physical))
+        if hap not in reported_bad and (physical[hap].error or (hap in tracked_hosts and physical[hap].foreign))
+    ]
+    items = (results
+             + [{"attachment": st.attachment, "op": "none", "status": "failed",
+                 "error": st.error or "foreign_policy", "add": [], "remove": [], "count": 0} for st in bad]
+             + extra_bad_items)
     statuses = [r["status"] for r in results]
     return {"items": items, "applied": any(s in ("applied", "pending") for s in statuses), "violations": [],
             "missing": sorted(missing), "layout": summary}
@@ -1165,61 +1411,52 @@ def _item(o: dict, status: str, error: str | None = None) -> dict:
             "error": error, "add": sorted(want_p - have_p), "remove": sorted(have_p - want_p), "count": len(want_p)}
 
 
-def _is_shrink_op(o: dict) -> bool:
-    return o["op"] == "delete" or len(_principals_of(o["want"])) < len(_principals_of(o["have"]))
+def _is_shrink_op(o: dict, tkey: str = "") -> bool:
+    if o["op"] == "delete":
+        return True
+    if o["op"] == "create":
+        return False
+    if len(_principals_of(o["want"])) < len(_principals_of(o["have"])):
+        return True
+    return bool(tkey and _rules_estimated_bytes(o["want"], tkey) < _rules_estimated_bytes(o["have"], tkey))
 
 
-def _phases(ops: list, *, tag_key: str = "", limit: int = dl.DEFAULT_SHARD_PRINCIPALS,
-            budget: int = dl.DEFAULT_SHARD_BYTES) -> tuple[list, list]:
-    """Make-before-break split into (phase1, phase2):
-    - phase1 runs every op that does NOT lose a moved person (writing its final `want` once — zero duplicate writes
-      in phase2), plus temporary unions for shards that BOTH gain and lose moved people when the union fits within
-      (limit, budget).
-    - phase2 runs ops that remove moved people (only after phase1 succeeds in placing them on their destinations)."""
-    gained = set()
-    lost = set()
-    for o in ops:
-        want_p = _principals_of(o["want"])
-        have_p = _principals_of(o["have"])
-        gained |= want_p - have_p
-        lost |= have_p - want_p
-    moved = gained & lost
-    if not moved:
-        return [], list(ops)
-    hosts_with_shrink = {o["attachment"] for o in ops if _is_shrink_op(o)}
-    phase1: list = []
-    phase2: list = []
-    for o in ops:
-        want_p = _principals_of(o["want"])
-        have_p = _principals_of(o["have"])
-        loses_moved = (have_p - want_p) & moved
-        gains_moved = (want_p - have_p) & moved
-        if not loses_moved:
-            phase1.append(dict(o, phase=1, final_in_phase1=True, phase1_union=False,
-                               has_host_shrink=(o["attachment"] in hosts_with_shrink)))
+def _is_grow_op(o: dict, tkey: str = "") -> bool:
+    if o["op"] == "create":
+        return True
+    if o["op"] == "delete":
+        return False
+    if len(_principals_of(o["want"])) > len(_principals_of(o["have"])):
+        return True
+    return bool(tkey and _rules_estimated_bytes(o["want"], tkey) > _rules_estimated_bytes(o["have"], tkey))
+
+
+def _op_coverage(rules: dict | None, ap: str, subtree: dict[str, set[str]]) -> set[tuple[str, str, str]]:
+    """Exact set of (principal, service, project_scope) triples covered by `rules` attached to `ap`."""
+    from . import enforcers
+    pid = enforcers.attachment_project(ap)
+    out: set[tuple[str, str, str]] = set()
+    for (svcs, cond), ps in (rules or {}).items():
+        if not ps or not svcs:
+            continue
+        if pid is not None:
+            projs: tuple[str, ...] = (pid,)
+        elif cond is None or cond[0] == "tagkey":
+            sub = subtree.get(ap)
+            projs = tuple(sub) if sub else ("__scope__:" + ap,)
         else:
-            if gains_moved:
-                keep = {}
-                for k, v in o["have"].items():
-                    kept = set(v) & moved
-                    if kept:
-                        keep[k] = kept
-                union = {k: set(v) for k, v in o["want"].items()}
-                for k, v in keep.items():
-                    union.setdefault(k, set()).update(v)
-                union_p = _principals_of(union)
-                est_bytes = sum(dl.estimate_rule_bytes(k[0], k[1], ps, tag_key) for k, ps in union.items())
-                if union != o["have"] and len(union_p) <= limit and est_bytes <= budget:
-                    phase1.append(dict(o, want=union, op=("update" if o["op"] in ("update", "delete") else "create"),
-                                       phase=1, final_in_phase1=False, phase1_union=True, has_host_shrink=True))
-            phase2.append(dict(o, phase=2, final_in_phase1=False, phase1_union=False, has_host_shrink=False))
-    return phase1, phase2
+            projs = tuple(cond[1])
+        for p in ps:
+            for s in svcs:
+                for proj in projs:
+                    out.add((p, s, proj))
+    return out
 
 
 def _run_phase(ctx, client, phase_ops: list, tkey: str, display: str, etags: dict, live_counts: dict,
                live_bytes: dict, lock: threading.Lock) -> list[tuple[dict, bool, object]]:
-    """Runs different hosts in parallel; on any single host, deletes/shrinks finish BEFORE grows/creates so a host at
-    2,500 principals or ~300 KiB never hits a spurious same-host QUOTA_EXCEEDED."""
+    """Runs different hosts in parallel; on any single host, deletes/shrinks finish BEFORE grows/creates, and grows
+    on the same host run sequentially so live_counts/live_bytes stay exact if a 429 byte/principal limit is hit."""
     if not phase_ops:
         return []
     by_host: dict[str, list[dict]] = {}
@@ -1227,26 +1464,26 @@ def _run_phase(ctx, client, phase_ops: list, tkey: str, display: str, etags: dic
         by_host.setdefault(o["attachment"], []).append(o)
 
     def _run_host(host_ops: list[dict]) -> list[tuple[dict, bool, object]]:
-        shrinks = [o for o in host_ops if _is_shrink_op(o)]
-        grows = [o for o in host_ops if not _is_shrink_op(o)]
+        shrinks = [o for o in host_ops if _is_shrink_op(o, tkey)]
+        grows = [o for o in host_ops if not _is_shrink_op(o, tkey)]
         out: list[tuple[dict, bool, object]] = []
-        for wave in (shrinks, grows):
-            if not wave:
-                continue
-            if len(wave) == 1:
-                o = wave[0]
-                try:
-                    val = _write_one(ctx, client, o, tkey, display, etags, live_counts, live_bytes, lock)
-                    out.append((o, True, val))
-                except Exception as err:  # pylint: disable=broad-except
-                    out.append((o, False, err))
-            else:
-                tasks = {i: (lambda o=o: _write_one(ctx, client, o, tkey, display, etags, live_counts, live_bytes, lock))
-                         for i, o in enumerate(wave)}
-                res = ctx.run(tasks)
-                for i, o in enumerate(wave):
-                    ok, val = res.get(i, (False, None))
-                    out.append((o, ok, val))
+        shrink_failed = False
+        for o in shrinks:
+            try:
+                val = _write_one(ctx, client, o, tkey, display, etags, live_counts, live_bytes, lock)
+                if not (isinstance(val, dict) and val.get("status") == "applied"):
+                    shrink_failed = True
+                out.append((o, True, val))
+            except Exception as err:  # pylint: disable=broad-except
+                shrink_failed = True
+                out.append((o, False, err))
+        for o in grows:
+            eff_o = dict(o, phase=1, has_host_shrink=True) if (shrink_failed and _is_grow_op(o, tkey)) else o
+            try:
+                val = _write_one(ctx, client, eff_o, tkey, display, etags, live_counts, live_bytes, lock)
+                out.append((o, True, val))
+            except Exception as err:  # pylint: disable=broad-except
+                out.append((o, False, err))
         return out
 
     if len(by_host) == 1:
@@ -1264,100 +1501,276 @@ def _run_phase(ctx, client, phase_ops: list, tkey: str, display: str, etags: dic
     return combined
 
 
+def _try_build_bridge_ops(
+    ctx, client, blocked_host: str, bridge_triples: set[tuple[str, str, str]], *,
+    base: str, tkey: str, physical: dict, live_rules: dict, etags: dict,
+    limit: int, budget: int, scope_points: set[str],
+    allow_same_host_staging: bool = False,
+    reserved_shards: set[tuple[str, str]] | None = None,
+) -> tuple[list[dict], list[dict]] | None:
+    """Builds temporary make-before-break bridge op(s) covering `bridge_triples` plus matching DELETE revert op(s).
+
+    Every temporary bridge ALWAYS uses brand-new, unused shard IDs (never modifying an existing or pending shard),
+    so reverting the bridge (`DELETE`) can NEVER overwrite or race with any pending op.
+
+    Candidate order:
+      1. Single-host staging on `blocked_host` (when `allow_same_host_staging=True` for full-shard cycles)
+      2. Single-project downward bridge on `project_ap(proj)` (cond=None, no tag needed)
+      3. Common ancestor host covering all projects in `bridge_triples` (requires tag binding)
+      4. Multi-project downward bridge: one fresh shard per `project_ap(pr)` for every `pr in projs` (cond=None)"""
+    from . import enforcers
+    reserved = set(reserved_shards or ())
+    by_proj_p: dict[str, dict[str, set[str]]] = {}
+    for p, s, pr in bridge_triples:
+        if not pr or pr.startswith("__scope__:"):
+            continue
+        by_proj_p.setdefault(pr, {}).setdefault(p, set()).add(s)
+    if not by_proj_p:
+        return None
+    projs = sorted(by_proj_p)
+    hmap = ensure_hierarchy(ctx, projs, persist=True) if overflow_enabled(ctx) else hierarchy_map(layout_doc(ctx))
+    org_ap = enforcers.org_attachment(enforcers.configured_org_id(ctx.config))
+    tagged: set[str] | None = None
+    doc = layout_doc(ctx)
+    ids = dl.shard_ids(base, dl.MAX_SHARDS_PER_HOST)
+
+    def _plan_fresh_shards_on_host(cand_ap: str, entries: dict[str, list[tuple[frozenset[str], object]]],
+                                   *, allow_reserve: bool = False):
+        """Plans brand-new unused shard(s) on `cand_ap` for `entries`, or returns None if `cand_ap` lacks room."""
+        if cand_ap not in physical:
+            physical[cand_ap] = read_host(ctx, client, cand_ap, base, ledger_shard_ids(doc, cand_ap))
+        ahost = physical[cand_ap]
+        if ahost.error or ahost.foreign:
+            return None
+        existing_shards: dict[str, dict] = {}
+        existing_p_total = 0
+        for (h_ap, pid), rules in live_rules.items():
+            if h_ap == cand_ap and rules:
+                existing_shards[pid] = {k: set(v) for k, v in rules.items() if v}
+                existing_p_total += len(_principals_of(rules))
+        for pid, sh in ahost.shards.items():
+            if sh.exists and pid not in existing_shards and (cand_ap, pid) not in live_rules:
+                existing_shards[pid] = {k: set(v) for k, v in sh.rules.items() if v}
+                existing_p_total += len(_principals_of(sh.rules))
+        # Prefer steady-state `capacity_for`; only when every host is at its reserve cap may a temporary bridge
+        # (deleted before apply_layout returns) borrow physical headroom below 2,500 - foreign.
+        if allow_reserve:
+            foreign_n = int((doc.get("foreign") or {}).get(cand_ap) or 0)
+            p_cap = max(0, dl.IAM_RESOURCE_PRINCIPAL_LIMIT - foreign_n)
+        else:
+            p_cap = capacity_for(ctx, cand_ap, doc)
+        if existing_p_total + len(entries) > p_cap:
+            return None
+        cur_bytes = sum(_rules_estimated_bytes(r, tkey) for r in existing_shards.values())
+        est_add_bytes = sum(
+            dl.estimate_rule_bytes(svcs_f, cond, {p}, tkey)
+            for p, rlist in entries.items() for svcs_f, cond in rlist
+        )
+        if cur_bytes + est_add_bytes > bytes_capacity_for(ctx, cand_ap, doc):
+            return None
+        # NEVER pick an existing shard OR any shard currently in `reserved` (pending ops / active reverts)!
+        free_ids = [
+            pid for pid in ids
+            if pid not in existing_shards
+            and not (ahost.shards.get(pid) and ahost.shards[pid].exists)
+            and (cand_ap, pid) not in reserved
+        ]
+        shard_add: dict[str, dict] = {}
+        idx = 0
+        for p, rlist in sorted(entries.items()):
+            placed = False
+            while idx < len(free_ids):
+                fpid = free_ids[idx]
+                cand = shard_add.setdefault(fpid, {})
+                ps_now = _principals_of(cand)
+                test_rules = {k: set(v) for k, v in cand.items()}
+                for svcs_f, cond in rlist:
+                    test_rules.setdefault((svcs_f, cond), set()).add(p)
+                if len(ps_now | {p}) <= limit and _rules_estimated_bytes(test_rules, tkey) <= budget:
+                    for svcs_f, cond in rlist:
+                        cand.setdefault((svcs_f, cond), set()).add(p)
+                    placed = True
+                    break
+                idx += 1
+            if not placed:
+                return None
+        shard_add = {pid: r for pid, r in shard_add.items() if r}
+        if not shard_add:
+            return None
+        total_rules_after = sum(len(r) for r in existing_shards.values()) + sum(len(r) for r in shard_add.values())
+        if total_rules_after > rule_capacity_for(ctx, cand_ap, doc):
+            return None
+        a_ops: list[dict] = []
+        r_ops: list[dict] = []
+        for pid, rules in sorted(shard_add.items()):
+            a_ops.append({
+                "attachment": cand_ap, "policy_id": pid,
+                "op": "create", "want": rules, "have": {}, "etag": None,
+                "is_bridge": True,
+            })
+            r_ops.append({
+                "attachment": cand_ap, "policy_id": pid,
+                "op": "delete", "want": {}, "have": rules, "etag": None,
+                "is_bridge_revert": True,
+            })
+        return a_ops, r_ops
+
+    def _commit_bridge_plan(a_ops: list[dict], r_ops: list[dict]):
+        def _pre_bridge(d):
+            shards = {k: list(v) for k, v in (d.get("shards") or {}).items()}
+            hosts = list(d.get("hosts") or [])
+            for bo in a_ops:
+                if bo["policy_id"] != base:
+                    lst = shards.setdefault(bo["attachment"], [])
+                    if bo["policy_id"] not in lst:
+                        lst.append(bo["policy_id"])
+                if _needs_ledger_host(bo["attachment"], bo["want"], scope_points) and bo["attachment"] not in hosts:
+                    hosts.append(bo["attachment"])
+            d["shards"] = shards
+            d["hosts"] = hosts
+            d["active"] = True
+            return d
+        _mutate(ctx, _pre_bridge)
+        enforcers.ledger_update(ctx, add=[bo["attachment"] for bo in a_ops if bo["policy_id"] == base])
+        return a_ops, r_ops
+
+    # Single-host candidates:
+    candidates: list[tuple[str, bool]] = []   # (host_ap, use_tag_cond)
+    if allow_same_host_staging:
+        is_proj_host = enforcers.attachment_project(blocked_host) is not None
+        candidates.append((blocked_host, not is_proj_host))
+    if len(projs) == 1:
+        pap = enforcers.project_attachment(projs[0])
+        if pap and pap != blocked_host:
+            candidates.append((pap, False))
+    if overflow_enabled(ctx) and dl.valid_tag_key(tkey) and all(dl.valid_tag_value(pr) for pr in projs):
+        common_ancs = None
+        for pr in projs:
+            ancs = list(hmap.get(pr) or ())
+            if not ancs and org_ap:
+                ancs = [org_ap]
+            common_ancs = ancs if common_ancs is None else [a for a in common_ancs if a in ancs]
+        for anc in (common_ancs or ()):
+            if anc != blocked_host and (anc, True) not in candidates:
+                candidates.append((anc, True))
+
+    for allow_reserve in (False, True):
+        for cand_ap, use_tag in candidates:
+            if use_tag:
+                if not (overflow_enabled(ctx) and dl.valid_tag_key(tkey) and all(dl.valid_tag_value(pr) for pr in projs)):
+                    continue
+                if tagged is None:
+                    tagged = set(ensure_tags(ctx, projs))
+                if not all(pr in tagged for pr in projs):
+                    continue
+            entries: dict[str, list[tuple[frozenset[str], object]]] = {}
+            for pr, pmap in by_proj_p.items():
+                cond = ("projects", frozenset([pr])) if use_tag else None
+                for p, svcs in pmap.items():
+                    entries.setdefault(p, []).append((frozenset(svcs), cond))
+            planned = _plan_fresh_shards_on_host(cand_ap, entries, allow_reserve=allow_reserve)
+            if planned is not None:
+                return _commit_bridge_plan(*planned)
+
+        # Multi-project downward bridge fallback: split across each project's own resource (cond=None, no tag needed!).
+        if len(projs) >= 2:
+            multi_apply: list[dict] = []
+            multi_revert: list[dict] = []
+            all_ok = True
+            for pr in projs:
+                pap = enforcers.project_attachment(pr)
+                if not pap or pap == blocked_host:
+                    all_ok = False
+                    break
+                entries_pr = {p: [(frozenset(svcs), None)] for p, svcs in by_proj_p[pr].items()}
+                planned = _plan_fresh_shards_on_host(pap, entries_pr, allow_reserve=allow_reserve)
+                if planned is None:
+                    all_ok = False
+                    break
+                multi_apply.extend(planned[0])
+                multi_revert.extend(planned[1])
+            if all_ok and multi_apply:
+                return _commit_bridge_plan(multi_apply, multi_revert)
+
+    return None
+
+
 def _execute_ops(ctx, client, ops: list, tkey: str, *, base: str = "", physical: dict | None = None,
                  limit: int = dl.DEFAULT_SHARD_PRINCIPALS, budget: int = dl.DEFAULT_SHARD_BYTES,
                  resource_bytes: int = dl.IAM_RESOURCE_BYTES_LIMIT, cached_foreign_meta: dict | None = None,
-                 prev_foreign_bytes: dict | None = None):
+                 prev_foreign_bytes: dict | None = None, subtree: dict[str, set[str]] | None = None,
+                 rule_capacity: dict[str, int] | None = None, scope_points: set[str] | None = None):
     from . import enforcers
     results = []
     learned_shard = 0
     learned_res_bytes = 0
     learned_foreign: dict = {}
     learned_foreign_bytes: dict = {}
+    learned_foreign_rules: dict = {}
     learned_foreign_meta: dict = {}
     missing: set = set()
+    extra_ops: list[dict] = []
     display = enforcers.DISPLAY_NAME
     base = base or enforcers.policy_id(ctx.config)
     cached_foreign_meta = dict(cached_foreign_meta or {})
     prev_foreign_bytes = dict(prev_foreign_bytes or {})
-    phase1, phase2 = _phases(ops, tag_key=tkey, limit=limit, budget=budget)
+    subtree = dict(subtree or {})
+    rule_capacity = dict(rule_capacity or {})
+    scope_points = set(scope_points or ())
+    physical_mut = dict(physical or {})
     etags: dict = {}
     live_counts: dict = {}
     live_bytes: dict = {}
-    for hap, host in (physical or {}).items():
+    live_rules: dict[tuple[str, str], dict] = {}
+    for hap, host in physical_mut.items():
         for pid, sh in host.shards.items():
             if sh.exists:
                 live_counts[(hap, pid)] = len(sh.principals())
                 live_bytes[(hap, pid)] = _rules_estimated_bytes(sh.rules, tkey)
+                live_rules[(hap, pid)] = {k: set(v) for k, v in sh.rules.items() if v}
     lock = threading.Lock()
-    measured_cache: dict[str, tuple[int | None, int | None, dict]] = {}
+    measured_cache: dict[str, tuple[int | None, int | None, int | None, dict]] = {}
 
     def _record_resource_limit(ap: str, after: int, max_limit: int, ours_at_fail: int,
                                ours_bytes_at_fail: int, avg_entry_bytes: int):
         nonlocal learned_res_bytes
         if ap not in measured_cache:
             measured_cache[ap] = _measure_foreign_principals(ctx, ap, base, cached_foreign_meta.get(ap))
-        exact_cnt, exact_bytes, meta = measured_cache[ap]
+        exact_cnt, exact_bytes, exact_rules, meta = measured_cache[ap]
         if exact_cnt is not None:
             learned_foreign[ap] = exact_cnt
             learned_foreign_bytes[ap] = int(exact_bytes or 0)
+            learned_foreign_rules[ap] = int(exact_rules or 0)
             learned_foreign_meta[ap] = meta
         # GCP IAM Deny v2 returns the exact same HTTP 429 QUOTA_EXCEEDED error both for >2,500 principals AND for
         # exceeding the undocumented ~300 KiB total serialized byte cap per resource (where after <= max_limit).
         byte_limit_hit = (after <= max_limit) or (exact_cnt is not None and ours_at_fail + exact_cnt <= max_limit)
         if byte_limit_hit:
-            est_from_after = int(after) * max(50, int(avg_entry_bytes))
-            total_bytes_at_fail = max(int(ours_bytes_at_fail) + int(exact_bytes or 0), est_from_after)
-            prev_fb = int(prev_foreign_bytes.get(ap) or 0)
-            # Do not erode clean hosts' global resource_bytes if newly discovered foreign policy bytes explain the 429.
-            if not (exact_bytes is not None and exact_bytes > prev_fb and total_bytes_at_fail > int(resource_bytes)):
-                shrunk = max(dl.MIN_RESOURCE_BYTES, min(int(resource_bytes) - 10000, int(total_bytes_at_fail * 0.85)))
-                learned_res_bytes = shrunk if not learned_res_bytes else min(learned_res_bytes, shrunk)
+            # Never shrink global resource_bytes when foreign policies could not be measured (e.g. transient list 429).
+            if exact_bytes is not None:
+                est_from_after = int(after) * max(50, int(avg_entry_bytes))
+                total_bytes_at_fail = max(int(ours_bytes_at_fail) + int(exact_bytes), est_from_after)
+                prev_fb = int(prev_foreign_bytes.get(ap) or 0)
+                # Do not erode clean hosts' global resource_bytes if newly discovered foreign policy bytes explain 429.
+                if not (exact_bytes > prev_fb and total_bytes_at_fail > int(resource_bytes)):
+                    shrunk = max(dl.MIN_RESOURCE_BYTES, min(int(resource_bytes) - 10000, int(total_bytes_at_fail * 0.85)))
+                    learned_res_bytes = shrunk if not learned_res_bytes else min(learned_res_bytes, shrunk)
         elif exact_cnt is None:
             learned_foreign[ap] = max(0, int(after) - int(ours_at_fail))
 
-    deferred_to_phase2: list = []
-    abort_phase2 = False
+    # Compute moved coverage at exact (principal, service, project) granularity.
+    gained_cov: set[tuple[str, str, str]] = set()
+    lost_cov: set[tuple[str, str, str]] = set()
+    for o in ops:
+        hc = _op_coverage(o["have"], o["attachment"], subtree)
+        wc = _op_coverage(o["want"], o["attachment"], subtree)
+        gained_cov |= wc - hc
+        lost_cov |= hc - wc
+    moved_cov = gained_cov & lost_cov
 
-    if phase1:
-        for o, ok, val in _run_phase(ctx, client, phase1, tkey, display, etags, live_counts, live_bytes, lock):
-            if not ok or not isinstance(val, dict):
-                results.append(_item(o, "failed", enforcers._error_kind(val)))  # pylint: disable=protected-access
-                abort_phase2 = True
-                continue
-            missing |= set(val.get("missing") or ())
-            if val.get("phase1_limit"):
-                if o.get("final_in_phase1"):
-                    deferred_to_phase2.append(dict(o, phase=2, final_in_phase1=False, has_host_shrink=False))
-                continue
-            if val.get("too_large"):
-                if o.get("phase1_union"):
-                    continue   # temporary union was too large: never shrink learned_shard; phase2 writes final want
-                n = len(_principals_of(o["want"]))
-                shrunk = max(dl.MIN_SHARD_PRINCIPALS, int(n * 0.7))
-                learned_shard = shrunk if not learned_shard else min(learned_shard, shrunk)
-                results.append(_item(o, "failed", val.get("error")))
-                abort_phase2 = True
-                continue
-            if val.get("over_limit") is not None:
-                _record_resource_limit(
-                    o["attachment"], val["over_limit"], val.get("max_limit") or dl.IAM_RESOURCE_PRINCIPAL_LIMIT,
-                    val.get("ours_now") or 0, val.get("ours_bytes_now") or 0, val.get("avg_entry_bytes") or 100,
-                )
-                results.append(_item(o, "failed", val.get("error")))
-                abort_phase2 = True
-                continue
-            if val["status"] == "failed":
-                results.append(_item(o, "failed", val.get("error")))
-                abort_phase2 = True
-                continue
-            if o.get("final_in_phase1"):
-                eff = dict(o, op=val.get("op", o["op"]), want=val.get("want", o["want"]))
-                results.append(_item(eff, val["status"], val.get("error")))
-
-    phase2_all = phase2 + deferred_to_phase2
-    if phase2_all and not abort_phase2:
-        for o, ok, val in _run_phase(ctx, client, phase2_all, tkey, display, etags, live_counts, live_bytes, lock):
+    if not moved_cov:
+        # Fast path: zero moved coverage -> single wave (shrinks before grows on each host, hosts in parallel).
+        for o, ok, val in _run_phase(ctx, client, ops, tkey, display, etags, live_counts, live_bytes, lock):
             if not ok or not isinstance(val, dict):
                 results.append(_item(o, "failed", enforcers._error_kind(val)))  # pylint: disable=protected-access
                 continue
@@ -1373,9 +1786,397 @@ def _execute_ops(ctx, client, ops: list, tkey: str, *, base: str = "", physical:
                 )
             eff = dict(o, op=val.get("op", o["op"]), want=val.get("want", o["want"]))
             results.append(_item(eff, val["status"], val.get("error")))
+        return (results, learned_shard, learned_res_bytes, learned_foreign, learned_foreign_bytes,
+                learned_foreign_rules, learned_foreign_meta, missing, extra_ops)
+
+    # Topological multi-wave make-before-break executor:
+    # An op is eligible to run in a wave ONLY when every moved (principal, service, project) triple it drops is
+    # ALREADY covered by at least one other live shard (cov_count >= 2), guaranteeing INV-3 across every single write.
+    cov_count: dict[tuple[str, str, str], int] = {}
+    for (hap, _pid), rules in live_rules.items():
+        for t in _op_coverage(rules, hap, subtree):
+            if t in moved_cov:
+                cov_count[t] = cov_count.get(t, 0) + 1
+
+    def _apply_live_diff(ap: str, pid: str, prev_rules: dict | None, new_rules: dict | None) -> None:
+        old_c = _op_coverage(prev_rules, ap, subtree) & moved_cov
+        new_c = _op_coverage(new_rules, ap, subtree) & moved_cov
+        for t in new_c - old_c:
+            cov_count[t] = cov_count.get(t, 0) + 1
+        for t in old_c - new_c:
+            cov_count[t] = max(0, cov_count.get(t, 0) - 1)
+        if new_rules:
+            live_rules[(ap, pid)] = {k: set(v) for k, v in new_rules.items() if v}
+        else:
+            live_rules.pop((ap, pid), None)
+
+    def _drop_missing_from_moved(new_missing: set[str]) -> None:
+        if not new_missing:
+            return
+        to_rm = [t for t in moved_cov if t[0] in new_missing]
+        for t in to_rm:
+            moved_cov.discard(t)
+            cov_count.pop(t, None)
+
+    pending: list[dict] = [dict(o) for o in ops]
+    bridge_reverts: list[dict] = []
+    blocked_same_host: dict[tuple[str, str], dict] = {}
+    union_failed: set[tuple[str, str]] = set()
+    partial_union_steps: dict[tuple[str, str], int] = {}
+    bridge_attempted_hosts: set[str] = set()
+    stop_for_retry = False
+    max_waves = max(32, len(ops) * 8 + 24)
+
+    for _wave_idx in range(max_waves):
+        if stop_for_retry or (not pending and not bridge_reverts):
+            break
+        wave_cov = dict(cov_count)
+        wave: list[dict] = []
+        still_pending: list[dict] = []
+        wave_drops: set[tuple[str, str, str]] = set()
+        for o in pending:
+            key = (o["attachment"], o["policy_id"])
+            if key in blocked_same_host:
+                still_pending.append(o)
+                continue
+            cur_c = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+            want_c = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+            drops = cur_c - want_c
+            if all(wave_cov.get(t, 0) >= 2 for t in drops):
+                for t in drops:
+                    wave_cov[t] -= 1
+                wave_drops |= drops
+                wave.append(dict(o, phase=1 if (want_c - cur_c) else 2, has_host_shrink=False, phase1_union=False))
+            else:
+                still_pending.append(o)
+        # Only schedule a temporary bridge DELETE once NO remaining pending op still needs any of its triples
+        # (neither dropping nor gaining) AND no op in the same parallel wave is dropping one of its triples.
+        pending_moved: set[tuple[str, str, str]] = set()
+        for o in still_pending:
+            hc = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+            wc = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+            pending_moved |= (hc - wc) | (wc - hc)
+        still_reverts: list[dict] = []
+        for br in bridge_reverts:
+            cur_c = _op_coverage(br["have"], br["attachment"], subtree) & moved_cov
+            want_c = _op_coverage(br["want"], br["attachment"], subtree) & moved_cov
+            drops = cur_c - want_c
+            if not (drops & pending_moved) and not (drops & wave_drops) and all(wave_cov.get(t, 0) >= 2 for t in drops):
+                for t in drops:
+                    wave_cov[t] -= 1
+                wave.append(dict(br, phase=2, has_host_shrink=False, phase1_union=False))
+            else:
+                still_reverts.append(br)
+        # Any growing op on a host that still has an UNRUN shrink/delete (in `still_pending` or `still_reverts`)
+        # MUST treat 429 resource_principal_limit as a transient same-host block (`phase1_limit`), never a hard abort.
+        unrun_shrink_hosts = (
+            {p["attachment"] for p in still_pending if _is_shrink_op(p, tkey)}
+            | {br["attachment"] for br in still_reverts}
+        )
+        for idx_w, w in enumerate(wave):
+            if _is_grow_op(w, tkey) and w["attachment"] in unrun_shrink_hosts:
+                wave[idx_w] = dict(w, phase=1, has_host_shrink=True)
+
+        if wave:
+            pending = still_pending
+            bridge_reverts = still_reverts
+            made_progress = False
+            for o, ok, val in _run_phase(ctx, client, wave, tkey, display, etags, live_counts, live_bytes, lock):
+                key = (o["attachment"], o["policy_id"])
+                is_revert = bool(o.get("is_bridge_revert"))
+                if not ok or not isinstance(val, dict):
+                    results.append(_item(o, "failed", enforcers._error_kind(val)))  # pylint: disable=protected-access
+                    continue
+                new_m = set(val.get("missing") or ())
+                if new_m:
+                    missing |= new_m
+                    _drop_missing_from_moved(new_m)
+                if val.get("phase1_limit"):
+                    # Same-host grow blocked because a pending shrink on the same host holds slots.
+                    # Never drop it into a parallel shrink-before-grow wave; retry after shrink or bridge!
+                    if not is_revert:
+                        pending.append(dict(o, has_host_shrink=False, phase1_union=False))
+                        blocked_same_host[key] = val
+                    continue
+                if val.get("too_large"):
+                    n = len(_principals_of(val.get("want", o["want"])))
+                    shrunk = max(dl.MIN_SHARD_PRINCIPALS, int(n * 0.7))
+                    learned_shard = shrunk if not learned_shard else min(learned_shard, shrunk)
+                    results.append(_item(o, "failed", val.get("error")))
+                    stop_for_retry = True
+                    continue
+                if val.get("over_limit") is not None:
+                    _record_resource_limit(
+                        o["attachment"], val["over_limit"], val.get("max_limit") or dl.IAM_RESOURCE_PRINCIPAL_LIMIT,
+                        val.get("ours_now") or 0, val.get("ours_bytes_now") or 0, val.get("avg_entry_bytes") or 100,
+                    )
+                    results.append(_item(o, "failed", val.get("error")))
+                    stop_for_retry = True
+                    continue
+                status = val.get("status")
+                eff_op = val.get("op", o["op"])
+                eff_want = val.get("want", o["want"])
+                if status == "applied":
+                    made_progress = True
+                    _apply_live_diff(o["attachment"], o["policy_id"], o["have"], {} if eff_op == "delete" else eff_want)
+                    if _is_shrink_op(o, tkey) or is_revert:
+                        # Shrinking/deleting on this host freed slots; unblock any same-host grows waiting on it.
+                        for bk in [k for k in blocked_same_host if k[0] == o["attachment"]]:
+                            blocked_same_host.pop(bk, None)
+                elif status == "skipped" and eff_op == "none":
+                    made_progress = True
+                # Note: status == "pending" (done=False LRO) intentionally does NOT increment cov_count so
+                # dependent source removals cannot run before the destination LRO commits!
+                eff = dict(o, op=eff_op, want=eff_want)
+                if is_revert:
+                    extra_ops.append(eff)
+                results.append(_item(eff, status, val.get("error")))
+            if made_progress:
+                continue
+            if stop_for_retry:
+                break
+
+        # Deadlock breaker (no directly ready ops):
+        # 1) Safe-shrink: drop ONLY entries from o["have"] whose triples are neither staying in o["want"] nor
+        #    uncovered moved triples (frees shard slots/bytes without EVER dropping any staying or moved coverage!).
+        safe_shrunk = False
+        for idx_o, o in enumerate(pending):
+            key = (o["attachment"], o["policy_id"])
+            if key in blocked_same_host or not o["have"]:
+                continue
+            full_want_c = _op_coverage(o["want"], o["attachment"], subtree)
+            kept_rules: dict = {}
+            for rk, rps in o["have"].items():
+                for p in rps:
+                    p_cov = _op_coverage({rk: {p}}, o["attachment"], subtree)
+                    need_keep = any((t in full_want_c) or (t in moved_cov and cov_count.get(t, 0) < 2) for t in p_cov)
+                    if need_keep:
+                        kept_rules.setdefault(rk, set()).add(p)
+            if kept_rules and kept_rules != o["have"] and len(_principals_of(kept_rules)) <= limit:
+                sop = dict(o, want=kept_rules, op="update", phase=2, has_host_shrink=False, phase1_union=False)
+                res_s = _run_phase(ctx, client, [sop], tkey, display, etags, live_counts, live_bytes, lock)
+                _, ok_s, val_s = res_s[0]
+                if ok_s and isinstance(val_s, dict) and val_s.get("status") == "applied":
+                    eff_s = val_s.get("want", kept_rules)
+                    _apply_live_diff(o["attachment"], o["policy_id"], o["have"], eff_s)
+                    pending[idx_o] = dict(o, have=eff_s, op=("delete" if not o["want"] else "update"))
+                    union_failed.discard(key)
+                    for bk in [k for k in blocked_same_host if k[0] == o["attachment"]]:
+                        blocked_same_host.pop(bk, None)
+                    safe_shrunk = True
+                    break
+        if safe_shrunk:
+            continue
+
+        # 2) Try breaking a true dependency cycle via ONE temporary union op that fits (limit, budget, rules).
+        #    Candidate order: (A) full union, (B) minimal moved-only union, (C) partial incremental union
+        #    (adding as many gained moved principals as fit inside the shard so peers can safe-shrink in waves).
+        broke_cycle = False
+        for idx_o, o in enumerate(pending):
+            key = (o["attachment"], o["policy_id"])
+            if key in blocked_same_host or key in union_failed:
+                continue
+            cur_c = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+            want_c = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+            if not (want_c - cur_c):
+                continue
+            keep_rules: dict = {}
+            for rk, rps in o["have"].items():
+                for p in rps:
+                    p_cov = _op_coverage({rk: {p}}, o["attachment"], subtree) & moved_cov
+                    if any(cov_count.get(t, 0) < 2 and t not in want_c for t in p_cov):
+                        keep_rules.setdefault(rk, set()).add(p)
+            full_u = {k: set(v) for k, v in o["want"].items()}
+            for rk, rps in keep_rules.items():
+                full_u.setdefault(rk, set()).update(rps)
+            min_u = {k: set(v) for k, v in o["have"].items()}
+            gained_only = want_c - cur_c
+            gained_by_p: dict[str, list] = {}
+            for rk, rps in o["want"].items():
+                for p in rps:
+                    if _op_coverage({rk: {p}}, o["attachment"], subtree) & gained_only:
+                        min_u.setdefault(rk, set()).add(p)
+                        gained_by_p.setdefault(p, []).append(rk)
+            other_rules = sum(len(r) for (hap, pid), r in live_rules.items()
+                              if hap == o["attachment"] and pid != o["policy_id"])
+            rcap_h = rule_capacity.get(o["attachment"], dl.IAM_RESOURCE_RULE_LIMIT)
+            chosen_u = None
+            is_partial = False
+            for cand_u in (full_u, min_u):
+                if cand_u == o["have"]:
+                    continue
+                if (len(_principals_of(cand_u)) <= limit
+                        and _rules_estimated_bytes(cand_u, tkey) <= budget
+                        and other_rules + len(cand_u) <= rcap_h):
+                    chosen_u = cand_u
+                    break
+            if chosen_u is None and partial_union_steps.get(key, 0) < 24:
+                part_u = {k: set(v) for k, v in o["have"].items()}
+                for p in sorted(gained_by_p):
+                    trial = {k: set(v) for k, v in part_u.items()}
+                    for rk in gained_by_p[p]:
+                        trial.setdefault(rk, set()).add(p)
+                    if (len(_principals_of(trial)) <= limit
+                            and _rules_estimated_bytes(trial, tkey) <= budget
+                            and other_rules + len(trial) <= rcap_h):
+                        part_u = trial
+                if part_u != o["have"]:
+                    chosen_u = part_u
+                    is_partial = True
+            if chosen_u is None:
+                union_failed.add(key)
+                continue
+            uop = dict(o, want=chosen_u, op=("update" if o["op"] in ("update", "delete") else "create"),
+                       phase=1, has_host_shrink=True, phase1_union=True)
+            res_u = _run_phase(ctx, client, [uop], tkey, display, etags, live_counts, live_bytes, lock)
+            _, ok_u, val_u = res_u[0]
+            if ok_u and isinstance(val_u, dict) and val_u.get("status") == "applied":
+                if is_partial:
+                    partial_union_steps[key] = partial_union_steps.get(key, 0) + 1
+                new_m = set(val_u.get("missing") or ())
+                if new_m:
+                    missing |= new_m
+                    _drop_missing_from_moved(new_m)
+                eff_u = val_u.get("want", chosen_u)
+                _apply_live_diff(o["attachment"], o["policy_id"], o["have"], eff_u)
+                pending[idx_o] = dict(o, have=eff_u, op=("delete" if not o["want"] else "update"))
+                broke_cycle = True
+                break
+            union_failed.add(key)
+        if broke_cycle:
+            continue
+
+        # 3) Temporary bridge / staging shard to break either:
+        #    (a) same-host full-2500 / 300 KiB repack deadlock (`blocked_same_host`), OR
+        #    (b) full-shard cycle where no op's union fit inside its shard (`pending` still has cycle ops!).
+        bridged = False
+        bridge_targets: list[tuple[str, set[tuple[str, str, str]], bool, str]] = []
+        for hap in sorted({k[0] for k in blocked_same_host}):
+            if hap in bridge_attempted_hosts:
+                continue
+            b_triples: set[tuple[str, str, str]] = set()
+            for o in pending:
+                if o["attachment"] == hap and (o["attachment"], o["policy_id"]) not in blocked_same_host:
+                    hc = _op_coverage(o["have"], hap, subtree) & moved_cov
+                    wc = _op_coverage(o["want"], hap, subtree) & moved_cov
+                    b_triples |= {t for t in (hc - wc) if cov_count.get(t, 0) < 2}
+            if b_triples:
+                bridge_targets.append((hap, b_triples, False, hap))
+        if not bridge_targets and pending:
+            # Cycle among full shards: try each pending op whose dropped uncovered triples are also gained by
+            # another pending op (a true cycle edge — never bridge for a pending/failed LRO that isn't in `pending`!).
+            pending_gains: set[tuple[str, str, str]] = set()
+            for o in pending:
+                hc = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+                wc = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+                pending_gains |= wc - hc
+            for o in pending:
+                key = (o["attachment"], o["policy_id"])
+                if key in blocked_same_host:
+                    continue
+                hc = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+                wc = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+                cyc_drops = {t for t in (hc - wc) if cov_count.get(t, 0) < 2 and t in pending_gains}
+                if cyc_drops:
+                    mark = "cycle:%s:%s" % (o["attachment"], o["policy_id"])
+                    if mark not in bridge_attempted_hosts:
+                        bridge_targets.append((o["attachment"], cyc_drops, True, mark))
+        reserved_now = {(o["attachment"], o["policy_id"]) for o in pending} | {
+            (br["attachment"], br["policy_id"]) for br in bridge_reverts
+        }
+        for target_hap, b_triples, allow_staging, mark in bridge_targets:
+            bridge_attempted_hosts.add(mark)
+            built = _try_build_bridge_ops(
+                ctx, client, target_hap, b_triples, base=base, tkey=tkey, physical=physical_mut,
+                live_rules=live_rules, etags=etags, limit=limit, budget=budget, scope_points=scope_points,
+                allow_same_host_staging=allow_staging, reserved_shards=reserved_now,
+            )
+            if not built:
+                continue
+            b_apply, b_revert = built
+            b_res = _run_phase(ctx, client, b_apply, tkey, display, etags, live_counts, live_bytes, lock)
+            revert_by_key = {(ro["attachment"], ro["policy_id"]): ro for ro in b_revert}
+            all_b_ok = True
+            applied_reverts: list[dict] = []
+            for bo, bok, bval in b_res:
+                bro = revert_by_key.get((bo["attachment"], bo["policy_id"]))
+                if bok and isinstance(bval, dict) and bval.get("status") == "applied":
+                    eff_bw = bval.get("want", bo["want"])
+                    _apply_live_diff(bo["attachment"], bo["policy_id"], bo["have"], eff_bw)
+                    extra_ops.append(dict(bo, op=bval.get("op", bo["op"]), want=eff_bw, applied=True))
+                    if bro is not None:
+                        applied_reverts.append(dict(bro, have=eff_bw))
+                else:
+                    all_b_ok = False
+                    b_status = bval.get("status") if (bok and isinstance(bval, dict)) else "failed"
+                    b_err = (bval.get("error") if (bok and isinstance(bval, dict))
+                             else enforcers._error_kind(bval))  # pylint: disable=protected-access
+                    eff_bw = bval.get("want", bo["want"]) if (bok and isinstance(bval, dict)) else bo["want"]
+                    eff_op = bval.get("op", bo["op"]) if (bok and isinstance(bval, dict)) else bo["op"]
+                    # Preserve pending LROs and ambiguous/unknown create failures (e.g. 503 after server commit)
+                    # in the ledger so `_post_ledger` NEVER wipes a live or in-flight bridge shard as a phantom.
+                    if (b_status == "pending" or not bok
+                            or b_err in ("unavailable", "timeout", "network", "internal_error", "unknown")):
+                        eff_bo = dict(bo, op=eff_op, want=eff_bw, keep_in_ledger=True)
+                        extra_ops.append(eff_bo)
+                        results.append(_item(eff_bo, b_status, b_err))
+            bridge_reverts.extend(applied_reverts)
+            if all_b_ok and applied_reverts:
+                for bk in [k for k in blocked_same_host if k[0] == target_hap]:
+                    blocked_same_host.pop(bk, None)
+                bridged = True
+                break
+        if bridged:
+            continue
+        if blocked_same_host:
+            for o in pending:
+                key = (o["attachment"], o["policy_id"])
+                if key in blocked_same_host:
+                    results.append(_item(o, "failed", "resource_principal_limit_same_host"))
+                else:
+                    results.append(_item(o, "deferred", "mbb_producer_pending"))
+            break
+
+        # 4) Remaining ops are safely withheld (e.g., Phase-1 destination LRO still pending or failed).
+        #    Record them as "deferred" (not omitted / not "skipped") so callers (e.g. caps.py break-glass cleanup)
+        #    know enforcement did not complete yet.
+        for o in pending:
+            results.append(_item(o, "deferred", "mbb_producer_pending"))
+        break
+
+    # Best-effort cleanup of any now-safe temporary bridge shards if the wave loop stopped early (e.g., stop_for_retry).
+    if bridge_reverts:
+        rem_pending_moved: set[tuple[str, str, str]] = set()
+        for o in pending:
+            hc = _op_coverage(o["have"], o["attachment"], subtree) & moved_cov
+            wc = _op_coverage(o["want"], o["attachment"], subtree) & moved_cov
+            rem_pending_moved |= (hc - wc) | (wc - hc)
+        safe_reverts: list[dict] = []
+        cleanup_cov = dict(cov_count)
+        for br in bridge_reverts:
+            cur_c = _op_coverage(br["have"], br["attachment"], subtree) & moved_cov
+            want_c = _op_coverage(br["want"], br["attachment"], subtree) & moved_cov
+            drops = cur_c - want_c
+            if not (drops & rem_pending_moved) and all(cleanup_cov.get(t, 0) >= 2 for t in drops):
+                for t in drops:
+                    cleanup_cov[t] -= 1
+                safe_reverts.append(dict(br, phase=2, has_host_shrink=False, phase1_union=False))
+        if safe_reverts:
+            for br, bok, bval in _run_phase(ctx, client, safe_reverts, tkey, display, etags, live_counts,
+                                            live_bytes, lock):
+                if bok and isinstance(bval, dict):
+                    status = bval.get("status")
+                    eff_op = bval.get("op", br["op"])
+                    eff_want = bval.get("want", br["want"])
+                    if status == "applied":
+                        _apply_live_diff(br["attachment"], br["policy_id"], br["have"],
+                                         {} if eff_op == "delete" else eff_want)
+                    eff = dict(br, op=eff_op, want=eff_want)
+                    extra_ops.append(eff)
+                    results.append(_item(eff, status, bval.get("error")))
 
     return (results, learned_shard, learned_res_bytes, learned_foreign, learned_foreign_bytes,
-            learned_foreign_meta, missing)
+            learned_foreign_rules, learned_foreign_meta, missing, extra_ops)
 
 
 def _strip_principal(want: dict, principal: str) -> dict:
@@ -1397,17 +2198,21 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
     with lock if lock is not None else _NULL_LOCK:
         etag = etags.get((ap, pid), o.get("etag"))
     local_missing: list[str] = []
-    attempt = 0
+    rate_limit_tries = 0
+    non_rl_tries = 0
     while True:
-        attempt += 1
         if cur_op in ("update", "delete") and not etag:
             try:
                 cur_live = client.get(ap, pid, fresh=True)
             except GcpError:
                 cur_live = None
             else:
-                if isinstance(cur_live, dict) and cur_live.get("etag"):
-                    etag = cur_live["etag"]
+                if isinstance(cur_live, dict):
+                    _, live_foreign = parse_shard(cur_live, pid, tkey, enforcers._deny_form)  # pylint: disable=protected-access
+                    if live_foreign:
+                        return {"status": "failed", "error": "foreign_policy", "missing": local_missing}
+                    if cur_live.get("etag"):
+                        etag = cur_live["etag"]
                 elif cur_live is None:
                     if cur_op == "delete":
                         with lock if lock is not None else _NULL_LOCK:
@@ -1478,7 +2283,6 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
             if gone in _principals_of(cur_want) and len(local_missing) < enforcers.MAX_MISSING_PRINCIPALS:
                 local_missing.append(gone)
                 cur_want = _strip_principal(cur_want, gone)
-                attempt -= 1  # missing-principal stripping has its own MAX_MISSING_PRINCIPALS budget
                 if not cur_want:
                     if cur_op == "create":
                         return {"status": "skipped", "op": "none", "want": {}, "missing": local_missing}
@@ -1493,19 +2297,27 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
             or (kind == "unavailable" and ("429" in msg_l or "quota" in msg_l or "rate" in msg_l
                                            or "resource_exhausted" in msg_l or "too many" in msg_l))
         )
-        max_attempts = RATE_LIMIT_ATTEMPTS if rate_limited else enforcers.WRITE_ATTEMPTS
-        if attempt >= max_attempts or kind not in (enforcers.RETRY_KINDS | enforcers.TRANSIENT_KINDS
-                                                   | {"not_found"}):
+        if kind not in (enforcers.RETRY_KINDS | enforcers.TRANSIENT_KINDS | {"not_found"}):
             return {"status": "failed", "error": kind, "missing": local_missing}
         if rate_limited:
-            client.sleep(min(60, 6 * attempt))   # IAM policy writes: 10 / minute per caller project by default
+            rate_limit_tries += 1
+            if rate_limit_tries >= RATE_LIMIT_ATTEMPTS:
+                return {"status": "failed", "error": kind, "missing": local_missing}
+            client.sleep(min(60, 6 * rate_limit_tries))  # IAM policy writes: 10 / minute per caller project
         else:
-            client.sleep(enforcers.WRITE_BACKOFF_SECONDS[min(attempt - 1, len(enforcers.WRITE_BACKOFF_SECONDS) - 1)])
+            non_rl_tries += 1
+            if non_rl_tries >= enforcers.WRITE_ATTEMPTS:
+                return {"status": "failed", "error": kind, "missing": local_missing}
+            client.sleep(enforcers.WRITE_BACKOFF_SECONDS[min(non_rl_tries - 1, len(enforcers.WRITE_BACKOFF_SECONDS) - 1)])
         try:
             cur = client.get(ap, pid, fresh=True)
         except GcpError:
             # Transient read failure (429/503/timeout): never treat as 404 Not Found; retry with current op/etag.
             continue
+        if isinstance(cur, dict):
+            _, cur_foreign = parse_shard(cur, pid, tkey, enforcers._deny_form)  # pylint: disable=protected-access
+            if cur_foreign:
+                return {"status": "failed", "error": "foreign_policy", "missing": local_missing}
         etag = cur.get("etag") if isinstance(cur, dict) else None
         if cur_op == "create" and etag:
             cur_op = "update"
@@ -1532,37 +2344,107 @@ _NULL_LOCK = _NullLock()
 
 
 def _post_ledger(ctx, ops: list, results: list, base: str, *, physical: dict | None = None,
-                 plan_hosts: dict | None = None) -> None:
+                 plan_hosts: dict | None = None, packed_hosts: dict | None = None,
+                 scope_points: set[str] | None = None) -> None:
     from . import enforcers
+    scope_points = set(scope_points) if scope_points is not None else set(enforcers.attachment_points(ctx))
     gone = {
         (r["attachment"], r["policy_id"])
         for r in results
-        if (r.get("op") == "delete" and r.get("status") in ("applied", "pending"))
+        if (r.get("op") == "delete" and r.get("status") == "applied")
         or (r.get("op") == "none" and r.get("status") == "skipped")
     }
-    ok_writes = {(r["attachment"], r["policy_id"]) for r in results
-                 if r.get("op") in ("create", "update") and r.get("status") in ("applied", "pending")}
-    base_alive = {ap for ap, pid in ok_writes if pid == base}
+    ok_writes = (
+        {(r["attachment"], r["policy_id"]) for r in results
+         if r.get("op") in ("create", "update") and r.get("status") in ("applied", "pending")}
+        | {(o["attachment"], o["policy_id"]) for o in ops
+           if o.get("is_bridge") and o.get("op") in ("create", "update")
+           and (o.get("applied") or o.get("keep_in_ledger"))}
+    ) - gone
+    # A failed create with a transient/ambiguous error (e.g. 503 after server commit) must remain in the ledger
+    # until a subsequent read confirms it is absent.
+    ambiguous_creates = (
+        {(r["attachment"], r["policy_id"])
+         for r in results
+         if r.get("op") == "create" and r.get("status") == "failed"
+         and r.get("error") in ("unavailable", "timeout", "network", "internal_error", "unknown")}
+        | {(o["attachment"], o["policy_id"])
+           for o in ops
+           if o.get("is_bridge") and o.get("keep_in_ledger")}
+    ) - gone
+    # Last successful rules written to each (ap, pid) in this run (handles bridge apply + revert cleanly).
+    written_base_rules: dict[str, dict | None] = {}
+    for o in ops:
+        if o["policy_id"] == base:
+            if (o["attachment"], base) in gone:
+                written_base_rules[o["attachment"]] = None
+            elif (o["attachment"], base) in ok_writes:
+                written_base_rules[o["attachment"]] = o.get("want") or {}
+    base_alive = {ap for ap, rules in written_base_rules.items() if rules}
+
+    def _is_phantom_shard(ap: str, pid: str) -> bool:
+        if (ap, pid) in ok_writes or (ap, pid) in ambiguous_creates:
+            return False
+        host_obj = (physical or {}).get(ap)
+        if host_obj is None or host_obj.error:
+            return False
+        sh = host_obj.shards.get(pid)
+        return not (sh is not None and sh.exists)
+
+    def _base_rules_for(h: str) -> dict | None:
+        if (h, base) in gone:
+            return None
+        if h in written_base_rules:
+            return written_base_rules[h]
+        host_obj = (physical or {}).get(h)
+        if host_obj is not None:
+            bsh = host_obj.shards.get(base)
+            if bsh is not None and bsh.exists:
+                return bsh.rules
+        if packed_hosts and h in packed_hosts and packed_hosts[h].get(base):
+            return packed_hosts[h][base]
+        return (plan_hosts or {}).get(h)
+
+    def _host_unverified(h: str) -> bool:
+        if (h, base) in gone:
+            return False
+        if (h, base) in ambiguous_creates:
+            return True
+        host_obj = (physical or {}).get(h)
+        return host_obj is None or bool(host_obj.error)
+
     doc = layout_doc(ctx)
+    has_phantom_shard = any(
+        _is_phantom_shard(ap, p)
+        for ap, plist in (doc.get("shards") or {}).items()
+        for p in (plist or ())
+    )
     has_stale_host = any(
-        h not in (plan_hosts or {})
-        and not any(sh.exists for sh in ((physical or {}).get(h).shards.values() if (physical or {}).get(h) else ()))
+        not (doc.get("shards") or {}).get(h)
+        and not _host_unverified(h)
+        and not _needs_ledger_host(h, _base_rules_for(h), scope_points)
         for h in (doc.get("hosts") or ())
     )
-    if not gone and not has_stale_host and not (doc.get("active") and not doc.get("shards") and not doc.get("hosts")):
+    if (not gone and not has_phantom_shard and not has_stale_host
+            and not (doc.get("active") and not doc.get("shards") and not doc.get("hosts"))):
         return
     remaining_shards_holder: dict = {}
 
     def _mut(d):
-        shards = {k: [p for p in v if (k, p) not in gone] for k, v in (d.get("shards") or {}).items()}
+        shards = {
+            k: [p for p in v if (k, p) not in gone and not _is_phantom_shard(k, p)]
+            for k, v in (d.get("shards") or {}).items()
+        }
         shards = {k: v for k, v in shards.items() if v}
         hosts = []
         for h in d.get("hosts") or []:
-            base_gone = (h, base) in gone
-            host_obj = (physical or {}).get(h)
-            base_existed = bool(host_obj and host_obj.shards.get(base) and host_obj.shards[base].exists)
-            still_planned = bool((plan_hosts or {}).get(h))
-            if shards.get(h) or h in base_alive or (not base_gone and (base_existed or still_planned)):
+            if shards.get(h) or _host_unverified(h):
+                hosts.append(h)
+                continue
+            b_rules = _base_rules_for(h)
+            if _needs_ledger_host(h, b_rules, scope_points):
+                hosts.append(h)
+            elif h not in scope_points and h in base_alive and (h, base) not in gone:
                 hosts.append(h)
         d["shards"] = shards
         d["hosts"] = hosts
@@ -1593,27 +2475,95 @@ def capacity_summary(ctx, state=None) -> dict:
     }
 
 
+def _effective_host_capacity(ctx, ap: str, doc: dict) -> int:
+    """Usable principal capacity of one resource accounting for principal, byte, AND rule budgets."""
+    p_cap = capacity_for(ctx, ap, doc)
+    if p_cap <= 0:
+        return 0
+    if rule_capacity_for(ctx, ap, doc) <= 0:
+        return 0
+    b_cap = bytes_capacity_for(ctx, ap, doc)
+    if b_cap < 300:
+        return 0
+    by_bytes = (b_cap * dl.IAM_RESOURCE_PRINCIPAL_LIMIT) // dl.IAM_RESOURCE_BYTES_LIMIT
+    return min(p_cap, max(0, int(by_bytes)))
+
+
+def _cached_ancestors(ctx, projects, doc: dict) -> dict:
+    """Read-only hierarchy map (persisted ledger + short-cached live getAncestry for cold-start multi-tier accuracy)."""
+    hmap = hierarchy_map(doc)
+    missing = [p for p in dict.fromkeys(projects or ()) if config.valid_project(p) and p not in hmap]
+    if not missing or not callable(getattr(ctx, "rest", None)):
+        return hmap
+    app = getattr(ctx, "app", None)
+    cache = getattr(app, "cache", None) if app is not None else None
+    to_fetch = []
+    for p in missing[:25]:
+        ck = ("deny_ancestry", p)
+        if cache is not None:
+            hit, val = cache.get(ck)
+            if hit:
+                if isinstance(val, list):
+                    hmap[p] = list(val)
+                continue
+        to_fetch.append(p)
+    if to_fetch:
+        from . import enforcers
+        for p in to_fetch:
+            try:
+                payload = ctx.rest("POST", "%s/projects/%s:getAncestry" % (CRM_V1, p), json_body={}, timeout=15)
+            except Exception:  # pylint: disable=broad-except
+                if cache is not None:
+                    cache.set(("deny_ancestry", p), None, 300)
+                continue
+            raw_anc = (payload or {}).get("ancestor") if isinstance(payload, dict) else None
+            if not isinstance(raw_anc, list) or not raw_anc:
+                if cache is not None:
+                    cache.set(("deny_ancestry", p), None, 300)
+                continue
+            ancs = []
+            for item in raw_anc:
+                rid = (item or {}).get("resourceId") or {}
+                kind, ident = rid.get("type"), str(rid.get("id") or "")
+                if kind == "folder" and ident.isdigit():
+                    ancs.append("%s/folders/%s" % (enforcers.CRM_SERVICE, ident))
+                elif kind == "organization" and ident.isdigit():
+                    ancs.append("%s/organizations/%s" % (enforcers.CRM_SERVICE, ident))
+            hmap[p] = ancs
+            if cache is not None:
+                cache.set(("deny_ancestry", p), ancs, HIERARCHY_TTL)
+    return hmap
+
+
 def estimated_capacity(ctx, logical_ap: str) -> int:
-    """People one logical attachment point can deny at once: its own resource + every ancestor usable for overflow.
-    An organization / folder point also counts the level below it: every managed project has its own resource, so
-    the weakest path from the point down to a managed project bounds how many more people the projects can hold."""
+    """People one logical attachment point can deny at once: its own resource + every ancestor usable for overflow
+    (bounded by principal, byte, and rule budgets). An organization / folder point also counts the level below it:
+    every managed project has its own resource, so the weakest path from the point down to a managed project bounds
+    how many more people the projects can hold."""
     from . import enforcers
     doc = layout_doc(ctx)
-    total = capacity_for(ctx, logical_ap, doc)
+    total = _effective_host_capacity(ctx, logical_ap, doc)
     pid = enforcers.attachment_project(logical_ap)
-    hierarchy = hierarchy_map(doc)
+    managed = [p for p in dict.fromkeys(getattr(ctx, "all_projects", None) or ()) if config.valid_project(p)]
+    hierarchy = _cached_ancestors(ctx, ([pid] if pid else managed), doc) if overflow_enabled(ctx) else hierarchy_map(doc)
     if pid is None:
         if not _overflow_flag(ctx):
             return total
-        managed = [p for p in dict.fromkeys(getattr(ctx, "all_projects", None) or ()) if config.valid_project(p)]
-        below = [p for p in managed if logical_ap in (hierarchy.get(p) or ())] or managed
+        known_below = [p for p in managed if logical_ap in (hierarchy.get(p) or ())]
+        if known_below:
+            below = known_below
+        elif not any(p in hierarchy for p in managed):
+            below = managed
+        else:
+            below = []
         paths = []
         for proj in below:
             anc = list(hierarchy.get(proj) or ())
             mid = anc[:anc.index(logical_ap)] if logical_ap in anc else []
-            mid = mid if overflow_enabled(ctx) else []
+            mid = mid if (overflow_enabled(ctx) and _TAG_VALUE_RE.match(proj)) else []
             p_ap = enforcers.project_attachment(proj)
-            paths.append(capacity_for(ctx, p_ap, doc) + sum(capacity_for(ctx, a, doc) for a in mid))
+            paths.append(_effective_host_capacity(ctx, p_ap, doc)
+                         + sum(_effective_host_capacity(ctx, a, doc) for a in mid))
         if paths:
             total += min(paths)
         if overflow_enabled(ctx):
@@ -1628,16 +2578,16 @@ def estimated_capacity(ctx, logical_ap: str) -> int:
                 if org_ap and org_ap != logical_ap:
                     above = [org_ap]
             for anc in above:
-                total += capacity_for(ctx, anc, doc)
+                total += _effective_host_capacity(ctx, anc, doc)
         return total
-    if not overflow_enabled(ctx):
+    if not overflow_enabled(ctx) or not _TAG_VALUE_RE.match(pid):
         return total
     ancestors = hierarchy.get(pid)
     if ancestors is None:
         org_ap = enforcers.org_attachment(enforcers.configured_org_id(ctx.config))
         ancestors = [org_ap] if (org_ap and org_ap != logical_ap) else []
     for anc in ancestors:
-        total += capacity_for(ctx, anc, doc)
+        total += _effective_host_capacity(ctx, anc, doc)
     return total
 
 

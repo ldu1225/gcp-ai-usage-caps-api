@@ -439,8 +439,8 @@ def allowed_attachments(ctx) -> list[str]:
 
 
 def _checked_id(pid: str) -> str:
-    if not (isinstance(pid, str) and config.DENY_POLICY_ID_RE.fullmatch(pid)):
-        raise ValueError("deny policy id must start with %s" % POLICY_PREFIX)
+    if not (isinstance(pid, str) and config.DENY_MANAGED_ID_RE.fullmatch(pid)):
+        raise ValueError("deny policy id must start with %s and be at most 63 characters" % POLICY_PREFIX)
     return pid
 
 
@@ -551,8 +551,9 @@ class DenyPolicyClient:
             now = time.monotonic()
             at = _QUOTA_PRESSURE["at"]
             pressure = at is not None and now - at < DENY_QUOTA_COOLDOWN
-            floor = DENY_READ_REUSE if self.read_only else DENY_FRESH_FLOOR
-            if entry is not None and (not fresh or (pressure and now - entry["t"] < floor)):
+            # Only read-only status clients reuse a recent read on fresh=True under quota pressure;
+            # enforcement/write clients (read_only=False) MUST always read live on fresh=True.
+            if entry is not None and (not fresh or (self.read_only and pressure and now - entry["t"] < DENY_READ_REUSE)):
                 return copy.deepcopy(entry["v"])
         url = _policy_url(ap, pid)
         quota_tries = transient_tries = 0
@@ -1126,21 +1127,130 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
     # Record every point about to receive a managed rule BEFORE writing it: a crash / lost record after the write must
     # never leave a rule on a point that reconciliation does not read again (WS3-07).
     ledger_update(ctx, add=[items[i]["attachment"] for i in writes if items[i]["op"] in ("create", "update")])
-    for start in range(0, len(writes), APPLY_BATCH):
-        chunk = writes[start:start + APPLY_BATCH]
-        outcome = ctx.run({i: (lambda i=i: _execute(
-            client, cfg, pid, by_ap[items[i]["attachment"]], items[i],
-            _desired_for(items[i]["attachment"], desired, per_attachment), allowed)) for i in chunk})
-        for i in chunk:
-            ok, val = outcome.get(i, (False, None))
-            results[i] = val if (ok and isinstance(val, dict)) else _done(items[i], "failed", _error_kind(val))
+
+    def _run_batch(batch_specs):
+        # batch_specs: list of (idx, st_obj, item_obj, desired_map)
+        out_map = {}
+        for start in range(0, len(batch_specs), APPLY_BATCH):
+            chunk = batch_specs[start:start + APPLY_BATCH]
+            outcome = ctx.run({
+                idx: (lambda st_o=st_o, it_o=it_o, dm=dm: _execute(client, cfg, pid, st_o, it_o, dm, allowed))
+                for idx, st_o, it_o, dm in chunk
+            })
+            for idx, _st_o, it_o, _dm in chunk:
+                ok, val = outcome.get(idx, (False, None))
+                out_map[idx] = val if (ok and isinstance(val, dict)) else _done(it_o, "failed", _error_kind(val))
+        return out_map
+
+    # Legacy Make-Before-Break when any scope (org/folder) attachment coexists with another attachment (project,
+    # child folder, or org): if any (principal, service) moves between two attachments in `writes`, apply additions
+    # (Wave 1) before removals (Wave 2) — using a temporary union on Wave 1 for any 2-way cycle — so INV-3 holds.
+    has_scope = any(attachment_project(items[i]["attachment"]) is None for i in writes)
+    gained_by_i: dict[int, set[tuple[str, str]]] = {}
+    lost_by_i: dict[int, set[tuple[str, str]]] = {}
+    moved_pairs: set[tuple[str, str]] = set()
+    if has_scope and len(writes) > 1:
+        all_gained: set[tuple[str, str]] = set()
+        all_lost: set[tuple[str, str]] = set()
+        for i in writes:
+            ap = items[i]["attachment"]
+            have_m = by_ap[ap].by_principal or {}
+            want_m = _desired_for(ap, desired, per_attachment)
+            h_pairs = {(p, s) for p, svcs in have_m.items() for s in svcs}
+            w_pairs = {(p, s) for p, svcs in want_m.items() for s in svcs}
+            gained_by_i[i] = w_pairs - h_pairs
+            lost_by_i[i] = h_pairs - w_pairs
+            all_gained |= gained_by_i[i]
+            all_lost |= lost_by_i[i]
+        moved_pairs = all_gained & all_lost
+
+    if moved_pairs:
+        wave1_specs = []
+        wave2_indices = []
+        unioned_indices = set()
+        for i in writes:
+            ap = items[i]["attachment"]
+            want_m = _desired_for(ap, desired, per_attachment)
+            g_mv = gained_by_i[i] & moved_pairs
+            l_mv = lost_by_i[i] & moved_pairs
+            if g_mv and not l_mv:
+                wave1_specs.append((i, by_ap[ap], items[i], want_m))
+            elif g_mv and l_mv:
+                # 2-way cycle: hold dropped moved pairs in Wave 1 while adding gained moved pairs.
+                u_map = {p: set(svcs) for p, svcs in want_m.items()}
+                for p, s in l_mv:
+                    u_map.setdefault(p, set()).add(s)
+                u_frozen = {p: frozenset(svcs) for p, svcs in u_map.items()}
+                if len(u_frozen) <= DENY_PRINCIPAL_LIMIT:
+                    u_item = plan(DenyState([by_ap[ap]]), u_frozen)[0]
+                    if u_item["op"] != "none" and not u_item.get("error"):
+                        wave1_specs.append((i, by_ap[ap], u_item, u_frozen))
+                        unioned_indices.add(i)
+                        wave2_indices.append(i)
+                    else:
+                        wave2_indices.append(i)
+                else:
+                    wave2_indices.append(i)
+            else:
+                wave2_indices.append(i)
+        w1_res = _run_batch(wave1_specs)
+        # Only mark a moved (principal, service) as covered when EVERY producer in `writes` that gains it ran in
+        # Wave 1 AND returned status=="applied" (if 1 of 2 child projects fails or stayed pending, ORG must not drop).
+        w1_indices = set()
+        for i, _st_o, _it_o, _dm in wave1_specs:
+            w1_indices.add(i)
+            r = w1_res[i]
+            if i not in unioned_indices:
+                results[i] = r
+            elif r.get("status") != "applied":
+                # Wave 1 union failed or stayed pending: record it and do not run Wave 2 removal for it.
+                results[i] = r
+                wave2_indices = [x for x in wave2_indices if x != i]
+        uncovered_mv: set[tuple[str, str]] = set()
+        for i in writes:
+            g_mv = gained_by_i.get(i, set()) & moved_pairs
+            if not g_mv:
+                continue
+            if i not in w1_indices or w1_res[i].get("status") != "applied":
+                uncovered_mv |= g_mv
+        covered_in_w1 = moved_pairs - uncovered_mv
+        wave2_specs = []
+        for i in wave2_indices:
+            ap = items[i]["attachment"]
+            l_mv = lost_by_i[i] & moved_pairs
+            if not l_mv <= covered_in_w1:
+                # Producer failed or LRO is still pending -> withhold drop as "deferred" (not "skipped") to preserve
+                # INV-3 and prevent callers from prematurely clearing pending break-glass restores.
+                results[i] = _done(items[i], "deferred", "mbb_producer_not_applied")
+                continue
+            want_m = _desired_for(ap, desired, per_attachment)
+            if i in unioned_indices:
+                st_fresh = _read_one(client, ap, pid, fresh=True)
+                if st_fresh.error or st_fresh.foreign:
+                    results[i] = _done(items[i], "failed", st_fresh.error or "foreign_policy")
+                    continue
+                it_fresh = plan(DenyState([st_fresh]), want_m)[0]
+                if it_fresh["op"] == "none":
+                    results[i] = _done(it_fresh, "skipped", it_fresh.get("error"))
+                    continue
+                wave2_specs.append((i, st_fresh, it_fresh, want_m))
+            else:
+                wave2_specs.append((i, by_ap[ap], items[i], want_m))
+        w2_res = _run_batch(wave2_specs)
+        for i, r in w2_res.items():
+            results[i] = r
+    else:
+        specs = [(i, by_ap[items[i]["attachment"]], items[i],
+                  _desired_for(items[i]["attachment"], desired, per_attachment)) for i in writes]
+        for i, r in _run_batch(specs).items():
+            results[i] = r
     statuses = [r["status"] for r in results]
     missing = sorted({p for r in results for p in (r.get("missing") or ())})
     gone_points, lifted = [], {}
     for r in results:
         ap = r.get("attachment")
         st = by_ap.get(ap)
-        if r.get("op") == "delete" and r.get("status") in ("applied", "pending"):
+        if r.get("op") == "delete" and r.get("status") == "applied":
             gone_points.append(ap)
         elif r.get("op") == "none" and st is not None and not st.exists and st.error is None:
             gone_points.append(ap)
@@ -1332,9 +1442,11 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
     if dry_run:
         return dict(base, status="dry_run", error=None)
 
+    from . import deny_capacity
     dropped_exc: list[str] = []
-    attempt = 1
+    attempt = 0
     while True:
+        attempt += 1
         op = _plan_op(st, want_svcs, want_exc)
         base["op"] = op
         base["exceptions"] = sorted(want_exc)
@@ -1344,6 +1456,8 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
             return dict(base, status="unchanged" if st.exists else "skipped", error=None)
         if op != "create" and not st.etag:
             return dict(base, status="failed", error="missing_etag")
+        status_code = None
+        rpc_code = None
         try:
             if op == "create":
                 res = client.create(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc))
@@ -1352,7 +1466,8 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
             else:
                 res = client.delete(ap, PROJECT_CAP_POLICY_ID, etag=st.etag)
         except GcpError as err:
-            kind, message = err.kind, err.message
+            status_code = err.status
+            kind, message = err.kind, err.message or ""
             LOG.warning("project cap deny %s failed project=%s kind=%s message=%s", op, pid, kind, log_safe(message))
         else:
             if res["error"] is None:
@@ -1360,15 +1475,34 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
                 if dropped_exc:
                     out["missing_exceptions"] = sorted(dropped_exc)
                 return out
-            kind, message = _op_error_kind(res["error"]), res["error"].get("message")
-        m = MISSING_PRINCIPAL_RE.search(message or "") if (kind == "invalid" and op in ("create", "update")) else None
+            rpc_code = res["error"].get("code")
+            kind, message = _op_error_kind(res["error"]), res["error"].get("message") or ""
+        if op in ("create", "update") and deny_capacity._LIMIT_RE.search(message):  # pylint: disable=protected-access
+            return dict(base, status="failed", error="resource_principal_limit")
+        m = MISSING_PRINCIPAL_RE.search(message) if (kind == "invalid" and op in ("create", "update")) else None
         gone = m.group(1) if (m and m.group(1) in want_exc) else None
         if gone is not None and len(dropped_exc) < MAX_MISSING_PRINCIPALS:
             dropped_exc.append(gone)
             want_exc = want_exc - {gone}
-        elif attempt == 2 or not (kind in RETRY_KINDS or (kind == "not_found" and op != "create")):
+            attempt -= 1
+            continue
+        msg_l = message.lower()
+        rate_limited = (
+            status_code == 429
+            or rpc_code == 8
+            or (kind == "unavailable" and ("429" in msg_l or "quota" in msg_l or "rate" in msg_l
+                                           or "resource_exhausted" in msg_l or "too many" in msg_l))
+        )
+        max_attempts = deny_capacity.RATE_LIMIT_ATTEMPTS if rate_limited else WRITE_ATTEMPTS
+        retryable = (kind in RETRY_KINDS or kind in TRANSIENT_KINDS
+                     or (kind == "not_found" and op != "create")
+                     or (kind == "conflict" and op == "create"))
+        if attempt >= max_attempts or not retryable:
             return dict(base, status="failed", error=kind)
+        if rate_limited:
+            client.sleep(min(60, 6 * attempt))
         else:
-            attempt += 1
-            st = _read_project_cap_one(client, ap, fresh=True)
+            wait = WRITE_BACKOFF_SECONDS[min(attempt - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
+            client.sleep(wait + random.uniform(0, wait / 2))
+        st = _read_project_cap_one(client, ap, fresh=True)
 

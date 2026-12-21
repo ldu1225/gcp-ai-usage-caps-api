@@ -28,7 +28,10 @@ LOG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-%/]{1,256}\Z")
 MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}\Z")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
 ACCOUNT_RE = re.compile(r"^[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\Z")
-DENY_POLICY_ID_RE = re.compile(r"^gcp-ai-caps-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?\Z")
+DENY_POLICY_ID_RE = re.compile(r"^gcp-ai-caps-(?!project-cap\Z)[a-z0-9](?:[a-z0-9-]{0,45}[a-z0-9])?\Z")
+DENY_SHARD_ID_RE = re.compile(r"^gcp-ai-caps-(?!project-cap\Z)[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9])?\Z")
+DENY_MANAGED_ID_RE = re.compile(r"^gcp-ai-caps-[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9])?\Z")
+DENY_OVERFLOW_TAG_KEY_RE = re.compile(r"^[0-9]{1,30}/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?\Z")
 ENFORCEMENT_JOB_RE = re.compile(
     r"^(projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/locations/[a-z][a-z0-9-]{1,30}/jobs/"
     r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$"
@@ -530,15 +533,19 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         caps["enforcement_mode"] = get("ENFORCEMENT_MODE")
     if get("ENFORCEMENT_BACKEND") in ENFORCEMENT_BACKENDS:
         caps["enforcement_backend"] = get("ENFORCEMENT_BACKEND")
-    if get("DENY_POLICY_ID") and DENY_POLICY_ID_RE.match(get("DENY_POLICY_ID")):
-        caps["deny_policy_id"] = get("DENY_POLICY_ID")
+    if get("DENY_POLICY_ID"):
+        raw_pid = get("DENY_POLICY_ID")
+        if DENY_POLICY_ID_RE.fullmatch(raw_pid):
+            caps["deny_policy_id"] = raw_pid
+        else:
+            LOG.warning("Ignoring invalid DENY_POLICY_ID (expected gcp-ai-caps-*, <= 59 chars, not project-cap)")
     if get("DENY_ATTACHMENT") in DENY_ATTACHMENTS:
         caps["deny_attachment"] = get("DENY_ATTACHMENT")
     if env.get("DENY_OVERFLOW") is not None and env.get("DENY_OVERFLOW") != "":
         caps["deny_overflow"] = _parse_bool(env["DENY_OVERFLOW"])
     if get("DENY_OVERFLOW_TAG_KEY"):
         raw_tkey = get("DENY_OVERFLOW_TAG_KEY")
-        if re.fullmatch(r"[0-9]{1,30}/[A-Za-z0-9][A-Za-z0-9._-]{0,62}", raw_tkey):
+        if DENY_OVERFLOW_TAG_KEY_RE.fullmatch(raw_tkey):
             caps["deny_overflow_tag_key"] = raw_tkey
         else:
             LOG.warning("Ignoring invalid DENY_OVERFLOW_TAG_KEY (expected <org_id>/<tag_short_name>)")
@@ -665,6 +672,28 @@ def finalize(cfg: dict) -> dict:
         out["caps"]["window"] = "calendar"
     if out["caps"].get("deny_attachment") not in DENY_ATTACHMENTS:
         out["caps"]["deny_attachment"] = "projects"
+    caps_out = out["caps"]
+    raw_pid = caps_out.get("deny_policy_id")
+    if not (isinstance(raw_pid, str) and DENY_POLICY_ID_RE.fullmatch(raw_pid)):
+        if raw_pid not in (None, ""):
+            LOG.warning("Resetting invalid caps.deny_policy_id to default (must be gcp-ai-caps-*, <= 59 chars, not project-cap)")
+        caps_out["deny_policy_id"] = DEFAULTS["caps"]["deny_policy_id"]
+    raw_overflow = caps_out.get("deny_overflow", True)
+    caps_out["deny_overflow"] = _parse_bool(raw_overflow) if isinstance(raw_overflow, str) else bool(raw_overflow)
+    raw_tkey = str(caps_out.get("deny_overflow_tag_key") or "").strip()
+    if raw_tkey and not DENY_OVERFLOW_TAG_KEY_RE.fullmatch(raw_tkey):
+        LOG.warning("Ignoring invalid caps.deny_overflow_tag_key (expected <org_id>/<tag_short_name>)")
+        caps_out["deny_overflow_tag_key"] = ""
+    else:
+        caps_out["deny_overflow_tag_key"] = raw_tkey
+    caps_out["deny_shard_principals"] = max(25, min(2500, _int_env(
+        caps_out.get("deny_shard_principals"), DEFAULTS["caps"]["deny_shard_principals"], "caps.deny_shard_principals")))
+    caps_out["deny_shard_bytes"] = max(8000, min(250000, _int_env(
+        caps_out.get("deny_shard_bytes"), DEFAULTS["caps"]["deny_shard_bytes"], "caps.deny_shard_bytes")))
+    caps_out["deny_resource_bytes"] = max(50000, min(350000, _int_env(
+        caps_out.get("deny_resource_bytes"), DEFAULTS["caps"]["deny_resource_bytes"], "caps.deny_resource_bytes")))
+    caps_out["deny_capacity_reserve"] = max(0, min(2500, _int_env(
+        caps_out.get("deny_capacity_reserve"), DEFAULTS["caps"]["deny_capacity_reserve"], "caps.deny_capacity_reserve")))
     if not RESET_TIME_RE.match(str(out["caps"].get("reset_time") or "")):
         out["caps"]["reset_time"] = "00:00"
     return out

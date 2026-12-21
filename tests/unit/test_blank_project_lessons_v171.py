@@ -631,7 +631,7 @@ class P14HubProjectPinningTests(unittest.TestCase):
             env = dict(
                 os.environ,
                 PATH=bindir + os.pathsep + os.environ.get("PATH", ""),
-                CLOUDSDK_CORE_PROJECT="duleetest",
+                CLOUDSDK_CORE_PROJECT="acme-stale-proj",
                 INSTALL_GUIDE="0",
             )
             script = (
@@ -686,7 +686,7 @@ class P14HubProjectPinningTests(unittest.TestCase):
 
             def apply(self, headers):
                 headers["Authorization"] = "Bearer adc-tok"
-                headers["x-goog-user-project"] = "duleetest"
+                headers["x-goog-user-project"] = "acme-stale-proj"
 
         client = gcp_mod.Gcp(max_workers=2, default_quota_project=HUB)
         client._base = _FakeCreds()  # pylint: disable=protected-access
@@ -714,7 +714,7 @@ class P14HubProjectPinningTests(unittest.TestCase):
                 "remediation_script": "# Nothing to fix.\n",
             }
 
-        with mock.patch.dict(os.environ, {"CLOUDSDK_CORE_PROJECT": "duleetest"}, clear=False), \
+        with mock.patch.dict(os.environ, {"CLOUDSDK_CORE_PROJECT": "acme-stale-proj"}, clear=False), \
                 mock.patch.object(preflight, "make_gcp", return_value=(object(), "fake")), \
                 mock.patch.object(preflight, "run_readiness", side_effect=fake_run), \
                 mock.patch.object(preflight, "installer_account", return_value=""), \
@@ -724,7 +724,7 @@ class P14HubProjectPinningTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(observed["core_project"], HUB)
         self.assertEqual(observed["probe_org"], "1")
-        self.assertEqual(restored, "duleetest")
+        self.assertEqual(restored, "acme-stale-proj")
 
 
 # ---------------------------------------------------------------------------

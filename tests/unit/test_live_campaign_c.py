@@ -271,7 +271,7 @@ class DenyReadQuotaTests(unittest.TestCase):
         enforcers._QUOTA_PRESSURE["at"] = None
         self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=None))
 
-    def _client(self, responses, waits=(1, 2, 4)):
+    def _client(self, responses, waits=(1, 2, 4), *, read_only=False):
         from usage_caps_api.cache import TTLCache
         from usage_caps_api.gcp import GcpError
         calls, slept = [], []
@@ -290,7 +290,7 @@ class DenyReadQuotaTests(unittest.TestCase):
                     raise GcpError("rate_limited", status=429, message="Quota exceeded")
                 return r
 
-        client = self.enf.DenyPolicyClient(Ctx(), sleep=slept.append, quota_waits=waits)
+        client = self.enf.DenyPolicyClient(Ctx(), sleep=slept.append, quota_waits=waits, read_only=read_only)
         return client, calls, slept
 
     def test_backoff_then_success(self):
@@ -312,12 +312,21 @@ class DenyReadQuotaTests(unittest.TestCase):
             client.get(self.AP, self.PID, fresh=True)
 
     def test_fresh_is_live_normally_but_floored_under_quota_pressure(self):
-        client, calls, _ = self._client([{"etag": "e1"}, {"etag": "e2"}, {"etag": "e3"}])
-        client.get(self.AP, self.PID, fresh=True)
-        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # no pressure: live read
+        # Status polling (read_only=True) reuses recent cache under quota pressure;
+        # enforcement/write clients (read_only=False) ALWAYS read live on fresh=True (FUZZ-7).
+        ro, ro_calls, _ = self._client([{"etag": "e1"}, {"etag": "e2"}, {"etag": "e3"}], read_only=True)
+        ro.get(self.AP, self.PID, fresh=True)
+        self.assertEqual(ro.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # no pressure: live read
         self.enf._QUOTA_PRESSURE["at"] = __import__("time").monotonic()
-        self.assertEqual(client.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # pressure: <10 s old cache
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(ro.get(self.AP, self.PID, fresh=True)["etag"], "e2")  # pressure + read_only: reused (<15s)
+        self.assertEqual(len(ro_calls), 2)
+
+        rw, rw_calls, _ = self._client([{"etag": "e1"}, {"etag": "e2"}, {"etag": "e3"}], read_only=False)
+        rw.get(self.AP, self.PID, fresh=True)
+        self.assertEqual(rw.get(self.AP, self.PID, fresh=True)["etag"], "e2")
+        self.enf._QUOTA_PRESSURE["at"] = __import__("time").monotonic()
+        self.assertEqual(rw.get(self.AP, self.PID, fresh=True)["etag"], "e3")  # write client fresh=True MUST stay live
+        self.assertEqual(len(rw_calls), 3)
 
     def test_fresh_read_is_live_on_a_freshly_started_container(self):
         # Cloud Run sandboxes start with a monotonic clock near 0; "no 429 yet" must not look like quota pressure.
