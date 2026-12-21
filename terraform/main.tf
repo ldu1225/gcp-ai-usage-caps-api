@@ -352,6 +352,13 @@ resource "google_tags_tag_key_iam_member" "deny_overflow_enforcer" {
   member   = local.enforcer_sa_member
 }
 
+resource "google_tags_tag_key_iam_member" "deny_overflow_api" {
+  count   = var.grant_org_roles && var.organization_id != "" ? 1 : 0
+  tag_key = google_tags_tag_key.deny_overflow[0].name
+  role    = "roles/resourcemanager.tagViewer"
+  member  = local.api_sa_member
+}
+
 resource "google_organization_iam_custom_role" "tag_binder" {
   count       = var.grant_org_roles && var.organization_id != "" ? 1 : 0
   org_id      = var.organization_id

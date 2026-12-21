@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.8.0
+  version: 1.8.1
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.8.0 }
+                  version: { type: string, example: 1.8.1 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -2995,9 +2995,11 @@ components:
             max_unblock_seconds: { type: integer }
         enforcement_capacity:
           type: object
-          description: "How many people the IAM Deny engine can deny at once (1.8.0). A deny policy holds roughly 500-850 principals (policy size) and a resource 2,500 across all its deny policies (fixed quota); the engine shards policies and spills extra people to the folder / organization in rules conditioned on the project tag <org>/gcp-ai-caps=<project>."
+          description: "How many people the IAM Deny engine can deny at once (1.8.0). A deny policy holds roughly 500-850 principals (policy size) and a resource holds up to 2,500 principals and ~300 KiB total serialized bytes across all its deny policies; the engine shards policies and spills extra people to the folder / organization in rules conditioned on the project tag <org>/gcp-ai-caps=<project>."
           properties:
             per_resource_principal_limit: { type: integer, example: 2500 }
+            per_resource_bytes_limit: { type: integer, example: 280000, description: "Default per-resource serialized byte budget (headroom below GCP's ~300 KiB total deny-policy size limit per resource)" }
+            effective_resource_bytes: { type: integer, example: 280000, description: "Active per-resource serialized byte budget (configured DENY_RESOURCE_BYTES or dynamically lowered on QUOTA_EXCEEDED)" }
             reserve: { type: integer }
             shard_principals: { type: integer, description: "Principals per deny policy shard (lowered automatically when IAM rejects a shard as too large)" }
             overflow_enabled: { type: boolean }
@@ -3266,7 +3268,36 @@ components:
           items: { $ref: "#/components/schemas/SafetyGate" }
         plan: { $ref: "#/components/schemas/EnforcePlan" }
         changes: { type: array, items: { type: object } }
-        deny_apply: { type: ["object", "null"] }
+        deny_apply:
+          type: ["object", "null"]
+          description: "Result of the IAM Deny v2 apply step. Includes `layout` when large-scale sharding or tag-conditioned overflow is active."
+          properties:
+            items: { type: array, items: { type: object } }
+            applied: { type: boolean }
+            violations: { type: array, items: { type: string } }
+            missing: { type: array, items: { type: string } }
+            retried_items: { type: array, items: { type: object } }
+            layout:
+              type: object
+              properties:
+                held:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      principal: { type: string }
+                      attachment: { type: string }
+                      projects: { type: array, items: { type: string } }
+                spilled:
+                  type: object
+                  additionalProperties: { type: integer }
+                untagged:
+                  type: array
+                  items: { type: string }
+                shard_principals: { type: integer }
+                hosts:
+                  type: object
+                  additionalProperties: { type: integer }
         governance: { type: ["object", "null"] }
 
     ListEnvelope:

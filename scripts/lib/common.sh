@@ -1041,14 +1041,13 @@ detect_org_id() {
     ORG_ID="$PREFLIGHT_ORG_ID"
     return 0
   fi
-  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
-  local ptype pid
-  read -r ptype pid < <(gcloud projects describe "$HUB" --format='value(parent.type,parent.id)' 2>/dev/null || true) || true
+  local ptype="" pid=""
+  read -r ptype pid < <(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud projects describe "$HUB" --format='value(parent.type,parent.id)' </dev/null 2>/dev/null || true) || true
   if [[ "$ptype" == "organization" && -n "$pid" ]]; then
     ORG_ID="$pid"
     return 0
   fi
-  ORG_ID="$(gcloud projects get-ancestors "$HUB" --format='value(id,type)' 2>/dev/null \
+  ORG_ID="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud projects get-ancestors "$HUB" --format='value(id,type)' </dev/null 2>/dev/null \
     | awk '$2=="organization"{print $1; exit}' || true)"
   return 0
 }
@@ -1484,9 +1483,9 @@ DENY_OVERFLOW_TAG_SHORT="gcp-ai-caps"
 TAG_BINDER_ROLE_ID="gcpAiCapsTagBinder"
 TAG_BINDER_PERMISSIONS="resourcemanager.hierarchyNodes.createTagBinding,resourcemanager.hierarchyNodes.deleteTagBinding,resourcemanager.hierarchyNodes.listTagBindings,resourcemanager.projects.get"
 ensure_deny_overflow_setup() {
-  local org="$1" member="$2" hub="$3" key="" deleted=""
+  local org="$1" member="$2" hub="$3" api_member="${4:-}" key="" deleted=""
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry-run] ensure tag key ${org}/${DENY_OVERFLOW_TAG_SHORT}, tagAdmin+tagUser on it and ${TAG_BINDER_ROLE_ID} on organization ${org} for ${member}"
+    echo "[dry-run] ensure tag key ${org}/${DENY_OVERFLOW_TAG_SHORT}, tagAdmin+tagUser on it for ${member}${api_member:+, tagViewer on it for ${api_member}}, and ${TAG_BINDER_ROLE_ID} on organization ${org} for ${member}"
     return 0
   fi
   key="$(gcloud resource-manager tags keys describe "${org}/${DENY_OVERFLOW_TAG_SHORT}" --format='value(name)' 2>/dev/null || true)"
@@ -1503,6 +1502,11 @@ ensure_deny_overflow_setup() {
     _retry_iam_grant gcloud resource-manager tags keys add-iam-policy-binding "$key" --member="$member" --role="$role" \
       --quiet || warn "could not grant ${role} on ${key} to ${member}"
   done
+  if [[ -n "$api_member" ]]; then
+    _retry_iam_grant gcloud resource-manager tags keys add-iam-policy-binding "$key" --member="$api_member" \
+      --role="roles/resourcemanager.tagViewer" --quiet \
+      || warn "could not grant roles/resourcemanager.tagViewer on ${key} to ${api_member}"
+  fi
   if ! probe gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org"; then
     run_quiet gcloud iam roles create "$TAG_BINDER_ROLE_ID" --organization="$org" \
       --title="GCP AI Caps tag binder" \
@@ -1519,9 +1523,12 @@ ensure_deny_overflow_setup() {
   grant_org_role "$org" "$member" "organizations/${org}/roles/${TAG_BINDER_ROLE_ID}"
   # IAM policy API default: 10 reads + 10 writes per minute per caller project. Sharded enforcement needs more.
   local q
+  local -a quota_email_flag=()
+  [[ -n "${QUOTA_CONTACT_EMAIL:-}" ]] && quota_email_flag=(--email="${QUOTA_CONTACT_EMAIL}")
   for q in ReadPolicyRequestsPerMinutePerCredentialProject WritePolicyRequestsPerMinutePerCredentialProject; do
     run_quiet gcloud beta quotas preferences create --service=iam.googleapis.com --quota-id="$q" \
       --preferred-value=120 --project="$hub" --preference-id="gcp-ai-caps-$(echo "$q" | tr 'A-Z' 'a-z' | cut -c1-40)" \
+      ${quota_email_flag[@]+"${quota_email_flag[@]}"} \
       --justification="IAM deny policy sharding for more than 2,500 people (GCP AI Usage Caps API)" --quiet \
       || info "optional: raise iam.googleapis.com ${q} to 120 on ${hub} (Cloud Console > IAM & Admin > Quotas)"
   done

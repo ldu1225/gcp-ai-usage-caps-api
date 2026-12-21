@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.8.1] - 2026-12-21
+*대규모 IAM Deny 실환경 전수 검증 하드닝 (34/34 무워크어라운드 실증, 리소스당 300 KiB 총 바이트 한도 대응, CRM v3 403 수정, PoLP·레거시 승격·Make-Before-Break 보강)*
+
+- **실환경에서 새로 확인·해결한 GCP 플랫폼 제약 및 엔진 결함 (LB-1 ~ LB-3)**:
+  - **리소스당 300 KiB 총 직렬화 크기 한도 대응 (`deny_layout.py`, `deny_capacity.py`, `config.py`, `openapi.yaml`)**: Entra ID 길이(약 123자) WIF 주체로 실측한 결과, Google Cloud IAM Deny v2는 리소스 1개의 모든 Deny 정책을 합쳐 약 300 KiB(`2,433`명 200 / `2,434`명 HTTP 429 `QUOTA_EXCEEDED`, `after <= 2,500`)에서 거부합니다. `plan_layout`에 리소스당 주체 수(`2,500`)와 직렬화 바이트(`280,000 B`, `DENY_RESOURCE_BYTES`로 조정 가능) 이중 한도를 적용하고, 규칙당·중복 항목 바이트와 고객 소유 정책의 바이트(`foreign_bytes`)까지 함께 반영합니다. `after <= max_principals` 429 발생 시 `foreign`을 오염시키지 않고 `learned["resource_bytes"]`를 자동 학습해 재시도합니다.
+  - **CRM v3 `/tagValues/namespaced`·`/tagKeys/namespaced` HTTP 403 수정 (`deny_capacity.py`, `readiness_iam.py`)**: 존재하지 않는 태그 값/키 조회 시 실제 GCP는 404가 아니라 403 `PERMISSION_DENIED("(or it may not exist)")`를 반환합니다. `ensure_tags`는 페이지네이션된 `GET /v3/tagValues?parent=<key>`로 기존 값을 조회해 신규 프로젝트 태그 값을 안정적으로 생성하며, `deny_scale_check`도 조직 태그 키 목록 조회로 실제 누락(`warn`)과 권한 부족(`skip`)을 구분합니다.
+  - **레거시 단일 정책 경로 자동 승격 (`enforcers.py`, `deny_capacity.py`)**: 소규모 초기 상태(`<=400`명)에서 긴 WIF 주체나 기존 고객 Deny 정책 때문에 HTTP 400(`size of the policy is too large`) 또는 HTTP 429(`QUOTA_EXCEEDED`)가 발생하면 즉시 학습(`record_legacy_escalation`) 후 `deny_capacity.apply_layout`으로 승격해 샤딩·넘침을 자동 완료합니다.
+- **코드 감사 전수 하드닝 (P0/P1/P2)**:
+  - **재시도 결과 정합성**: 재시도 전 성공한 1차 작업의 원장·해제 기록을 반영하고, 최종 `items`에서 대체된 1차 실패 항목을 `retried_items`로 분리해 성공한 `enforce_cycle`이 실패로 오판되지 않도록 수정.
+  - **Make-before-break 2단계 안전성**: 1단계 순수 추가 샤드는 2단계 중복 쓰기를 생략하고, 1단계 실제 실패 시 2단계 제거를 중단해 차단 공백을 원천 차단하며, 동일 호스트 내 축소 후 확장 순서를 보장.
+  - **외부 고객 정책 정확한 계측·회수**: `QUOTA_EXCEEDED` 및 새로고침 시 비관리 정책을 직접 조회해 주체 수(`foreign`)와 바이트(`foreign_bytes`)를 정확히 계산하고, 고객이 정책을 삭제하면 용량을 즉시 `0`으로 복원.
+  - **프로젝트 태그 안전성 강화**: `hasTagKey` 자동 생성을 제거하고 항상 명시적 `resource.matchTag` OR 규칙(규칙당 최대 10개 프로젝트)만 생성해 제외·미대상 프로젝트 오차단을 방지. 태그 바인딩 실패 프로젝트에는 죽은 상위 규칙을 쓰지 않고 `held`+`untagged`로 정확히 보고. LRO 오류·409 멱등성·`tagBindings` 페이지네이션 처리.
+  - **최소 권한(PoLP) 및 사전점검 정합성**: `common.sh`, `deploy.sh`, `terraform/main.tf`에 API 서비스 계정(`ai-usage-caps-api`)의 단일 태그 키 `roles/resourcemanager.tagViewer` 부여를 추가하고, `deny_state_checks`에서 관리 샤드(`-s1..sN`)와 `gcp-ai-caps-project-cap`이 `foreign_prefixed` 경고로 오탐되지 않게 수정. `--dry-run`에서도 `detect_org_id`가 동작하도록 수정하고, `teardown.sh`에 조직·태그 정리 안내 추가.
+  - **운영·설정 완성도**: `_lift_state`·`notify_only`에서 `physical` 보존, `_write_one` 재시도 `GET` 오류 오판 수정, `_STATUS_DOCS`에 `deny_layout` 추가(프로세스 간 GCS 캐시 즉시 무효화), `_state_of` 7개 서비스 조합 규칙 허용, `DENY_OVERFLOW`/`DENY_OVERFLOW_TAG_KEY`/`DENY_SHARD_PRINCIPALS`/`DENY_SHARD_BYTES`/`DENY_RESOURCE_BYTES`/`DENY_CAPACITY_RESERVE` 환경변수 지원, `dry_run` 비저장 보장, `DENY_ATTACHMENT=auto|scope`에서 프로젝트 범위 차단과 하향 넘침 공존 허용.
+- **검증**: 단위 테스트 **753개 통과**(신규 32개 추가, `terraform validate` 통과). 실제 격리 테스트베드(임시 폴더 1개 + 임시 프로젝트 5개 + 실제 GCS + 실제 최소권한 `SA_API`/`SA_ENF` 위임 실행)에서 34/34 전수 시나리오(3단 5,003명, 2.5초 간격 양방향 무공백 152회 프로브 공백 0회, 800명 고객 정책 공존/삭제 복원, 300 KiB 동적 학습, 429 백오프, 동시 Enforcer 리스 합병, 전체 클린업 잔여 0건) 100% 통과.
+
 ## [1.8.0] - 2026-12-21
 *대규모 IAM Deny: 2,500명 이상 차단, 정책 자동 분할, 프로젝트 태그 조건부 상위 배치 / Large-scale IAM Deny: more than 2,500 people, policy sharding, tag-scoped overflow*
 

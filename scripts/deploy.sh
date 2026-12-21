@@ -155,7 +155,15 @@ ORG_ROLES_PENDING=0
 ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
 if [[ "$GRANT_ORG_ROLES" == "1" && -n "$ORG_ID" ]]; then
   for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "$ORG_ID" "${pair%%|*}" "${pair#*|}"; done
-  ensure_deny_overflow_setup "$ORG_ID" "$ENFORCER_MEMBER" "$HUB"
+  ensure_deny_overflow_setup "$ORG_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+elif [[ "$DRY_RUN" == "1" && -z "$ORG_ID" && -z "${PREFLIGHT_OVERALL:-}" ]]; then
+  if [[ "$GRANT_ORG_ROLES" == "1" ]]; then
+    info "organization ID could not be resolved offline during --dry-run (pass --org-id ID to preview exact ID):"
+    for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "ORGANIZATION_ID" "${pair%%|*}" "${pair#*|}"; done
+    ensure_deny_overflow_setup "ORGANIZATION_ID" "$ENFORCER_MEMBER" "$HUB" "$API_MEMBER"
+  else
+    info "organization ID not resolved during --dry-run (pass --org-id ID to preview exact org-role commands)."
+  fi
 elif [[ -z "$ORG_ID" ]]; then
   info "skipped: ${HUB} has no organization, so Deny Admin / Deny Reviewer / Organization Policy Administrator cannot be"
   info "granted anywhere (enforcement backend: ${ENFORCEMENT_BACKEND})."
@@ -170,7 +178,8 @@ else
   info "  gcloud resource-manager tags keys create ${DENY_OVERFLOW_TAG_SHORT} --parent=organizations/${ORG_ID:-ORGANIZATION_ID}"
   info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
   info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
-  info "  gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID:-ORGANIZATION_ID} --permissions=${TAG_BINDER_PERMISSIONS}"
+  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
+  info "  gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID:-ORGANIZATION_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
   info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID:-ORGANIZATION_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
 fi
 if [[ "$SPEND_CAPS" == "true" && -n "$BILLING_ACCOUNT" ]]; then
@@ -555,6 +564,13 @@ if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
     echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
   done
+  echo "      # more than 2,500 people per project (tag-conditioned overflow to the organization):"
+  echo "      gcloud resource-manager tags keys create ${DENY_OVERFLOW_TAG_SHORT} --parent=organizations/${ORG_ID}"
+  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
+  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
+  echo "      gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${API_MEMBER} --role=roles/resourcemanager.tagViewer"
+  echo "      gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID} --title=\"GCP AI Caps tag binder\" --permissions=${TAG_BINDER_PERMISSIONS} --stage=GA"
+  echo "      gcloud organizations add-iam-policy-binding ${ORG_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
   echo "    확인(verify): gcloud organizations get-iam-policy ${ORG_ID} --flatten='bindings[].members' --filter='bindings.members:ai-usage-caps' --format='table(bindings.role,bindings.members)'"
   echo ""
 fi

@@ -123,6 +123,12 @@ DEFAULTS = {
         "enforcement_backend": "iam_deny",
         "deny_policy_id": "gcp-ai-caps-managed",
         "deny_attachment": "projects",
+        "deny_overflow": True,
+        "deny_overflow_tag_key": "",
+        "deny_shard_principals": 400,
+        "deny_shard_bytes": 45000,
+        "deny_resource_bytes": 280000,
+        "deny_capacity_reserve": 0,
         "default_block_services": list(VALID_SERVICES),
         "period": "monthly",
         "window": "calendar",
@@ -528,6 +534,30 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         caps["deny_policy_id"] = get("DENY_POLICY_ID")
     if get("DENY_ATTACHMENT") in DENY_ATTACHMENTS:
         caps["deny_attachment"] = get("DENY_ATTACHMENT")
+    if env.get("DENY_OVERFLOW") is not None and env.get("DENY_OVERFLOW") != "":
+        caps["deny_overflow"] = _parse_bool(env["DENY_OVERFLOW"])
+    if get("DENY_OVERFLOW_TAG_KEY"):
+        raw_tkey = get("DENY_OVERFLOW_TAG_KEY")
+        if re.fullmatch(r"[0-9]{1,30}/[A-Za-z0-9][A-Za-z0-9._-]{0,62}", raw_tkey):
+            caps["deny_overflow_tag_key"] = raw_tkey
+        else:
+            LOG.warning("Ignoring invalid DENY_OVERFLOW_TAG_KEY (expected <org_id>/<tag_short_name>)")
+    if get("DENY_SHARD_PRINCIPALS"):
+        caps["deny_shard_principals"] = max(25, min(2500, _int_env(get("DENY_SHARD_PRINCIPALS"),
+                                                                   caps["deny_shard_principals"],
+                                                                   "DENY_SHARD_PRINCIPALS")))
+    if get("DENY_SHARD_BYTES"):
+        caps["deny_shard_bytes"] = max(8000, min(250000, _int_env(get("DENY_SHARD_BYTES"),
+                                                                  caps["deny_shard_bytes"],
+                                                                  "DENY_SHARD_BYTES")))
+    if get("DENY_RESOURCE_BYTES"):
+        caps["deny_resource_bytes"] = max(50000, min(350000, _int_env(get("DENY_RESOURCE_BYTES"),
+                                                                      caps["deny_resource_bytes"],
+                                                                      "DENY_RESOURCE_BYTES")))
+    if get("DENY_CAPACITY_RESERVE"):
+        caps["deny_capacity_reserve"] = max(0, min(2500, _int_env(get("DENY_CAPACITY_RESERVE"),
+                                                                  caps["deny_capacity_reserve"],
+                                                                  "DENY_CAPACITY_RESERVE")))
     if get("ENFORCEMENT_JOB") and ENFORCEMENT_JOB_RE.match(get("ENFORCEMENT_JOB")):
         caps["enforcement_job"] = get("ENFORCEMENT_JOB")
     if get("USAGE_EVENTS_SUBSCRIPTION"):

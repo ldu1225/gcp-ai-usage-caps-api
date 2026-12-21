@@ -127,7 +127,20 @@ class FakeCloud:
             {"role": "roles/orgpolicy.policyAdmin", "members": ["serviceAccount:%s" % RUNTIME]},
             {"role": "roles/iam.denyReviewer", "members": ["serviceAccount:%s" % RUNTIME]},
             {"role": "roles/iam.denyAdmin", "members": ["serviceAccount:%s" % ENFORCER]},
+            {"role": "organizations/%s/roles/gcpAiCapsTagBinder" % ORG, "members": ["serviceAccount:%s" % ENFORCER]},
         ]}
+        self.tag_key_iam = {"bindings": [
+            {"role": "roles/resourcemanager.tagAdmin", "members": ["serviceAccount:%s" % ENFORCER]},
+            {"role": "roles/resourcemanager.tagUser", "members": ["serviceAccount:%s" % ENFORCER]},
+            {"role": "roles/resourcemanager.tagViewer", "members": ["serviceAccount:%s" % RUNTIME]},
+        ]}
+        self.tag_key_error: GcpError | None = None
+        self.tag_keys_list: list[dict] | None = None
+        self.tag_keys_list_error: GcpError | None = None
+        self.tag_key_iam_error: GcpError | None = None
+        self.org_iam_error: GcpError | None = None
+        self.deny_policy_list: list[dict] | None = None
+        self.deny_policy_docs: dict[str, dict] = {}
         self.org_sinks: list[dict] = []
         self.hub_resources = True
         self.calls: list[tuple] = []
@@ -180,11 +193,28 @@ class FakeCloud:
         if m:
             return {"ancestor": self._proj(m.group(1))["ancestry"]}
         if host.startswith("cloudresourcemanager") and path == "/v3/tagKeys/namespaced":
-            return {"name": "tagKeys/281478352173214", "namespacedName": params.get("name")}
+            if self.tag_key_error is not None:
+                raise self.tag_key_error
+            return {"name": "tagKeys/111111111111", "namespacedName": params.get("name")}
+        if host.startswith("cloudresourcemanager") and path == "/v3/tagKeys":
+            if self.tag_keys_list_error is not None:
+                raise self.tag_keys_list_error
+            if self.tag_keys_list is not None:
+                return {"tagKeys": self.tag_keys_list}
+            if self.tag_key_error is not None and self.tag_key_error.kind == "denied":
+                raise GcpError("denied", status=403, message="tagKeys.list denied")
+            return {"tagKeys": [{"name": "tagKeys/111111111111", "shortName": "gcp-ai-caps",
+                                 "namespacedName": "%s/gcp-ai-caps" % ORG}]}
+        if host.startswith("cloudresourcemanager") and re.match(r"^/v3/tagKeys/[0-9]+:getIamPolicy$", path):
+            if self.tag_key_iam_error is not None:
+                raise self.tag_key_iam_error
+            return self.tag_key_iam
         m = re.match(r"^/v1/projects/([^/:]+):getIamPolicy$", path)
         if m:
             return self._proj(m.group(1))["iam"]
         if re.match(r"^/v1/organizations/[0-9]+:getIamPolicy$", path):
+            if self.org_iam_error is not None:
+                raise self.org_iam_error
             return self.org_iam
         if re.match(r"^/v3/folders/[0-9]+:getIamPolicy$", path):
             return {"bindings": []}
@@ -253,7 +283,12 @@ class FakeCloud:
                 return {"quotaInfos": [{"quotaId": "x"}]}
         if host.startswith("iam") and "/denypolicies" in path:
             if path.endswith("/denypolicies"):
+                if self.deny_policy_list is not None:
+                    return {"policies": self.deny_policy_list}
                 return {"policies": [{"name": "policies/x/denypolicies/gcp-ai-caps-managed"}]}
+            pid = path.rsplit("/", 1)[-1]
+            if pid in self.deny_policy_docs:
+                return self.deny_policy_docs[pid]
             return {"name": "gcp-ai-caps-managed", "rules": [{"denyRule": {"deniedPrincipals": ["principal://a"]}}]}
         if host.startswith("pubsub"):
             if path.endswith(":getIamPolicy"):
@@ -1203,6 +1238,119 @@ class ScriptTests(unittest.TestCase):
                              text=True, timeout=60, cwd=ROOT)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--managed-projects", res.stdout)
+
+
+class DenyScaleAndShardsReadinessTests(unittest.TestCase):
+    """VM-104 (States A-F), P0-6, P1-2, P1-3: deny_scale_check & sharded deny_state_checks."""
+
+    def test_deny_scale_state_a_least_privilege_api_sa_passes_when_get_iam_policy_403(self):
+        cloud = FakeCloud()
+        cloud.tag_key_iam_error = GcpError("denied", status=403, message="tagKeys.getIamPolicy denied")
+        cloud.org_iam_error = GcpError("denied", status=403, message="organizations.getIamPolicy denied")
+        with mock.patch.dict(os.environ, {"K_SERVICE": "gcp-ai-usage-caps-api"}):
+            report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "pass", c)
+        self.assertEqual(c["data"]["tag_key"], "%s/gcp-ai-caps" % ORG)
+        self.assertFalse(c["data"]["bindings_checked"])
+
+    def test_deny_scale_state_b_missing_tag_key_warns_with_full_remediation(self):
+        cloud = FakeCloud()
+        cloud.tag_key_error = GcpError("not_found", status=404, message="not found")
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "warn")
+        self.assertTrue(c["auto_fixable"])
+        cmds = "\n".join(c["remediation"]["commands"])
+        self.assertIn("tags keys create gcp-ai-caps", cmds)
+        self.assertIn("roles/resourcemanager.tagViewer", cmds)
+        self.assertIn("gcpAiCapsTagBinder", cmds)
+
+    def test_deny_scale_state_c_no_org_warns_non_blocking(self):
+        cloud = FakeCloud()
+        cloud.projects[HUB]["parent"] = ""
+        cloud.projects[HUB]["ancestry"] = [{"resourceId": {"type": "project", "id": HUB}}]
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "warn")
+        self.assertFalse(c.get("blocking", False))
+
+    def test_deny_scale_state_d_denied_tag_key_skips_with_tag_viewer_command(self):
+        cloud = FakeCloud()
+        cloud.tag_key_error = GcpError("denied", status=403, message="permission denied")
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "skip")
+        self.assertIn("resourcemanager.tagKeys.get", c["detail"])
+        self.assertTrue(any("roles/resourcemanager.tagViewer" in cmd for cmd in c["remediation"]["commands"]))
+
+    def test_deny_scale_real_gcp_403_namespaced_missing_key_warns_when_org_list_succeeds(self):
+        # Real GCP CRM v3: /tagKeys/namespaced returns HTTP 403 '(or it may not exist)' even for Org Owners when
+        # the key does not exist. Listing /v3/tagKeys?parent=organizations/<org> proves absence -> warn + auto_fixable.
+        cloud = FakeCloud()
+        cloud.tag_key_error = GcpError(
+            "denied", status=403,
+            message="Permission denied on resource '%s/gcp-ai-caps' (or it may not exist)." % ORG,
+        )
+        cloud.tag_keys_list = [{"name": "tagKeys/222222222222", "shortName": "unrelated",
+                                "namespacedName": "%s/unrelated" % ORG}]
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "warn", c)
+        self.assertTrue(c["auto_fixable"])
+        cmds = "\n".join(c["remediation"]["commands"])
+        self.assertIn("tags keys create gcp-ai-caps", cmds)
+        self.assertIn("roles/resourcemanager.tagViewer", cmds)
+
+    def test_deny_scale_real_gcp_403_namespaced_and_403_list_keeps_skip(self):
+        # Least-privilege SA_API without tagViewer: both /tagKeys/namespaced and /tagKeys return 403 -> State D skip.
+        cloud = FakeCloud()
+        cloud.tag_key_error = GcpError(
+            "denied", status=403,
+            message="Permission denied on resource '%s/gcp-ai-caps' (or it may not exist)." % ORG,
+        )
+        cloud.tag_keys_list_error = GcpError("denied", status=403, message="resourcemanager.tagKeys.list denied")
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "skip", c)
+        self.assertTrue(any("roles/resourcemanager.tagViewer" in cmd for cmd in c["remediation"]["commands"]))
+
+    def test_deny_scale_state_f_preflight_warns_when_enforcer_bindings_missing(self):
+        cloud = FakeCloud()
+        cloud.tag_key_iam = {"bindings": [
+            {"role": "roles/resourcemanager.tagViewer", "members": ["serviceAccount:%s" % RUNTIME]},
+        ]}
+        cloud.org_iam = {"bindings": [
+            {"role": "roles/iam.denyAdmin", "members": ["serviceAccount:%s" % ENFORCER]},
+        ]}
+        report = readiness.run_readiness(make_ctx(cloud), categories=["project", "enforcement"])
+        c = one(report, "enforcement.deny_scale")
+        self.assertEqual(c["status"], "warn", c)
+        self.assertTrue(c["auto_fixable"])
+        cmds = "\n".join(c["remediation"]["commands"])
+        self.assertIn("roles/resourcemanager.tagAdmin", cmds)
+        self.assertIn("roles/resourcemanager.tagUser", cmds)
+        self.assertIn("gcpAiCapsTagBinder", cmds)
+
+    def test_deny_state_checks_state_e_recognizes_managed_shards_and_project_cap(self):
+        cloud = FakeCloud()
+        cloud.deny_policy_list = [
+            {"name": "policies/x/denypolicies/gcp-ai-caps-managed"},
+            {"name": "policies/x/denypolicies/gcp-ai-caps-managed-s1"},
+            {"name": "policies/x/denypolicies/gcp-ai-caps-managed-s2"},
+            {"name": "policies/x/denypolicies/gcp-ai-caps-project-cap"},
+        ]
+        cloud.deny_policy_docs = {
+            "gcp-ai-caps-managed": {"rules": [{"denyRule": {"deniedPrincipals": ["principal://a", "principal://b"]}}]},
+            "gcp-ai-caps-managed-s1": {"rules": [{"denyRule": {"deniedPrincipals": ["principal://c"]}}]},
+            "gcp-ai-caps-managed-s2": {"rules": [{"denyRule": {"deniedPrincipals": ["principal://d"]}}]},
+        }
+        report = readiness.run_readiness(make_ctx(cloud, projects=[]), categories=["enforcement"])
+        c = one(report, "enforcement.deny_policies", "projects/%s" % HUB)
+        self.assertEqual(c["status"], "pass", c)
+        self.assertEqual(c["data"]["foreign_prefixed"], [])
+        self.assertEqual(c["data"]["shard_count"], 3)
+        self.assertEqual(c["data"]["denied_principals"], 4)
 
 
 if __name__ == "__main__":

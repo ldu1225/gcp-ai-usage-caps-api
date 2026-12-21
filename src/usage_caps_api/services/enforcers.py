@@ -744,7 +744,10 @@ class DenyState:
 def _state_of(ap: str, policy: dict) -> AttachmentState:
     etag = policy.get("etag") if isinstance(policy.get("etag"), str) else None
     rules = policy.get("rules") or []
-    foreign = not isinstance(rules, list) or len(rules) > len(SERVICE_ORDER)
+    # Legacy single-policy format writes up to 3 per-service rules; sharded base policies group by service subset
+    # (up to 2^len(SERVICE_ORDER) - 1 = 7 non-empty subsets of KNOWN_PERMISSIONS).
+    max_rules = (1 << len(SERVICE_ORDER)) - 1
+    foreign = not isinstance(rules, list) or len(rules) > max_rules
     by_p: dict[str, set[str]] = {}
     for rule in (rules if isinstance(rules, list) else ()):
         deny = rule.get("denyRule") if isinstance(rule, dict) else None
@@ -1041,6 +1044,25 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             if res["error"] is None:
                 return _done(item, "applied" if res["done"] else "pending", None, missing)
             kind, message = _op_error_kind(res["error"]), res["error"].get("message")
+        # Legacy single-policy writes can still hit GCP's per-policy size limit (400) or per-resource
+        # principal/byte limit (429 QUOTA_EXCEEDED, e.g. when foreign customer deny policies occupy headroom).
+        # Abort legacy retries immediately so `apply()` hands off to `deny_capacity.apply_layout()`.
+        msg_str = str(message or "")
+        if op in ("create", "update") and "size of the policy is too large" in msg_str.lower():
+            out = _done(item, "failed", "policy_too_large", missing)
+            out["needs_layout"] = "policy_too_large"
+            out["attempted_principals"] = len(desired)
+            return out
+        if op in ("create", "update"):
+            from . import deny_capacity
+            lm = deny_capacity._LIMIT_RE.search(msg_str)  # pylint: disable=protected-access
+            if lm:
+                out = _done(item, "failed", "resource_principal_limit", missing)
+                out["needs_layout"] = "resource_limit"
+                out["attempted_principals"] = len(desired)
+                out["max_limit"] = int(lm.group(1).replace(",", ""))
+                out["over_limit"] = int(lm.group(2).replace(",", ""))
+                return out
         gone = _missing_principal(kind, op, message, desired)
         retryable = (kind in RETRY_KINDS or kind in TRANSIENT_KINDS or (kind == "not_found" and op != "create")
                      or (kind == "conflict" and op == "create"))
@@ -1127,6 +1149,36 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
                 person = identity.person_key(uri) or uri
                 lifted.setdefault(person, []).append(ap)
     ledger_update(ctx, remove=gone_points, lifted=lifted)
+    layout_triggers = [r for r in results if isinstance(r, dict) and r.get("needs_layout")]
+    if layout_triggers:
+        from . import deny_capacity
+        desired_by_ap = {r["attachment"]: _desired_for(r["attachment"], desired, per_attachment)
+                         for r in layout_triggers if r.get("attachment")}
+        deny_capacity.record_legacy_escalation(ctx, layout_triggers, pid, desired_by_ap=desired_by_ap)
+        eff_desired = {p: s for p, s in desired.items() if p not in missing} if missing else desired
+        eff_per_att = ({ap: {p: s for p, s in m.items() if p not in missing}
+                        for ap, m in per_attachment.items()}
+                       if (per_attachment is not None and missing) else per_attachment)
+        fresh_state = read_state(ctx, attachments=[st.attachment for st in state.attachments],
+                                 client=client, fresh=True)
+        escalated = deny_capacity.apply_layout(
+            ctx, fresh_state, eff_desired, eff_per_att,
+            dry_run=False, client=client, attachments=attachments,
+        )
+        escalated["missing"] = sorted(set(escalated.get("missing") or []) | set(missing))
+        esc_aps = {it.get("attachment") for it in (escalated.get("items") or []) if isinstance(it, dict)}
+        kept = [r for r in results
+                if not r.get("needs_layout") and r.get("attachment") not in esc_aps]
+        internal_keys = ("needs_layout", "attempted_principals", "over_limit", "max_limit")
+        superseded = [{k: v for k, v in r.items() if k not in internal_keys}
+                      for r in results if r.get("needs_layout")]
+        escalated["items"] = kept + (escalated.get("items") or [])
+        escalated["applied"] = bool(escalated.get("applied")) or any(
+            r.get("status") in ("applied", "pending") for r in kept
+        )
+        if superseded or escalated.get("retried_items"):
+            escalated["retried_items"] = superseded + list(escalated.get("retried_items") or [])
+        return escalated
     return {
         "items": results,
         "applied": any(s in ("applied", "pending") for s in statuses),

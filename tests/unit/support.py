@@ -70,6 +70,19 @@ class FakeGcp:
         # Default IAM Deny v2 in-memory simulation
         if "iam.googleapis.com/v2/policies/" in url and "/denypolicies" in url:
             if method == "GET":
+                if url.endswith("/denypolicies"):
+                    prefix = url + "/"
+                    ap_enc = url.split("/v2/policies/", 1)[1].split("/denypolicies", 1)[0]
+                    policies = []
+                    for k, v in sorted(self.deny_policies.items()):
+                        if k.startswith(prefix):
+                            pid = k[len(prefix):]
+                            policies.append({
+                                "name": "policies/%s/denypolicies/%s" % (ap_enc, pid),
+                                "etag": v.get("etag"),
+                                "displayName": v.get("displayName", ""),
+                            })
+                    return {"policies": policies}, {}
                 pol = self.deny_policies.get(url)
                 if pol is None:
                     raise GcpError("not_found", status=404, message="not found")

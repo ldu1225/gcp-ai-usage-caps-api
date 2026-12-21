@@ -38,19 +38,21 @@ class Sr01NestedJsonTests(unittest.TestCase):
         app, _ = build_test_app(cfg=make_test_config())
         depth = 20000                                   # 120 KiB, below the 256 KiB body limit
         raw = b'{"a":' * depth + b"1" + b"}" * depth
-        with LiveTestServer(app) as srv:
-            import urllib.error
-            import urllib.request
-            req = urllib.request.Request(srv.base_url + "/v1/caps/policy", data=raw, method="PUT",
-                                         headers={"Authorization": "Bearer " + ADMIN,
-                                                  "Content-Type": "application/json"})
-            with self.assertLogs("usage_caps_api.http", level="INFO") as logs:
+        import urllib.error
+        import urllib.request
+        # Keep LiveTestServer inside assertLogs so server shutdown joins the handler thread before checking records.
+        with self.assertLogs("usage_caps_api.http", level="INFO") as logs:
+            with LiveTestServer(app) as srv:
+                srv.httpd.daemon_threads = False
+                req = urllib.request.Request(srv.base_url + "/v1/caps/policy", data=raw, method="PUT",
+                                             headers={"Authorization": "Bearer " + ADMIN,
+                                                      "Content-Type": "application/json"})
                 with self.assertRaises(urllib.error.HTTPError) as caught:
                     urllib.request.urlopen(req, timeout=10)
-            self.assertEqual(caught.exception.code, 400)
-            body = json.loads(caught.exception.read().decode("utf-8"))
-            self.assertEqual(body["error"]["code"], "bad_request")
-            self.assertFalse([r for r in logs.records if r.exc_info], "no stack trace is logged for a client error")
+                body = json.loads(caught.exception.read().decode("utf-8"))
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+        self.assertFalse([r for r in logs.records if r.exc_info], "no stack trace is logged for a client error")
 
 
 class Sr02WebhookAuditUrlTests(unittest.TestCase):

@@ -85,7 +85,7 @@ teardown_summary() {
   local build_sa="ai-usage-caps-build@$(sa_domain "$HUB")" state_bucket build_bucket org="${ORG_ID:-}" sa pid
   state_bucket="$(bucket_name "$HUB" "${SERVICE_NAME}-state")"
   build_bucket="$(bucket_name "$HUB" "${SERVICE_NAME}-build")"
-  if [[ -z "$org" && "$DRY_RUN" != "1" ]]; then
+  if [[ -z "$org" ]]; then
     detect_org_id || true
     org="${ORG_ID:-}"
   fi
@@ -129,6 +129,11 @@ SUMMARY
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=roles/iam.denyAdmin --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/iam.denyReviewer --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/orgpolicy.policyAdmin --condition=None"
+  echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=organizations/${o}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
+  echo "       # 대규모 차단 태그 키 바인딩 (${o}/${DENY_OVERFLOW_TAG_SHORT}):"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagAdmin"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagUser"
+  echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${o}/${DENY_OVERFLOW_TAG_SHORT} --member=serviceAccount:${API_SA} --role=roles/resourcemanager.tagViewer"
   if [[ "$SCOPE_TYPE" != "projects" ]]; then
     echo "       # 폴더/조직 스코프에 부여한 역할: 아래로 확인 후 회수"
     for sa in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
@@ -144,8 +149,9 @@ SUMMARY
   5) IAM Deny 정책(차단 중인 사용자): 제거 스크립트는 차단을 풀지 않습니다. 차단을 해제하려면 삭제 전에 API(DELETE /v1/caps/...)로
      해제하거나, 남은 정책을 직접 삭제하세요
        gcloud iam policies list --kind=denypolicies --attachment-point=cloudresourcemanager.googleapis.com%2Fprojects%2F${HUB} --format='value(name)'
-  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
+  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
        gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --project=<PROJECT>
+       gcloud iam roles delete ${TAG_BINDER_ROLE_ID} --organization=${o}
   7) 그대로 유지되는 설정: Gemini Platform 데이터 액세스 감사 로그(auditConfigs), 추론 요청 메타데이터 로깅(ENABLED;
      끄려면 setPublisherModelConfig 로 state DISABLED), 활성화한 API, CMEK 키(--kms-key auto 로 만든 키 링은 삭제할 수 없음)
   8) Cloud Billing 지출 한도 예산('GCP AI Cap: <project>'): 결제 > 예산 및 알림에서 삭제 (삭제 전까지 하드 캡이 유지됨)

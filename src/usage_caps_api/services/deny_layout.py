@@ -4,8 +4,11 @@ Verified limits of IAM Deny v2 (live, 2026-12):
   * a single deny policy is rejected with "The size of the policy is too large" long before 2,500 principals
     (about 845 short workforce subjects, about 487 Entra-oid style subjects per policy) -> every attachment point is
     split into several policies ("shards");
-  * all deny policies of one resource share a fixed limit of 2,500 principals (quota DenyPolicyMembersCountPerProject,
-    isFixed) -> when a project (or the organization in scope mode) is full, the extra people are placed on an ancestor
+  * all deny policies of one resource share BOTH a fixed limit of 2,500 principals (quota
+    DenyPolicyMembersCountPerProject, isFixed) AND an undocumented ~300 KiB (~307,200 B) total serialized size limit
+    across all deny policies attached to that resource (which also rejects with HTTP 429 QUOTA_EXCEEDED even when
+    Principals after proposed change <= 2,500 for long Entra-length WIF subjects). When a project (or the organization
+    in scope mode) hits either its principal limit or its byte limit, the extra people are placed on an ancestor
     (folder / organization) inside rules whose `denialCondition` only matches the projects they belong to
     (`resource.matchTag('<org>/gcp-ai-caps', '<project>')`). Verified live: the condition blocks only the tagged
     project, untagged / differently tagged projects keep working, for all three AI permissions.
@@ -29,6 +32,9 @@ from dataclasses import dataclass, field
 
 IAM_RESOURCE_PRINCIPAL_LIMIT = 2500     # fixed per resource across all deny policies (not adjustable)
 IAM_RESOURCE_RULE_LIMIT = 500
+IAM_RESOURCE_BYTES_LIMIT = 280000       # proactive budget below GCP's measured ~300 KiB (307,200 B) per-resource cap
+MIN_RESOURCE_BYTES = 50000
+MAX_RESOURCE_BYTES = 350000
 DEFAULT_RESERVE = 0                     # foreign usage is learned exactly from IAM's QUOTA_EXCEEDED error metadata
 DEFAULT_SHARD_PRINCIPALS = 400          # conservative: live max was ~487 for Entra-oid style workforce subjects
 DEFAULT_SHARD_BYTES = 45000             # estimated JSON bytes per shard (live rejection started around 63-82 KB)
@@ -171,11 +177,13 @@ class PlanInput:
     hierarchy: dict                  # {project: [ancestor attachments nearest first]} (may be partial / empty)
     current: dict                    # {host_ap: Host}
     capacity: dict                   # {host_ap: int} max principals our policies may use on that host
+    bytes_capacity: dict | None = None  # {host_ap: int} max estimated serialized bytes our policies may use on host
     tag_key: str = ""
     tagged: frozenset = frozenset()  # projects whose tag binding exists (overflow may target them)
-    managed: frozenset = frozenset() # every managed project (for the hasTagKey shortcut)
+    managed: frozenset = frozenset() # every managed project (kept for callers; overflow uses explicit matchTag only)
     project_hosts: frozenset = frozenset()  # projects whose own resource may host overflow (unconditional rule):
                                             # the level below an organization / folder logical point
+    require_tagged: bool = True      # when True, never write dead tag-conditioned ancestor rules for untagged projects
 
 
 @dataclass
@@ -194,31 +202,65 @@ def _sticky_order(people, current_host: Host | None):
 def plan_layout(inp: PlanInput) -> PlanResult:
     hosts: dict = {}
     used: dict = {}
+    used_bytes: dict = {}
     held: list = []
     spilled: dict = {}
     untagged: set = set()
 
+    def _byte_cap(host) -> int:
+        if inp.bytes_capacity is None:
+            return IAM_RESOURCE_BYTES_LIMIT
+        return int(inp.bytes_capacity.get(host, IAM_RESOURCE_BYTES_LIMIT))
+
+    def _conds_cost(host, svcs, conds, principal) -> int:
+        h_rules = hosts.get(host) or {}
+        svcs_f = frozenset(svcs)
+        added = 0
+        seen_keys = set()
+        for cond in conds:
+            key = (svcs_f, cond)
+            if key in h_rules and principal in h_rules[key]:
+                continue
+            added += len(principal) + 4
+            if key not in h_rules and key not in seen_keys:
+                added += estimate_rule_bytes(svcs_f, cond, (), inp.tag_key)
+                seen_keys.add(key)
+        return added
+
     def put(host, svcs, cond, principal):
-        hosts.setdefault(host, {}).setdefault((frozenset(svcs), cond), set()).add(principal)
+        key = (frozenset(svcs), cond)
+        cost = _conds_cost(host, svcs, (cond,), principal)
+        hosts.setdefault(host, {}).setdefault(key, set()).add(principal)
         used.setdefault(host, set()).add(principal)
+        used_bytes[host] = used_bytes.get(host, 0) + cost
 
-    def room(host, principal) -> bool:
-        if principal in used.get(host, set()):
-            return True
-        return len(used.get(host, set())) < int(inp.capacity.get(host, 0))
+    def room(host, principal, svcs=None, conds=()) -> bool:
+        cap = int(inp.capacity.get(host, 0))
+        if cap <= 0:
+            return False
+        if principal not in used.get(host, set()) and len(used.get(host, set())) >= cap:
+            return False
+        bcap = _byte_cap(host)
+        if bcap <= 0:
+            return False
+        if svcs is not None and conds:
+            added = _conds_cost(host, svcs, conds, principal)
+        else:
+            added = 0 if principal in used.get(host, set()) else (len(principal) + 4)
+        return used_bytes.get(host, 0) + added <= bcap
 
-    # 1. Primary placement: every logical point keeps as many people as its capacity allows (sticky first).
+    # 1. Primary placement: every logical point keeps as many people as its principal AND byte limits allow (sticky first).
     overflow: dict = {}   # {(principal, services): set(projects)}
     origin: dict = {}     # {(principal, services): [logical aps]}
     for lap in sorted(inp.logical):
         people = inp.logical[lap]
-        cap = int(inp.capacity.get(lap, 0))
         order = _sticky_order(people, inp.current.get(lap))
-        for i, p in enumerate(order):
-            if i < cap or p in used.get(lap, set()):
-                put(lap, people[p], None, p)
+        for p in order:
+            svcs = people[p]
+            if room(lap, p, svcs, (None,)):
+                put(lap, svcs, None, p)
             else:
-                key = (p, frozenset(people[p]))
+                key = (p, frozenset(svcs))
                 overflow.setdefault(key, set()).update(inp.targets.get(lap) or ())
                 origin.setdefault(key, []).append(lap)
                 spilled[lap] = spilled.get(lap, 0) + 1
@@ -231,8 +273,6 @@ def plan_layout(inp: PlanInput) -> PlanResult:
     project_host_aps: dict = {}
     for proj in inp.project_hosts:
         pap = project_attachment_of(proj)
-        if pap in inp.logical and inp.logical.get(pap):
-            continue          # a project that is itself a logical point is never a fallback for someone else
         project_host_aps[pap] = proj
         subtree.setdefault(pap, set()).add(proj)
     cur_host_of: dict = {}
@@ -240,6 +280,7 @@ def plan_layout(inp: PlanInput) -> PlanResult:
         for p, svcs, cond in host.entries():
             if cond is not None or hap in project_host_aps:
                 cur_host_of.setdefault(p, set()).add(hap)
+    tagged_set = set(inp.tagged or ())
 
     for (p, svcs), projects in sorted(overflow.items(), key=lambda kv: kv[0][0]):
         uncovered = set(projects)
@@ -256,35 +297,38 @@ def plan_layout(inp: PlanInput) -> PlanResult:
                     cands.add(pap)
             best = None
             for anc in cands:
-                if not room(anc, p):
+                raw_cover = uncovered & subtree.get(anc, set())
+                if not raw_cover:
                     continue
-                cover = uncovered & subtree.get(anc, set())
-                if not cover:
+                if anc in project_host_aps:
+                    cover = raw_cover
+                    conds = (None,)
+                else:
+                    for proj in raw_cover:
+                        if proj not in tagged_set:
+                            untagged.add(proj)
+                    cover = (raw_cover & tagged_set) if inp.require_tagged else raw_cover
+                    if not cover:
+                        continue
+                    ordered = sorted(cover)
+                    conds = tuple(
+                        ("projects", frozenset(ordered[i:i + MAX_PROJECTS_PER_CONDITION]))
+                        for i in range(0, len(ordered), MAX_PROJECTS_PER_CONDITION)
+                    )
+                if not room(anc, p, svcs, conds):
                     continue
                 depth = min((inp.hierarchy[proj].index(anc) for proj in cover if anc in inp.hierarchy.get(proj, [])),
                             default=99)
                 score = (len(cover), 1 if anc in cur_host_of.get(p, set()) else 0,
                          1 if anc in project_host_aps else 0, -depth, anc)
                 if best is None or score > best[0]:
-                    best = (score, anc, cover)
+                    best = (score, anc, cover, conds)
             if best is None:
                 held.append((p, origin[(p, svcs)][0], sorted(uncovered)))
                 break
-            _, anc, cover = best
-            if anc in project_host_aps:
-                put(anc, svcs, None, p)       # the project's own resource: no condition, no tag needed
-                uncovered -= cover
-                continue
-            for proj in cover:
-                if proj not in inp.tagged:
-                    untagged.add(proj)
-            managed_below = subtree.get(anc, set()) & set(inp.managed or ())
-            if managed_below and cover == managed_below and len(cover) > MAX_PROJECTS_PER_CONDITION:
-                put(anc, svcs, ("tagkey",), p)
-            else:
-                ordered = sorted(cover)
-                for i in range(0, len(ordered), MAX_PROJECTS_PER_CONDITION):
-                    put(anc, svcs, ("projects", frozenset(ordered[i:i + MAX_PROJECTS_PER_CONDITION])), p)
+            _, anc, cover, conds = best
+            for cond in conds:
+                put(anc, svcs, cond, p)
             uncovered -= cover
     return PlanResult(hosts=hosts, held=held, spilled=spilled, untagged=untagged)
 

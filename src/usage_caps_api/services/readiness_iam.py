@@ -667,6 +667,47 @@ def iam_checks(run, pid: str) -> list[dict]:
 # enforcement
 # ---------------------------------------------------------------------------
 
+TAG_BINDER_ROLE_ID = "gcpAiCapsTagBinder"
+TAG_BINDER_PERMISSIONS_CSV = (
+    "resourcemanager.hierarchyNodes.createTagBinding,"
+    "resourcemanager.hierarchyNodes.deleteTagBinding,"
+    "resourcemanager.hierarchyNodes.listTagBindings,"
+    "resourcemanager.projects.get"
+)
+
+
+def _deny_scale_remediation(org: str, key: str, enforcer_member: str, api_member: str) -> list[str]:
+    return [
+        "gcloud resource-manager tags keys create gcp-ai-caps --parent=organizations/%s" % org,
+        "gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagAdmin"
+        % (key, enforcer_member),
+        "gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagUser"
+        % (key, enforcer_member),
+        "gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagViewer"
+        % (key, api_member),
+        ("gcloud iam roles create %s --organization=%s --title=\"GCP AI Caps tag binder\" --permissions=%s --stage=GA"
+         % (TAG_BINDER_ROLE_ID, org, TAG_BINDER_PERMISSIONS_CSV)),
+        cmd_bind_org(org, enforcer_member, "organizations/%s/roles/%s" % (org, TAG_BINDER_ROLE_ID)),
+    ]
+
+
+def _list_org_tag_keys(run, org: str) -> tuple[list[dict] | None, object]:
+    out: list[dict] = []
+    token = None
+    for _ in range(20):
+        params = {"parent": "organizations/%s" % org}
+        if token:
+            params["pageToken"] = token
+        payload, lerr = run.try_call("GET", "%s/tagKeys" % CRM_V3, params=params, project_hint=run.hub)
+        if lerr is not None:
+            return None, lerr
+        out.extend(k for k in (payload or {}).get("tagKeys") or [] if isinstance(k, dict))
+        token = (payload or {}).get("nextPageToken")
+        if not token:
+            break
+    return out, None
+
+
 def deny_scale_check(run) -> list[dict]:
     """enforcement.deny_scale: can the engine deny more than one policy / 2,500 people per project?
 
@@ -683,23 +724,88 @@ def deny_scale_check(run) -> list[dict]:
                       "to the organization is unavailable).", impact=["caps_enforcement"], blocking=False,
                       docs_url=DOCS["iam_quotas"])]
     key = "%s/gcp-ai-caps" % org
-    _, err = run.try_call("GET", "https://cloudresourcemanager.googleapis.com/v3/tagKeys/namespaced",
-                          params={"name": key}, project_hint=run.hub)
+    enforcer_member = sa_member(run.enforcer_sa)
+    api_member = sa_member(run.runtime_sa)
+    key_doc, err = run.try_call("GET", "%s/tagKeys/namespaced" % CRM_V3,
+                                params={"name": key}, project_hint=run.hub)
+    if err is not None and err.kind == "denied":
+        # GCP CRM v3 /tagKeys/namespaced returns HTTP 403 PERMISSION_DENIED ('or it may not exist') even for Org
+        # Owners when the tag key does not exist yet. Opportunistically list org tag keys to distinguish missing key
+        # (warn, auto_fixable) from a least-privilege caller lacking roles/resourcemanager.tagViewer (skip).
+        listed, lerr = _list_org_tag_keys(run, org)
+        if lerr is None and listed is not None:
+            match = next((k for k in listed
+                          if k.get("namespacedName") == key or k.get("shortName") == "gcp-ai-caps"), None)
+            if match is not None:
+                key_doc, err = match, None
+            else:
+                err = GcpError("not_found", status=404,
+                               message="tag key %s not present in organizations/%s" % (key, org))
     if err is None:
+        key_name = str((key_doc or {}).get("name") or "")
+        # Opportunistically verify tag-key and org-level tag-binder bindings when getIamPolicy is readable (e.g.
+        # deployer CLI preflight). Inside Cloud Run, the least-privilege runtime SA only holds tagViewer on the key
+        # and cannot call getIamPolicy; a 403 there is normal and must not produce a false warning.
+        org_pol, org_err = run.try_call("POST", "%s/organizations/%s:getIamPolicy" % (CRM_V1, org),
+                                        json_body={"options": {"requestedPolicyVersion": 3}})
+        enf_org_roles = _member_roles([org_pol], enforcer_member) if (org_err is None and isinstance(org_pol, dict)) else set()
+        api_org_roles = _member_roles([org_pol], api_member) if (org_err is None and isinstance(org_pol, dict)) else set()
+        tk_pol, tk_err = ((None, None) if not key_name else run.try_call(
+            "POST", "%s/%s:getIamPolicy" % (CRM_V3, key_name), json_body={}))
+        missing_notes: list[str] = []
+        cmds: list[str] = []
+        bindings_checked = False
+        if key_name and tk_err is None and isinstance(tk_pol, dict):
+            bindings_checked = True
+            enf_tk_roles = _member_roles([tk_pol], enforcer_member) | enf_org_roles
+            api_tk_roles = _member_roles([tk_pol], api_member) | api_org_roles
+            for req_role in ("roles/resourcemanager.tagAdmin", "roles/resourcemanager.tagUser"):
+                if req_role not in enf_tk_roles:
+                    missing_notes.append("%s lacks %s on %s" % (run.enforcer_sa, req_role, key))
+                    cmds.append("gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=%s"
+                                % (key, enforcer_member, req_role))
+            if not (api_tk_roles & {"roles/resourcemanager.tagViewer", "roles/resourcemanager.tagAdmin",
+                                    "roles/resourcemanager.tagUser"}):
+                missing_notes.append("%s lacks roles/resourcemanager.tagViewer on %s" % (run.runtime_sa, key))
+                cmds.append("gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s "
+                            "--role=roles/resourcemanager.tagViewer" % (key, api_member))
+        if org_err is None and isinstance(org_pol, dict):
+            bindings_checked = True
+            binder_role = "organizations/%s/roles/%s" % (org, TAG_BINDER_ROLE_ID)
+            if not (enf_org_roles & {binder_role, "roles/resourcemanager.tagUser", "roles/owner"}):
+                missing_notes.append("%s lacks %s on organizations/%s" % (run.enforcer_sa, TAG_BINDER_ROLE_ID, org))
+                cmds.append("gcloud iam roles create %s --organization=%s --title=\"GCP AI Caps tag binder\" "
+                            "--permissions=%s --stage=GA" % (TAG_BINDER_ROLE_ID, org, TAG_BINDER_PERMISSIONS_CSV))
+                cmds.append(cmd_bind_org(org, enforcer_member, binder_role))
+        if missing_notes:
+            return [check("enforcement.deny_scale", "enforcement", "warn", *title,
+                          "Tag key %s exists, but overflow IAM grants are incomplete (%s): re-run the installer "
+                          "with --grant-org-roles or run the commands below." % (key, "; ".join(missing_notes)),
+                          impact=["caps_enforcement"], blocking=False, auto_fixable=True,
+                          commands=list(dict.fromkeys(cmds)), docs_url=DOCS["iam_quotas"],
+                          data={"tag_key": key, "tag_key_name": key_name or None,
+                                "bindings_checked": True, "missing": missing_notes})]
+        note = "" if bindings_checked else " Enforcer tag bindings are verified by preflight.sh / the installer."
         return [check("enforcement.deny_scale", "enforcement", "pass", *title,
                       "Tag key %s exists: people beyond a project's 2,500-principal deny limit are denied through "
-                      "organization rules scoped to that project. Recommended: raise iam.googleapis.com "
-                      "Read/WritePolicyRequestsPerMinutePerCredentialProject to 120 on %s." % (key, run.hub),
-                      docs_url=DOCS["iam_quotas"], data={"tag_key": key})]
+                      "folder/organization rules scoped to that project.%s Recommended: raise iam.googleapis.com "
+                      "Read/WritePolicyRequestsPerMinutePerCredentialProject to 120 on %s." % (key, note, run.hub),
+                      docs_url=DOCS["iam_quotas"],
+                      data={"tag_key": key, "tag_key_name": key_name or None, "bindings_checked": bindings_checked})]
     if err.kind == "not_found":
         return [check("enforcement.deny_scale", "enforcement", "warn", *title,
                       "Tag key %s is missing: a project can deny at most 2,500 people at once until it exists "
                       "(re-run the installer with --grant-org-roles)." % key, impact=["caps_enforcement"],
                       blocking=False, auto_fixable=True,
-                      commands=["gcloud resource-manager tags keys create gcp-ai-caps --parent=organizations/%s" % org],
+                      commands=_deny_scale_remediation(org, key, enforcer_member, api_member),
                       docs_url=DOCS["iam_quotas"])]
+    grant_viewer = (
+        ["gcloud resource-manager tags keys add-iam-policy-binding %s --member=%s --role=roles/resourcemanager.tagViewer"
+         % (key, api_member)] if err.kind == "denied" else []
+    )
     return [skipped("enforcement.deny_scale", "enforcement", *title, err,
-                    what="tag key %s (resourcemanager.tagKeys.get)" % key)]
+                    what="tag key %s (resourcemanager.tagKeys.get)" % key,
+                    impact=["caps_enforcement"], commands=grant_viewer, docs_url=DOCS["iam_quotas"])]
 
 
 def deny_state_checks(run) -> list[dict]:
@@ -722,6 +828,7 @@ def deny_state_checks(run) -> list[dict]:
     except Exception:  # pylint: disable=broad-except
         points = []
     pid_ours = enforcers.policy_id(run.cfg)
+    shard_re = re.compile(r"^%s-s[1-9][0-9]*$" % re.escape(pid_ours))
     out = []
     for ap in points:
         target = ap.split("cloudresourcemanager.googleapis.com/", 1)[-1]
@@ -743,18 +850,39 @@ def deny_state_checks(run) -> list[dict]:
             continue
         policies = [p for p in (payload or {}).get("policies") or [] if isinstance(p, dict)]
         ids = [str(p.get("name") or "").rsplit("/", 1)[-1] for p in policies]
-        ours = pid_ours in ids
-        foreign_prefixed = [i for i in ids if i.startswith(enforcers.POLICY_PREFIX) and i != pid_ours]
+        managed_shards = sorted(
+            [i for i in ids if i == pid_ours or shard_re.match(i)],
+            key=lambda s: (0 if s == pid_ours else 1, int(s.rsplit("-s", 1)[1]) if s != pid_ours else 0),
+        )
+        ours = bool(managed_shards)
+        foreign_prefixed = [
+            i for i in ids
+            if i.startswith(enforcers.POLICY_PREFIX)
+            and i not in managed_shards
+            and i != enforcers.PROJECT_CAP_POLICY_ID
+        ]
         principals = None
-        if ours and run.take_iam_v2_read():
-            pol, perr = run.try_call("GET", "%s/%s" % (url, pid_ours), project_hint=target)
-            if perr is None:
-                principals = sum(len((r.get("denyRule") or {}).get("deniedPrincipals") or [])
-                                 for r in (pol or {}).get("rules") or [])
+        shards_read = 0
+        if managed_shards:
+            total_p = 0
+            for shard_id in managed_shards:
+                if not run.take_iam_v2_read():
+                    break
+                pol, perr = run.try_call("GET", "%s/%s" % (url, shard_id), project_hint=target)
+                if perr is None:
+                    total_p += len({p for r in (pol or {}).get("rules") or []
+                                    for p in (r.get("denyRule") or {}).get("deniedPrincipals") or []})
+                    shards_read += 1
+            if shards_read > 0:
+                principals = total_p
         data = {"attachment_point": ap, "policy_count": len(policies), "managed_policy": ours,
-                "foreign_prefixed": foreign_prefixed, "denied_principals": principals,
+                "shard_count": len(managed_shards), "foreign_prefixed": foreign_prefixed,
+                "denied_principals": principals,
                 "limits": {"policies_per_resource": 500, "rules_per_resource": 500,
                            "principals_per_resource": enforcers.DENY_PRINCIPAL_LIMIT}}
+        if shards_read and shards_read < len(managed_shards):
+            data["shards_read"] = shards_read
+            data["principals_partial"] = True
         status, notes = "pass", []
         if foreign_prefixed:
             status = "warn"
@@ -768,7 +896,9 @@ def deny_state_checks(run) -> list[dict]:
             notes.append("%d denied principals (limit %d across the resource)" % (principals,
                                                                                   enforcers.DENY_PRINCIPAL_LIMIT))
         detail = "%d deny policy(ies) on %s; managed policy %s %s." % (
-            len(policies), target, pid_ours, "present" if ours else "not created yet")
+            len(policies), target, pid_ours,
+            ("present (%d shard(s))" % len(managed_shards)) if len(managed_shards) > 1
+            else ("present" if ours else "not created yet"))
         if notes:
             detail += " " + "; ".join(notes) + "."
         item = check("enforcement.deny_policies", "enforcement", status, *title, detail, data=data,

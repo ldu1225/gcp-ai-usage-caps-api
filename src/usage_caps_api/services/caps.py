@@ -1062,7 +1062,7 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
 
 CAPS_STATUS_CACHE_TTL = 60.0
 # Documents the per-user status depends on (status cache key generations).
-_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps", enforcers.LEDGER_DOC)
+_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps", enforcers.LEDGER_DOC, "deny_layout")
 
 
 def _doc_generation(ctx, name: str):
@@ -2331,8 +2331,8 @@ def _lift_state(ctx, deny_client, strict_projects, lift_projects) -> enforcers.D
              if ap and ap not in have and ap in allowed]
     if loose:
         more = enforcers.read_state(ctx, attachments=loose, client=deny_client)
-        deny_state = enforcers.DenyState(list(deny_state.attachments)
-                                         + [st for st in more.attachments if st.error is None and not st.foreign])
+        good = [st for st in more.attachments if st.error is None and not st.foreign]
+        deny_state = enforcers._merge_states(ctx, deny_state, good, list(deny_state.skipped), more)  # pylint: disable=protected-access
     # Every point that may still hold a managed rule (ledger + managed projects): a lift must converge even when the
     # record that pointed at the project is already gone (WS3-07).
     return enforcers.extend_state_loose(ctx, deny_state, enforcers.reconcile_points(ctx, for_enforcement=True),
@@ -2389,8 +2389,8 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
                 if svcs:
                     m[uri] = frozenset(svcs)
             per_ap[st.attachment] = m
-        res = enforcers.apply(ctx, enforcers.DenyState(usable), {}, dry_run=False, client=deny_client,
-                              per_attachment=per_ap)
+        res = enforcers.apply(ctx, enforcers.DenyState(usable, physical=deny_state.physical), {}, dry_run=False,
+                              client=deny_client, per_attachment=per_ap)
         return {"backend": "notify_only", "applied": bool(res.get("applied")), "items": res.get("items") or [],
                 "note": "Existing IAM deny entry removed (break-glass unblock in notify_only mode)."}
     # If an external Cloud Run Enforcer Job is configured and no explicit direct client is injected, trigger it.
@@ -2510,14 +2510,16 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
         d[NOTIFY_ONLY_RELEASE_KEY] = "done"
         return d
 
-    if not any(st.principals for st in usable):
+    has_physical = bool(state.physical and any(any(sh.exists for sh in h.shards.values())
+                                               for h in state.physical.values()))
+    if not any(st.principals for st in usable) and not has_physical:
         if not transient:
             ctx.store.mutate(USER_CAPS_DOC, _done)
             if usable:
                 _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
         return None
-    apply_res = enforcers.apply(ctx, enforcers.DenyState(usable), {}, dry_run=False, client=deny_client,
-                                per_attachment={st.attachment: {} for st in usable})
+    apply_res = enforcers.apply(ctx, enforcers.DenyState(usable, physical=state.physical), {}, dry_run=False,
+                                client=deny_client, per_attachment={st.attachment: {} for st in usable})
     ok = not apply_res["violations"] and all(it.get("status") in ("applied", "pending", "skipped")
                                              for it in apply_res["items"])
     if ok:
