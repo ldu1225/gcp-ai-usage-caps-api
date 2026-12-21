@@ -64,7 +64,7 @@ class HealthAndPolicyTimezoneTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             st_pub, body_pub, _ = srv.request("GET", "/v1/health")
             self.assertEqual(st_pub, 200, body_pub)
-            self.assertEqual(body_pub["version"], "1.7.2")
+            self.assertEqual(body_pub["version"], __import__("usage_caps_api").__version__)
             self.assertEqual(set(body_pub.keys()), {"status", "service", "version", "timestamp"})
             self.assertNotIn("workspace_timezone", body_pub)
 

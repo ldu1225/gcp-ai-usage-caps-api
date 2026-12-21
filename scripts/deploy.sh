@@ -155,6 +155,7 @@ ORG_ROLES_PENDING=0
 ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
 if [[ "$GRANT_ORG_ROLES" == "1" && -n "$ORG_ID" ]]; then
   for pair in "${ORG_ROLE_PAIRS[@]}"; do grant_org_role "$ORG_ID" "${pair%%|*}" "${pair#*|}"; done
+  ensure_deny_overflow_setup "$ORG_ID" "$ENFORCER_MEMBER" "$HUB"
 elif [[ -z "$ORG_ID" ]]; then
   info "skipped: ${HUB} has no organization, so Deny Admin / Deny Reviewer / Organization Policy Administrator cannot be"
   info "granted anywhere (enforcement backend: ${ENFORCEMENT_BACKEND})."
@@ -165,6 +166,12 @@ else
   for pair in "${ORG_ROLE_PAIRS[@]}"; do
     info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${pair%%|*} --role=${pair#*|} --condition=None"
   done
+  info "  # more than 2,500 people per project (tag-conditioned overflow to the organization):"
+  info "  gcloud resource-manager tags keys create ${DENY_OVERFLOW_TAG_SHORT} --parent=organizations/${ORG_ID:-ORGANIZATION_ID}"
+  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagAdmin"
+  info "  gcloud resource-manager tags keys add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID}/${DENY_OVERFLOW_TAG_SHORT} --member=${ENFORCER_MEMBER} --role=roles/resourcemanager.tagUser"
+  info "  gcloud iam roles create ${TAG_BINDER_ROLE_ID} --organization=${ORG_ID:-ORGANIZATION_ID} --permissions=${TAG_BINDER_PERMISSIONS}"
+  info "  gcloud organizations add-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${ENFORCER_MEMBER} --role=organizations/${ORG_ID:-ORGANIZATION_ID}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
 fi
 if [[ "$SPEND_CAPS" == "true" && -n "$BILLING_ACCOUNT" ]]; then
   grant_billing_account_role "$BILLING_ACCOUNT" "$API_MEMBER" "roles/billing.costsManager" || true

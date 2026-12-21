@@ -237,7 +237,23 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
         # plus IAM Deny v2 propagation. Explicit unblocks apply immediately and only need the propagation time.
         "enforcement_latency_hint_seconds": _latency_hint(ctx)["max_block_seconds"],
         "enforcement_latency": _latency_hint(ctx),
+        "enforcement_capacity": _capacity_hint(ctx),
     }
+
+
+def _capacity_hint(ctx) -> dict:
+    """How many people the IAM Deny engine can deny at once (per project, with tag-conditioned overflow)."""
+    try:
+        from . import deny_capacity
+        aps = enforcers.attachment_points(ctx)
+        summary = deny_capacity.capacity_summary(ctx)
+        per_point = {ap: deny_capacity.estimated_capacity(ctx, ap) for ap in aps[:25]}
+        summary["capacity_per_attachment"] = per_point
+        summary["min_capacity"] = min(per_point.values()) if per_point else enforcers.DENY_PRINCIPAL_LIMIT
+        return summary
+    except Exception:  # pylint: disable=broad-except
+        LOG.exception("capacity hint failed")
+        return {"per_resource_principal_limit": enforcers.DENY_PRINCIPAL_LIMIT}
 
 
 ENFORCE_SCHEDULE_SECONDS = 300      # deploy.sh: Cloud Scheduler "*/5 * * * *"
@@ -527,6 +543,17 @@ def _suspension_ended(susp: dict | None, now: dt.datetime) -> bool:
     return until is not None and now >= until
 
 
+def _deny_capacity(ctx, deny_state) -> int:
+    """People the engine can deny at the tightest logical attachment point (own resource + overflow ancestors)."""
+    try:
+        from . import deny_capacity
+        caps_ = [deny_capacity.estimated_capacity(ctx, st.attachment) for st in deny_state.attachments]
+    except Exception:  # pylint: disable=broad-except
+        LOG.exception("deny capacity estimate failed")
+        return enforcers.DENY_PRINCIPAL_LIMIT
+    return min(caps_) if caps_ else enforcers.DENY_PRINCIPAL_LIMIT
+
+
 def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry_ok: bool, telemetry_records: int,
                             telemetry_truncated: bool, policy: dict, deny_meta: dict,
                             now: dt.datetime | None = None) -> tuple[list[dict], dict]:
@@ -669,14 +696,18 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
                    if backend == "iam_deny" else "Notify-only mode: no access modified."),
     })
 
-    # G6 (IAM Deny 2,500 principal capacity limit per attachment point)
+    # G6 (IAM Deny capacity): 2,500 principals per resource across all of its deny policies (fixed quota). The engine
+    # shards policies and spills extra people to ancestors with tag-conditioned rules, so one logical attachment point
+    # can deny its own resource's capacity plus every usable ancestor's (deny_capacity.estimated_capacity).
     capacity_held = []
     if backend == "iam_deny":
+        cap_limit = int(deny_meta.get("capacity") or enforcers.DENY_PRINCIPAL_LIMIT)
+        warn_at = int(cap_limit * 0.8)
         cur_count = int(deny_meta.get("current_principals") or 0)
         fresh_adds = [em for em in block_list + suspend_list]
         after = max(0, cur_count - len(restore_list)) + len(fresh_adds)
-        if after > enforcers.DENY_PRINCIPAL_LIMIT and fresh_adds:
-            excess = after - enforcers.DENY_PRINCIPAL_LIMIT
+        if after > cap_limit and fresh_adds:
+            excess = after - cap_limit
             order = sorted(suspend_list, key=lambda em: severity.get(em, 0.0)) + list(reversed(block_list))
             capacity_held = order[:min(len(fresh_adds), excess)]
             suspend_list = [em for em in suspend_list if em not in capacity_held]
@@ -684,21 +715,21 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
             gates.append({
                 "id": "G6_DENY_CAPACITY",
                 "status": "warn",
-                "detail": "%d suspension(s) held because attachment point would exceed %d denied principals."
-                          % (len(capacity_held), enforcers.DENY_PRINCIPAL_LIMIT),
+                "detail": "%d suspension(s) held because the deny capacity of %d people would be exceeded."
+                          % (len(capacity_held), cap_limit),
             })
-        elif after >= enforcers.DENY_WARN_AT:
+        elif after >= warn_at:
             gates.append({
                 "id": "G6_DENY_CAPACITY",
                 "status": "warn",
-                "detail": "%d denied principals (warning threshold %d, hard limit %d)."
-                          % (after, enforcers.DENY_WARN_AT, enforcers.DENY_PRINCIPAL_LIMIT),
+                "detail": "%d denied principals (warning threshold %d, capacity %d)."
+                          % (after, warn_at, cap_limit),
             })
         else:
             gates.append({
                 "id": "G6_DENY_CAPACITY",
                 "status": "pass",
-                "detail": "%d denied principals per attachment point (limit %d)." % (after, enforcers.DENY_PRINCIPAL_LIMIT),
+                "detail": "%d denied principals (capacity %d)." % (after, cap_limit),
             })
 
     if backend == "iam_deny":
@@ -1402,6 +1433,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     deny_meta = {
         "attachments": [st.attachment for st in deny_state.attachments],
         "current_principals": deny_state.max_principals(),
+        "capacity": _deny_capacity(ctx, deny_state),
         "unreadable": sum(1 for st in deny_state.attachments if st.error is not None),
         "foreign": sum(1 for st in deny_state.attachments if st.foreign),
     }

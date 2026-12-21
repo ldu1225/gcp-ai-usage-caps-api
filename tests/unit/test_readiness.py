@@ -179,6 +179,8 @@ class FakeCloud:
         m = re.match(r"^/v1/projects/([^/:]+):getAncestry$", path)
         if m:
             return {"ancestor": self._proj(m.group(1))["ancestry"]}
+        if host.startswith("cloudresourcemanager") and path == "/v3/tagKeys/namespaced":
+            return {"name": "tagKeys/281478352173214", "namespacedName": params.get("name")}
         m = re.match(r"^/v1/projects/([^/:]+):getIamPolicy$", path)
         if m:
             return self._proj(m.group(1))["iam"]

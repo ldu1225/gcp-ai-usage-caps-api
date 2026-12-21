@@ -1,0 +1,393 @@
+"""Capacity-aware physical layout of managed IAM Deny v2 entries (sharding + tag-conditioned overflow).
+
+Verified limits of IAM Deny v2 (live, 2026-12):
+  * a single deny policy is rejected with "The size of the policy is too large" long before 2,500 principals
+    (about 845 short workforce subjects, about 487 Entra-oid style subjects per policy) -> every attachment point is
+    split into several policies ("shards");
+  * all deny policies of one resource share a fixed limit of 2,500 principals (quota DenyPolicyMembersCountPerProject,
+    isFixed) -> when a project (or the organization in scope mode) is full, the extra people are placed on an ancestor
+    (folder / organization) inside rules whose `denialCondition` only matches the projects they belong to
+    (`resource.matchTag('<org>/gcp-ai-caps', '<project>')`). Verified live: the condition blocks only the tagged
+    project, untagged / differently tagged projects keep working, for all three AI permissions.
+
+The module is pure (no I/O). `enforcers.py` reads the physical state, calls `plan_layout`, writes the shards in a
+make-before-break order and records the layout in the store.
+
+Terminology
+  logical attachment point  where the caps engine *wants* a deny entry (a managed project, or the folder /
+                            organization scope in scope mode). This is what every status view reports.
+  host                      the resource a physical deny policy is attached to (logical point, or an ancestor).
+  rule key                  (services, condition). condition None = unconditional, ("tagkey",) = every managed
+                            project below the host, ("projects", frozenset) = only those projects.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+IAM_RESOURCE_PRINCIPAL_LIMIT = 2500     # fixed per resource across all deny policies (not adjustable)
+IAM_RESOURCE_RULE_LIMIT = 500
+DEFAULT_RESERVE = 0                     # foreign usage is learned exactly from IAM's QUOTA_EXCEEDED error metadata
+DEFAULT_SHARD_PRINCIPALS = 400          # conservative: live max was ~487 for Entra-oid style workforce subjects
+DEFAULT_SHARD_BYTES = 45000             # estimated JSON bytes per shard (live rejection started around 63-82 KB)
+MIN_SHARD_PRINCIPALS = 25
+MAX_PROJECTS_PER_CONDITION = 10
+MAX_SHARDS_PER_HOST = 60
+
+_MATCH_RE = re.compile(r"resource\.matchTag\(\s*'([^']+)'\s*,\s*'([^']+)'\s*\)")
+_HAS_RE = re.compile(r"^\s*resource\.hasTagKey\(\s*'([^']+)'\s*\)\s*$")
+
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+
+def condition_expression(cond, tag_key: str) -> str | None:
+    if cond is None:
+        return None
+    if cond[0] == "tagkey":
+        return "resource.hasTagKey('%s')" % tag_key
+    projects = sorted(cond[1])
+    return " || ".join("resource.matchTag('%s', '%s')" % (tag_key, p) for p in projects)
+
+
+def condition_title(cond) -> str:
+    if cond is None:
+        return ""
+    if cond[0] == "tagkey":
+        return "gcp-ai-caps: managed projects"
+    return ("gcp-ai-caps: " + ",".join(sorted(cond[1])))[:100]
+
+
+def parse_condition(expression, tag_key: str):
+    """Returns the condition tuple for an expression written by this module, or False when it is foreign."""
+    if expression in (None, ""):
+        return None
+    if not isinstance(expression, str) or not tag_key:
+        return False
+    m = _HAS_RE.match(expression)
+    if m:
+        return ("tagkey",) if m.group(1) == tag_key else False
+    parts = [p.strip() for p in expression.split("||")]
+    projects = set()
+    for part in parts:
+        mm = _MATCH_RE.fullmatch(part)
+        if not mm or mm.group(1) != tag_key:
+            return False
+        projects.add(mm.group(2))
+    return ("projects", frozenset(projects)) if projects else False
+
+
+# ---------------------------------------------------------------------------
+# Physical state
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Shard:
+    policy_id: str
+    exists: bool = False
+    etag: str | None = None
+    rules: dict = field(default_factory=dict)      # {(services frozenset, cond): set(principal uri)}
+
+    def principals(self) -> set:
+        out = set()
+        for ps in self.rules.values():
+            out |= set(ps)
+        return out
+
+
+@dataclass
+class Host:
+    attachment: str
+    shards: dict = field(default_factory=dict)     # {policy_id: Shard}
+    error: str | None = None
+    foreign: bool = False
+
+    def principals(self) -> set:
+        out = set()
+        for sh in self.shards.values():
+            out |= sh.principals()
+        return out
+
+    def entries(self) -> list:
+        """[(principal, services, cond)] for every rule entry on this host."""
+        out = []
+        for sh in self.shards.values():
+            for (svcs, cond), ps in sh.rules.items():
+                for p in ps:
+                    out.append((p, svcs, cond))
+        return out
+
+
+def estimate_rule_bytes(svcs, cond, principals, tag_key: str) -> int:
+    expr = condition_expression(cond, tag_key) or ""
+    return 260 + len(expr) + 60 * len(svcs) + sum(len(p) + 4 for p in principals)
+
+
+# ---------------------------------------------------------------------------
+# Effective (logical) view
+# ---------------------------------------------------------------------------
+
+def effective_by_project(hosts: dict, hierarchy: dict) -> dict:
+    """{project: {principal: services}} effective through any host (unconditional on the project itself, or any
+    ancestor rule whose condition covers the project). `hierarchy` = {project: [ancestor attachments nearest first]}."""
+    out: dict = {}
+    for project, ancestors in hierarchy.items():
+        cur: dict = {}
+        project_ap = project_attachment_of(project)
+        for ap in [project_ap] + list(ancestors or ()):
+            host = hosts.get(ap)
+            if host is None or host.error or host.foreign:
+                continue
+            for p, svcs, cond in host.entries():
+                if _covers(cond, project, ap == project_ap):
+                    cur[p] = frozenset(cur.get(p, frozenset()) | svcs)
+        out[project] = cur
+    return out
+
+
+def _covers(cond, project: str, on_project: bool) -> bool:
+    if cond is None:
+        return True          # unconditional: covers every project below the host
+    if cond[0] == "tagkey":
+        return True          # every managed (tagged) project below the host
+    return project in cond[1]
+
+
+def project_attachment_of(project: str) -> str:
+    return "cloudresourcemanager.googleapis.com/projects/%s" % project
+
+
+# ---------------------------------------------------------------------------
+# Planner
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PlanInput:
+    logical: dict                    # {logical_ap: {principal: frozenset(services)}}
+    targets: dict                    # {logical_ap: frozenset(projects)} projects a logical point covers
+    hierarchy: dict                  # {project: [ancestor attachments nearest first]} (may be partial / empty)
+    current: dict                    # {host_ap: Host}
+    capacity: dict                   # {host_ap: int} max principals our policies may use on that host
+    tag_key: str = ""
+    tagged: frozenset = frozenset()  # projects whose tag binding exists (overflow may target them)
+    managed: frozenset = frozenset() # every managed project (for the hasTagKey shortcut)
+    project_hosts: frozenset = frozenset()  # projects whose own resource may host overflow (unconditional rule):
+                                            # the level below an organization / folder logical point
+
+
+@dataclass
+class PlanResult:
+    hosts: dict                      # {host_ap: {(svcs, cond): set(principals)}}
+    held: list                       # [(principal, logical_ap, [projects])] could not be placed anywhere
+    spilled: dict                    # {logical_ap: count} people moved out of their logical point
+    untagged: set                    # projects that need a tag binding for their overflow to take effect
+
+
+def _sticky_order(people, current_host: Host | None):
+    here = current_host.principals() if current_host is not None else set()
+    return sorted(people, key=lambda p: (0 if p in here else 1, p))
+
+
+def plan_layout(inp: PlanInput) -> PlanResult:
+    hosts: dict = {}
+    used: dict = {}
+    held: list = []
+    spilled: dict = {}
+    untagged: set = set()
+
+    def put(host, svcs, cond, principal):
+        hosts.setdefault(host, {}).setdefault((frozenset(svcs), cond), set()).add(principal)
+        used.setdefault(host, set()).add(principal)
+
+    def room(host, principal) -> bool:
+        if principal in used.get(host, set()):
+            return True
+        return len(used.get(host, set())) < int(inp.capacity.get(host, 0))
+
+    # 1. Primary placement: every logical point keeps as many people as its capacity allows (sticky first).
+    overflow: dict = {}   # {(principal, services): set(projects)}
+    origin: dict = {}     # {(principal, services): [logical aps]}
+    for lap in sorted(inp.logical):
+        people = inp.logical[lap]
+        cap = int(inp.capacity.get(lap, 0))
+        order = _sticky_order(people, inp.current.get(lap))
+        for i, p in enumerate(order):
+            if i < cap or p in used.get(lap, set()):
+                put(lap, people[p], None, p)
+            else:
+                key = (p, frozenset(people[p]))
+                overflow.setdefault(key, set()).update(inp.targets.get(lap) or ())
+                origin.setdefault(key, []).append(lap)
+                spilled[lap] = spilled.get(lap, 0) + 1
+
+    # 2. Overflow placement on ancestors with tag conditions (greedy cover, sticky host first).
+    subtree: dict = {}
+    for proj, ancestors in inp.hierarchy.items():
+        for anc in ancestors or ():
+            subtree.setdefault(anc, set()).add(proj)
+    project_host_aps: dict = {}
+    for proj in inp.project_hosts:
+        pap = project_attachment_of(proj)
+        if pap in inp.logical and inp.logical.get(pap):
+            continue          # a project that is itself a logical point is never a fallback for someone else
+        project_host_aps[pap] = proj
+        subtree.setdefault(pap, set()).add(proj)
+    cur_host_of: dict = {}
+    for hap, host in inp.current.items():
+        for p, svcs, cond in host.entries():
+            if cond is not None or hap in project_host_aps:
+                cur_host_of.setdefault(p, set()).add(hap)
+
+    for (p, svcs), projects in sorted(overflow.items(), key=lambda kv: kv[0][0]):
+        uncovered = set(projects)
+        if not uncovered:
+            held.append((p, origin[(p, svcs)][0], []))
+            continue
+        while uncovered:
+            cands = set()
+            for proj in uncovered:
+                for anc in inp.hierarchy.get(proj) or ():
+                    cands.add(anc)
+                pap = project_attachment_of(proj)
+                if pap in project_host_aps:
+                    cands.add(pap)
+            best = None
+            for anc in cands:
+                if not room(anc, p):
+                    continue
+                cover = uncovered & subtree.get(anc, set())
+                if not cover:
+                    continue
+                depth = min((inp.hierarchy[proj].index(anc) for proj in cover if anc in inp.hierarchy.get(proj, [])),
+                            default=99)
+                score = (len(cover), 1 if anc in cur_host_of.get(p, set()) else 0,
+                         1 if anc in project_host_aps else 0, -depth, anc)
+                if best is None or score > best[0]:
+                    best = (score, anc, cover)
+            if best is None:
+                held.append((p, origin[(p, svcs)][0], sorted(uncovered)))
+                break
+            _, anc, cover = best
+            if anc in project_host_aps:
+                put(anc, svcs, None, p)       # the project's own resource: no condition, no tag needed
+                uncovered -= cover
+                continue
+            for proj in cover:
+                if proj not in inp.tagged:
+                    untagged.add(proj)
+            managed_below = subtree.get(anc, set()) & set(inp.managed or ())
+            if managed_below and cover == managed_below and len(cover) > MAX_PROJECTS_PER_CONDITION:
+                put(anc, svcs, ("tagkey",), p)
+            else:
+                ordered = sorted(cover)
+                for i in range(0, len(ordered), MAX_PROJECTS_PER_CONDITION):
+                    put(anc, svcs, ("projects", frozenset(ordered[i:i + MAX_PROJECTS_PER_CONDITION])), p)
+            uncovered -= cover
+    return PlanResult(hosts=hosts, held=held, spilled=spilled, untagged=untagged)
+
+
+# ---------------------------------------------------------------------------
+# Shard packing (sticky: an entry stays in its current shard while it fits)
+# ---------------------------------------------------------------------------
+
+def shard_ids(base_id: str, n: int) -> list:
+    return [base_id] + ["%s-s%d" % (base_id, i) for i in range(1, n)]
+
+
+def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str,
+              max_principals: int = DEFAULT_SHARD_PRINCIPALS, max_bytes: int = DEFAULT_SHARD_BYTES) -> dict:
+    """{policy_id: {(svcs, cond): set(principals)}} for one host. Empty shards are returned as {} (to delete).
+
+    IAM counts principals once per POLICY (verified live: the same 200 people in 3 rules of one policy count 200) but
+    again in every other policy of the resource. So all rule entries of one person always go to the SAME shard, and a
+    person stays in the shard that already holds them while it fits (fewer writes, no double counting)."""
+    max_principals = max(MIN_SHARD_PRINCIPALS, int(max_principals))
+    cur_shards = dict((current.shards if current is not None else {}) or {})
+    out: dict = {pid: {} for pid in cur_shards}
+    load: dict = {pid: [set(), 0] for pid in cur_shards}   # [principals, estimated bytes]
+
+    by_person: dict = {}
+    for key, ps in desired.items():
+        for principal in ps:
+            by_person.setdefault(principal, set()).add(key)
+
+    def cost(pid, principal, keys) -> int:
+        b = 0
+        for key in keys:
+            b += len(principal) + 4
+            if key not in out.get(pid, {}):
+                b += estimate_rule_bytes(key[0], key[1], (), tag_key)
+        return b
+
+    def fits(pid, principal, keys) -> bool:
+        ps, b = load[pid]
+        newp = 0 if principal in ps else 1
+        return len(ps) + newp <= max_principals and b + cost(pid, principal, keys) <= max_bytes
+
+    def place(pid, principal, keys):
+        if pid not in out:
+            out[pid] = {}
+            load[pid] = [set(), 0]
+        load[pid][1] += cost(pid, principal, keys)
+        for key in keys:
+            out[pid].setdefault(key, set()).add(principal)
+        load[pid][0].add(principal)
+
+    pending = []
+    for principal in sorted(by_person):
+        keys = by_person[principal]
+        home = None
+        for pid, sh in sorted(cur_shards.items()):
+            if principal in sh.principals():
+                home = pid
+                break
+        if home is not None and fits(home, principal, keys):
+            place(home, principal, keys)
+        else:
+            pending.append(principal)
+    ids = shard_ids(base_id, MAX_SHARDS_PER_HOST)
+    for principal in pending:
+        keys = by_person[principal]
+        target = None
+        for pid in ids:
+            if pid in out and fits(pid, principal, keys):
+                target = pid
+                break
+        if target is None:
+            for pid in ids:
+                if pid not in out:
+                    out[pid] = {}
+                    load[pid] = [set(), 0]
+                    target = pid
+                    break
+        if target is None:
+            raise ValueError("deny layout exceeds %d shards per resource" % MAX_SHARDS_PER_HOST)
+        place(target, principal, keys)
+    return out
+
+
+def build_shard_policy(rules: dict, *, tag_key: str, display: str, etag: str | None = None,
+                       permissions: dict | None = None, service_order=()) -> dict:
+    out_rules = []
+    for (svcs, cond) in sorted(rules, key=lambda k: (sorted(k[0]), repr(k[1]))):
+        ps = rules[(svcs, cond)]
+        if not ps:
+            continue
+        deny = {"deniedPrincipals": sorted(ps),
+                "deniedPermissions": [permissions[s] for s in service_order if s in svcs]}
+        expr = condition_expression(cond, tag_key)
+        if expr:
+            deny["denialCondition"] = {"title": condition_title(cond), "expression": expr}
+        out_rules.append({"description": "Deny %s access (managed by gcp-ai-usage-caps-api)"
+                          % "+".join(s for s in service_order if s in svcs), "denyRule": deny})
+    pol = {"displayName": display, "rules": out_rules}
+    if etag:
+        pol["etag"] = etag
+    return pol
+
+
+def json_size(policy: dict) -> int:
+    return len(json.dumps(policy, separators=(",", ":")))

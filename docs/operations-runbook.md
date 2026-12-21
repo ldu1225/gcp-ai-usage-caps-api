@@ -121,8 +121,7 @@ sequenceDiagram
 
 > [!NOTE]
 > 정책 ID는 `caps.deny_policy_id`(`DENY_POLICY_ID`, 기본 `gcp-ai-caps-managed`)이고, 부착 지점은
-> `deny_attachment=projects`면 관리 프로젝트마다, `scope`면 폴더/조직입니다. 부착 지점당 거부 주체 한도는 2,500명
-> (2,000명부터 `enforcement.deny_policies` 경고)입니다.
+> `deny_attachment=projects`면 관리 프로젝트마다, `scope`면 폴더/조직입니다. 부착 지점(리소스)당 거부 주체 한도는 모든 Deny 정책 합계 2,500명이며, 1.8.0부터 넘친 인원은 상위 폴더·조직의 프로젝트 태그 조건 규칙으로, 조직·폴더 부착(`auto`/`scope`)이면 아래 폴더와 관리 프로젝트 리소스로 자동 배치됩니다(`GET /v1/caps/policy`의 `enforcement_capacity`로 확인). 리소스 하나에 2,000명이 넘으면 `enforcement.deny_policies`가 경고합니다.
 
 ## 4. 긴급 해제 / Break-glass
 

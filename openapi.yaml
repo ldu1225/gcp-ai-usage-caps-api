@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.7.2
+  version: 1.8.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.7.2 }
+                  version: { type: string, example: 1.8.0 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -2993,6 +2993,21 @@ components:
             max_block_seconds: { type: integer }
             unblock_seconds: { type: integer }
             max_unblock_seconds: { type: integer }
+        enforcement_capacity:
+          type: object
+          description: "How many people the IAM Deny engine can deny at once (1.8.0). A deny policy holds roughly 500-850 principals (policy size) and a resource 2,500 across all its deny policies (fixed quota); the engine shards policies and spills extra people to the folder / organization in rules conditioned on the project tag <org>/gcp-ai-caps=<project>."
+          properties:
+            per_resource_principal_limit: { type: integer, example: 2500 }
+            reserve: { type: integer }
+            shard_principals: { type: integer, description: "Principals per deny policy shard (lowered automatically when IAM rejects a shard as too large)" }
+            overflow_enabled: { type: boolean }
+            overflow_tag_key: { type: [string, "null"], example: "123456789012/gcp-ai-caps" }
+            overflow_hosts: { type: array, items: { type: string } }
+            sharded_attachments: { type: object, additionalProperties: { type: integer } }
+            tagged_projects: { type: array, items: { type: string } }
+            known_ancestors: { type: object, additionalProperties: { type: array, items: { type: string } } }
+            capacity_per_attachment: { type: object, additionalProperties: { type: integer } }
+            min_capacity: { type: integer, description: "People deniable at once at the tightest attachment point (own resource + overflow ancestors)" }
         default_block_services:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }

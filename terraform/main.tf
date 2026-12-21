@@ -335,6 +335,44 @@ resource "google_organization_iam_member" "org_roles" {
   member   = each.value
 }
 
+# Large-scale deny: one deny policy holds only ~500-850 principals and a resource 2,500 across all deny policies. The
+# Enforcer shards policies and spills extra people to the organization in rules conditioned on this tag
+# (<org>/gcp-ai-caps=<project>), so they are denied only in their own project.
+resource "google_tags_tag_key" "deny_overflow" {
+  count       = var.grant_org_roles && var.organization_id != "" ? 1 : 0
+  parent      = "organizations/${var.organization_id}"
+  short_name  = "gcp-ai-caps"
+  description = "GCP AI Usage Caps API: scopes overflow deny rules to one project"
+}
+
+resource "google_tags_tag_key_iam_member" "deny_overflow_enforcer" {
+  for_each = var.grant_org_roles && var.organization_id != "" ? toset(["roles/resourcemanager.tagAdmin", "roles/resourcemanager.tagUser"]) : toset([])
+  tag_key  = google_tags_tag_key.deny_overflow[0].name
+  role     = each.value
+  member   = local.enforcer_sa_member
+}
+
+resource "google_organization_iam_custom_role" "tag_binder" {
+  count       = var.grant_org_roles && var.organization_id != "" ? 1 : 0
+  org_id      = var.organization_id
+  role_id     = "gcpAiCapsTagBinder"
+  title       = "GCP AI Caps tag binder"
+  description = "Bind the gcp-ai-caps tag to managed projects and read their ancestry (GCP AI Usage Caps API)"
+  permissions = [
+    "resourcemanager.hierarchyNodes.createTagBinding",
+    "resourcemanager.hierarchyNodes.deleteTagBinding",
+    "resourcemanager.hierarchyNodes.listTagBindings",
+    "resourcemanager.projects.get",
+  ]
+}
+
+resource "google_organization_iam_member" "tag_binder" {
+  count  = var.grant_org_roles && var.organization_id != "" ? 1 : 0
+  org_id = var.organization_id
+  role   = google_organization_iam_custom_role.tag_binder[0].name
+  member = local.enforcer_sa_member
+}
+
 # Optional Billing Account role for project-level Cloud Billing hard spend caps (requires roles/billing.admin)
 resource "google_billing_account_iam_member" "api_billing_costs_manager" {
   count              = var.grant_billing_roles && var.spend_caps_enabled && var.billing_account_id != "" ? 1 : 0

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.2" src="https://img.shields.io/badge/API-1.7.2-1A73E8">
+  <img alt="API 1.8.0" src="https://img.shields.io/badge/API-1.8.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -120,6 +120,21 @@ See [docs/architecture.md](docs/architecture.md) for components and data flows, 
 9. **Lifting takes time too**: after an unblock (manual, group, raised cap) access usually returns within 1-2 minutes, at most ~5 minutes. Meanwhile the status API reports `enforcement_status: "restoring"` with `restore_propagation.expected_effective_by` / `max_effective_by`, so portals should show "unblock propagating (up to 5 min)" rather than "unblocked". Deny entries no record justifies (orphans left by concurrent runs) are removed by the next enforcement run, which reads every managed attachment point ([docs/enforcement-logic.md §3.4-3.5](docs/enforcement-logic.md)).
 
 With `enforcement_mode: auto` users are suspended immediately; with `manual` only a review plan (`plan`) and notifications are produced. See [docs/enforcement-logic.md](docs/enforcement-logic.md).
+
+### 3.1 Large-scale blocking (more than 2,500 people in one project, 1.8.0)
+
+A single Google Cloud deny policy hits its size limit at roughly 500-850 principals, and one resource holds at most 2,500 principals across all deny policies (fixed quota, measured live). The engine handles this automatically; there is nothing for the customer to configure.
+
+| Situation | Engine behavior |
+|---|---|
+| Hundreds of people on one attachment point | Splits the policy into shards (`gcp-ai-caps-managed`, `-s1` ...). One person's rules stay in one shard so they are not double counted |
+| More than 2,500 people in one project (e.g. 2,502 of 5,000 over cap) | 2,500 are written on the project; the rest go to the parent folder or organization with the condition `resource.matchTag('<org>/gcp-ai-caps', '<project>')`, so they are blocked **only in that project**. Other projects are unaffected |
+| Organization-wide blocking (`DENY_ATTACHMENT=auto`, organization attachment) beyond 2,500 | 2,500 on the organization; the rest on the folders below (project tag condition) and on the managed project resources themselves (no condition), so they stay blocked in every managed project |
+| The same person overflows from several projects | One rule with an OR condition, using a single ancestor slot |
+| Customer-owned deny policies already exist on the resource | Learned from the usage reported by IAM `QUOTA_EXCEEDED` and excluded from capacity |
+| Moving between hosts (e.g. overflow back to the project) | Writes the new location first, then deletes the old one (no blocking gap) |
+
+Capacity is 2,500 per project plus 2,500 per ancestor (folder, organization). With organization attachment it is 2,500 on the organization plus the weakest path below it (2,500 per folder, 2,500 per project): 7,500 when every project is in a folder, 5,000 when projects sit directly under the organization. Beyond that is the limit of the Google Cloud resource hierarchy itself. Check it via `enforcement_capacity` in `GET /v1/caps/policy`. The organization tag key `gcp-ai-caps` and the Enforcer's tag permissions are created by the `--grant-org-roles` install (Terraform does the same). For bulk changes the installer requests raising the IAM policy API quota (default 10 per minute) to 120 per minute.
 
 ## 4. Groups
 
@@ -522,7 +537,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.7.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.2/scripts/install.sh) \
+CAPS_API_REF=v1.8.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.8.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -637,7 +652,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7.2, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.8.0, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
@@ -768,7 +783,7 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.7
 | API Key / AI Studio calls | AI Studio (`generativelanguage.googleapis.com`, `vertexai=False`) and Express Mode API keys are not logged or blocked; standard project API keys (`vertexai=True, api_key=...`) attribute all calls to one bound SA (project caps apply, per-user attribution/blocking do not) | Use `vertexai=True` + OAuth/ADC; enforce Org Policy `constraints/gcp.restrictServiceUsage` to block `generativelanguage.googleapis.com` and unnecessary `apikeys.googleapis.com` ([Section 7](#7-gemini-platform-api-call-modes-logging-attribution--blocking)) |
 | Cloud Logging cost | Ingestion / retention of inference and audit logs is charged to customer projects | `_Default` exclusion filters, keep only the hub sink |
 | Time to block | IAM Deny v2 propagates in **1-2 minutes**; in-flight requests complete | Detection in seconds (Pub/Sub) or at most 5 minutes |
-| IAM Deny capacity | 2,500 denied principals per attachment point | Warning from 2,000, excess deferred (G6) |
+| IAM Deny capacity | One deny policy holds roughly 500-850 principals (policy size); one resource holds 2,500 across all deny policies (fixed quota) | Since 1.8.0 policies are sharded automatically and people beyond 2,500 go to the folder / organization in rules conditioned on the project tag (`<org>/gcp-ai-caps=<project>`), so they are denied only in that project. Capacity = 2,500 per project + 2,500 per ancestor level. Warning from 80% of the capacity, only the excess is deferred (G6) |
 | Per-user model limits | No native GCP mechanism | Detected from logs, blocked per project and service |
 | Antigravity authorized models | No API write (console only) | `409 console_required` plus user rules |
 | Org Policy | No wildcards, 500 values, propagation takes minutes | Patterns expanded against the live catalog and re-expanded hourly |

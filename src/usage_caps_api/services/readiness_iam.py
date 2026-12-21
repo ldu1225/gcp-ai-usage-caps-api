@@ -667,6 +667,41 @@ def iam_checks(run, pid: str) -> list[dict]:
 # enforcement
 # ---------------------------------------------------------------------------
 
+def deny_scale_check(run) -> list[dict]:
+    """enforcement.deny_scale: can the engine deny more than one policy / 2,500 people per project?
+
+    One deny policy is rejected at roughly 500-850 principals (policy size) and every resource is capped at 2,500
+    principals across all deny policies (fixed quota). Beyond that the engine shards and spills people to the
+    organization in rules conditioned on the <org>/gcp-ai-caps tag; this needs the tag key and an organization."""
+    if run.enforcement_backend != "iam_deny":
+        return []
+    title = ("대규모 차단 준비 (2,500명 초과)", "Large-scale deny readiness (more than 2,500 people)")
+    org = run.org_of(run.hub)
+    if not org:
+        return [check("enforcement.deny_scale", "enforcement", "warn", *title,
+                      "No organization: each project can deny at most 2,500 people at once (tag-conditioned overflow "
+                      "to the organization is unavailable).", impact=["caps_enforcement"], blocking=False,
+                      docs_url=DOCS["iam_quotas"])]
+    key = "%s/gcp-ai-caps" % org
+    _, err = run.try_call("GET", "https://cloudresourcemanager.googleapis.com/v3/tagKeys/namespaced",
+                          params={"name": key}, project_hint=run.hub)
+    if err is None:
+        return [check("enforcement.deny_scale", "enforcement", "pass", *title,
+                      "Tag key %s exists: people beyond a project's 2,500-principal deny limit are denied through "
+                      "organization rules scoped to that project. Recommended: raise iam.googleapis.com "
+                      "Read/WritePolicyRequestsPerMinutePerCredentialProject to 120 on %s." % (key, run.hub),
+                      docs_url=DOCS["iam_quotas"], data={"tag_key": key})]
+    if err.kind == "not_found":
+        return [check("enforcement.deny_scale", "enforcement", "warn", *title,
+                      "Tag key %s is missing: a project can deny at most 2,500 people at once until it exists "
+                      "(re-run the installer with --grant-org-roles)." % key, impact=["caps_enforcement"],
+                      blocking=False, auto_fixable=True,
+                      commands=["gcloud resource-manager tags keys create gcp-ai-caps --parent=organizations/%s" % org],
+                      docs_url=DOCS["iam_quotas"])]
+    return [skipped("enforcement.deny_scale", "enforcement", *title, err,
+                    what="tag key %s (resourcemanager.tagKeys.get)" % key)]
+
+
 def deny_state_checks(run) -> list[dict]:
     """enforcement.deny_policies for each attachment point (bounded by the IAM v2 read budget)."""
     if run.enforcement_backend != "iam_deny":

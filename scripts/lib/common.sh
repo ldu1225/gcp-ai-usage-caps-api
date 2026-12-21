@@ -1473,6 +1473,61 @@ ensure_vertex_reader_org_role() {
 }
 
 # ---------------------------------------------------------------------------
+# Large-scale IAM Deny (more than one deny policy / more than 2,500 people per resource)
+# ---------------------------------------------------------------------------
+# One deny policy is rejected long before 2,500 principals (policy size) and every resource is capped at 2,500
+# principals across all its deny policies (fixed quota). The engine shards policies and spills extra people to the
+# folder / organization in rules whose condition matches only their project's tag <org>/gcp-ai-caps=<project>.
+# ensure_deny_overflow_setup ORG MEMBER HUB: creates the tag key, lets MEMBER create its values and bind them to
+# projects (and nothing else), and asks for a higher IAM policy read/write quota on the hub.
+DENY_OVERFLOW_TAG_SHORT="gcp-ai-caps"
+TAG_BINDER_ROLE_ID="gcpAiCapsTagBinder"
+TAG_BINDER_PERMISSIONS="resourcemanager.hierarchyNodes.createTagBinding,resourcemanager.hierarchyNodes.deleteTagBinding,resourcemanager.hierarchyNodes.listTagBindings,resourcemanager.projects.get"
+ensure_deny_overflow_setup() {
+  local org="$1" member="$2" hub="$3" key="" deleted=""
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[dry-run] ensure tag key ${org}/${DENY_OVERFLOW_TAG_SHORT}, tagAdmin+tagUser on it and ${TAG_BINDER_ROLE_ID} on organization ${org} for ${member}"
+    return 0
+  fi
+  key="$(gcloud resource-manager tags keys describe "${org}/${DENY_OVERFLOW_TAG_SHORT}" --format='value(name)' 2>/dev/null || true)"
+  if [[ -z "$key" ]]; then
+    run_quiet gcloud resource-manager tags keys create "$DENY_OVERFLOW_TAG_SHORT" --parent="organizations/${org}" \
+      --description="GCP AI Usage Caps API: scopes overflow deny rules to one project" --quiet || true
+    key="$(gcloud resource-manager tags keys describe "${org}/${DENY_OVERFLOW_TAG_SHORT}" --format='value(name)' 2>/dev/null || true)"
+  fi
+  if [[ -z "$key" ]]; then
+    warn "could not create tag key ${org}/${DENY_OVERFLOW_TAG_SHORT} (needs roles/resourcemanager.tagAdmin on the organization): deny entries beyond 2,500 people per project cannot spill to the organization"
+    return 0
+  fi
+  for role in roles/resourcemanager.tagAdmin roles/resourcemanager.tagUser; do
+    _retry_iam_grant gcloud resource-manager tags keys add-iam-policy-binding "$key" --member="$member" --role="$role" \
+      --quiet || warn "could not grant ${role} on ${key} to ${member}"
+  done
+  if ! probe gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org"; then
+    run_quiet gcloud iam roles create "$TAG_BINDER_ROLE_ID" --organization="$org" \
+      --title="GCP AI Caps tag binder" \
+      --description="Bind the gcp-ai-caps tag to managed projects and read their ancestry (GCP AI Usage Caps API)" \
+      --permissions="$TAG_BINDER_PERMISSIONS" --stage=GA --quiet \
+      || run_quiet gcloud iam roles undelete "$TAG_BINDER_ROLE_ID" --organization="$org" --quiet \
+      || { warn "could not create organization custom role ${TAG_BINDER_ROLE_ID} (needs roles/iam.organizationRoleAdmin)"; return 0; }
+  else
+    deleted="$(gcloud iam roles describe "$TAG_BINDER_ROLE_ID" --organization="$org" --format='value(deleted)' 2>/dev/null || true)"
+    if [[ "$deleted" == "True" || "$deleted" == "true" ]]; then
+      run_quiet gcloud iam roles undelete "$TAG_BINDER_ROLE_ID" --organization="$org" --quiet || true
+    fi
+  fi
+  grant_org_role "$org" "$member" "organizations/${org}/roles/${TAG_BINDER_ROLE_ID}"
+  # IAM policy API default: 10 reads + 10 writes per minute per caller project. Sharded enforcement needs more.
+  local q
+  for q in ReadPolicyRequestsPerMinutePerCredentialProject WritePolicyRequestsPerMinutePerCredentialProject; do
+    run_quiet gcloud beta quotas preferences create --service=iam.googleapis.com --quota-id="$q" \
+      --preferred-value=120 --project="$hub" --preference-id="gcp-ai-caps-$(echo "$q" | tr 'A-Z' 'a-z' | cut -c1-40)" \
+      --justification="IAM deny policy sharding for more than 2,500 people (GCP AI Usage Caps API)" --quiet \
+      || info "optional: raise iam.googleapis.com ${q} to 120 on ${hub} (Cloud Console > IAM & Admin > Quotas)"
+  done
+}
+
+# ---------------------------------------------------------------------------
 # Service-account installers
 # ---------------------------------------------------------------------------
 # caller_service_account -> prints the service account gcloud acts as (impersonated, or service-account credentials);

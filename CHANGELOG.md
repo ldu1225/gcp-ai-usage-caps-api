@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.8.0] - 2026-12-21
+*대규모 IAM Deny: 2,500명 이상 차단, 정책 자동 분할, 프로젝트 태그 조건부 상위 배치 / Large-scale IAM Deny: more than 2,500 people, policy sharding, tag-scoped overflow*
+
+- **실측으로 확인한 IAM Deny v2 한도 (조직 실환경, 2026-12)**:
+  - Deny 정책 1개는 약 487명(Entra oid 형식 WIF 주체)~845명(짧은 WIF 주체)에서 `The size of the policy is too large`로 거부됩니다. 이전 버전은 부착점마다 정책 1개만 썼기 때문에, 이 규모를 넘으면 정책 쓰기 전체가 실패해 신규 차단이 멈출 수 있었습니다(잠재 결함 수정).
+  - 리소스 1개에 붙은 모든 Deny 정책의 주체 합계는 2,500명(`DenyPolicyMembersCountPerProject`, `isFixed`)입니다. 정책 안에서는 한 사람을 1번 세고, 정책끼리는 따로 셉니다. 초과 시 `429 RESOURCE_EXHAUSTED QUOTA_EXCEEDED`와 사용량이 반환됩니다.
+  - 조직(또는 폴더)에 건 Deny 규칙에 `resource.matchTag('<org>/gcp-ai-caps', '<project>')` 조건을 달면 그 프로젝트에서만 차단됩니다. 실호출(Gemini Platform)과 Policy Troubleshooter(Antigravity, Gemini Enterprise) 모두 다른 프로젝트·태그 없는 프로젝트는 영향이 없었습니다. `hasTagKey`와 `||` 조건도 확인했습니다.
+- **정책 자동 분할과 태그 조건부 상위 배치 (`services/deny_layout.py`, `services/deny_capacity.py`, `services/enforcers.py`)**:
+  - 부착점마다 정책을 샤드(`gcp-ai-caps-managed`, `-s1` ...)로 나누고, 한 사람의 규칙은 같은 샤드에 둡니다. 크기 초과를 받으면 샤드 크기를 학습해 즉시 다시 배치합니다.
+  - 리소스가 2,500명에 차면 넘친 인원을 가장 가까운 상위 폴더, 없으면 조직에 넣고 그 프로젝트 태그 조건을 답니다. 여러 프로젝트에서 넘친 같은 사람은 OR 조건 규칙 하나(슬롯 1개)로 묶습니다. 태그 값과 프로젝트 바인딩은 엔진이 자동으로 만듭니다.
+  - `QUOTA_EXCEEDED` 사용량으로 고객이 직접 관리하는 Deny 정책의 주체 수를 학습해 용량에서 뺍니다.
+  - 조직·폴더가 논리 부착점(`DENY_ATTACHMENT=auto`의 조직 부착, `scope`)이면 위로 넘길 곳이 없으므로 아래 계층에 둡니다: 아래 폴더는 프로젝트 태그 조건, 나머지 관리 프로젝트(조직 바로 아래 포함)는 그 프로젝트 리소스에 조건 없는 규칙. 필요한 프로젝트만 읽고 씁니다. 용량 = 조직 2,500 + 아래 계층의 가장 약한 경로.
+  - 정책 간 이동은 새 위치를 먼저 쓰고 이전 위치를 지웁니다(make-before-break). 배치 기록(`deny_layout`)은 쓰기 전에 남깁니다. 정책 1개에 들어가는 소규모 배포는 기존 형식을 그대로 유지합니다.
+  - IAM 정책 API 속도 제한(기본 분당 10회)은 최대 10회까지 늘어나는 백오프로 재시도합니다.
+- **G6 용량 게이트 재정의 (`services/caps.py`)**: 용량 = 자기 리소스 2,500 + 넘침을 받을 상위 계층마다 2,500(조직·태그 키가 없으면 2,500). 80%부터 경고하고, 용량을 넘는 정지만 보류합니다.
+- **`GET /v1/caps/policy`에 `enforcement_capacity` 추가 (`openapi.yaml`)**: 프로젝트당 동시 차단 가능 인원, 샤드 크기, 넘침 준비 상태, 상위 호스트를 반환합니다.
+- **설치 (`scripts/lib/common.sh`, `scripts/deploy.sh`, `terraform/main.tf`)**: `--grant-org-roles`일 때 조직 태그 키 `gcp-ai-caps`를 만들고, Enforcer에 그 키에 대한 `tagAdmin`·`tagUser`와 조직 커스텀 역할 `gcpAiCapsTagBinder`(프로젝트 태그 바인딩, `projects.get`)만 부여합니다. 허브의 IAM 정책 읽기/쓰기 쿼터를 분당 120회로 상향 요청합니다.
+- **사전점검 `enforcement.deny_scale` (`services/readiness_iam.py`)**: 조직과 태그 키가 있는지 확인하고, 없으면 2,500명 제한과 조치 명령을 안내합니다.
+- **테스트**: 실측 한도를 재현한 IAM 가짜 서버로 2,502명, 2,600명 복구, 7,400명(프로젝트, 폴더, 조직), 정책 크기 학습, 고객 정책 공존, 두 프로젝트 공통 인원, 폴더 우선, 조직 없음, 태그 권한 없음 시나리오와 조직 부착(`DENY_ATTACHMENT=auto`)에서 2,500명 초과(폴더 있음/없음, 복구, 용량 계산) 시나리오를 검증하는 21개 테스트를 추가했습니다. 실환경에서 2,503명(필러 2,500명 + 실제 서비스 계정 3개)을 엔진으로 적용해, 넘친 실제 계정이 해당 프로젝트에서만 403이 되고 다른 프로젝트는 200인지, 해제·이동·전체 삭제 후 복구되는지 확인했습니다. 조직 부착 모드에서도 2,503명(조직 샤드 7개 2,500명 + 관리 프로젝트 리소스 3명)으로 실제 계정이 관리 프로젝트 2곳 모두에서 403이 되는 것을 확인했습니다.
+
 ## [1.7.2] - 2026-12-19
 *시간대 정합성 및 런타임 `workspace_timezone` 동기화 · 리전 기반 기본 시간대 추론 / Timezone alignment, runtime `workspace_timezone` override, and region-aware install default*
 

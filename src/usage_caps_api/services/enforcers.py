@@ -666,6 +666,8 @@ class DenyState:
     attachments: list[AttachmentState] = field(default_factory=list)
     # Best-effort reconcile points that could not be read (429 / denied / foreign): not part of the plan, reported.
     skipped: list = field(default_factory=list)
+    # Physical layout (shards per resource, tag-conditioned overflow hosts) once deny_capacity is active, else None.
+    physical: dict | None = None
 
     def _usable(self) -> list[AttachmentState]:
         return [st for st in self.attachments if st.error is None and not st.foreign]
@@ -810,7 +812,14 @@ def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None,
         states.append(val)
     if any(st.error is None for st in states):
         ctx.add_source(SOURCE)
-    return DenyState(states)
+    out = DenyState(states)
+    try:
+        from . import deny_capacity
+        out = deny_capacity.augment(ctx, out, client, fresh=fresh)
+    except Exception:  # pylint: disable=broad-except
+        LOG.exception("deny layout read failed")
+        return DenyState([AttachmentState(st.attachment, error="internal_error") for st in states])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +860,7 @@ def extend_state(ctx, state: DenyState, extra_points, *, client: DenyPolicyClien
     if not missing:
         return state
     more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
-    return DenyState(list(state.attachments) + list(more.attachments), list(state.skipped))
+    return _merge_states(ctx, state, more.attachments, list(state.skipped), more)
 
 
 def extend_state_loose(ctx, state: DenyState, extra_points, *, client: DenyPolicyClient | None = None,
@@ -875,7 +884,20 @@ def extend_state_loose(ctx, state: DenyState, extra_points, *, client: DenyPolic
     seed = [st.attachment for st in good if st.principals and st.attachment not in seen]
     if seed:
         ledger_update(ctx, add=seed)
-    return DenyState(list(state.attachments) + good, skipped)
+    return _merge_states(ctx, state, good, skipped, more)
+
+
+def _merge_states(ctx, state: DenyState, extra_atts, skipped, more: DenyState) -> DenyState:
+    """Combines two reads. With an active deny layout the logical views are rebuilt from the merged physical hosts
+    (a project view depends on overflow rules held by ancestors)."""
+    merged = DenyState(list(state.attachments) + list(extra_atts), skipped)
+    if state.physical is None and more.physical is None:
+        return merged
+    physical = dict(state.physical or {})
+    for ap, host in (more.physical or {}).items():
+        physical.setdefault(ap, host)
+    from . import deny_capacity
+    return deny_capacity.rebuild(ctx, merged, physical)
 
 
 def _desired_for(ap: str, desired: dict, per_attachment: dict | None) -> dict[str, frozenset[str]]:
@@ -1048,6 +1070,13 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
           per_attachment: dict | None = None) -> dict:
     cfg = ctx.config
     desired = normalize_desired_map(desired_by_principal)
+    try:
+        from . import deny_capacity
+        if deny_capacity.needs_layout(ctx, state, per_attachment, desired):
+            return deny_capacity.apply_layout(ctx, state, desired, per_attachment, dry_run=dry_run,
+                                              client=client or DenyPolicyClient(ctx), attachments=attachments)
+    except ValueError as err:
+        return {"items": [], "applied": False, "violations": [str(err)], "missing": []}
     allowed = list(attachments) if attachments is not None else allowed_attachments(ctx)
     items = plan(state, desired, per_attachment)
     union: dict[str, frozenset[str]] = dict(desired)

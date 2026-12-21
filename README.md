@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.7.2" src="https://img.shields.io/badge/API-1.7.2-1A73E8">
+  <img alt="API 1.8.0" src="https://img.shields.io/badge/API-1.8.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -120,6 +120,21 @@
 9. **해제도 전파 시간이 있습니다**: 해제(수동 해제·그룹 해제·캡 상향) 후 실제 접근 복구까지 보통 1-2분, 최대 약 5분 걸립니다. 그동안 상태 API는 `enforcement_status: "restoring"`과 `restore_propagation.expected_effective_by` / `max_effective_by`를 반환하므로 포털은 "해제됨"이 아니라 "해제 반영 중(최대 5분)"으로 안내하세요. 레코드가 정당화하지 않는 Deny 항목(동시 실행 경합 등으로 남은 고아 항목)은 다음 집행 실행에서 모든 관리 부착점을 읽어 제거됩니다([docs/enforcement-logic.md §3.4-3.5](docs/enforcement-logic.md)).
 
 `enforcement_mode`가 `auto`이면 즉시 정지, `manual`이면 검토 대기 목록(`plan`)과 알림만 생성합니다. 상세 규칙은 [docs/enforcement-logic.md](docs/enforcement-logic.md)를 참고하세요.
+
+### 3.1 대규모 차단 (한 프로젝트 2,500명 초과, 1.8.0)
+
+Google Cloud의 Deny 정책 1개는 약 500~850명에서 크기 한계에 걸리고, 리소스 1개는 모든 Deny 정책을 합쳐 2,500명까지입니다(고정 쿼터, 실측). 엔진은 이를 자동으로 처리하며 고객이 따로 설정할 것은 없습니다.
+
+| 상황 | 엔진 동작 |
+|---|---|
+| 한 부착점에 수백 명 이상 | 정책을 샤드(`gcp-ai-caps-managed`, `-s1` ...)로 자동 분할. 한 사람의 규칙은 한 샤드에 모아 중복 집계를 막음 |
+| 한 프로젝트에 2,500명 초과 (예: 5,000명 중 2,502명 초과) | 2,500명은 프로젝트에, 나머지는 상위 폴더 또는 조직에 넣되 `resource.matchTag('<org>/gcp-ai-caps', '<project>')` 조건을 달아 **그 프로젝트에서만** 차단. 다른 프로젝트에는 영향 없음 |
+| 조직 전체 차단(`DENY_ATTACHMENT=auto`, 조직 부착)에서 2,500명 초과 | 조직에 2,500명, 나머지는 아래 폴더(프로젝트 태그 조건)와 관리 프로젝트 리소스 자체(조건 없음)에 넣어 관리 대상 프로젝트 전체에서 차단 |
+| 여러 프로젝트에서 같은 사람이 넘침 | OR 조건 규칙 하나로 묶어 상위 계층 슬롯 1개만 사용 |
+| 고객이 직접 만든 Deny 정책이 같은 리소스에 있음 | IAM `QUOTA_EXCEEDED` 응답의 사용량으로 학습해 용량에서 제외 |
+| 정책 간 이동(넘침에서 프로젝트로 복귀 등) | 새 위치를 먼저 쓰고 이전 위치를 삭제(차단 공백 없음) |
+
+용량은 프로젝트 2,500명에 상위 계층(폴더, 조직)마다 2,500명이 더해집니다. 조직 부착이면 조직 2,500명에 아래 계층의 가장 약한 경로(폴더마다 2,500, 프로젝트 2,500)가 더해집니다(모든 프로젝트가 폴더 아래면 7,500명, 조직 바로 아래 프로젝트가 있으면 5,000명). 이 이상은 Google Cloud 리소스 계층 자체의 한도입니다. `GET /v1/caps/policy`의 `enforcement_capacity`로 확인합니다. 조직 태그 키 `gcp-ai-caps`와 Enforcer의 태그 권한은 `--grant-org-roles` 설치가 만듭니다(Terraform 동일). 대량 변경 시 IAM 정책 API 쿼터(기본 분당 10회)는 설치기가 분당 120회로 상향 요청합니다.
 
 ## 4. 그룹 (Groups)
 
@@ -527,7 +542,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.7.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.7.2/scripts/install.sh) \
+CAPS_API_REF=v1.8.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.8.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -642,7 +657,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.7.2, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.8.0, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
@@ -773,7 +788,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | API Key / AI Studio 호출 | AI Studio(`generativelanguage.googleapis.com`, `vertexai=False`)와 Express Mode API Key는 로깅·차단 대상 아님; 표준 프로젝트 API Key(`vertexai=True, api_key=...`)는 단일 바인딩 SA로 기록되어 개인 귀속·개인 차단 불가(프로젝트 캡만 가능) | `vertexai=True` + OAuth/ADC 사용 권장; 조직 정책 `constraints/gcp.restrictServiceUsage`로 `generativelanguage.googleapis.com`·불필요한 `apikeys.googleapis.com` 차단 ([섹션 7](#7-gemini-platform-api-호출-방식별-로깅--사용자-귀속--차단)) |
 | Cloud Logging 비용 | 추론 요청 로그·감사 로그 수집/보관 요금이 고객 프로젝트에 부과 | `_Default` 제외 필터, 허브 싱크만 유지 |
 | 차단 반영 시간 | IAM Deny v2 전파 **1-2분**, 진행 중 요청은 완료 | 감지는 수 초(Pub/Sub) 또는 최대 5분 |
-| IAM Deny 용량 | 부착점당 거부 주체 2,500명 | 2,000명부터 경고, 초과분 보류(G6) |
+| IAM Deny 용량 | Deny 정책 1개는 약 500~850명(정책 크기), 리소스 1개는 모든 Deny 정책 합계 2,500명(고정 쿼터) | 1.8.0부터 정책을 자동 분할하고, 2,500명을 넘는 인원은 상위 폴더·조직에 그 프로젝트 태그(`<org>/gcp-ai-caps=<project>`) 조건 규칙으로 넣어 해당 프로젝트에서만 차단. 용량 = 프로젝트 2,500 + 상위 계층마다 2,500. 전체 용량의 80%부터 경고, 초과분만 보류(G6) |
 | 사용자별 모델 제한 | GCP 네이티브 수단 없음 | 로그로 감지해 해당 프로젝트·서비스 차단 |
 | Antigravity 허용 모델 | API 쓰기 불가(Console 전용) | `409 console_required` + 사용자 규칙 |
 | Org Policy | 와일드카드 없음, 500값 제한, 전파 수 분 | 실시간 카탈로그로 패턴 확장·매시 재확장 |
