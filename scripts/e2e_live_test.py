@@ -305,11 +305,18 @@ def phase_preflight(r: Run) -> bool:
     return code == 200
 
 
+# A service account is only ever blocked after an explicit choice and a confirmation (1.9.0). The test identity is a
+# dedicated one, so blocking it stops nothing else.
+BLOCK_SERVICE_ACCOUNT = {"on_limit": "block", "confirm_service_account_impact": True}
+BLOCK_GROUP_ACCOUNT = {"service_account_action": "block", "confirm_service_account_impact": True}
+
+
 def phase_user_cap(r: Run):
     sa = r.q(r.a.test_sa)
     base = int(((r.user_cap().get("usage") or {}).get("requests")) or 0)
     cap = base + r.a.cap
-    st, res = r.api("PUT", "/v1/caps/users/%s" % sa, {"type": "limit", "request_cap": cap, "note": "e2e live test"})
+    st, res = r.api("PUT", "/v1/caps/users/%s" % sa, {
+        "type": "limit", "request_cap": cap, "note": "e2e live test", **BLOCK_SERVICE_ACCOUNT})
     r.cleanup.append(("delete user cap", lambda: r.api("DELETE", "/v1/caps/users/%s" % sa)))
     if st == 400 and "valid email" in str((res or {}).get("error", {}).get("message", "")):
         r.info("service-account caps are opt-in: redeploy with SERVICE_ACCOUNT_SUBJECTS=true "
@@ -387,7 +394,8 @@ def phase_group(r: Run):
     r.cleanup.append(("delete group", lambda: r.api("DELETE", "/v1/groups/%s" % gid)))
     r.step("B1 group created with the identity as member", st == 201, "group=%s members=%s" % (gid, g.get("member_count")))
     used = int(((r.user_cap().get("usage") or {}).get("requests")) or 0)
-    st, res = r.api("PUT", "/v1/caps/groups/%s" % gid, {"type": "limit", "pool": "shared", "request_cap": max(1, used)})
+    st, res = r.api("PUT", "/v1/caps/groups/%s" % gid, {
+        "type": "limit", "pool": "shared", "request_cap": max(1, used), **BLOCK_GROUP_ACCOUNT})
     r.step("B2 shared-pool group cap set at current usage", st == 200, "request_cap=%d" % max(1, used))
     st, gc = r.api("GET", "/v1/caps/groups/%s" % gid)
     r.step("B3 group pool over cap", st == 200 and gc.get("over_cap") is True,
@@ -411,7 +419,8 @@ def phase_group(r: Run):
     if r.a.quick:
         return
     r.api("POST", "/v1/groups/%s/exclusions" % gid, {"remove": [sa]})
-    st, res = r.api("POST", "/v1/groups/%s/block" % gid, {"services": ["gemini_platform"], "reason": "e2e"})
+    st, res = r.api("POST", "/v1/groups/%s/block" % gid, {"services": ["gemini_platform"], "reason": "e2e",
+                                                               **BLOCK_GROUP_ACCOUNT})
     r.step("C1 group block applied", st == 200 and sa in (res.get("members_blocked") or []),
            "members_blocked=%s" % res.get("members_blocked"))
     ok, secs, last = r.wait_model(403, r.a.propagation_wait, "deny")

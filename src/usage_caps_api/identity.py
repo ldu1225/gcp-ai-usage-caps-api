@@ -11,6 +11,13 @@ SERVICE_ACCOUNT_SUBJECTS=true) a service account is treated like a user: usage i
 inference log principal, it can have caps / rules / blocks and it is denied as
 `principal://iam.googleapis.com/projects/-/serviceAccounts/EMAIL`. Use this for portal back ends, batch jobs and for
 end-to-end verification with a dedicated test service account. Groups, domains and principalSets are never subjects.
+
+Protection is a separate question from being a subject. A *protected* service account (the hub's own runtime / enforcer
+identities, Google-managed service agents, and the registered list in services/protection.py) is metered and reported
+like any other, but it is never written to a deny policy. This module knows only the built-in part
+(`builtin_protection`), which cannot change while the process runs. Reading a deny policy never depends on protection
+or on SERVICE_ACCOUNT_SUBJECTS: an identity that was denied before it became protected (or before service accounts
+stopped being subjects) must stay recognizable, otherwise the whole policy looks foreign and nobody can be unblocked.
 """
 
 from __future__ import annotations
@@ -21,10 +28,13 @@ import logging
 import re
 from dataclasses import dataclass
 
+from .google_agents import is_google_agent, looks_like_google_agent
+
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+\Z")
 GOOGLE_USER = "google_user"
 WORKFORCE = "workforce"
 SERVICE_ACCOUNT = "service_account"
+AGENT = "agent_identity"
 OTHER = "other"
 
 WORKFORCE_PREFIX = "principal://iam.googleapis.com/locations/global/workforcepools/"
@@ -32,17 +42,27 @@ WORKFORCE_URI_PREFIX = "principal://iam.googleapis.com/locations/global/workforc
 GOOGLE_SUBJECT_PREFIX = "principal://goog/subject/"
 SA_PRINCIPAL_PREFIX = "principal://iam.googleapis.com/projects/-/serviceAccounts/"
 _SA_EMAIL_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{4,61}@[a-z0-9\-.]+\.gserviceaccount\.com\Z")
-_STATE = {"service_account_subjects": False, "protected": frozenset(), "uid_key": b""}
+_STATE = {"service_account_subjects": False, "protected": {}, "uid_key": b""}
+# Reasons a service account is protected (`protected_reason` in the API).
+REASON_CONTROL_PLANE = "caps_control_plane"
+REASON_GOOGLE_AGENT = "google_managed_service_agent"
+REASON_REGISTERED = "registered"
 UID_KEY_MIN_CHARS = 32
 LOG = logging.getLogger("usage_caps_api.identity")
 
 
 def configure(*, service_account_subjects: bool = False, protected=(), uid_hash_key: str | None = None) -> None:
     """Process-wide identity options (set once from config at App start). `protected` service accounts (the hub's
-    runtime / enforcer identities) are never subjects. `uid_hash_key` (env UID_HASH_KEY, a per-deployment secret of at
+    runtime / enforcer identities) are never denied. `uid_hash_key` (env UID_HASH_KEY, a per-deployment secret of at
     least 32 characters) switches `uid_for` to a keyed HMAC; without it the `uid` is the unkeyed hash it always was."""
     _STATE["service_account_subjects"] = bool(service_account_subjects)
-    _STATE["protected"] = frozenset(str(p).strip().lower() for p in protected or () if p)
+    prot = {}
+    for item in protected or ():
+        found = parse(item) if item else None
+        email = found.key if found is not None and found.kind == SERVICE_ACCOUNT else str(item or "").strip().lower()
+        if email:
+            prot[email] = REASON_CONTROL_PLANE
+    _STATE["protected"] = prot
     key = str(uid_hash_key or "").strip()
     if key and len(key) < UID_KEY_MIN_CHARS:
         LOG.warning("UID_HASH_KEY ignored: it must be at least %d characters; uids stay unkeyed", UID_KEY_MIN_CHARS)
@@ -52,12 +72,23 @@ def configure(*, service_account_subjects: bool = False, protected=(), uid_hash_
 
 def service_account_subjects() -> bool:
     return bool(_STATE["service_account_subjects"])
+
+
+def control_plane_accounts() -> tuple[str, ...]:
+    """The hub's own service accounts, always protected."""
+    return tuple(sorted(_STATE["protected"]))
+
+
 WORKFORCE_RE = re.compile(
     r"^principal://iam\.googleapis\.com/locations/global/workforcePools/([A-Za-z0-9][A-Za-z0-9\-]{1,62})"
     r"/subject/([^\s\x00-\x1f\x7f]{1,512})\Z",
     re.IGNORECASE,
 )
 _USER_PREFIX_RE = re.compile(r"^user:", re.IGNORECASE)
+# Agent identity of an Agent Engine: neither a service account nor a person. Usage under it cannot be capped yet; it only
+# has to be recognized so that it is not reported as a person and never makes a deny policy look foreign.
+_AGENT_RE = re.compile(r"^principal://agents\.global\.org-[0-9]{1,30}\.system\.id\.goog/resources/[^\s\x00-\x1f\x7f]{1,512}\Z")
+_DELETED_RE = re.compile(r"^deleted:(principal://[^\s?]+)(?:\?uid=[A-Za-z0-9_\-]{1,128})?\Z")
 _SA_PREFIX_RE = re.compile(r"^serviceaccount:", re.IGNORECASE)
 UID_SALT = "gcp-ai-caps-uid-v1"
 
@@ -70,9 +101,10 @@ class Principal:
 
     @property
     def is_person(self) -> bool:
-        """True for every principal that can be a policy subject (users, workforce, opt-in service accounts)."""
+        """True for every principal that is metered as a subject (users, workforce, opt-in service accounts). Protected
+        service accounts included: their usage is reported, only a denial is impossible (`builtin_protection`)."""
         if self.kind == SERVICE_ACCOUNT:
-            return bool(_STATE["service_account_subjects"]) and self.key not in _STATE["protected"]
+            return bool(_STATE["service_account_subjects"])
         return self.kind in (GOOGLE_USER, WORKFORCE)
 
 
@@ -101,6 +133,8 @@ def parse(value) -> Principal | None:
             if EMAIL_RE.match(email) and not email.endswith(".gserviceaccount.com"):
                 return Principal(GOOGLE_USER, email, email)
             return Principal(OTHER, raw, raw)
+        if _AGENT_RE.match(raw):
+            return Principal(AGENT, raw, raw)
         found = _workforce(raw)
         return found if found is not None else Principal(OTHER, raw, raw)
     if _SA_PREFIX_RE.match(raw):
@@ -136,7 +170,45 @@ def is_workforce_key(key) -> bool:
 
 
 def is_service_account(principal) -> bool:
-    return isinstance(principal, str) and principal.lower().endswith(".gserviceaccount.com")
+    """True for a service account in any accepted form. A workforce subject that merely ends in
+    `.gserviceaccount.com` is a person, not a service account."""
+    found = parse(principal)
+    return found is not None and found.kind == SERVICE_ACCOUNT
+
+
+def cleanup_key(value) -> str | None:
+    """Like `person_key`, but also accepts a service account while service accounts are not subjects. For operations
+    that only REMOVE restrictions (unblock, delete a rule, remove a group member): records written before
+    SERVICE_ACCOUNT_SUBJECTS was switched off must stay removable."""
+    found = parse(value)
+    if found is None:
+        return None
+    return found.key if (found.is_person or found.kind == SERVICE_ACCOUNT) else None
+
+
+def principal_type(value) -> str:
+    """`user` | `workforce` | `service_account` (or `agent_identity`, never a subject) for reports."""
+    found = parse(value)
+    if found is not None and found.kind in (WORKFORCE, SERVICE_ACCOUNT, AGENT):
+        return found.kind
+    return "user"
+
+
+def builtin_protection(value) -> str | None:
+    """Reason why this service account can never be denied, or None. Built-in reasons only: the hub's own identities
+    and Google-managed service agents. The registered list is `services.protection`."""
+    found = parse(value)
+    if found is None or found.kind != SERVICE_ACCOUNT:
+        return None
+    reason = _STATE["protected"].get(found.key)
+    if reason:
+        return reason
+    return REASON_GOOGLE_AGENT if is_google_agent(found.key) else None
+
+
+def google_agent_suspected(value) -> bool:
+    found = parse(value)
+    return bool(found is not None and found.kind == SERVICE_ACCOUNT and looks_like_google_agent(found.key))
 
 
 def is_human(principal) -> bool:
@@ -161,8 +233,9 @@ def allow_member(value) -> str | None:
 
 
 def deny_principal(value) -> str | None:
+    """The deny-policy URI of a subject, or None when it must never be denied (not a subject, built-in protection)."""
     found = parse(value)
-    if found is None or not found.is_person:
+    if found is None or not found.is_person or builtin_protection(value):
         return None
     if found.kind == SERVICE_ACCOUNT:
         return SA_PRINCIPAL_PREFIX + found.key
@@ -181,7 +254,20 @@ def principal_uri(value) -> str | None:
         return GOOGLE_SUBJECT_PREFIX + found.key
     if found.kind == WORKFORCE:
         return _workforce_uri(found)
+    if found.kind == AGENT:
+        return found.key
     return None
+
+
+def deleted_principal(value) -> str | None:
+    """`deleted:principal://...[?uid=N]` -> the plain principal URI, else None.
+
+    IAM rewrites a deny policy entry to this form by itself about a minute after the account is deleted (measured:
+    service accounts with `?uid=`, workforce subjects of a deleted pool without it), so a policy this service wrote
+    changes without a write. Sending the plain form back is accepted and is rewritten
+    again."""
+    m = _DELETED_RE.match(value) if isinstance(value, str) else None
+    return principal_uri(m.group(1)) if m else None
 
 
 def legacy_uid_for(email: str) -> str:

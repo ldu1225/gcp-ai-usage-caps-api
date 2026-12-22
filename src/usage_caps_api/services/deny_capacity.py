@@ -168,6 +168,7 @@ def parse_shard(policy: dict | None, pid: str, tkey: str, deny_form) -> tuple:
     sh.etag = policy.get("etag") if isinstance(policy.get("etag"), str) else None
     rules = policy.get("rules") or []
     foreign = not isinstance(rules, list) or len(rules) > dl.IAM_RESOURCE_RULE_LIMIT
+    sh.batch_named, sh.batch_unnamed = enforcers.batch_marks(rules)
     for rule in rules if isinstance(rules, list) else ():
         deny = rule.get("denyRule") if isinstance(rule, dict) else None
         if not isinstance(deny, dict) or any(v for k, v in rule.items() if k not in ("denyRule", "description")):
@@ -180,6 +181,8 @@ def parse_shard(policy: dict | None, pid: str, tkey: str, deny_form) -> tuple:
         if extra or not isinstance(principals, list) or not isinstance(perms, list):
             foreign = True
             continue
+        principals, gone = enforcers.live_form(principals)
+        sh.deleted |= gone
         if not set(perms) <= enforcers.KNOWN_PERMISSIONS or not all(deny_form(p) for p in principals):
             foreign = True
             continue
@@ -975,7 +978,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
                for st in usable}
     for p_map in logical.values():
         for p in p_map:
-            if not enforcers._deny_form(p):  # pylint: disable=protected-access
+            if not enforcers.writable_form(p):
                 return {"items": [], "applied": False, "missing": [],
                         "violations": ["Principal '%s' is not a valid person deny URI." % p[:80]]}
     physical = _ensure_physical(ctx, state, client)
@@ -1083,6 +1086,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
                 if not sh.exists:
                     continue
                 for (svcs, cond), ps in sh.rules.items():
+                    ps = {p for p in ps if enforcers.writable_form(p)}   # a protected entry is never preserved
                     if not ps or not svcs:
                         continue
                     if cond is None or cond[0] == "tagkey":
@@ -1177,7 +1181,7 @@ def apply_layout(ctx, state, desired: dict, per_attachment: dict | None, *, dry_
             want = {k: set(v) for k, v in (packed.get(pid) or {}).items() if v}
             sh = host.shards.get(pid) or dl.Shard(policy_id=pid)
             have = {k: set(v) for k, v in sh.rules.items() if v}
-            if want == have:
+            if want == have and not (want and enforcers.batch_mismatch(sh, client.batch)):
                 continue
             if not want:
                 op = "delete" if sh.exists else "none"
@@ -2229,7 +2233,8 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
                 res = client.delete(ap, pid, etag=etag)
             else:
                 pol = dl.build_shard_policy(cur_want, tag_key=tkey, display=display, etag=etag,
-                                            permissions=enforcers.SERVICE_PERMISSIONS,
+                                            permissions={s: enforcers.permissions_of(s, client.batch)
+                                                         for s in enforcers.SERVICE_ORDER},
                                             service_order=enforcers.SERVICE_ORDER)
                 res = client.create(ap, pid, pol) if (cur_op == "create" and not etag) else client.update(ap, pid, pol)
             if res.get("error") is None:

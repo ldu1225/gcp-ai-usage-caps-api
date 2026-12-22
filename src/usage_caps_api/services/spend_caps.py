@@ -29,7 +29,7 @@ import urllib.parse
 from .. import auth, config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
-from . import audit, chargeback, enforcers, pricing as pricing_svc, usage as usage_svc, webhooks
+from . import audit, chargeback, enforcers, pricing as pricing_svc, protection, sa_exposure, usage as usage_svc, webhooks
 
 LOG = logging.getLogger("usage_caps_api.spend_caps")
 
@@ -244,9 +244,85 @@ def _validate_cap_exceptions(raw) -> list[str]:
     return out
 
 
-def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = None) -> frozenset[str]:
-    """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, protected admins, Google-managed
-    project Service Agents, explicit exceptions)."""
+SERVICE_ACCOUNT_MODES = ("block", "exempt")
+
+
+def decode_cap(rec):
+    """Stored project cap as this version means it. A hard cap with exempt service accounts is stored as
+    `action: notify` + `effective_action: hard_cap`: 1.8.x cannot express the exemption and would stop the service
+    accounts, so it reads the cap as alert-only and releases it."""
+    if isinstance(rec, dict) and rec.get("effective_action"):
+        out = {k: v for k, v in rec.items() if k != "effective_action"}
+        out["action"] = rec["effective_action"]
+        return out
+    return rec
+
+
+def encode_cap(rec: dict) -> dict:
+    if rec.get("action") == "hard_cap" and rec.get("service_accounts") == "exempt":
+        return dict(rec, action="notify", effective_action="hard_cap")
+    return rec
+
+
+def _decoded(stored) -> dict:
+    return {pid: decode_cap(item) for pid, item in (stored or {}).items()}
+
+
+def exempts_service_accounts(cfg_item: dict | None) -> bool:
+    return isinstance(cfg_item, dict) and cfg_item.get("service_accounts") == "exempt"
+
+
+def exempt_identities(ctx, policy: dict, project: str, cfg_item: dict | None, usage_res, prot) -> list[dict]:
+    """Identities the project hard cap does not stop, with what they spent in the current period. Their spend counts
+    towards the cap but is not limited by it, so it must be visible."""
+    if not isinstance(cfg_item, dict):
+        return []
+    _amount, cur = _cap_amount_currency(cfg_item)
+    reasons: dict[str, str] = {em: identity.REASON_CONTROL_PLANE for em in identity.control_plane_accounts()}
+    reasons.update({em: identity.REASON_REGISTERED for em in prot.registered if em not in reasons})
+    number = _project_number_or_none(ctx, project)
+    for raw in cfg_item.get("exceptions") or ():
+        key = identity.cleanup_key(raw)
+        if key:
+            reasons.setdefault(key, "exception")
+    for em, rec in (usage_res.users or {}).items():
+        if project not in (rec.get("by_project") or {}):
+            continue
+        reason = prot.reason(em)
+        if reason == identity.REASON_GOOGLE_AGENT and (not number or number not in em):
+            continue    # only the service agents of this project are in the exception set
+        if reason:
+            reasons[em] = reason
+        elif exempts_service_accounts(cfg_item) and identity.is_service_account(em):
+            reasons.setdefault(em, "service_accounts_exempt")
+    out = []
+    services = {project: _cap_services(cfg_item)}
+    for em, reason in sorted(reasons.items()):
+        rec = (usage_res.users or {}).get(em)
+        spend = 0.0
+        if rec:
+            one = usage_svc.UsageResult("one")
+            one.users[em] = rec
+            spend = _project_spend_in_currency(ctx, policy, {
+                p: c for p, c in _project_counters(one, services).items() if p == project}, cur).get(project, 0.0)
+        out.append({"email": em, "principal_type": identity.principal_type(em), "reason": reason,
+                    "current_spend": spend if usage_res.ok else None, "currency": cur})
+    return out
+
+
+def _project_number_or_none(ctx, project: str) -> str | None:
+    try:
+        num = project_number(ctx, project)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return num if isinstance(num, str) and num.isdigit() else None
+
+
+def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = None, prot=None,
+                          live=(), exempt_accounts: bool = False) -> frozenset[str]:
+    """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, registered protected service accounts,
+    protected admins, Google-managed project Service Agents, explicit exceptions; every service account of the
+    organization with `service_accounts: exempt`)."""
     hub = ctx.config.get("hub") or {}
     candidates = [
         hub.get("runtime_service_account"),
@@ -257,6 +333,11 @@ def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = 
         *(extra or ()),
     ]
     out = set()
+    if prot is not None:
+        candidates += list(prot.registered)
+    org = enforcers.configured_org_id(ctx.config) if exempt_accounts else ""
+    if org:
+        out.add(enforcers.organization_service_accounts(org))
     for item in candidates:
         uri = identity.principal_uri(item)
         if uri:
@@ -264,12 +345,15 @@ def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = 
     if project:
         # Exempt Google-managed Service Agents so a public:all cap never breaks GCP managed features (e.g. BigQuery ML,
         # Gemini Platform pipelines). Safe fallback when project number cannot be resolved (offline tests / missing CRM).
-        try:
-            num = project_number(ctx, project)
-        except Exception:  # pylint: disable=broad-except
-            num = None
-        if isinstance(num, str) and num.isdigit():
+        num = _project_number_or_none(ctx, project)
+        if num:
             out.add("principalSet://cloudresourcemanager.googleapis.com/projects/%s/type/ServiceAgent" % num)
+            if org:
+                out.add(enforcers.project_agent_identities(org, num))
+        else:
+            # The number could not be read now: keep the sets that are in the policy instead of stopping their members.
+            out |= {uri for uri in live or () if enforcers.is_project_set(uri)
+                    and (org or not enforcers.is_account_set(uri))}
     return frozenset(out)
 
 
@@ -458,13 +542,19 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                          use_job_if_configured: bool = False, projects_filter=None) -> dict:
     """Evaluates billing-free log-based project caps and enforces/releases `gcp-ai-caps-project-cap` via IAM Deny v2."""
     from . import caps as caps_svc
+    dry_run = dry_run or bool(getattr(ctx, "simulation", False))
     policy = caps_svc.effective_policy(ctx)
     backend = policy.get("enforcement_backend") or "iam_deny"
     period, start_utc, end_utc = current_period(ctx, policy, now=now)
     ctx.store.clear_cache()
     doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
-    stored = dict(doc.get("projects") or {})
+    stored = _decoded(doc.get("projects"))
+    try:
+        prot = protection.load(ctx, fresh=True)
+    except protection.ProtectedListUnavailable:
+        prot = None     # apply_project_cap reads it again before a write and refuses to write without it
     managed = set(ctx.all_projects or ())
+    batch = enforcers.batch_setting(ctx)
 
     if projects_filter is not None:
         targets = [p for p in dict.fromkeys(projects_filter) if p in managed]
@@ -522,11 +612,14 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             desired_state = CONFIGURED
             desired_svcs = frozenset()
 
-        exceptions = (_protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid)
+        exceptions = (_protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid,
+                                            prot=prot, live=live_st.exceptions if live_st else (),
+                                            exempt_accounts=exempts_service_accounts(cfg_item))
                       if desired_svcs else frozenset())
 
         if desired_svcs:
-            iam_op = "none" if (live_exists and live_st.services == desired_svcs and live_st.exceptions == exceptions) else (
+            iam_op = "none" if (live_exists and live_st.services == desired_svcs and live_st.exceptions == exceptions
+                                and not enforcers.batch_mismatch(live_st, batch)) else (
                 "update" if live_exists else "create"
             )
         else:
@@ -536,14 +629,18 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         plans.append({
             "project": pid, "cfg": cfg_item, "amount": amount, "currency": cur, "spend": spend,
             "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
-            "iam_op": iam_op, "live_st": live_st,
+            "iam_op": iam_op, "live_st": live_st, "live": live_exists, "degraded": degraded,
             "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs and (amount is None or spend < amount)),
         })
 
     if dry_run:
         items = [{"project": p["project"], "state": p["state"], "op": p["iam_op"], "status": "dry_run",
                   "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
-                  "services": sorted(p["services"])} for p in plans]
+                  "services": sorted(p["services"]), "live": p["live"], "degraded": p["degraded"],
+                  "live_services": sorted(p["live_st"].services) if p["live"] else [],
+                  "removed_exceptions": sorted(set(p["live_st"].exceptions) - set(p["exceptions"]))
+                  if p["live"] and p["services"] else [],
+                  "service_accounts": (p["cfg"] or {}).get("service_accounts") or "block"} for p in plans]
         return {"mode": "dry_run", "backend": backend, "period": period, "evaluated": len(plans),
                 "applied": 0, "failed": 0, "result": "dry_run", "items": items}
 
@@ -954,7 +1051,7 @@ def list_project_caps(ctx) -> dict:
     if fresh:
         ctx.store.clear_cache()
     doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
-    stored = dict(doc.get("projects") or {})
+    stored = _decoded(doc.get("projects"))
     use_billing = billing_budget_mode(ctx.config)
     live = read_live_caps(ctx, fresh=fresh) if use_billing else {"ok": False, "error": None, "error_kind": None,
                                                                  "items": {}, "currency": None}
@@ -975,8 +1072,11 @@ def list_project_caps(ctx) -> dict:
                 if (iam_targets and backend != "notify_only") else {})
 
     rows = []
+    prot = protection.load(ctx)
     for pid in projects:
         cfg_item = stored.get(pid)
+        if isinstance(cfg_item, dict):
+            cfg_item = dict(cfg_item, service_accounts=cfg_item.get("service_accounts") or "block")
         live_item = (live.get("items") or {}).get(pid)
         iam_view = (_format_iam_deny_cap(pid, cfg_item, period=period, spend_map=spend_map,
                                          live_st=live_iam.get(pid), backend=backend)
@@ -985,6 +1085,9 @@ def list_project_caps(ctx) -> dict:
             "project_id": pid,
             "in_workspace": pid in set(ctx.all_projects),
             "configured": cfg_item,
+            "exempt_identities": exempt_identities(ctx, policy, pid, cfg_item, usage_res, prot),
+            # Successful Gemini Platform calls without a token count: not in `current_spend`.
+            "unmetered_requests": usage_svc.unmetered_view(usage_res, project=pid) if pid in ws_projects else None,
             "iam_deny_cap": iam_view,
             "cloud_billing_spend_cap": {
                 "budget": live_item["budget"],
@@ -1008,6 +1111,15 @@ def list_project_caps(ctx) -> dict:
     }
 
 
+def _warn_service_accounts_stop(ctx, project: str) -> None:
+    """Without service account subjects nobody is asked, so the answer says what a hard cap does to them."""
+    ctx.warn("caps", "hard_cap_stops_service_accounts",
+             "When this hard cap is reached, every service account that calls Gemini in project '%s' is stopped too, "
+             "including the ones your applications and agents use. Which ones is unknown: this deployment does not track "
+             "service accounts (SERVICE_ACCOUNT_SUBJECTS=false)." % project)
+
+
+@sa_exposure.asks_first()
 def put_project_cap(ctx) -> dict:
     """PUT /v1/caps/projects/{project_id} {monthly_usd | amount+currency, action?, services?, exceptions?, apply?, dryRun?}
 
@@ -1043,6 +1155,15 @@ def put_project_cap(ctx) -> dict:
     has_exceptions = "exceptions" in body and body.get("exceptions") is not None
     explicit_services = _validate_cap_services(body.get("services")) if has_services else None
     explicit_exceptions = _validate_cap_exceptions(body.get("exceptions")) if has_exceptions else None
+    accounts_mode = body.get("service_accounts")
+    if accounts_mode is not None and accounts_mode not in SERVICE_ACCOUNT_MODES:
+        raise ApiError("bad_request", "Field 'service_accounts' must be 'block' or 'exempt'.")
+    if accounts_mode == "exempt" and not enforcers.configured_org_id(ctx.config):
+        raise ApiError("unprocessable", "service_accounts=exempt needs the organization ID of this deployment (ORG_ID): "
+                                        "the exemption covers the service accounts of that organization.")
+    if accounts_mode == "exempt" and not _project_number_or_none(ctx, project):
+        raise ApiError("upstream_error", "The project number of '%s' could not be read, so the exemption could not cover "
+                                         "its Agent Engines. Nothing was saved; repeat the request." % project)
     do_apply = body.get("apply", True)
     dry_run = body.get("dryRun", body.get("dry_run", False))
     reset_lift = bool(body.get("reset_lift", False))
@@ -1073,6 +1194,15 @@ def put_project_cap(ctx) -> dict:
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
     }
+    stored_doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
+    prev_cap = decode_cap((stored_doc.get("projects") or {}).get(project))
+    prev_cap = prev_cap if isinstance(prev_cap, dict) else {}
+    mode_now = accounts_mode or prev_cap.get("service_accounts") or "block"
+    if action == "hard_cap" and mode_now == "block" and not identity.service_account_subjects():
+        _warn_service_accounts_stop(ctx, project)
+    if mode_now == "exempt" and action == "hard_cap" and not dry_run:
+        protection.require_enforcer(ctx, "This cap exempts service accounts")
+    base_record["service_accounts"] = mode_now
     if not dry_run:
         def save(doc):
             projs = dict(doc.get("projects") or {})
@@ -1084,7 +1214,7 @@ def put_project_cap(ctx) -> dict:
             if prev.get("enforced_period"):
                 merged["enforced_period"] = prev["enforced_period"]
                 merged["enforced_at"] = prev.get("enforced_at")
-            projs[project] = merged
+            projs[project] = encode_cap(merged)
             doc["projects"] = projs
             return merged
         record = ctx.store.mutate(PROJECT_CAPS_DOC, save)
@@ -1101,7 +1231,8 @@ def put_project_cap(ctx) -> dict:
     apply_result = None
     if use_billing:
         if action == "hard_cap" and do_apply:
-            apply_result = _apply_one(ctx, project, amount, currency, dry_run=dry_run)
+            apply_result = _apply_one(ctx, project, amount, currency,
+                                      dry_run=dry_run or bool(getattr(ctx, "simulation", False)))
     elif do_apply:
         if dry_run:
             # Evaluate dry-run with the candidate record in memory without mutating GCS.
@@ -1120,7 +1251,7 @@ def put_project_cap(ctx) -> dict:
                 "services": services if will_enforce else [],
                 "period": period,
             }
-        else:
+        elif not getattr(ctx, "simulation", False):     # a preview evaluates every cap itself, a trial run only asks
             enf = enforce_project_caps(ctx, dry_run=False, trigger="put_project_cap",
                                        use_job_if_configured=True, projects_filter=[project])
             item = (enf.get("items") or [{}])[0]
@@ -1243,7 +1374,7 @@ def lift_project_cap(ctx) -> dict:
     period, start_utc, end_utc = current_period(ctx, policy)
     ctx.store.clear_cache()
     doc, _ = ctx.store.load(PROJECT_CAPS_DOC)
-    cfg_item = (doc.get("projects") or {}).get(project)
+    cfg_item = decode_cap((doc.get("projects") or {}).get(project))
     if not isinstance(cfg_item, dict):
         raise ApiError("not_found", "No project cap configured for project '%s'." % project)
     live_iam = (enforcers.read_project_cap_state(ctx, [project], fresh=True).get(project)
@@ -1271,7 +1402,7 @@ def lift_project_cap(ctx) -> dict:
 
     def mark_lifted(d):
         projs = dict(d.get("projects") or {})
-        rec = dict(projs.get(project) or cfg_item)
+        rec = dict(projs.get(project) or encode_cap(cfg_item))
         rec["lifted_period"] = period
         rec["lifted_at"] = now_iso()
         rec["lifted_by"] = ctx.caller.id

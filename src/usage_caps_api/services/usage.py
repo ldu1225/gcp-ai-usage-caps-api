@@ -46,7 +46,14 @@ DEFAULT_AGY_LOG = "businessaicode.googleapis.com%2Finference_response"
 DEFAULT_VERTEX_LOG = "aiplatform.googleapis.com%2Finference_request"
 AUDIT_DATA_ACCESS_LOG = "cloudaudit.googleapis.com%2Fdata_access"
 HEADER_LABEL_PREFIX = "x-goog-agent-platform-observability-label-"
-MODEL_CALL_METHODS = r"(GenerateContent|StreamGenerateContent|Predict|RawPredict|StreamRawPredict|ChatCompletions)"
+# Data Access methods that are model calls. Anchored at the end: `GetBatchPredictionJob` is not a call.
+MODEL_CALL_METHODS = (r"(GenerateContent|StreamGenerateContent|Predict|PredictLongRunning|RawPredict|StreamRawPredict"
+                      r"|ChatCompletions|EmbedContent|Invoke)$")
+# Calls that succeed and are in the Data Access log but write no `inference_request` entry (measured), so their tokens
+# and cost are unknown. Batch prediction jobs are in neither of the two logs.
+UNMETERED_METHODS = {"ChatCompletions": "openai_chat", "Predict": "predict"}
+_UNMETERED_RE = r"\.(ChatCompletions|Predict)$"
+AGENT_SUBJECT_PREFIX = "principal://agents.global."
 _LOGNAME_PROJECT_RE = re.compile(r"^projects/([^/]+)/")
 _LABEL_SAFE_PUNCT = frozenset(".-:/+=~!$&'()*,;%")
 _MODEL_RES_RE = re.compile(r"publishers/([a-z0-9][a-z0-9\-]{0,62})/models/([^/:@\s]+)", re.IGNORECASE)
@@ -412,6 +419,36 @@ def _merge_surface_slices(dst: dict, src: dict):
             _add(_model_bucket(d["by_model"], model, mrec.get("surface"), mrec.get("publisher")), mrec)
 
 
+def slice_user(rec: dict | None, surfaces) -> dict:
+    """The part of one user's usage record that ran on `surfaces`, in the same shape (counters, by_model, by_surface,
+    by_project). Exact: built from the per-project surface slices every record carries. Returns `rec` itself when all
+    of its usage is on those surfaces."""
+    wanted = frozenset(surfaces)
+    if not rec:
+        out = _new_counters()
+        out.update(by_model={}, by_surface={}, by_project={}, last_active=None)
+        return out
+    if set(rec.get("by_surface") or {}) <= wanted:
+        return rec
+    out = _new_counters()
+    out.update(by_model={}, by_surface={}, by_project={}, last_active=rec.get("last_active"))
+    for proj, prec in (rec.get("by_project") or {}).items():
+        dst = None
+        for surf, srec in (prec.get("by_surface") or {}).items():
+            if surf not in wanted:
+                continue
+            if dst is None:
+                dst = out["by_project"].setdefault(proj, dict(_new_counters(), by_model={}))
+            _add(out, srec)
+            _add(dst, srec)
+            _add(out["by_surface"].setdefault(surf, _new_counters()), srec)
+            for model, mrec in (srec.get("by_model") or {}).items():
+                _add(_model_bucket(out["by_model"], model, surf, mrec.get("publisher")), mrec)
+                _add(_model_bucket(dst["by_model"], model, surf, mrec.get("publisher")), mrec)
+            _merge_surface_slices(dst, {"by_surface": {surf: srec}})
+    return out
+
+
 class UsageResult:
     """Aggregated usage across one or more log sources."""
 
@@ -431,13 +468,16 @@ class UsageResult:
         self.degraded: set[str] = set()             # log sources that failed while reading (partial telemetry)
         # Gemini Platform copies of Antigravity requests left out because the Antigravity log already counts them.
         self.excluded_agy_origin_requests = 0
+        # Successful calls without a token entry: {person or "" (no identity): {project: {type: requests}}}. None
+        # while the Data Access log was not readable, which is not the same as "no such calls".
+        self.unmetered: dict | None = None
         self.computed_at: dt.datetime | None = None  # when the logs were read (cache snapshots keep the original time)
 
     def user(self, person: str) -> dict:
         rec = self.users.get(person)
         if rec is None:
             rec = _new_counters()
-            rec.update(by_model={}, by_surface={}, by_project={}, last_active=None)
+            rec.update(by_model={}, by_surface={}, by_project={}, last_active=None, seen_at={})
             self.users[person] = rec
         return rec
 
@@ -485,6 +525,9 @@ class UsageResult:
         if isinstance(ts, dt.datetime):
             if u["last_active"] is None or ts > u["last_active"]:
                 u["last_active"] = ts
+            where = (project, surface)
+            if where not in u["seen_at"] or ts > u["seen_at"][where]:
+                u["seen_at"][where] = ts
 
     def add_record(self, person: str, *, surface: str, project: str | None, model: str | None,
                    requests: int, total: int, prompt: int, cand: int, cached: int, ts=None,
@@ -508,6 +551,13 @@ class UsageResult:
             self._see_model(model, publisher, surface, proj, None, int(counts.get("requests") or 0),
                             int(counts.get("total_tokens") or 0), ts)
         _add_surface_slice(prec, surface, model, publisher, counts)
+
+    def add_unmetered(self, person: str | None, project: str | None, kind: str, requests: int):
+        if self.unmetered is None:
+            self.unmetered = {}
+        if requests > 0:
+            kinds = self.unmetered.setdefault(person or "", {}).setdefault(project or "unknown", {})
+            kinds[kind] = kinds.get(kind, 0) + int(requests)
 
     def add_daily(self, person: str, bucket_date: dt.date, *, requests: int, tokens: int):
         cur = self.daily.setdefault((person, bucket_date), {"requests": 0, "total_tokens": 0})
@@ -533,6 +583,9 @@ class UsageResult:
             la = rec.get("last_active")
             if isinstance(la, dt.datetime) and (u["last_active"] is None or la > u["last_active"]):
                 u["last_active"] = la
+            for where, ts in (rec.get("seen_at") or {}).items():
+                if where not in u["seen_at"] or ts > u["seen_at"][where]:
+                    u["seen_at"][where] = ts
         for proj, prec in other.unattributed.items():
             dst = self.unattributed.setdefault(proj, dict(_new_counters(), by_model={}, reasons={}))
             _add(dst, prec)
@@ -563,6 +616,12 @@ class UsageResult:
         for p, last in other.project_last.items():
             if p not in self.project_last or last > self.project_last[p]:
                 self.project_last[p] = last
+        if getattr(other, "unmetered", None) is not None:
+            for person, projects in other.unmetered.items():
+                for proj, kinds in projects.items():
+                    for kind, n in kinds.items():
+                        self.add_unmetered(person, proj, kind, n)
+            self.unmetered = self.unmetered if self.unmetered is not None else {}
         self.token_sources.update(other.token_sources)
         self.degraded |= set(getattr(other, "degraded", ()) or ())
         self.excluded_agy_origin_requests = (int(getattr(self, "excluded_agy_origin_requests", 0) or 0)
@@ -1263,17 +1322,30 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
     ts = "t.%s" % quote_ident(dsrc.time_column())
     if not (principal and service and method):
         return None
+    subject = expr("t", s, "protopayload_auditlog.authenticationInfo.principalSubject", cast="STRING")
+    if subject:
+        # An agent identity has no email in this log, only a subject.
+        principal = "COALESCE(NULLIF(%s, ''), IF(STARTS_WITH(LOWER(%s), '%s'), %s, NULL))" % (
+            principal, subject, AGENT_SUBJECT_PREFIX, subject)
+    op_id = expr("t", s, "operation.id", cast="STRING")
+    op_first = expr("t", s, "operation.first", cast="BOOL")
+    code = expr("t", s, "protopayload_auditlog.status.code", cast="INT64")
+    # A streaming call writes two entries with one operation id (`first`, `last`): count the first only.
+    once = "NOT (%s IS NOT NULL AND NOT IFNULL(%s, FALSE))" % (op_id, op_first) if (op_id and op_first) else "TRUE"
     model_sql = "REGEXP_EXTRACT(%s, r'models/([^/:@]+)')" % resource if resource else "CAST(NULL AS STRING)"
     pub_sql = "REGEXP_EXTRACT(%s, r'publishers/([^/]+)/')" % resource if resource else "CAST(NULL AS STRING)"
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else "CAST(NULL AS STRING)"
     sql = (
-        "WITH %s,\nv AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project "
-        "FROM da_src t WHERE %s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s'))\n"
-        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, email, model, publisher, project, COUNT(*) AS requests, "
-        "MAX(ts) AS last_ts FROM v WHERE email IS NOT NULL AND %s GROUP BY minute, email, model, publisher, project"
+        "WITH %s,\nv AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
+        "REGEXP_EXTRACT(%s, r'%s') AS method_kind, IFNULL(%s, 0) != 0 AS failed "
+        "FROM da_src t WHERE %s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s') AND %s)\n"
+        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, email, model, publisher, project, method_kind, failed, "
+        "COUNT(*) AS requests, MAX(ts) AS last_ts FROM v WHERE email IS NOT NULL AND %s "
+        "GROUP BY minute, email, model, publisher, project, method_kind, failed"
         % (dsrc.cte("da_src", start="w_start", end="w_end"), ts, principal, model_sql, pub_sql, proj_sql,
-           service, method, MODEL_CALL_METHODS,
-           "email LIKE '%@%'" if identity.service_account_subjects() else human_sql("email"))
+           method, _UNMETERED_RE, code or "CAST(NULL AS INT64)", service, method, MODEL_CALL_METHODS, once,
+           "(%s OR STARTS_WITH(email, '%s'))" % (
+               "email LIKE '%@%'" if identity.service_account_subjects() else human_sql("email"), AGENT_SUBJECT_PREFIX))
     )
     rows = ctx.query(sql, _window_params(start, end), "usage")
     out = []
@@ -1282,7 +1354,8 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
         minute = r.get("minute") if isinstance(r.get("minute"), dt.datetime) else r.get("last_ts")
         out.append({"email": r.get("email"), "project": r.get("project") or dsrc.project, "model": model,
                     "publisher": pub, "requests": to_int(r.get("requests")), "minute": _minute(minute),
-                    "ts": r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute})
+                    "ts": r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute,
+                    "unmetered": None if r.get("failed") else UNMETERED_METHODS.get(str(r.get("method_kind") or ""))})
     return out
 
 
@@ -1312,13 +1385,22 @@ def parse_audit_entry(entry: dict) -> dict | None:
     proto = entry.get("protoPayload") if isinstance(entry.get("protoPayload"), dict) else {}
     if proto.get("serviceName") != "aiplatform.googleapis.com":
         return None
-    if not re.search(MODEL_CALL_METHODS, str(proto.get("methodName") or "")):
+    method = str(proto.get("methodName") or "")
+    if not re.search(MODEL_CALL_METHODS, method):
         return None
-    email = ((proto.get("authenticationInfo") or {}).get("principalEmail") or "")
+    operation = entry.get("operation") if isinstance(entry.get("operation"), dict) else {}
+    if operation.get("id") and not operation.get("first"):
+        return None     # second entry of a streaming call (same operation id)
+    status = proto.get("status") if isinstance(proto.get("status"), dict) else {}
+    auth_info = proto.get("authenticationInfo") if isinstance(proto.get("authenticationInfo"), dict) else {}
+    email = auth_info.get("principalEmail") or ""
+    if not email and str(auth_info.get("principalSubject") or "").lower().startswith(AGENT_SUBJECT_PREFIX):
+        email = auth_info["principalSubject"]       # an agent identity has no email here
     pub, model = clean_model(proto.get("resourceName"))
     ts = timeutil.parse_rfc3339(entry.get("timestamp"))
     return {"email": str(email).lower(), "project": entry_project(entry.get("logName")), "model": model,
-            "publisher": pub, "requests": 1, "minute": _minute(ts), "ts": ts}
+            "publisher": pub, "requests": 1, "minute": _minute(ts), "ts": ts,
+            "unmetered": None if status.get("code") else UNMETERED_METHODS.get(method.rpartition(".")[2])}
 
 
 def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
@@ -1379,12 +1461,33 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
     return inf, aud, truncated
 
 
+def _unattributed_reason(principal) -> str:
+    """Why a request has no person or service account to charge. `agent_identity`: an Agent Engine calling under its own
+    agent identity, which cannot be capped yet."""
+    if not principal:
+        return "no_user_identity"
+    return "agent_identity" if identity.principal_type(principal) == identity.AGENT else "service_account"
+
+
+def _names_service_account(principal) -> bool:
+    if not isinstance(principal, str) or principal.lower().startswith("principal://iam.googleapis.com/locations/"):
+        return False
+    return principal.strip().lower().endswith(".gserviceaccount.com")
+
+
 def attribute_vertex(inf_rows: list[dict], audit_rows: list[dict], directory: dict):
-    """Yields (person|None, attribution, row, counts). Splits unlabelled rows across same-minute audit callers."""
+    """Yields (person|None, attribution, row, counts). Splits unlabelled rows across same-minute audit callers.
+
+    A row whose logged principal is a service account belongs to that service account (unattributed while service
+    accounts are not subjects). It is never spread over the people who happened to call the same model in the same
+    minute: they did not make that call. For the same reason a service account takes no share of the rows without a
+    logged principal: its own calls name it, so those rows are calls of people."""
     index: dict[tuple, dict[str, int]] = {}
     for a in audit_rows or []:
         person = identity.person_key(a.get("email"))
-        if not person or not a.get("minute") or not a.get("model"):
+        if not person and str(a.get("email") or "").startswith(AGENT_SUBJECT_PREFIX):
+            person = ""     # an agent identity called: its share belongs to nobody, not to the people of that minute
+        if person is None or identity.is_service_account(person) or not a.get("minute") or not a.get("model"):
             continue
         key = (a.get("project"), a["model"], a["minute"])
         bucket = index.setdefault(key, {})
@@ -1394,11 +1497,13 @@ def attribute_vertex(inf_rows: list[dict], audit_rows: list[dict], directory: di
         if person:
             yield person, "header_label", row, row["counts"]
             continue
-        if identity.service_account_subjects() and identity.is_service_account(row.get("principal")):
+        if _names_service_account(row.get("principal")):
             sa = identity.person_key(row.get("principal"))
-            if sa:
-                yield sa, "log_identity", row, row["counts"]
-                continue
+            yield sa, "log_identity" if sa else "unattributed", row, row["counts"]
+            continue
+        if identity.principal_type(row.get("principal")) == identity.AGENT:
+            yield None, "unattributed", row, row["counts"]
+            continue
         weights: dict[str, int] = {}
         m = row.get("minute")
         if m is not None:
@@ -1425,7 +1530,7 @@ def attribute_vertex(inf_rows: list[dict], audit_rows: list[dict], directory: di
                 if part:
                     shares[i].setdefault("extra", {})[k] = part
         for pp, share in zip(people, shares):
-            yield pp, "audit_correlated", row, share
+            yield (pp, "audit_correlated", row, share) if pp else (None, "unattributed", row, share)
 
 
 def user_directory(ctx, extra: set | None = None) -> dict:
@@ -1580,12 +1685,53 @@ def drop_agy_origin(inf_rows: list[dict] | None) -> tuple[list[dict] | None, int
     return kept, removed
 
 
+def _count_unmetered(usage: "UsageResult", audit_rows: list[dict] | None, *, email: str | None, default_project: str) -> None:
+    if audit_rows is None:
+        return
+    usage.unmetered = usage.unmetered if usage.unmetered is not None else {}
+    for a in audit_rows:
+        if a.get("unmetered"):
+            person = identity.person_key(a.get("email"))
+            if not email or person == email:
+                usage.add_unmetered(person, a.get("project") or default_project, a["unmetered"],
+                                    int(a.get("requests") or 0))
+
+
+def unmetered_view(usage, person: str | None = None, *, project: str | None = None) -> dict | None:
+    """Calls whose cost is unknown, for one identity and / or one project. None = the Data Access log was not
+    readable, so it is not known whether there are any."""
+    raw = getattr(usage, "unmetered", None)
+    if raw is None:
+        return None
+    by_type: dict[str, int] = {}
+    by_project: dict[str, int] = {}
+    for who, projects in raw.items():
+        if person is not None and who != person:
+            continue
+        for proj, kinds in projects.items():
+            if project is not None and proj != project:
+                continue
+            for kind, n in kinds.items():
+                by_type[kind] = by_type.get(kind, 0) + n
+                by_project[proj] = by_project.get(proj, 0) + n
+    return {"total": sum(by_type.values()), "by_type": by_type, "by_project": by_project}
+
+
 def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict] | None, truncated: bool, *,
                         email: str | None = None, rng=None, directory: dict | None = None,
                         keep_agy_origin: bool = False) -> UsageResult:
     """Attributes raw Gemini Platform inference/audit rows into a UsageResult (CPU-only).
 
     Antigravity-originated rows are excluded unless `keep_agy_origin` (Antigravity telemetry unavailable)."""
+    out = _build_vertex_usage_rows(ctx, inf_rows, audit_rows, truncated, email=email, rng=rng, directory=directory,
+                                   keep_agy_origin=keep_agy_origin)
+    _count_unmetered(out, audit_rows, email=email, default_project=ctx.project)
+    return out
+
+
+def _build_vertex_usage_rows(ctx, inf_rows: list[dict] | None, audit_rows: list[dict] | None, truncated: bool, *,
+                             email: str | None = None, rng=None, directory: dict | None = None,
+                             keep_agy_origin: bool = False) -> UsageResult:
     had_rows = bool(inf_rows)
     removed = 0
     if not keep_agy_origin:
@@ -1627,8 +1773,7 @@ def _build_vertex_usage(ctx, inf_rows: list[dict] | None, audit_rows: list[dict]
         proj = row.get("project") or ctx.project
         if person is None:
             usage.add_unattributed(proj, row["model"], counts, surface="gemini_platform", publisher=row.get("publisher"),
-                                   ts=row.get("ts"), reason="service_account" if row.get("principal") else
-                                   "no_user_identity")
+                                   ts=row.get("ts"), reason=_unattributed_reason(row.get("principal")))
             continue
         if email and person != email:
             continue
@@ -1806,6 +1951,7 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
                 combined.merge(vx)
             else:
                 combined.token_sources.update(vx.token_sources)
+                combined.unmetered = vx.unmetered
         else:
             ctx.warn_error("gemini_platform", val, "Gemini Platform usage")
     combined.ok = any_ok
@@ -1853,7 +1999,10 @@ def collect_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | Non
         return usage, set(sub.sources), list(sub.warnings)
 
     if cache is not None and ttl > 0:
-        if fresh:
+        reused = cache.get(ckey) if (fresh and getattr(ctx, "reuse_usage", False)) else (False, None)
+        if reused[0]:
+            usage, sources, warnings = reused[1]
+        elif fresh:
             usage, sources, warnings = compute()
             if usage.ok:
                 cache.set(ckey, (usage, sources, warnings), ttl)
@@ -1940,8 +2089,7 @@ def _format_user_row(email: str, rec: dict, pricing: pricing_svc.Pricing) -> dic
     out = {
         "email": email,
         "uid": identity.uid_for(email),
-        "principal_type": ("workforce" if identity.is_workforce_key(email) else
-                           "service_account" if identity.is_service_account(email) else "user"),
+        "principal_type": identity.principal_type(email),
         "surfaces": sorted((rec.get("by_surface") or {}).keys()),
         "projects": [p["project"] for p in by_project_list],
         "multi_project": len(by_project_list) > 1,

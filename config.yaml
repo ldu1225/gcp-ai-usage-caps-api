@@ -65,6 +65,8 @@ caps:
   max_log_entries: 20000
   enforcement_mode: "manual"      # manual | auto
   enforcement_backend: "iam_deny" # iam_deny | notify_only
+  service_account_caps: "explicit_only"  # explicit_only (default caps only alert on service accounts) | inherit (they block them)
+  block_batch_prediction: false   # true: a block on Gemini Platform also denies creating batch prediction jobs
   deny_policy_id: "gcp-ai-caps-managed"
   deny_attachment: "projects"     # projects | scope | auto
   default_block_services:

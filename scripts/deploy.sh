@@ -199,10 +199,21 @@ if [[ "$SPEND_CAPS" == "true" && -n "$BILLING_ACCOUNT" ]]; then
 fi
 
 log "5/9 GCS state bucket & bootstrap Admin API key"
+BATCH_LABEL="caps-block-batch-prediction"
 if ! probe gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HUB"; then
   run gcloud storage buckets create "gs://${STATE_BUCKET}" --project="$HUB" --location="$REGION" \
     --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
   run gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning
+  # A new installation also blocks batch prediction for people blocked on Gemini Platform. The label keeps this decision
+  # for a later run: one that finishes an interrupted first install, or cannot read the running service. An upgrade of an
+  # installation from before 1.9.0 has no label and stays as it is.
+  if [[ -z "$CURRENT_SERVICE_ENV" ]]; then
+    run gcloud storage buckets update "gs://${STATE_BUCKET}" --update-labels="${BATCH_LABEL}=on" \
+      || warn "could not label gs://${STATE_BUCKET}; check block_batch_prediction in GET /v1/caps/policy after the install"
+    BLOCK_BATCH_PREDICTION="${BLOCK_BATCH_PREDICTION:-true}"
+  fi
+elif [[ -z "$BLOCK_BATCH_PREDICTION" && "$(state_bucket_label "$BATCH_LABEL")" == "on" ]]; then
+  BLOCK_BATCH_PREDICTION="true"
 fi
 for member in "$API_MEMBER" "$ENFORCER_MEMBER"; do
   _retry_iam_grant gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="$member" \
@@ -337,7 +348,7 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 # Optional v1.2 runtime settings (costs = log token counts x Cloud Billing Catalog SKU prices; no billing export).
 for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS \
            LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT \
-           SERVICE_ACCOUNT_SUBJECTS OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE \
+           SERVICE_ACCOUNT_SUBJECTS SERVICE_ACCOUNT_CAPS BLOCK_BATCH_PREDICTION OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE \
            DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES \
            DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
   if [[ -n "${!var:-}" ]]; then ENV_PAIRS+=("${var}=${!var// /}"); fi

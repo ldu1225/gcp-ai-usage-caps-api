@@ -35,7 +35,8 @@ from .. import identity, timeutil
 from ..auth import INTERNAL_SCOPE
 from ..gcp import GcpError
 from ..httpkit import ApiError
-from . import caps as caps_svc, pricing as pricing_svc, usage as usage_svc, user_model_rules, webhooks
+from . import (caps as caps_svc, limits, pricing as pricing_svc, protection, usage as usage_svc, user_model_rules,
+               webhooks)
 from .base import iso
 
 LOG = logging.getLogger("usage_caps_api.usage_events")
@@ -217,6 +218,29 @@ def _last_counted(usage_res, person: str, surface: str):
     return rec.get("last_active")
 
 
+def _pool_services(pool: dict, policy: dict) -> set:
+    rule = pool.get("rule") or {}
+    own = rule.get("metered_services")
+    return set(own if own is not None else policy.get("metered_surfaces") or usage_svc.config.VALID_SERVICES) | \
+        limits.rule_metered(rule)
+
+
+def _exact_checks(person: str, eff: dict, unseen_items: list[dict], *, policy: dict, pricing, metering, mode: str) -> list:
+    """Every limit of one identity, measured on the snapshot plus the entries that arrived after it."""
+    merged = usage_svc.UsageResult("event")
+    base = usage_svc.UsageResult("snapshot")
+    base.users[person] = metering.full_record(person)
+    merged.merge(base)
+    for it in unseen_items:
+        merged.add_counts(person, it.get("counts") or usage_svc.token_counts(
+            prompt=it.get("input_tokens", 0), cand=it.get("output_tokens", 0), cached=it.get("cached_tokens", 0),
+            total=it.get("total_tokens", 0)), surface=it.get("surface") or "antigravity", project=it.get("project"),
+                          model=it["model"], publisher=it.get("publisher"), ts=it.get("ts"))
+    record = merged.users[person]
+    return caps_svc.evaluate_checks(eff, record, set(record.get("by_project") or {}) - {"unknown"}, mode=mode,
+                                    policy=policy, pricing=pricing, metering=metering)["checks"]
+
+
 def confirm_items(ctx, items: list[dict], normalize) -> dict:
     """Reads the pushed entries back from Cloud Logging; returns {key: item normalized from the stored entry}.
 
@@ -336,30 +360,60 @@ def handle_usage_event(ctx) -> dict:
 
     person = item["person"]
     row = next((u for u in payload["users"] if u["email"] == person), None)
-    if row and row["status"] in ("blocked", "suspended") and row.get("status_scope", "all") == "all":
-        return _ack("already_" + row["status"])
     prow = next((p for p in (row or {}).get("projects") or [] if p["project"] == item["project"]), None)
-    if prow and prow["status"] in ("blocked", "suspended"):
-        return _ack("already_" + prow["status"], project=item["project"])
+    if row and row.get("_checks") is not None:
+        # Denied per service: being suspended on one service says nothing about the others.
+        if item["surface"] in (row.get("blocked_services") or ()):
+            return _ack("already_" + ("blocked" if row["status"] == "blocked" else "suspended"))
+        if item["surface"] in ((row.get("blocked_projects") or {}).get(item["project"]) or ()):
+            return _ack("already_" + ("blocked" if row["status"] == "blocked" else "suspended"), project=item["project"])
+    else:
+        if row and row["status"] in ("blocked", "suspended") and row.get("status_scope", "all") == "all":
+            return _ack("already_" + row["status"])
+        if prow and prow["status"] in ("blocked", "suspended"):
+            return _ack("already_" + prow["status"], project=item["project"])
     if row and (row.get("rule") or {}).get("type") == "allow":
         return _ack("allowed")
 
-    last_counted = _last_counted(usage_res, person, item["surface"])
+    metering = internal.get("metering")
+    eff_limits = caps_svc.resolve_effective_limits(person, internal.get("state") or {}, policy, now=now)
+    mode = policy.get("enforcement_mode") or "manual"
+    measured_apart = metering is not None and item["surface"] in metering.extra_services
+    last_counted = _last_counted(metering.extra if measured_apart else usage_res, person, item["surface"])
     unseen_items = TRACKER.unseen(person, last_counted, win["start"], item, surface=item["surface"])
     added = _aggregate_items(unseen_items)
     added_cost, _ = pricing_svc.estimate_cost(added, pricing)
 
     over_any = False
+    over_quiet = False      # some limit is exceeded whose action is notify or review
     thresholds = sorted(int(t) for t in (policy.get("webhook_thresholds") or [80, 100]))
+
+    # Identities whose limits use per-rule actions or services, and every service account: the same evaluation the
+    # enforcement cycle runs, on the snapshot plus the entries seen since.
+    exact = (identity.is_service_account(person) or limits.needs_exact(eff_limits)
+             or bool(row and row.get("_checks") is not None))
+    if exact:
+        checks = [] if protection.of_state(internal.get("state")).reason(person) else _exact_checks(
+            person, eff_limits, unseen_items, policy=policy, pricing=pricing, metering=metering, mode=mode)
+        caps_svc.notify_check_thresholds(ctx, person, checks, thresholds=thresholds,
+                                         period_start=win["start_iso"] or "all", currency=pricing.currency)
+        everywhere = set((row or {}).get("blocked_services") or ())
+        in_project = (row or {}).get("blocked_projects") or {}
+        over_any = any(c.over and c.action == "block"
+                       and c.services - everywhere - set(in_project.get(c.scope) or ()) for c in checks)
+        over_quiet = any(c.over and c.action != "block" for c in checks)
+    # A service outside the global list does not count for people whose limits do not measure it. Project caps have
+    # their own service list and are evaluated below in any case.
+    personal = not exact and item["surface"] in (policy.get("metered_surfaces") or usage_svc.config.VALID_SERVICES)
 
     # 1) User total cap (cap_scope=total)
     lim = row["limit"] if row else {
-        "cost_cap": float(policy.get("cost_cap") or 0.0) or None,
-        "token_cap": int(policy.get("token_cap") or 0) or None,
-        "request_cap": int(policy.get("request_cap") or 0) or None,
+        "cost_cap": float(eff_limits["cost_cap"] or 0.0) or None,
+        "token_cap": int(eff_limits["token_cap"] or 0) or None,
+        "request_cap": int(eff_limits["request_cap"] or 0) or None,
         "currency": pricing.currency,
     }
-    if (row or {}).get("cap_scope", policy.get("cap_scope") or "total") == "total":
+    if personal and (row or {}).get("cap_scope", eff_limits["scope"]) == "total":
         base_tokens = (row["usage"]["total_tokens"] if row else 0) + added["total_tokens"]
         base_req = (row["usage"]["requests"] if row else 0) + added["requests"]
         base_cost_raw = row["usage"]["estimated_cost"] if row else (0.0 if pricing.configured else None)
@@ -380,10 +434,11 @@ def handle_usage_event(ctx) -> dict:
     # 2) Cap of the project this request ran in (user assigned to several projects / per-project caps)
     event_project = (item.get("project") or "").strip().lower()
     p_lim = (prow or {}).get("limit")
-    if p_lim is None and event_project:
-        eff_limits = caps_svc.resolve_effective_limits(person, internal.get("state") or {}, policy, now=now)
+    if not personal:
+        p_lim = None
+    elif p_lim is None and event_project:
         src = (eff_limits.get("project_caps") or {}).get(event_project)
-        src = src or (policy.get("project_defaults") or {}).get(event_project)
+        src = src or (eff_limits.get("project_defaults") or {}).get(event_project)
         if src:
             p_lim = {"cost_cap": src.get("cost_cap"), "token_cap": src.get("token_cap"),
                      "request_cap": src.get("request_cap"), "currency": pricing.currency}
@@ -418,7 +473,12 @@ def handle_usage_event(ctx) -> dict:
     for gid, pool in sorted((internal.get("group_pools") or {}).items()):
         if person not in set(pool.get("members") or ()):
             continue
+        if item["surface"] not in _pool_services(pool, policy):
+            continue
         scope = pool.get("scope") or "total"
+        # People in the pool follow its action; a pool that only alerts never starts an enforcement run.
+        pool_blocks = any(c.action == "block" for c in pool.get("checks") or ()) if pool.get("uses_new_fields") else \
+            mode == "auto"
         if scope == "total":
             g_lim = pool.get("limit") or {}
             g_cost_raw = (pool.get("usage") or {}).get("estimated_cost")
@@ -435,7 +495,8 @@ def handle_usage_event(ctx) -> dict:
                                              "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
                                              {"group": gid, "threshold_pct": thr, "utilization_pct": round(g_ratio * 100, 2),
                                               "limit": g_lim, "period_start": win["start_iso"], "trigger": "usage_event"})
-            over_any = over_any or bool(g_over)
+            over_any = over_any or bool(g_over and pool_blocks)
+            over_quiet = over_quiet or bool(g_over and not pool_blocks)
 
         # Per-project shared group pools (`scope == "per_project"` or explicit `project_caps`)
         if event_project:
@@ -470,14 +531,15 @@ def handle_usage_event(ctx) -> dict:
                                  "utilization_pct": round(gp_ratio * 100, 2),
                                  "usage": {"requests": gp_req, "total_tokens": gp_tokens, "estimated_cost": gp_cost},
                                  "limit": gp_lim, "period_start": win["start_iso"], "trigger": "usage_event"})
-                over_any = over_any or bool(gp_over)
+                over_any = over_any or bool(gp_over and pool_blocks)
+                over_quiet = over_quiet or bool(gp_over and not pool_blocks)
 
     # 4) Project-level monthly AI cap (billing-free log_iam_deny mode)
     from . import spend_caps as spend_caps_svc
     proj_over = False
     if event_project and not spend_caps_svc.billing_budget_mode(ctx.config):
         pdoc, _ = ctx.store.load(spend_caps_svc.PROJECT_CAPS_DOC)
-        pcfg = (pdoc.get("projects") or {}).get(event_project)
+        pcfg = spend_caps_svc.decode_cap((pdoc.get("projects") or {}).get(event_project))
         if isinstance(pcfg, dict) and (pcfg.get("action") or "hard_cap") == "hard_cap":
             period, _, _ = spend_caps_svc.current_period(ctx, policy, now=now)
             if pcfg.get("lifted_period") != period:
@@ -498,8 +560,10 @@ def handle_usage_event(ctx) -> dict:
                         over_any = True
 
     if not over_any:
+        if over_quiet:
+            return _ack("over_cap_manual_mode" if mode != "auto" and not exact else "over_cap_alert_only")
         return _ack("under_cap")
-    if (policy.get("enforcement_mode") or "manual") != "auto" and not proj_over:
+    if mode != "auto" and not proj_over and not exact:
         return _ack("over_cap_manual_mode")
     if (policy.get("enforcement_backend") or "iam_deny") == "notify_only":
         if proj_over:

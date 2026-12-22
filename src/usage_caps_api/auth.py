@@ -453,6 +453,7 @@ RATE_LIMITS = {
     "general": 300,
     "write": 60,
     "enforce": 20,
+    "preview": 60,      # writes nothing; must not use up what saving, enforcing and group sync need
     "usage_event": 6000,
     "auth_fail": 30,
 }

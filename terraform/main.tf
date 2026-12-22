@@ -252,7 +252,18 @@ locals {
     MODEL_VIOLATION_BLOCK_SCOPE    = var.model_violation_block_scope
     VERTEX_LOGGING_ENDPOINT        = var.vertex_logging_endpoint
     SERVICE_ACCOUNT_SUBJECTS       = var.service_account_subjects ? "true" : "false"
+    SERVICE_ACCOUNT_CAPS           = var.service_account_caps
+    BLOCK_BATCH_PREDICTION         = local.block_batch_prediction ? "true" : "false"
   }
+
+  # On for an installation created with 1.9.0 or later, unchanged (off) for one that is upgraded: the label is written
+  # when the state bucket is created and never afterwards (ignore_changes below). An explicit variable value wins, and
+  # `block_batch_prediction` saved through PUT /v1/caps/policy wins over both.
+  batch_label = "caps-block-batch-prediction"
+  block_batch_prediction = (
+    var.block_batch_prediction != null ? var.block_batch_prediction :
+    lookup(coalesce(google_storage_bucket.state.labels, {}), local.batch_label, "off") == "on"
+  )
 }
 
 # 1. Enable required Google Cloud APIs (hub + managed projects)
@@ -438,9 +449,14 @@ resource "google_storage_bucket" "state" {
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
+  labels                      = { "caps-block-batch-prediction" = "on" }
 
   versioning {
     enabled = true
+  }
+
+  lifecycle {
+    ignore_changes = [labels["caps-block-batch-prediction"]]
   }
 
   lifecycle_rule {

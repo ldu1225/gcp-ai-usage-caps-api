@@ -187,6 +187,72 @@ def _config_checks(run, scope_info: dict) -> list[dict]:
     return out
 
 
+def service_account_checks(run) -> list[dict]:
+    """What limits and blocks do to service accounts and batch jobs with the settings in force (1.9.0).
+
+    Only for the deployed service: the preflight of an installation has no stored settings yet, and the installer
+    decides them afterwards."""
+    from .. import identity
+    from . import caps as caps_svc, enforcers, protection
+    title_batch = ("배치 예측 차단", "Batch prediction block")
+    title_sa = ("서비스 계정 기본 한도", "Default caps on service accounts")
+    title_job = ("Enforcer Job 버전", "Enforcer Job version")
+    if not run.on_cloud_run:
+        return []
+    out = []
+    try:
+        policy = caps_svc.effective_policy(run.ctx)
+        batch = enforcers.batch_state(run.ctx)
+        job = protection.enforcer_status(run.ctx)
+    except Exception as err:  # pylint: disable=broad-except
+        return [check("enforcement.batch_prediction", "enforcement", "skip", *title_batch,
+                      "The stored settings could not be read (%s)." % type(err).__name__)]
+    if run.enforcement_backend != "iam_deny":
+        return []
+    if not batch["setting"]:
+        out.append(check("enforcement.batch_prediction", "enforcement", "warn", *title_batch,
+                         "block_batch_prediction is off: somebody who is blocked on Gemini Platform can still create "
+                         "batch prediction jobs, and their cost is in no usage figure. Turn it on with "
+                         "PUT /v1/caps/policy {\"block_batch_prediction\": true}.", data=batch))
+    elif not batch["complete"] and batch["checked_at"] is None:
+        out.append(check("enforcement.batch_prediction", "enforcement", "info", *title_batch,
+                         "block_batch_prediction is on. The next enforcement run checks that every deny policy has the "
+                         "permission.", data=batch))
+    elif not batch["complete"]:
+        out.append(check("enforcement.batch_prediction", "enforcement", "warn", *title_batch,
+                         "block_batch_prediction is on, but not every deny policy has the permission yet.", data=batch))
+    else:
+        out.append(check("enforcement.batch_prediction", "enforcement", "pass", *title_batch,
+                         "Blocked identities cannot create batch prediction jobs.", data=batch))
+    if not job["ready"]:
+        out.append(check("enforcement.enforcer_version", "enforcement", "warn", *title_job,
+                         "The Enforcer Job %s. Until it has run in this version it applies default caps to service "
+                         "accounts and ignores the protected list."
+                         % ("has not run yet" if job["reason"] == "job_never_ran" else "ran last in an older version"),
+                         data=job))
+    if identity.service_account_subjects():
+        rules = (run.ctx.store.load(caps_svc.USER_CAPS_DOC)[0].get("rules") or {})
+        waiting = sorted(em for em, rec in rules.items() if isinstance(rec, dict) and rec.get("confirmation_pending"))
+        if waiting:
+            out.append(check("enforcement.unconfirmed_service_account_rules", "enforcement", "warn",
+                             "확인이 필요한 서비스 계정 규칙", "Service account rules waiting for confirmation",
+                             "%d rule(s) from before 1.9.0 only alert, because another block decided what happened to the "
+                             "account until the upgrade. Save each one again to make it block, or delete it: %s"
+                             % (len(waiting), ", ".join(waiting[:20])), data={"service_accounts": waiting}))
+        if caps_svc.service_account_caps(policy) == "inherit":
+            out.append(check("enforcement.service_account_caps", "enforcement", "warn", *title_sa,
+                             "service_account_caps=inherit: a service account that reaches a default cap is blocked and "
+                             "its application stops. explicit_only blocks only the accounts you name."))
+        else:
+            out.append(check("enforcement.service_account_caps", "enforcement", "pass", *title_sa,
+                             "explicit_only: default caps alert on service accounts and never block them."))
+    else:
+        out.append(check("enforcement.service_account_caps", "enforcement", "info", *title_sa,
+                         "Service accounts are not tracked (SERVICE_ACCOUNT_SUBJECTS=false). Limits and blocks do not "
+                         "name them, but a project hard cap stops every service account of the project."))
+    return out
+
+
 def _central_dataset_checks(run) -> list[dict]:
     """Central audit project outside the governed projects: dataset + location policy."""
     if not run.central or run.audit_project in run.projects:
@@ -238,6 +304,7 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
     if run.wants("enforcement"):
         out += _guard(run, iam_mod.deny_state_checks)
         out += _guard(run, iam_mod.deny_scale_check)
+        out += _guard(run, service_account_checks)
     if run.wants("iam"):
         out += _guard(run, iam_mod.scope_permission_checks)
         out += _guard(run, iam_mod.deployer_org_permission_check)

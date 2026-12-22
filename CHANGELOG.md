@@ -1,5 +1,55 @@
 # Changelog
 
+## [1.9.0] - 2026-12-22
+*서비스 계정은 확인한 것만 차단 · 한도별 동작과 서비스별 한도 · 저장 전 미리보기 · 배치 예측 차단 / Service accounts are blocked only when named and confirmed, per-limit actions, a preview before saving, and a batch prediction block*
+
+자세한 설명, 업그레이드 순서, 되돌리는 순서: [docs/service-accounts.md](docs/service-accounts.md)
+
+**업그레이드 전에 읽을 것**
+
+- **서비스 계정의 기본 동작이 바뀝니다.** 전역 기본 한도, `project_defaults`, 그룹 한도는 서비스 계정에 알림만 보냅니다. 이 한도 때문에 막혀 있던 서비스 계정은 첫 실행에서 풀리고, 감사 로그 `service_account.released`와 Webhook이 남습니다. 이전 동작이 필요하면 `service_account_caps: "inherit"`로 바꾸세요.
+- **사용량 집계가 두 가지 바뀝니다.** 한도를 넘는 사람이 새로 나올 수 있으므로 `enforcement_mode=manual`로 업그레이드하거나, 업그레이드 직후 다음 집행 전에 미리보기를 실행하세요.
+  - 스트리밍 호출이 로그 두 줄로 남는 것을 작업 ID 기준으로 한 번만 셉니다. 전체 건수는 늘지 않습니다. 같은 분에 호출한 사람들 사이의 배분은 달라질 수 있습니다.
+  - `SERVICE_ACCOUNT_SUBJECTS=true`에서, 이름이 남지 않은 사람의 호출 일부를 같은 분에 호출한 서비스 계정에 붙이던 문제를 고쳤습니다. 이제 사람에게 남으므로 사람의 금액이 늘 수 있습니다.
+- **API를 올린 직후 콘솔(AI Control Plane)도 2.10.0으로 올리세요.** `SERVICE_ACCOUNT_SUBJECTS=true`이고 사용 중인 서비스 계정이 있으면 콘솔 2.9.x에서는 프로젝트 하드캡을 저장할 수 없습니다(409).
+- **1.8.x로 되돌리기 전에** `GET /v1/caps/rollback-check`를 실행하고 `safe: true`가 될 때까지 표시된 조치를 하세요. 건너뛰면 집행 전체가 멈출 수 있습니다.
+- 서비스 계정을 지정한 기존 규칙은 그대로 동작합니다. 단, 업그레이드할 때 그 계정을 막던 것이 다른 차단이나 공동 한도였다면 규칙은 지금 막힌 것만 유지하고 `confirmation_pending`으로 표시합니다. 다시 저장하면 차단합니다.
+
+**추가**
+
+- `service_account_caps`(`explicit_only` 기본, `inherit`), 규칙과 프로젝트별, 서비스별 한도의 `on_limit`(`notify`, `review`, `block`), `metered_services`, `service_caps`.
+- 확인 절차: 서비스 계정이 막힐 수 있는 범위가 늘어나는 쓰기는 409 `service_account_confirmation_required`. 저장 전후에 막힐 수 있는 계정, 서비스, 프로젝트를 비교해서 판단합니다. `confirm_service_account_impact: true`로 다시 보내면 저장합니다. 차단을 푸는 요청에는 확인을 요구하지 않습니다.
+- 그룹의 `service_account_action`(`notify`, `skip`, `block`)과 계정별 확인 목록.
+- 보호된 서비스 계정: `GET`, `PUT`, `DELETE /v1/caps/protected-service-accounts`. 이 API의 계정과 Google 서비스 에이전트(문서의 도메인 목록과 정확히 일치)는 항상 보호합니다.
+- `POST /v1/caps/policy/preview`: 정책, 규칙, 그룹, 프로젝트 한도 변경을 저장하지 않고 실제 집행 코드로 계산합니다. 데이터가 부족하면 `determinate: false`입니다. 30초 안의 미리보기는 읽은 사용량과 차단 정책을 함께 써서 집행에 필요한 읽기 할당량을 남깁니다. 키마다 분당 60회입니다.
+- `block_batch_prediction`: Gemini Platform 차단에 배치 작업 생성 권한을 더합니다. 새 설치는 켜짐, 업그레이드는 꺼짐입니다. 설치 스크립트와 Terraform이 새 설치인지 구분합니다.
+- 프로젝트 하드캡의 `service_accounts`(`block` 기본, `exempt`)와 `exempt_identities`. `exempt`는 조직의 서비스 계정과 그 프로젝트의 Agent Engine을 멈추지 않습니다. 기존 캡의 동작은 그대로입니다.
+- `GET /v1/caps/rollback-check`: 1.8.x로 되돌려도 안전한지 확인합니다. 읽기만 합니다.
+- `unmetered_requests`, `amount_incomplete`: 성공했지만 토큰이 기록되지 않은 호출(OpenAI 호환 채팅, `predict`)의 건수. 이 호출은 어떤 한도에도 들어가지 않습니다.
+- `policy_revision`과 `if_policy_revision`: 그 사이 다른 사람이 정책을 바꿨으면 409.
+- `GET /v1/health`의 `service_account_subjects`, `capabilities`, `enforcer`. `GET /v1/caps/users`의 `principal_type`, `protected`, `protected_reason`, `on_limit`, `exceeded` 등.
+- Webhook `usage.unmetered_requests`, `protected_service_account.registered`, `protected_service_account.removed`.
+- 준비 상태 점검 `enforcement.batch_prediction`, `enforcement.enforcer_version`, `enforcement.service_account_caps`, `enforcement.unconfirmed_service_account_rules`.
+
+**수정**
+
+- `SERVICE_ACCOUNT_SUBJECTS`를 끄거나, 차단된 서비스 계정을 보호하거나, 차단된 계정이 삭제되면 관리 정책을 읽지 못해 **집행 전체가 멈추던** 문제.
+- 차단 목록(`default_block_services`, 규칙의 `services`)을 바꿔도 이미 정지된 사람에게 반영되지 않던 문제. 1.9.0에서 저장한 변경부터 반영합니다. 업그레이드 전부터 다르던 것은 `unapplied_services`로 표시만 합니다.
+- 전체 프로젝트 차단 규칙과 프로젝트 한 곳의 수동 차단을 함께 가진 사람이 매번 새 차단으로 계획돼 변경 예산(G4)을 쓰던 문제. 예산이 차면 다른 사람의 정지가 계속 미뤄졌습니다.
+- 기록 없이 차단만 남은 사람(실패하거나 중단된 쓰기)이 한도를 넘은 상태인데도 한 번 풀렸다가 다음 실행에 다시 막히던 문제.
+- 그룹 차단을 풀 때 다른 한도로 여전히 막힌 멤버가 `members_still_blocked`에서 빠지던 문제. 이제 모두 나오고, `still_blocked_details`에 이유와 푸는 방법이 있습니다. IAM 변경이 실패해 아직 막혀 있는 멤버도 나옵니다(`unblock_pending`).
+- 프로젝트 번호를 잠시 읽지 못하면 하드캡 정책의 Google 서비스 에이전트 예외가 빠지던 문제.
+- 서비스 계정이 한 호출을 같은 분에 호출한 사람에게 나눠 붙이던 문제. 에이전트 ID의 호출도 사람에게 붙이지 않습니다.
+
+**호환성**: 새 필드를 쓰지 않는 사람 대상 설정은 1.8.2와 같은 차단 정책과 같은 숫자를 냅니다. 1.8.2 소스로 만든 기대값과 비교해 확인했습니다. 사람에게 달라지는 점은 다음과 같습니다.
+
+- 스트리밍 호출이 로그 두 줄로 남아도 한 번만 셉니다. 같은 분에 호출한 사람들 사이의 배분이 달라져, 어떤 사람의 금액은 늘 수 있습니다.
+- `SERVICE_ACCOUNT_SUBJECTS=true`에서 사람의 호출 일부가 같은 분에 호출한 서비스 계정에 붙던 것이 이제 사람에게 남습니다. **사람의 금액이 늘어 새로 한도를 넘을 수 있습니다.**
+- 반대로 서비스 계정과 에이전트 ID의 호출은 같은 분에 호출한 사람에게 더는 붙지 않습니다. 이 경우 사람의 금액은 줄어듭니다.
+- 업그레이드한 뒤에 바꾼 차단 목록은 이미 정지된 사람에게도 적용됩니다. 막히는 서비스가 늘거나 줄 수 있습니다.
+- 차단 규칙과 수동 차단을 함께 가진 사람이 실행마다 변경 예산(G4)을 쓰지 않습니다. 밀려 있던 다른 사람의 정지가 진행될 수 있습니다.
+- 한도를 넘었는데 정지 기록 없이 차단만 남은 사람을 한 번 풀었다가 다시 막지 않습니다. 계속 막힙니다.
+
 ## [1.8.2] - 2026-12-21
 *무자비 버그 제로 7-Gate 레드팀 감사 · 18,300회 상태기계 카오스 퍼징 · 4단 중첩 폴더 실환경 검증 하드닝*
 

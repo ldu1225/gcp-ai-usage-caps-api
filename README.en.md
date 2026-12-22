@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.8.2" src="https://img.shields.io/badge/API-1.8.2-1A73E8">
+  <img alt="API 1.9.0" src="https://img.shields.io/badge/API-1.9.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -393,12 +393,23 @@ The header suffix can be changed with `VERTEX_USER_HEADER_LABEL` (default `user`
 
 * **Direct personal ADC calls (local dev, notebooks, CLI)**: IAM Deny v2 directly blocks **only that user with `HTTP 403`** when they exceed a cap — no portal or proxy required.
 * **Shared-SA internal portals**: Attach `x-goog-agent-platform-observability-label-user` so the Caps API meters per employee, evaluates caps, and fires the signed `user.suspended` webhook. Because IAM only sees the backend SA, the portal rejects requests for suspended users based on the webhook or `GET /v1/users/{email}` (while IAM Deny v2 independently enforces the project-wide monthly hard cap with `HTTP 403`).
-* **Preventing AI Studio / API key bypass (enterprise best practice)**: Enforce Org Policy **`constraints/gcp.restrictServiceUsage`** to disallow `generativelanguage.googleapis.com` (and unnecessary `apikeys.googleapis.com`) on managed projects so 100% of corporate AI traffic goes through governed `aiplatform.googleapis.com` + OAuth / ADC.
+* **Preventing AI Studio / API key bypass (enterprise best practice)**: Enforce Org Policy **`constraints/gcp.restrictServiceUsage`** to disallow `generativelanguage.googleapis.com` (and unnecessary `apikeys.googleapis.com`) on managed projects so that corporate calls use `aiplatform.googleapis.com` with OAuth / ADC, the path this API covers. Section 7.6 lists what is measured and blocked on it.
 
 ### 7.5 GCP inference metadata log (`inference_request`) method coverage
 
 * **Full token & cost metering**: Gemini `generateContent` / `streamGenerateContent` (including image output) and Anthropic Claude `rawPredict` / `streamRawPredict` across On-Demand, Flex, Priority, and Provisioned Throughput.
-* **Not logged by GCP `inference_request`**: OpenAI-compatible `chatCompletions`, `embedContent`, `predict` (e.g., Imagen), batch jobs, fine-tuned models, and custom containers (tracked as `requests_only` when Data Access audit logs are enabled).
+* **Not logged by GCP `inference_request`**: OpenAI-compatible `chatCompletions`, `embedContent`, `predict` (e.g., Imagen), fine-tuned models, and custom containers (tracked as `requests_only` when Data Access audit logs are enabled). Batch prediction appears in neither log.
+
+### 7.6 What is measured and what can be blocked
+
+| Call | Amount measured | Blocked |
+|---|---|---|
+| Gemini `generateContent`, streaming | Yes | Yes |
+| OpenAI-compatible chat, embeddings through `predict` | No, only counted in `unmetered_requests` | Yes |
+| Batch prediction | No | Only with `block_batch_prediction` on |
+| Creating cached content, tuning jobs, evaluation | No | No |
+
+A blocked person can still call through a service account on which they have Token Creator; that usage is logged under the service account. The full table and Agent Engine behaviour: [docs/service-accounts.md](docs/service-accounts.md).
 
 ## 8. Model governance
 
@@ -528,7 +539,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 - **Installer service account**: run as a service account with `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=SA_EMAIL` (you need `roles/iam.serviceAccountTokenCreator` on it). The preflight checks that same identity (not your Application Default Credentials), and API quota is billed to the hub, so the service account may live in another project.
 - **Project without an organization**: IAM Deny blocking and org-policy model governance cannot work (`roles/iam.denyAdmin` and `roles/orgpolicy.policyAdmin` can only be granted on an organization, their permissions are not allowed in custom roles and Owner does not hold them). The preflight says so, and the installer selects `ENFORCEMENT_BACKEND=notify_only`: usage, caps, alerts, webhooks and hub groups work; blocks are recorded and notified but not enforced. Google Group sync needs Google Workspace / Cloud Identity.
 - **Billing**: the hub must have a linked billing account. Otherwise the preflight stops before creating anything and prints the exact `gcloud billing projects link HUB --billing-account=ID` command (with your open billing account when you can see exactly one).
-- **Service accounts as cap subjects**: by default only human users get caps. Install with `SERVICE_ACCOUNT_SUBJECTS=true` to cap and block service-account callers too.
+- **Service accounts**: install with `SERVICE_ACCOUNT_SUBJECTS=true` to meter service accounts one by one and put limits on them. Default caps only alert on them; only an account that you name and confirm is blocked. A project hard cap stops the service accounts of the project whatever this setting is. Details: [docs/service-accounts.md](docs/service-accounts.md)
 - If an install stops halfway, fix the cause and **run the same command again**; it picks up where it left off. For a clean git checkout whose commit image already exists in Artifact Registry, the image is reused without rebuilding (pass `--rebuild` or `FORCE_REBUILD=1` to force a fresh build).
 
 > [!WARNING]
@@ -537,7 +548,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.8.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.8.2/scripts/install.sh) \
+CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -570,7 +581,9 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 | `LONG_CONTEXT_THRESHOLD_TOKENS` | `200000` | Long-context tier threshold |
 | `PROVISIONED_THROUGHPUT_COST` | `on_demand` | `on_demand` or `zero` |
 | `CAP_CURRENCY` | `USD` | Cap and cost currency (converted with Catalog exchange rates) |
-| `SERVICE_ACCOUNT_SUBJECTS` | `false` | Treat service accounts as policy subjects (usage attribution, caps, rules, IAM Deny as `principal://iam.googleapis.com/projects/-/serviceAccounts/EMAIL`). Hub runtime and enforcer SAs are always protected |
+| `SERVICE_ACCOUNT_SUBJECTS` | `false` | Meters service accounts one by one and makes them subjects of limits, rules and blocks (`principal://iam.googleapis.com/projects/-/serviceAccounts/EMAIL`). The accounts of this API and Google service agents are never blocked |
+| `SERVICE_ACCOUNT_CAPS` | `explicit_only` | What default caps do to service accounts. `explicit_only`: alert only. `inherit`: block them like people. The stored policy wins |
+| `BLOCK_BATCH_PREDICTION` | `true` for a new install, kept on an upgrade | A block on Gemini Platform also stops creating batch prediction jobs. The stored policy wins |
 
 ### 12.4 Uninstall
 
@@ -652,7 +665,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.8.2, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.9.0, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
@@ -672,6 +685,10 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.8
 | Usage | GET | `/v1/usage/models` | `usage:read` or `models:read` |
 | Usage | GET | `/v1/pricing` | `usage:read` or `models:read` |
 | Cap policy | GET, PUT | `/v1/caps/policy` | `caps:read` / `caps:write` |
+| Policy preview | POST | `/v1/caps/policy/preview` | `caps:read` / `caps:write` |
+| Rollback check | GET | `/v1/caps/rollback-check` | `caps:read` |
+| Protected service accounts | GET | `/v1/caps/protected-service-accounts` | `caps:read` |
+| Protected service accounts | PUT, DELETE | `/v1/caps/protected-service-accounts/{email}` | `caps:write` + `users:write` |
 | User caps | GET | `/v1/caps/users` | `caps:read` |
 | User caps | GET, PUT, DELETE | `/v1/caps/users/{email}` | `caps:read` / `caps:write` |
 | User caps | POST | `/v1/caps/enforce` | `caps:write` |
@@ -826,6 +843,7 @@ The detailed documents are written in Korean with English summaries.
 | [docs/quickstart.md](docs/quickstart.md) | Quickstart (Korean): choosing the hub, prerequisites, install, connecting the internal dashboard, customer console and your own portal |
 | [docs/architecture.md](docs/architecture.md) | Components, data flows, user attribution, groups, state store |
 | [docs/enforcement-logic.md](docs/enforcement-logic.md) | Enforcement engine (IAM Deny v2 attachment points, G1-G7, per-project blocks, groups, restore rules) |
+| [docs/service-accounts.md](docs/service-accounts.md) | Limits on service accounts, confirmation, preview, what is measured and blocked, upgrading to 1.9.0 and rolling back |
 | [docs/cost-methodology.md](docs/cost-methodology.md) | Cost methodology (formulas, SKU dimensions, tiers, currency, overrides, examples) |
 | [docs/multi-project-deployment.md](docs/multi-project-deployment.md) | Hub-and-spoke installation, user-project N:M, per-project caps, IAM, Terraform |
 | [docs/model-governance.md](docs/model-governance.md) | Dynamic catalog, model policies, user and group model rules, quota API |

@@ -116,6 +116,9 @@ class Shard:
     exists: bool = False
     etag: str | None = None
     rules: dict = field(default_factory=dict)      # {(services frozenset, cond): set(principal uri)}
+    deleted: set = field(default_factory=set)      # principals IAM shows as `deleted:...?uid=` (plain form in `rules`)
+    batch_named: bool = False                      # some Gemini Platform rule names the batch permission ...
+    batch_unnamed: bool = False                    # ... and some does not (enforcers.batch_mismatch)
 
     def principals(self) -> set:
         out = set()
@@ -149,7 +152,10 @@ class Host:
 
 def estimate_rule_bytes(svcs, cond, principals, tag_key: str) -> int:
     expr = condition_expression(cond, tag_key) or ""
-    return 260 + len(expr) + 60 * len(svcs) + sum(len(p) + 4 for p in principals)
+    # Gemini Platform may carry a second permission (block_batch_prediction): always budget for it, so switching the
+    # setting on never pushes a full policy over the size limit.
+    permissions = len(svcs) + (1 if "gemini_platform" in svcs else 0)
+    return 260 + len(expr) + 60 * permissions + sum(len(p) + 4 for p in principals)
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +501,8 @@ def build_shard_policy(rules: dict, *, tag_key: str, display: str, etag: str | N
         if not ps:
             continue
         deny = {"deniedPrincipals": sorted(ps),
-                "deniedPermissions": [permissions[s] for s in service_order if s in svcs]}
+                "deniedPermissions": [p for s in service_order if s in svcs
+                                      for p in ([permissions[s]] if isinstance(permissions[s], str) else permissions[s])]}
         expr = condition_expression(cond, tag_key)
         if expr:
             deny["denialCondition"] = {"title": condition_title(cond), "expression": expr}

@@ -22,7 +22,8 @@
 
 - 서비스 계정은 기본적으로 정책 대상이 아니며, 이 옵션을 켠 경우에만 사용량 귀속, 캡, 규칙, IAM Deny 대상이 됩니다.
 - IAM Deny 주체 형식: `principal://iam.googleapis.com/projects/-/serviceAccounts/<email>`
-- 허브의 런타임/집행 서비스 계정은 옵션과 무관하게 항상 보호됩니다.
+- 허브의 런타임/집행 서비스 계정은 옵션과 관계없이 차단되지 않습니다.
+- 서비스 계정을 차단하는 규칙에는 `on_limit: "block"`과 `confirm_service_account_impact: true`가 필요합니다. 스크립트가 둘 다 보냅니다.
 - 모델 호출에는 사용자 헤더 라벨 `x-goog-agent-platform-observability-label-user: <서비스 계정 이메일>`이 포함되어
   사용량이 정확히 귀속됩니다.
 

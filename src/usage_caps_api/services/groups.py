@@ -16,6 +16,11 @@ A user-level `allow` rule also overrides a group block. Shared-pool caps are eva
 own cap: when the pooled usage of all effective members reaches the group cap, every member that has no user-level
 `allow` rule is suspended (all managed projects, or only the over-cap projects for per-project pools).
 
+Service accounts in a group are never blocked casually. Every group rule, pool and block carries
+`service_account_action`: `notify` (default) only alerts, `skip` ignores them, `block` denies them, and even then only
+the service accounts an administrator confirmed one by one (`confirmed_service_accounts`). They are stored in
+`service_account_members`, a field 1.8.x does not read, so an Enforcer Job that was not upgraded cannot block them either.
+
 Group policies are never written into the per-user records. `expand_state` derives the per-person view on the fly,
 so removing a member, adding an exclusion or deleting a group rule takes effect immediately and is fully reversible.
 """
@@ -23,6 +28,7 @@ so removing a member, adding an exclusion or deleting a group rule takes effect 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import datetime as dt
 import logging
 import re
@@ -30,7 +36,7 @@ import re
 from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso, paginate_list
-from . import audit, webhooks
+from . import audit, limits, protection, sa_exposure, webhooks
 
 LOG = logging.getLogger("usage_caps_api.groups")
 
@@ -63,10 +69,57 @@ def load_groups(ctx) -> dict[str, dict]:
     return {gid: g for gid, g in (doc.get("groups") or {}).items() if isinstance(g, dict) and GROUP_ID_RE.match(gid)}
 
 
+def listed_members(group: dict) -> list[str]:
+    """Explicit members, service accounts included. Records written before 1.9.0 keep both in `members`."""
+    return sorted(set(group.get("members") or []) | set(group.get("service_account_members") or []))
+
+
+def split_members(members) -> dict:
+    """Stored form of an explicit member list (see the module docstring)."""
+    everyone = sorted(set(members or []))
+    accounts = [m for m in everyone if identity.is_service_account(m)]
+    return {"members": [m for m in everyone if m not in set(accounts)], "service_account_members": accounts}
+
+
 def effective_members(group: dict) -> list[str]:
     excluded = set(group.get("excluded") or [])
-    people = set(group.get("members") or []) | set(group.get("synced_members") or [])
+    people = set(listed_members(group)) | set(group.get("synced_members") or [])
     return sorted(p for p in people if p not in excluded)
+
+
+def service_account_treatment(rec: dict, email: str) -> str:
+    """`skip` | `notify` | `block`: what this group record may do to this service account."""
+    action = rec.get("service_account_action")
+    if action not in limits.GROUP_SA_ACTIONS:
+        return "notify"
+    if action == "block" and email not in (rec.get("confirmed_service_accounts") or {}):
+        return "notify"
+    return action
+
+
+def record_for(rec: dict | None, email: str, *, is_block: bool = False) -> dict | None:
+    """The group rule (or block) as it applies to `email`; None when it does not apply. People: unchanged.
+
+    `_max_action` limits every action of the rule. A confirmed service account is only ever denied the services it was
+    confirmed for."""
+    if not isinstance(rec, dict) or not identity.is_service_account(email):
+        return rec
+    how = service_account_treatment(rec, email)
+    if how == "skip":
+        return None
+    denies_outright = is_block or rec.get("type") == "block"
+    if how == "notify":
+        return None if denies_outright else dict(rec, _max_action="notify")
+    if rec.get("type") == "allow":
+        return rec
+    confirmed = (rec.get("confirmed_service_accounts") or {}).get(email)
+    services = config.normalize_services((confirmed or {}).get("services") if isinstance(confirmed, dict) else ())
+    if not services:
+        return None if denies_outright else dict(rec, _max_action="notify")
+    if denies_outright:
+        services = [s for s in config.normalize_services(rec.get("services") or services) if s in services]
+        return dict(rec, services=services) if services else None
+    return dict(rec, _confirmed_services=services)
 
 
 def membership(groups: dict[str, dict]) -> dict[str, list[str]]:
@@ -102,27 +155,43 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None) -> dict:
     - A member without an active user-level block inherits the first group block in priority order, unless
       shielded by a user-level `allow`/`block` rule or a higher-priority group's `allow`/`block` rule.
     - Shared-pool group limits are returned in `_group_pools` and evaluated by the caps engine.
+    - Protected service accounts (services/protection.py) are taken out here: no rule, block, membership or pool of
+      theirs reaches the engine. Their stored records stay and are listed in `_dormant`.
     Idempotent: an already expanded state is returned unchanged."""
     if state.get("_groups_expanded"):
         return state
     now = now or utcnow()
     groups = load_groups(ctx)
+    prot = protection.load_for_run(ctx)
     mem = membership(groups)
+    members_map = members_by_group(groups)
+    protected_members = {gid: [p for p in people if prot.reason(p)] for gid, people in members_map.items()}
+    protected_members = {gid: people for gid, people in protected_members.items() if people}
+    for gid, people in protected_members.items():
+        members_map[gid] = [p for p in members_map[gid] if p not in set(people)]
+        for p in people:
+            mem.pop(p, None)
+    dormant: dict[str, list[str]] = {}
+    for section, label in (("rules", "cap_rule"), ("blocks", "block")):
+        for em in (state.get(section) or {}):
+            if prot.reason(em):
+                dormant.setdefault(em, []).append(label)
     groups_meta = {gid: {"id": gid, "name": g.get("name") or gid, "priority": int(g.get("priority", DEFAULT_PRIORITY))}
                    for gid, g in groups.items()}
     grules = {g: r for g, r in (state.get("group_rules") or {}).items()
               if isinstance(r, dict) and g in groups and not _expired(r, now)}
     gblocks = {g: b for g, b in (state.get("group_blocks") or {}).items()
                if isinstance(b, dict) and g in groups and not _expired(b, now)}
-    raw_rules = dict(state.get("rules") or {})
+    raw_rules = {em: r for em, r in (state.get("rules") or {}).items() if em not in dormant}
     user_rules = {em: r for em, r in raw_rules.items() if isinstance(r, dict) and not _expired(r, now)}
     rules = dict(raw_rules)
-    blocks = dict(state.get("blocks") or {})
+    blocks = {em: b for em, b in (state.get("blocks") or {}).items() if em not in dormant}
+    unapplied: dict[str, list[str]] = {}
     for person, gids in mem.items():
         urule = user_rules.get(person)
         if urule is None:
             for g in gids:
-                gr = grules.get(g)
+                gr = record_for(grules.get(g), person)
                 if gr and not is_shared_pool(gr):
                     rules[person] = dict(copy.deepcopy(gr), email=person, source="group:" + g, group=g)
                     break
@@ -133,16 +202,24 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None) -> dict:
         if ublock is None and not user_allow_or_block:
             for g in gids:
                 if g in gblocks:
-                    blocks[person] = dict(copy.deepcopy(gblocks[g]), email=person, source="group:" + g, group=g)
-                    break
-                gr = grules.get(g)
+                    gblock = record_for(gblocks[g], person, is_block=True)
+                    if gblock is not None:
+                        blocks[person] = dict(copy.deepcopy(gblock), email=person, source="group:" + g, group=g)
+                        break
+                    unapplied.setdefault(person, []).append(g)
+                gr = record_for(grules.get(g), person)
                 if gr and gr.get("type") in ("allow", "block"):
                     break
     pools = {g: r for g, r in grules.items() if is_shared_pool(r)}
+    # `skip` keeps a service account out of a shared pool altogether: its usage does not count either.
+    # While the protected list cannot be read, a member account may be a protected one whose usage must not use up the
+    # pool of the people, so no account counts.
+    pool_members = {g: [p for p in members_map.get(g) or [] if record_for(r, p) is not None
+                        and not (prot.unreadable and identity.is_service_account(p))] for g, r in pools.items()}
     return dict(state, rules=rules, blocks=blocks, _groups_expanded=True, _membership=mem,
-                _group_members=members_by_group(groups), _group_pools=pools, _groups_meta=groups_meta,
-                _user_rules=user_rules, _group_rules_all=grules, _group_blocks_all=gblocks)
-
+                _group_members=dict(members_map, **pool_members), _group_pools=pools, _groups_meta=groups_meta,
+                _user_rules=user_rules, _group_rules_all=grules, _group_blocks_all=gblocks, _protected=prot,
+                _protected_members=protected_members, _dormant=dormant, _unapplied_group_blocks=unapplied)
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +245,7 @@ def _require_group(ctx, gid: str) -> dict:
     return g
 
 
-def _people(raw, field: str) -> list[str]:
+def _people(raw, field: str, *, removing: bool = False) -> list[str]:
     if raw is None:
         return []
     if not isinstance(raw, list) or len(raw) > MAX_MEMBERS:
@@ -176,7 +253,7 @@ def _people(raw, field: str) -> list[str]:
                        % (field, MAX_MEMBERS))
     out = []
     for item in raw:
-        key = identity.person_key(item)
+        key = identity.cleanup_key(item) if removing else identity.person_key(item)
         if not key:
             raise ApiError("bad_request", "Invalid person '%s' in '%s' (email or workforce principal expected)."
                            % (str(item)[:80], field))
@@ -206,6 +283,130 @@ def _google_group(raw) -> str | None:
 # Views
 # ---------------------------------------------------------------------------
 
+def stored_rule(caps_doc: dict, gid: str) -> dict | None:
+    """The group's cap rule as this version means it (limits.decode_rule). Never read `group_rules` directly: a rule
+    that 1.8.x cannot express is stored as `type: allow`."""
+    rec = (caps_doc.get("group_rules") or {}).get(gid)
+    return limits.decode_rule(rec) if isinstance(rec, dict) else None
+
+
+def _rule_out(rule: dict | None, mode: str | None) -> dict | None:
+    from . import caps as caps_svc
+    if rule is None:
+        return None
+    out = caps_svc.rule_view(rule, mode)
+    out["service_account_action"] = rule.get("service_account_action") or "notify"
+    return out
+
+
+def service_account_view(ctx, g: dict, rec: dict | None, *, is_block: bool = False) -> dict:
+    """What a group record does to each of its service accounts."""
+    prot = protection.load(ctx)
+    out: dict = {"blocked": [], "notified": [], "skipped": []}
+    unconfirmed, protected = [], []
+    for em in effective_members(g):
+        if not identity.is_service_account(em):
+            continue
+        if prot.reason(em):
+            protected.append(em)
+            continue
+        how = service_account_treatment(rec or {}, em)
+        out[{"block": "blocked", "notify": "notified", "skip": "skipped"}[how]].append(em)
+        if (rec or {}).get("service_account_action") == "block" and how == "notify":
+            unconfirmed.append(em)
+    return {"service_accounts": out, "unconfirmed_service_accounts": unconfirmed, "protected_skipped": protected}
+
+
+def confirm_for_block(ctx, g: dict, services, *, what: str) -> dict:
+    """{email: confirmation} for the group's service accounts, after the caller confirmed the impact (409 otherwise)."""
+    from . import sa_impact
+    prot = protection.load(ctx, fresh=True)
+    accounts = [em for em in effective_members(g) if identity.is_service_account(em) and not prot.reason(em)
+                and identity.person_key(em)]
+    if not accounts:
+        return {}
+    sa_impact.require(ctx, accounts, what=what)
+    return {em: sa_impact.confirm_record(services, ctx.caller.id) for em in accounts}
+
+
+def validate_service_account_action(body: dict) -> str:
+    action = body.get("service_account_action")
+    if action is None:
+        return "notify"
+    if action not in limits.GROUP_SA_ACTIONS:
+        raise ApiError("bad_request", "Field 'service_account_action' must be one of: %s."
+                       % ", ".join(limits.GROUP_SA_ACTIONS))
+    return action
+
+
+def separate_service_accounts(ctx) -> None:
+    """Moves service accounts of groups written before 1.9.0 from `members` to `service_account_members`. The union of
+    both lists is what every reader of this version uses, so running it twice, or in two processes, changes nothing."""
+    def pending(doc) -> dict:
+        out = {}
+        for gid, g in (doc.get("groups") or {}).items():
+            if isinstance(g, dict) and any(identity.is_service_account(m) for m in g.get("members") or []):
+                out[gid] = dict(g, **split_members(listed_members(g)))
+        return out
+
+    doc, _ = ctx.store.load(GROUPS_DOC)
+    if not pending(doc):
+        return
+
+    def save(cur):
+        moved = pending(cur)
+        if moved:
+            cur["groups"] = dict(cur.get("groups") or {}, **moved)
+        return cur
+    ctx.store.mutate(GROUPS_DOC, save)
+
+
+def _sync_confirmations(ctx, gid: str, before: dict, after: dict, *, confirmed: bool) -> list[str]:
+    """Keeps the per-account confirmations of the group's `service_account_action=block` records in step with its
+    members: an account that left loses its confirmation, one that joined gets it only with the caller's explicit
+    confirmation. Returns the accounts that joined without one (they are only alerted on)."""
+    from . import caps as caps_svc, sa_impact
+    members = {m for m in effective_members(after) if identity.is_service_account(m)}
+    joined = members - set(effective_members(before))
+    doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+    policy = caps_svc.effective_policy(ctx)
+    prot = protection.load(ctx)
+    waiting: set[str] = set()
+
+    def updated(rec: dict, is_block: bool) -> dict | None:
+        rule = limits.decode_rule(rec)
+        if rule.get("service_account_action") != "block":
+            return None
+        have = dict(rule.get("confirmed_service_accounts") or {})
+        new = {em: c for em, c in have.items() if em in members}
+        services = (rule.get("services") if is_block else
+                    limits.rule_services(rule, policy.get("default_block_services")))
+        for em in joined:
+            if em not in new and not prot.reason(em):
+                if confirmed:
+                    new[em] = sa_impact.confirm_record(services or config.VALID_SERVICES, ctx.caller.id)
+                else:
+                    waiting.add(em)
+        return dict(rec, confirmed_service_accounts=new) if new != have else None
+
+    def changes(cur: dict) -> dict:
+        out = {}
+        for section, is_block in (("group_rules", False), ("group_blocks", True)):
+            rec = (cur.get(section) or {}).get(gid)
+            new = updated(rec, is_block) if isinstance(rec, dict) else None
+            if new is not None:
+                out[section] = new
+        return out
+
+    if changes(doc):
+        def save(cur):
+            for section, rec in changes(cur).items():
+                cur[section] = dict(cur.get(section) or {}, **{gid: rec})
+            return cur
+        ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
+    return sorted(waiting)
+
+
 def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_doc: dict | None = None) -> dict:
     if caps_doc is None:
         from . import caps as caps_svc
@@ -214,13 +415,21 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         from . import user_model_rules
         rules_doc, _ = ctx.store.load(user_model_rules.RULES_DOC)
     eff = effective_members(g)
+    from . import caps as caps_svc
+    mode = caps_svc.effective_policy(ctx).get("enforcement_mode")
+    prot = protection.load(ctx)
+    block = (caps_doc.get("group_blocks") or {}).get(gid)
+    rule = stored_rule(caps_doc, gid)
     return {
         "object": "group",
         "id": gid,
         "name": g.get("name") or gid,
         "description": g.get("description") or "",
         "priority": int(g.get("priority", DEFAULT_PRIORITY)),
-        "members": sorted(g.get("members") or []),
+        "members": listed_members(g),
+        "member_types": {m: identity.principal_type(m) for m in eff},
+        "service_account_members": [m for m in eff if identity.is_service_account(m)],
+        "protected_members": [m for m in eff if prot.reason(m)],
         "google_group": g.get("google_group"),
         "synced_members": sorted(g.get("synced_members") or []),
         "synced_at": g.get("synced_at"),
@@ -228,8 +437,12 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         "excluded": sorted(g.get("excluded") or []),
         "effective_members": eff,
         "member_count": len(eff),
-        "cap_rule": (caps_doc.get("group_rules") or {}).get(gid),
-        "block": (caps_doc.get("group_blocks") or {}).get(gid),
+        "cap_rule": _rule_out(rule, mode),
+        "block": (dict(block, service_account_action=block.get("service_account_action") or "notify")
+                  if isinstance(block, dict) else block),
+        "unconfirmed_service_accounts": sorted(
+            set(service_account_view(ctx, g, rule)["unconfirmed_service_accounts"])
+            | set(service_account_view(ctx, g, block, is_block=True)["unconfirmed_service_accounts"])),
         "model_rule": (rules_doc.get("group_rules") or {}).get(gid),
         "created_at": g.get("created_at"),
         "updated_at": g.get("updated_at"),
@@ -270,7 +483,7 @@ def create_group(ctx) -> dict:
         "name": _caps.text_field(body, "name", max_len=120) or gid,
         "description": _caps.text_field(body, "description", max_len=500),
         "priority": _priority(body.get("priority")),
-        "members": _people(body.get("members"), "members"),
+        **split_members(_people(body.get("members"), "members")),
         "google_group": _google_group(body.get("google_group")),
         "synced_members": [],
         "synced_at": None,
@@ -298,7 +511,7 @@ def create_group(ctx) -> dict:
     if rec["google_group"]:
         sync = _sync_one(ctx, gid)
     audit.write_audit(ctx, "group.created", target="group:" + gid,
-                      details={"members": len(rec["members"]), "google_group": rec["google_group"]})
+                      details={"members": len(listed_members(rec)), "google_group": rec["google_group"]})
     out = _group_view(ctx, gid, load_groups(ctx)[gid])
     if sync is not None:
         out["sync"] = sync
@@ -311,6 +524,7 @@ def get_group(ctx) -> dict:
     return _group_view(ctx, gid, _require_group(ctx, gid))
 
 
+@sa_exposure.asks_first()
 def patch_group(ctx) -> dict:
     """PATCH /v1/groups/{group_id} {name?, description?, priority?, members? (replace), google_group?, excluded?}"""
     from . import caps as caps_svc
@@ -325,7 +539,7 @@ def patch_group(ctx) -> dict:
     if "priority" in body:
         updates["priority"] = _priority(body.get("priority"))
     if "members" in body:
-        updates["members"] = _people(body.get("members"), "members")
+        updates.update(split_members(_people(body.get("members"), "members")))
     if "excluded" in body:
         updates["excluded"] = _people(body.get("excluded"), "excluded")
     if "google_group" in body:
@@ -351,14 +565,18 @@ def patch_group(ctx) -> dict:
         after = load_groups(ctx)[gid]
     priority_changed = ("priority" in updates and
                         int(updates["priority"]) != int(before.get("priority", DEFAULT_PRIORITY)))
+    from . import sa_impact
+    unconfirmed = _sync_confirmations(ctx, gid, before, after, confirmed=sa_impact.confirmed(ctx))
     enforcement = _after_membership_change(ctx, gid, before, after, priority_changed=priority_changed)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
-    audit.write_audit(ctx, "group.updated", target="group:" + gid, details={"fields": sorted(updates)})
+    audit.write_audit(ctx, "group.updated", target="group:" + gid,
+                      details={"fields": sorted(updates), "unconfirmed_service_accounts": unconfirmed})
     out = _group_view(ctx, gid, load_groups(ctx)[gid])
     out["enforcement"] = enforcement
     return out
 
 
+@sa_exposure.asks_first()
 def delete_group(ctx) -> dict:
     """DELETE /v1/groups/{group_id}: removes the group and every group policy (caps, block, model rule)."""
     from . import caps as caps_svc, user_model_rules
@@ -378,7 +596,7 @@ def delete_group(ctx) -> dict:
 
         def drop_caps(doc):
             gr = dict(doc.get("group_rules") or {})
-            holder["rule"] = gr.pop(gid, None)
+            holder["rule"] = limits.decode_rule(gr.pop(gid, None))
             doc["group_rules"] = gr
             gb = dict(doc.get("group_blocks") or {})
             holder["block"] = gb.pop(gid, None)
@@ -419,8 +637,10 @@ def _edit_list(ctx, field: str, event: str) -> dict:
     gid = _gid(ctx)
     before = _require_group(ctx, gid)
     body = ctx.body or {}
+    from . import sa_impact
+    confirmed = sa_impact.confirmed(ctx)
     add = _people(body.get("add"), "add")
-    remove = _people(body.get("remove"), "remove")
+    remove = _people(body.get("remove"), "remove", removing=True)
     if not add and not remove:
         raise ApiError("bad_request", "Provide at least one person in 'add' or 'remove'.")
 
@@ -429,25 +649,30 @@ def _edit_list(ctx, field: str, event: str) -> dict:
         if gid not in groups or not isinstance(groups.get(gid), dict):
             raise ApiError("not_found", "Group '%s' does not exist." % gid)
         g = dict(groups[gid])
-        cur = [p for p in (g.get(field) or []) if p not in set(remove)]
+        listed = listed_members(g) if field == "members" else (g.get(field) or [])
+        cur = [p for p in listed if p not in set(remove)]
         for p in add:
             if p not in cur:
                 cur.append(p)
         if len(cur) > MAX_MEMBERS:
             raise ApiError("bad_request", "A group supports at most %d entries in '%s'." % (MAX_MEMBERS, field))
-        g[field] = sorted(cur)
+        if field == "members":
+            g.update(split_members(cur))
+        else:
+            g[field] = sorted(cur)
         g.update(updated_at=now_iso(), updated_by=ctx.caller.id)
         groups[gid] = g
         doc["groups"] = groups
         return g
 
     after = ctx.store.mutate(GROUPS_DOC, save)
+    unconfirmed = _sync_confirmations(ctx, gid, before, after, confirmed=confirmed)
     enforcement = _after_membership_change(ctx, gid, before, after)
     added = sorted(set(effective_members(after)) - set(effective_members(before)))
     removed = sorted(set(effective_members(before)) - set(effective_members(after)))
     audit.write_audit(ctx, event, target="group:" + gid,
                       details={"add": add, "remove": remove, "effective_added": added, "effective_removed": removed,
-                               "enforcement": enforcement})
+                               "enforcement": enforcement, "unconfirmed_service_accounts": unconfirmed})
     if added or removed:
         webhooks.dispatch_event(ctx, "group.membership_changed", {
             "group": gid, "added": added, "removed": removed, "trigger": field, "actor": ctx.caller.id})
@@ -456,11 +681,13 @@ def _edit_list(ctx, field: str, event: str) -> dict:
     return out
 
 
+@sa_exposure.asks_first()
 def update_members(ctx) -> dict:
     """POST /v1/groups/{group_id}/members {add?: [...], remove?: [...]}"""
     return _edit_list(ctx, "members", "group.members.updated")
 
 
+@sa_exposure.asks_first()
 def update_exclusions(ctx) -> dict:
     """POST /v1/groups/{group_id}/exclusions {add?: [...], remove?: [...]}: people the group policy never applies to."""
     return _edit_list(ctx, "excluded", "group.exclusions.updated")
@@ -482,8 +709,9 @@ def get_user_groups(ctx) -> dict:
     for gid in mem.get(email, []):
         g = groups[gid]
         rows.append({"id": gid, "name": g.get("name") or gid, "priority": int(g.get("priority", DEFAULT_PRIORITY)),
-                     "via": "member" if email in (g.get("members") or []) else "google_group",
-                     "cap_rule": (raw_doc.get("group_rules") or {}).get(gid),
+                     "via": "member" if email in listed_members(g) else "google_group",
+                     "cap_rule": _rule_out(stored_rule(raw_doc, gid),
+                                           caps_svc.effective_policy(ctx).get("enforcement_mode")),
                      "block": (raw_doc.get("group_blocks") or {}).get(gid)})
     excluded_from = sorted(gid for gid, g in groups.items() if email in (g.get("excluded") or []))
     now = utcnow()
@@ -510,6 +738,7 @@ def get_user_groups(ctx) -> dict:
         "compared_to_default": src_meta["compared_to_default"],
         "effective_model_rule_source": m_source,
         "effective_model_rule": m_rule,
+        "protected": bool(protection.of_state(state).reason(email)),
         "shared_pools": sorted(g for g in state.get("_group_pools") or {} if email in
                                (state.get("_group_members") or {}).get(g, [])),
     }
@@ -857,17 +1086,18 @@ def _group_scoped_projects(doc: dict, gids) -> set[str]:
 def _has_enforced_policy(ctx, gid: str) -> bool:
     from . import caps as caps_svc
     doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    rule = (doc.get("group_rules") or {}).get(gid) or {}
+    rule = stored_rule(doc, gid) or {}
     return gid in (doc.get("group_blocks") or {}) or rule.get("type") in ("block", "allow") or is_shared_pool(rule)
 
 
 def _reconcile(ctx, doc: dict, group_restores: dict, *, deny_client=None,
-               extra_projects: set[str] | None = None) -> dict | None:
+               extra_projects: set[str] | None = None, lifted=()) -> dict | None:
     from . import caps as caps_svc
     policy = caps_svc.effective_policy(ctx)
     try:
         return caps_svc._reconcile_direct_change(ctx, policy, doc, deny_client=deny_client,  # pylint: disable=protected-access
-                                                 group_restores=group_restores, extra_projects=extra_projects)
+                                                 group_restores=group_restores, extra_projects=extra_projects,
+                                                 force_unblock=list(lifted) or None)
     except GcpError as err:
         return {"applied": False, "error": err.kind}
 
@@ -876,6 +1106,8 @@ def _reconcile_limit_change(ctx, trigger: str, *, deny_client=None) -> dict | No
     """In `auto` mode, immediately reconciles group limit / priority changes (suspending newly over-cap members
     and restoring members whose effective cap was raised or removed). Must be called OUTSIDE caps._WRITE_LOCK."""
     from . import caps as caps_svc
+    if getattr(ctx, "simulation", False):
+        return None
     policy = caps_svc.effective_policy(ctx)
     if (policy.get("enforcement_mode") or "manual") != "auto":
         # manual mode never auto-suspends, but a removed / raised group cap must still restore its members now
@@ -894,7 +1126,7 @@ def _reconcile_limit_change(ctx, trigger: str, *, deny_client=None) -> dict | No
             "result": "aborted",
             "plan": plan,
         }
-    if not (plan.get("suspend") or plan.get("block") or plan.get("restore")):
+    if not any(plan.get(k) for k in ("suspend", "block", "restore", "extend", "narrow")):
         return None
     try:
         res = caps_svc.enforce_cycle(ctx, trigger=trigger, dry_run=False, deny_client=deny_client,
@@ -920,7 +1152,7 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
     rel_gids = {gid} | {g for p in affected for g in mem.get(p, [])}
     doc_cur, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     gblocks = doc_cur.get("group_blocks") or {}
-    grules = doc_cur.get("group_rules") or {}
+    grules = {g: limits.decode_rule(r) for g, r in (doc_cur.get("group_rules") or {}).items()}
     susps = doc_cur.get("suspensions") or {}
     has_direct = any(
         (g in gblocks or (grules.get(g) or {}).get("type") in ("block", "allow") or is_shared_pool(grules.get(g)))
@@ -963,8 +1195,9 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
     return direct_res
 
 
+@sa_exposure.asks_first()
 def block_group(ctx, *, deny_client=None) -> dict:
-    """POST /v1/groups/{group_id}/block {services?, projects?, reason?, until?}"""
+    """POST /v1/groups/{group_id}/block {services?, projects?, reason?, until?, service_account_action?}"""
     from . import caps as caps_svc
     gid = _gid(ctx)
     g = _require_group(ctx, gid)
@@ -976,8 +1209,12 @@ def block_group(ctx, *, deny_client=None) -> dict:
     until = body.get("until") or None
     if until is not None and timeutil.parse_rfc3339(until) is None:
         raise ApiError("bad_request", "Field 'until' must be an RFC3339 timestamp.")
+    sa_action = validate_service_account_action(body)
     blk = {"group": gid, "services": services, "projects": projects, "until": until, "reason": reason,
-           "updated_at": now_iso(), "updated_by": ctx.caller.id}
+           "service_account_action": sa_action, "updated_at": now_iso(), "updated_by": ctx.caller.id}
+    if sa_action == "block":
+        blk["confirmed_service_accounts"] = confirm_for_block(
+            ctx, g, services, what="This blocks the service accounts of group '%s' on %s now" % (gid, ", ".join(services)))
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
             sec = dict(doc.get("group_blocks") or {})
@@ -991,16 +1228,67 @@ def block_group(ctx, *, deny_client=None) -> dict:
     expanded = expand_state(ctx, caps_svc._load_user_caps_state(ctx))  # pylint: disable=protected-access
     applied_to = sorted(p for p in members if (expanded["blocks"].get(p) or {}).get("source") == "group:" + gid)
     skipped = sorted(set(members) - set(applied_to))
+    accounts = service_account_view(ctx, g, blk, is_block=True)
     audit.write_audit(ctx, "group.blocked", target="group:" + gid,
                       details={"services": services, "projects": projects, "reason": reason, "until": until,
-                               "members": len(members), "enforcement": enforcement})
+                               "members": len(members), "enforcement": enforcement, **accounts})
     webhooks.dispatch_event(ctx, "group.blocked", {
         "group": gid, "services": services, "projects": projects or "all", "reason": reason, "until": until,
-        "members": applied_to, "actor": ctx.caller.id})
+        "members": applied_to, "actor": ctx.caller.id,
+        "service_accounts_not_blocked": accounts["service_accounts"]["notified"]})
     return {"object": "group_block", "group": gid, "status": "blocked", "blocked_services": services,
             "projects": projects, "scope": "projects" if projects else "all", "reason": reason or None,
             "until": until, "members_blocked": applied_to,
-            "members_not_affected": skipped, "enforcement": enforcement}
+            "members_not_affected": skipped, "service_account_action": sa_action, **accounts,
+            "enforcement": enforcement}
+
+
+def _still_blocked(ctx, members, *, fresh: bool = True) -> tuple[list[dict], bool]:
+    """Members who stay denied after a group unblock (`when: now`) or are over another limit and will be denied by the
+    next run (`when: next_run`), why, and which call would free them; and whether every member could be checked.
+
+    "Now" is what IAM denies: when the lift failed or an Enforcer Job still has to do it, the member is listed with the
+    source `unblock_pending`."""
+    from . import caps as caps_svc
+    members = set(members)
+    try:
+        payload, internal = caps_svc.compute_caps_status(ctx, fresh=fresh)
+    except (GcpError, ApiError):
+        state = caps_svc._load_user_caps_state(ctx)  # pylint: disable=protected-access
+        known = [p for p in sorted(members) if state["blocks"].get(p) or p in state["suspensions"]
+                 or (state["rules"].get(p) or {}).get("type") == "block"]
+        return [{"email": p, "when": "now", "source": "unknown", "lift": "GET /v1/caps/users/%s" % p} for p in known], False
+    out = []
+    plan = payload["plan"]
+    coming = {em for key in ("suspend", "block", "deferred", "capacity_held", "surge_held") for em in plan.get(key) or ()}
+    for row in payload["users"]:
+        em = row["email"]
+        intended = bool(row["_desired_blocked_services"] or row["_desired_blocked_projects"])
+        now_denied = intended or bool(row["blocked_services"] or row["blocked_projects"])
+        if em not in members or not (now_denied or em in coming):
+            continue
+        if not intended and em not in coming:
+            out.append({"email": em, "when": "now", "source": "unblock_pending", "lift": "POST /v1/caps/enforce"})
+            continue
+        rule, block = row.get("rule") or {}, row.get("manual_block") or {}
+        src = str((block or (rule if rule.get("type") == "block" else {})).get("source") or "")
+        pools = [r for r in row.get("over_cap_reasons") or [] if str(r).startswith("group:")]
+        user_unblock = "POST /v1/users/%s/unblock" % em
+        if block or rule.get("type") == "block":
+            if src.startswith("group:"):
+                source, lift = src, "POST /v1/groups/%s/unblock" % src[6:]
+            else:
+                source, lift = "user_block", user_unblock
+        elif str(rule.get("source") or "").startswith("group:"):
+            source, lift = "limit of " + rule["source"], "PUT /v1/caps/groups/%s" % rule["source"][6:]
+        elif pools:
+            source, lift = "shared pool of " + pools[0], "PUT /v1/caps/groups/%s" % pools[0][6:]
+        elif rule.get("type") == "limit":
+            source, lift = "user_limit", "PUT /v1/caps/users/%s" % em
+        else:
+            source, lift = "default_limit", "PUT /v1/caps/users/%s" % em
+        out.append({"email": em, "when": "now" if now_denied else "next_run", "source": source, "lift": lift})
+    return sorted(out, key=lambda r: r["email"]), bool(internal["deny_state"].readable)
 
 
 def unblock_group(ctx, *, deny_client=None) -> dict:
@@ -1010,6 +1298,12 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
     g = _require_group(ctx, gid)
     reason = caps_text(ctx.body or {}, "reason", 200)
     holder = {"had_block": False, "had_rule_block": False, "block": None, "rule": None}
+    stored, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
+    gblock, grule = (stored.get("group_blocks") or {}).get(gid), limits.decode_rule((stored.get("group_rules") or {}).get(gid))
+    grule = grule if (grule or {}).get("type") == "block" else None
+    # Only the accounts this group's block was denying: the limits of the others are not in the way of anything.
+    held = caps_svc.hold_legacy_rules(ctx, [p for p in effective_members(g) if identity.is_service_account(p) and (
+        record_for(gblock, p, is_block=True) is not None or record_for(grule, p) is not None)])
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
             sec = dict(doc.get("group_blocks") or {})
@@ -1022,17 +1316,23 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
                 holder["had_rule_block"] = True
             doc["group_rules"] = rules
             doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)
+            # The rule of these accounts is on hold now, so what it caused ends as well. A block of the account stays.
+            holder["lifted"] = [p for p in held if p not in (doc.get("blocks") or {})]
+            for p in holder["lifted"]:
+                doc["suspensions"].pop(p, None)
             return doc
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
         extra_projects = _record_projects(holder["block"], holder["rule"])
         enforcement = _reconcile(ctx, doc, {p: {gid} for p in effective_members(g)}, deny_client=deny_client,
-                                 extra_projects=extra_projects)
+                                 extra_projects=extra_projects, lifted=holder["lifted"])
+    # This process just read and wrote the policies: that result answers who is still denied, without reading them all
+    # again (IAM allows few reads per minute). A failed write drops its entry, so that one is read live.
+    here = (enforcement or {}).get("mode") != "enforcer_job" and not (enforcement or {}).get("error")
+    details, checked = _still_blocked(ctx, effective_members(g), fresh=not here)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     if not (holder["had_block"] or holder["had_rule_block"]):
         LOG.info("group %s unblock: no active group block", gid)
-    expanded = expand_state(ctx, caps_svc._load_user_caps_state(ctx))  # pylint: disable=protected-access
-    still = sorted(p for p in effective_members(g) if expanded["blocks"].get(p) or
-                   (expanded["rules"].get(p) or {}).get("type") == "block")
+    still = [r["email"] for r in details if r["when"] == "now"]
     had = bool(holder["had_block"] or holder["had_rule_block"])
     audit.write_audit(ctx, "group.unblocked", target="group:" + gid,
                       details={"reason": reason, "members": len(effective_members(g)), "still_blocked": still,
@@ -1043,7 +1343,9 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
                                                          "members_still_blocked": still})
     return {"object": "group_unblock", "group": gid, "status": "active",
             "had_block": had,
-            "members_still_blocked": still, "reason": reason or None, "enforcement": enforcement,
+            "members_still_blocked": still, "still_blocked_details": details, "still_blocked_checked": checked,
+            "reason": reason or None, "enforcement": enforcement,
+            "rules_waiting_for_confirmation": held,
             "restore_propagation": caps_svc.restore_propagation_hint() if had else None}
 
 
@@ -1061,23 +1363,12 @@ def validate_group_rule(ctx, gid: str, body: dict) -> dict:
         raise ApiError("bad_request", "Field 'until' must be an RFC3339 timestamp.")
     rule = {"group": gid, "type": rtype, "until": until, "note": caps_text(body, "note", 200),
             "updated_at": now_iso(), "updated_by": ctx.caller.id}
+    rule["service_account_action"] = validate_service_account_action(body)
     if rtype == "limit":
-        c = caps_svc._opt_nonneg_float(body.get("cost_cap"), "cost_cap")  # pylint: disable=protected-access
-        t = caps_svc._opt_nonneg_int(body.get("token_cap"), "token_cap")  # pylint: disable=protected-access
-        r = caps_svc._opt_nonneg_int(body.get("request_cap"), "request_cap", hi=10 ** 9)  # pylint: disable=protected-access
         pool = str(body.get("pool") or "per_member").strip().lower()
         if pool not in POOLS:
             raise ApiError("bad_request", "Field 'pool' must be 'per_member' or 'shared'.")
-        scope = body.get("scope")
-        if scope is not None and scope not in caps_svc.CAP_SCOPES:
-            raise ApiError("bad_request", "Field 'scope' must be 'total' or 'per_project'.")
-        pcaps = caps_svc._validate_project_caps(ctx, body.get("project_caps"), "project_caps")  # pylint: disable=protected-access
-        if c is None and t is None and r is None and not pcaps:
-            raise ApiError("bad_request", "At least one of cost_cap, token_cap, request_cap or project_caps is "
-                                          "required for type='limit'.")
-        rule.update(cost_cap=c, token_cap=t, request_cap=r, pool=pool, scope=scope, project_caps=pcaps)
-        if "services" in body:
-            rule["services"] = caps_svc._validate_services(body["services"])  # pylint: disable=protected-access
+        rule.update(caps_svc.validate_limit_fields(ctx, body), pool=pool)
     elif rtype == "block":
         policy = caps_svc.effective_policy(ctx)
         rule["services"] = caps_svc._validate_services(body.get("services"),  # pylint: disable=protected-access
@@ -1090,7 +1381,7 @@ def _pool_rows(payload: dict) -> dict:
     return {p["group"]: p for p in payload.get("group_pools") or []}
 
 
-def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
+def _group_cap_view(ctx, gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
     from . import pricing as pricing_svc
     members = set(effective_members(g))
     rows = [u for u in payload["users"] if u["email"] in members]
@@ -1101,7 +1392,8 @@ def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
               "total_tokens": sum(u["usage"]["total_tokens"] for u in rows),
               "estimated_cost": round(sum(cost_vals), 6) if cost_vals else (0.0 if not rows else None)}
     pool = _pool_rows(payload).get(gid)
-    rule = (raw_doc.get("group_rules") or {}).get(gid)
+    rule = stored_rule(raw_doc, gid)
+    block = (raw_doc.get("group_blocks") or {}).get(gid)
     excl_inc = bool((payload.get("policy") or {}).get("exclude_included_quota", False))
     qb = pricing_svc.merge_quota_breakdowns(
         [u["quota_breakdown"] for u in rows if isinstance(u.get("quota_breakdown"), dict)],
@@ -1112,8 +1404,10 @@ def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
         "group": gid,
         "name": g.get("name") or gid,
         "priority": int(g.get("priority", DEFAULT_PRIORITY)),
-        "rule": rule,
-        "block": (raw_doc.get("group_blocks") or {}).get(gid),
+        "rule": _rule_out(rule, (payload.get("policy") or {}).get("enforcement_mode")),
+        "block": (dict(block, service_account_action=block.get("service_account_action") or "notify")
+                  if isinstance(block, dict) else block),
+        **service_account_view(ctx, g, rule if rule is not None else block, is_block=rule is None),
         "pool": (rule or {}).get("pool") if (rule or {}).get("type") == "limit" else None,
         "member_count": len(members),
         "member_status": counts,
@@ -1124,9 +1418,14 @@ def _group_cap_view(gid: str, g: dict, payload: dict, raw_doc: dict) -> dict:
         "utilization_pct": pool["utilization_pct"] if pool else None,
         "over_cap": pool["over_cap"] if pool else None,
         "over_projects": pool["over_projects"] if pool else [],
+        "on_limit": pool["on_limit"] if pool else None,
+        "service_caps": pool["service_caps"] if pool else [],
+        "pool_service_accounts": pool["service_accounts"] if pool else None,
         "members": [{"email": u["email"], "status": u["status"], "rule_source": u.get("rule_source"),
                      "effective_source": u.get("effective_source"),
                      "compared_to_default": u.get("compared_to_default"),
+                     "principal_type": u.get("principal_type"), "protected": bool(u.get("protected")),
+                     "on_limit": u.get("on_limit"),
                      "utilization_pct": u.get("utilization_pct"), "estimated_cost": u["usage"]["estimated_cost"]}
                     for u in rows],
         "period": payload["period"],
@@ -1139,7 +1438,7 @@ def list_group_caps(ctx) -> dict:
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     payload, _ = caps_svc.compute_caps_status(ctx, fresh=fresh)
     raw_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    rows = [_group_cap_view(gid, g, payload, raw_doc) for gid, g in
+    rows = [_group_cap_view(ctx, gid, g, payload, raw_doc) for gid, g in
             sorted(load_groups(ctx).items(), key=lambda kv: (int(kv[1].get("priority", DEFAULT_PRIORITY)), kv[0]))]
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     page["period"] = payload["period"]
@@ -1154,9 +1453,10 @@ def get_group_cap(ctx) -> dict:
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     payload, _ = caps_svc.compute_caps_status(ctx, fresh=fresh)
     raw_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    return _group_cap_view(gid, g, payload, raw_doc)
+    return _group_cap_view(ctx, gid, g, payload, raw_doc)
 
 
+@sa_exposure.asks_first()
 def put_group_cap(ctx) -> dict:
     """PUT /v1/caps/groups/{group_id}"""
     from . import caps as caps_svc
@@ -1172,13 +1472,21 @@ def put_group_cap(ctx) -> dict:
     if not isinstance(reconcile, bool):
         raise ApiError("bad_request", "Field 'reconcile' must be a boolean.")
     rule = validate_group_rule(ctx, gid, body)
+    policy = caps_svc.effective_policy(ctx)
+    if rule["service_account_action"] == "block" and limits.can_block(rule):
+        services = limits.rule_services(rule, policy.get("default_block_services"))
+        rule["confirmed_service_accounts"] = confirm_for_block(
+            ctx, g, services, what="This group rule can block the service accounts of group '%s' on %s"
+            % (gid, ", ".join(services)))
+    if limits.uses_new_fields(rule):
+        protection.require_enforcer(ctx, "This rule uses per-rule actions or services")
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         prev = {}
 
         def save(doc):
             sec = dict(doc.get("group_rules") or {})
-            prev["rule"] = sec.get(gid)
-            sec[gid] = rule
+            prev["rule"] = limits.decode_rule(sec.get(gid))
+            sec[gid] = limits.encode_rule(rule)
             doc["group_rules"] = sec
             return doc
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
@@ -1193,9 +1501,11 @@ def put_group_cap(ctx) -> dict:
         if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
             enforcement = lim_enf
     audit.write_audit(ctx, "caps.group.updated", target="group:" + gid, details={"type": rule["type"], "rule": rule})
-    return {"object": "group_cap_rule", "group": gid, "rule": rule, "enforcement": enforcement}
+    return {"object": "group_cap_rule", "group": gid, "rule": _rule_out(rule, policy.get("enforcement_mode")),
+            **service_account_view(ctx, g, rule), "enforcement": enforcement}
 
 
+@sa_exposure.asks_first()
 def delete_group_cap(ctx) -> dict:
     """DELETE /v1/caps/groups/{group_id}: members fall back to their own rule or the global policy."""
     from . import caps as caps_svc
@@ -1208,7 +1518,7 @@ def delete_group_cap(ctx) -> dict:
 
         def remove(doc):
             sec = dict(doc.get("group_rules") or {})
-            holder["rule"] = sec.pop(gid, None)
+            holder["rule"] = limits.decode_rule(sec.pop(gid, None))
             doc["group_rules"] = sec
             doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)
             return doc
@@ -1227,15 +1537,78 @@ def delete_group_cap(ctx) -> dict:
     return {"object": "group_cap_rule", "group": gid, "deleted": True, "enforcement": enforcement}
 
 
-def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estimate_cost) -> dict[str, dict]:
+class _PoolUsage:
+    def __init__(self, ok: bool, users: dict):
+        self.ok, self.users = ok, users
+
+
+def rule_metered_services(state: dict) -> set[str]:
+    """Services measured by some active rule (`metered_services`, `service_caps`), whatever the global list says."""
+    out: set[str] = set()
+    for rule in list((state.get("rules") or {}).values()) + list((state.get("_group_rules_all") or {}).values()):
+        out |= limits.rule_metered(rule)
+    return out
+
+
+def _pool_checks(gid: str, rule: dict, members: list[str], pricing, policy: dict, estimate_cost, metering) -> list:
+    from . import usage as usage_svc
+    pooled = usage_svc.UsageResult("pool")
+    for person in members:
+        one = usage_svc.UsageResult("member")
+        one.users[gid] = metering.full_record(person)
+        pooled.merge(one)
+    record = pooled.users.get(gid) or usage_svc.slice_user(None, ())
+    eff = limits.merge_chain([("pool:" + gid, rule)], defaults={}, default_action=None, default_scope="total",
+                             project_defaults={})
+    checks = limits.build_checks(eff, set(record.get("by_project") or {}) - {"unknown"}, {},
+                                 mode=policy.get("enforcement_mode") or "manual", metered=metering.metered,
+                                 default_services=policy.get("default_block_services"))
+    limits.run_checks(checks, record, slice_user=usage_svc.slice_user, cost_of=lambda r: estimate_cost(r, pricing)[0])
+    for c in checks:
+        if not metering.ok(c.metered):
+            c.value = c.over = None
+    return checks
+
+
+def pool_checks_for(pool: dict, email: str, mode: str) -> list:
+    """The pool's checks as they apply to one member. A service account is denied only where it was confirmed."""
+    if not identity.is_service_account(email):
+        return list(pool["checks"])
+    rec = record_for(pool["rule"], email)
+    if rec is None:
+        return []
+    out = []
+    for c in pool["checks"]:
+        services = c.services
+        action = limits.weaker(c.action, rec.get("_max_action"))
+        if rec.get("_confirmed_services") is not None:
+            services = services & frozenset(rec["_confirmed_services"])
+            if not services:
+                action, services = limits.weaker(action, "notify"), c.services
+        out.append(dataclasses.replace(c, action=action, services=services))
+    return out
+
+
+def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estimate_cost,
+                metering=None) -> dict[str, dict]:
     """Evaluates every shared-pool group cap against the pooled usage of its effective members."""
+    if metering is None:
+        from . import caps as caps_svc
+        metering = caps_svc.Metering(policy.get("metered_surfaces") or config.VALID_SERVICES, usage_res)
+    all_usage = usage_res
     out: dict[str, dict] = {}
     pools = state.get("_group_pools") or {}
     members_map = state.get("_group_members") or {}
     currency = pricing.currency
     for gid, rule in pools.items():
         members = members_map.get(gid) or []
-        recs = [usage_res.users.get(p) for p in members if usage_res.users.get(p)]
+        own_metering = rule.get("metered_services")
+        if own_metering is not None:
+            usage_res = _PoolUsage(metering.ok(own_metering), {p: metering.record(p, own_metering) for p in members})
+            recs = [r for r in usage_res.users.values() if int(r.get("requests") or 0)]
+        else:
+            usage_res = all_usage
+            recs = [usage_res.users.get(p) for p in members if usage_res.users.get(p)]
         tokens = sum(int(r.get("total_tokens") or 0) for r in recs)
         requests = sum(int(r.get("requests") or 0) for r in recs)
         costs = [estimate_cost(r, pricing)[0] for r in recs] if usage_res.ok else []
@@ -1280,8 +1653,24 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
                                  "estimated_cost": p_cost, "over_cap": p_over, "over_cap_reasons": p_reasons,
                                  "utilization_pct": round(p_ratio * 100.0, 2) if p_ratio is not None else None,
                                  "limit": lim})
+        checks = _pool_checks(gid, rule, members, pricing, policy, estimate_cost, metering)
+        service_checks = [c for c in checks if c.service is not None]
+        ratios += [c.ratio for c in service_checks if c.ratio is not None]
         util = round(max(ratios) * 100.0, 2) if ratios else None
+        accounts = [p for p in members if identity.is_service_account(p)]
+        acc_recs = [usage_res.users[p] for p in accounts if usage_res.users.get(p)]
+        acc_costs = [estimate_cost(r, pricing)[0] for r in acc_recs] if usage_res.ok else []
         out[gid] = {
+            "rule": rule,
+            "checks": checks,
+            "uses_new_fields": limits.uses_new_fields(rule) or any(e.get("on_limit") for e in limits.rule_entries(rule)),
+            "on_limit": limits.strongest(c.action for c in checks),
+            "service_caps": [dict(c.view(), over_cap=c.over) for c in service_checks],
+            # Service accounts whose usage counts in this pool (treatment notify or block), shown separately.
+            "service_accounts": {
+                "members": accounts, "requests": sum(int(r.get("requests") or 0) for r in acc_recs),
+                "total_tokens": sum(int(r.get("total_tokens") or 0) for r in acc_recs),
+                "estimated_cost": round(sum(c for c in acc_costs if c is not None), 6) if usage_res.ok else None},
             "group": gid,
             "members": list(members),
             "member_count": len(members),
@@ -1292,7 +1681,8 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
             "remaining": {"cost": round(max(0.0, c_cap - cost), 6) if (c_cap and cost is not None and scope == "total") else None,
                           "tokens": max(0, t_cap - tokens) if (t_cap and scope == "total") else None,
                           "requests": max(0, r_cap - requests) if (r_cap and scope == "total") else None},
-            "over_cap": (bool(over_t) or bool(over_projects)) if usage_res.ok else None,
+            "over_cap": (bool(over_t) or bool(over_projects) or any(c.over for c in service_checks))
+                        if usage_res.ok else None,
             "over_all": bool(over_t),
             "over_cap_reasons": reasons,
             "over_projects": over_projects,
@@ -1335,7 +1725,9 @@ def put_group_model_rule(ctx) -> dict:
             cleanup = user_model_rules.release_model_policy_blocks(ctx, emails=members)
     audit.write_audit(ctx, "group_model_rule.updated", target="group:" + gid,
                       details=dict(rule, released_blocks=(cleanup or {}).get("released") or []))
-    out = {"object": "model_rule", "scope": "group", "group": gid, "rule": rule}
+    # A group model rule never blocks a service account: it is recorded and notified (user_model_rules.effective_rule).
+    out = {"object": "model_rule", "scope": "group", "group": gid, "rule": rule,
+           "service_accounts_notify_only": [m for m in effective_members(g) if identity.is_service_account(m)]}
     if cleanup and cleanup.get("released"):
         out["released_blocks"] = cleanup["released"]
         out["enforcement"] = cleanup["enforcement"]

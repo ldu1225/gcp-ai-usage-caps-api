@@ -116,6 +116,10 @@ DEFAULTS = {
         "exclude_included_quota": False,
         "vertex_logging_endpoint": "https://aiplatform.googleapis.com/v1beta1",
         "cap_scope": "total",
+        # Default caps on service accounts: explicit_only = alert only, inherit = same as for people.
+        "service_account_caps": "explicit_only",
+        # Also deny creating batch prediction jobs to whoever is blocked on Gemini Platform. New installs: on.
+        "block_batch_prediction": False,
         "project_defaults": {},
         "metered_surfaces": list(VALID_SERVICES),
         "audit_log_name": "gcp-ai-usage-caps-audit",
@@ -184,7 +188,7 @@ DEFAULTS = {
         "runtime_service_account": "",
         "enforcer_service_account": "",
         # Opt-in: treat service accounts as policy subjects (usage, caps, rules, IAM Deny). The hub's own runtime and
-        # enforcer service accounts are always protected.
+        # enforcer service accounts, Google-managed service agents and the registered list are never denied.
         "service_account_subjects": False,
         "org_id": "",
         # Cloud Identity customer ID (e.g. C012345ab) of this deployment. Optional: when empty it is read from the
@@ -580,6 +584,12 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         ]
     if get("CAP_SCOPE") in ("total", "per_project"):
         caps["cap_scope"] = get("CAP_SCOPE")
+    if get("SERVICE_ACCOUNT_CAPS") in ("explicit_only", "inherit"):
+        caps["service_account_caps"] = get("SERVICE_ACCOUNT_CAPS")
+    elif get("SERVICE_ACCOUNT_CAPS"):
+        LOG.warning("Ignoring invalid SERVICE_ACCOUNT_CAPS (expected explicit_only or inherit)")
+    if get("BLOCK_BATCH_PREDICTION"):
+        caps["block_batch_prediction"] = _parse_bool(get("BLOCK_BATCH_PREDICTION"))
     if get("VERTEX_USER_HEADER_LABEL"):
         caps["vertex_user_header_label"] = re.sub(r"[^a-z0-9_\-]", "", get("VERTEX_USER_HEADER_LABEL").lower())[:40] or "user"
     if get("VERTEX_LOGGING_ENDPOINT"):

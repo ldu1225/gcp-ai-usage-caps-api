@@ -40,6 +40,8 @@ def reset_warning_throttle() -> None:
 
 def write_audit(ctx, action: str, *, target: str | None = None, details: dict | None = None) -> bool:
     """Writes a structured audit entry to Cloud Logging (best-effort) and the store ring buffer."""
+    if getattr(ctx, "simulation", False):
+        return False        # a preview changes nothing, so there is nothing to record
     ts = now_iso()
     actor = getattr(getattr(ctx, "caller", None), "id", None) or "system"
     auth_type = getattr(getattr(ctx, "caller", None), "auth_type", None) or "internal"

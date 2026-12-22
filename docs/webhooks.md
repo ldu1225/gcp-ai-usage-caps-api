@@ -110,6 +110,7 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 | `readiness.degraded` | 예 — `notify_once` | `readiness.degraded\|<overall>\|<UTC 날짜>` — 상태(`blocked`/`ready_with_warnings`)별 하루 1회 (프로젝트 구분 없음) |
 | `model.first_seen` | 예 — 카탈로그 원장 | 모델 ID별 **최초 1회**(상태 문서 `model_catalog.observed`에 없을 때만). 한 번에 최대 50건 |
 | `group.cap_threshold_reached`, `group.cap_exceeded` | 예 — `notify_once` | `<group_id>\|<기간 시작 또는 all>\|<임계값 %>` — 그룹·기간·임계값별 1회 |
+| `usage.unmetered_requests` | 예 — `notify_once` | `<사용자 이메일>\|<기간 시작 또는 all>` — 사람·기간별 1회 |
 | `wtu.pool_threshold_reached` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>\|<임계값 %>` — 풀 윈도·임계값별 1회 |
 | `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>` — 풀 윈도별 1회 |
 | `model.catalog_changed` | 부분 — 변경이 있을 때만 | Model Garden 동기화 결과에 `added`/`delisted`가 있을 때 1회(최초 동기화는 발송 안 함) |
@@ -129,6 +130,9 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 |---|---|---|---|
 | `cap.threshold_reached` | 사용자 사용률이 임계값(< 100%) 이상 | `caps.enforce_cycle`, `usage_events.handle_usage_event` → `webhooks.notify_threshold_once` | 발송 |
 | `cap.exceeded` | 사용률이 100% 이상인 임계값 도달 | 위와 동일 | 발송 |
+| `usage.unmetered_requests` | 한도가 있는 사용자나 서비스 계정에 토큰이 기록되지 않은 호출이 있음. 금액이 최솟값이라는 뜻 | `caps.enforce_cycle` | 발송 |
+| `protected_service_account.registered` | 서비스 계정을 보호 목록에 등록하거나 메모를 바꿈 | `protection.put_protected` | 발송 |
+| `protected_service_account.removed` | 보호 목록에서 해제. `active_records`는 다시 적용되는 기록 | `protection.delete_protected` | 발송 |
 | `user.blocked` | 수동 차단, 자동 캡 정지, 모델 규칙 위반 차단 | `caps.block_user`, `caps.enforce_cycle`, `user_model_rules.apply_violations` | 발송 |
 | `user.unblocked` | 수동 해제, 기간 리셋 자동 복구 | `caps.unblock_user`, `caps.enforce_cycle` | 발송 |
 | `project_cap.enforced` | 프로젝트 지출 캡(Billing Budget `spendCap.outputState`)이 `ENFORCED`인 동안, 거버넌스 주기마다 확인 — 프로젝트별 하루 1회. `SPEND_CAPS_ENABLED=true`일 때만 | `governance_cycle.notify_enforced_project_caps` | 발송 |
@@ -536,7 +540,7 @@ Model Garden 동기화(카탈로그 TTL 만료 또는 `POST /v1/models/sync`)에
 }
 ```
 
-- 그룹 해제는 **그 그룹 때문에만** 존재하던 차단·정지를 제거합니다. `members_still_blocked`의 멤버는 개인 수동 차단, 차단 규칙, 다른 그룹의 차단 등으로 여전히 차단 상태입니다(개인 차단은 `POST /v1/users/{email}/unblock`).
+- 그룹 해제는 **그 그룹 때문에만** 존재하던 차단·정지를 제거합니다. `members_still_blocked`의 멤버는 개인 수동 차단, 차단 규칙, 다른 그룹의 차단 등으로 여전히 차단 상태입니다(개인 차단은 `POST /v1/users/{email}/unblock`). IAM 변경이 실패했거나 Enforcer Job이 아직 처리하지 않은 멤버도 들어 있으며, 이 멤버는 다음 실행에서 풀립니다.
 
 ### 6.17 `group.membership_changed`
 

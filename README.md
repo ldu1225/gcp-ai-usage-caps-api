@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.8.2" src="https://img.shields.io/badge/API-1.8.2-1A73E8">
+  <img alt="API 1.9.0" src="https://img.shields.io/badge/API-1.9.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -386,12 +386,23 @@ def generate(user_email: str, prompt: str) -> dict:
 
 * **개인 Google 계정 ADC 호출 (개발자 로컬·노트북·CLI)**: 포털이나 게이트웨이 없이도 한도 초과 시 IAM Deny v2가 **해당 직원 계정만 `HTTP 403`으로 직접 차단**합니다.
 * **사내 포털(공유 SA 1개) 호출**: 포털이 `x-goog-agent-platform-observability-label-user` 헤더만 보내면 Caps API가 직원별 비용 계산·한도 판정·`user.suspended` Webhook 발송까지 수행합니다. IAM은 백엔드 SA만 식별하므로, 포털이 Webhook을 수신하거나 `GET /v1/users/{email}` 상태를 확인해 해당 직원 요청만 거절하면 개인별 차단까지 완성됩니다(프로젝트 전체 월간 하드캡은 별도로 IAM Deny v2가 직접 `403` 차단).
-* **AI Studio / API Key 우회 방지 (엔터프라이즈 권장)**: 직원이 AI Studio(`generativelanguage.googleapis.com`)나 API Key로 거버넌스를 우회하지 못하도록 조직 정책 **`constraints/gcp.restrictServiceUsage`**로 관리 프로젝트에서 `generativelanguage.googleapis.com`(및 불필요한 `apikeys.googleapis.com`)을 차단하고 **`aiplatform.googleapis.com` + OAuth/ADC**만 허용하면 전사 호출의 100% 가시화·차단을 달성할 수 있습니다.
+* **AI Studio / API Key 우회 방지 (엔터프라이즈 권장)**: 직원이 AI Studio(`generativelanguage.googleapis.com`)나 API Key로 거버넌스를 우회하지 못하도록 조직 정책 **`constraints/gcp.restrictServiceUsage`**로 관리 프로젝트에서 `generativelanguage.googleapis.com`(및 불필요한 `apikeys.googleapis.com`)을 차단하고 **`aiplatform.googleapis.com` + OAuth/ADC**만 허용하면 회사의 호출이 이 API가 다루는 경로로 모입니다. 그 경로에서 측정하고 막을 수 있는 범위는 7.6에 있습니다.
 
 ### 7.5 GCP 추론 로그(`inference_request`) 지원 메서드 범위
 
 * **토큰·비용 정밀 집계 지원**: Gemini `generateContent` / `streamGenerateContent` (이미지 출력 포함), Anthropic Claude `rawPredict` / `streamRawPredict` (On-Demand, Flex, Priority, Provisioned Throughput 모두 지원).
-* **GCP 자체 미기록 메서드**: OpenAI 호환 `chatCompletions`, `embedContent`, `predict`(Imagen 등), 배치·파인튜닝 모델·커스텀 컨테이너는 Google Cloud가 `inference_request` 로그를 생성하지 않습니다(Data Access 감사 로그 활성화 시 요청 수 `requests_only`로 추적).
+* **GCP 자체 미기록 메서드**: OpenAI 호환 `chatCompletions`, `embedContent`, `predict`(Imagen 등), 파인튜닝 모델, 커스텀 컨테이너는 Google Cloud가 `inference_request` 로그를 생성하지 않습니다(Data Access 감사 로그를 켜면 요청 수를 `requests_only`로 추적). 배치 예측은 두 로그 어디에도 남지 않습니다.
+
+### 7.6 측정하는 것과 막을 수 있는 것
+
+| 호출 | 금액 측정 | 차단 |
+|---|---|---|
+| Gemini `generateContent`, 스트리밍 | 됨 | 됨 |
+| OpenAI 호환 채팅, 임베딩 `predict` | 안 됨. 건수만 `unmetered_requests`로 표시 | 됨 |
+| 배치 예측 | 안 됨 | `block_batch_prediction`을 켰을 때만 |
+| 캐시 콘텐츠 생성, 튜닝 작업 생성, 평가 | 안 됨 | 안 됨 |
+
+차단된 사람도 Token Creator 권한을 가진 서비스 계정을 통해서는 계속 호출할 수 있고, 그 사용량은 서비스 계정에 기록됩니다. 전체 표와 Agent Engine 동작은 [docs/service-accounts.md](docs/service-accounts.md)에 있습니다.
 
 ## 8. 모델 거버넌스
 
@@ -533,7 +544,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 - **설치 전용 서비스 계정**: `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=SA_EMAIL`로 서비스 계정으로 실행할 수 있습니다(해당 계정에 대한 `roles/iam.serviceAccountTokenCreator` 필요). 사전 점검도 ADC가 아닌 같은 계정으로 확인하고, API 할당량은 허브로 청구되므로 서비스 계정이 다른 프로젝트에 있어도 됩니다.
 - **조직이 없는 프로젝트**: IAM Deny 차단과 조직 정책 기반 모델 거버넌스는 동작할 수 없습니다(`roles/iam.denyAdmin`, `roles/orgpolicy.policyAdmin`은 조직에서만 부여 가능하고, 해당 권한은 커스텀 역할에 넣을 수 없으며 Owner에도 없습니다). 사전 점검이 이를 알리고 설치 스크립트가 `ENFORCEMENT_BACKEND=notify_only`를 자동 선택합니다. 사용량·캡·알림·웹훅·허브 그룹은 동작하며, 차단은 기록·통지만 되고 강제되지 않습니다. Google 그룹 동기화에는 Google Workspace / Cloud Identity가 필요합니다.
 - **결제 계정**: 허브에 결제 계정이 연결되어 있어야 합니다. 없으면 사전 점검이 아무것도 만들기 전에 멈추고 정확한 `gcloud billing projects link HUB --billing-account=ID` 명령(볼 수 있는 열린 결제 계정이 하나면 그 ID 포함)을 출력합니다.
-- **서비스 계정도 캡 대상으로**: 기본값은 사람(사용자) 계정만 캡 대상입니다. 서비스 계정 호출에도 한도·차단을 걸려면 `SERVICE_ACCOUNT_SUBJECTS=true`로 설치하세요.
+- **서비스 계정**: `SERVICE_ACCOUNT_SUBJECTS=true`로 설치하면 서비스 계정도 계정별로 집계하고 한도와 알림을 겁니다. 기본 한도는 서비스 계정에 알림만 보내고, 이름을 지정해 확인한 계정만 차단합니다. 프로젝트 하드캡은 이 설정과 관계없이 그 프로젝트의 서비스 계정도 막습니다. 자세한 내용: [docs/service-accounts.md](docs/service-accounts.md)
 - 설치가 중간에 멈추면 원인을 고친 뒤 **같은 명령을 다시 실행**하면 이어서 완료됩니다. 깨끗한 git 체크아웃의 동일 커밋 이미지가 Artifact Registry에 이미 있으면 재빌드를 생략하고 재사용합니다(강제 재빌드: `--rebuild` 또는 `FORCE_REBUILD=1`).
 
 > [!WARNING]
@@ -542,7 +553,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.8.2 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.8.2/scripts/install.sh) \
+CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -575,7 +586,9 @@ terraform init && terraform apply
 | `LONG_CONTEXT_THRESHOLD_TOKENS` | `200000` | 장문 컨텍스트 티어 판정 임계값 |
 | `PROVISIONED_THROUGHPUT_COST` | `on_demand` | `on_demand` 또는 `zero` |
 | `CAP_CURRENCY` | `USD` | 캡·비용 통화(Catalog 환율로 환산) |
-| `SERVICE_ACCOUNT_SUBJECTS` | `false` | 서비스 계정도 정책 대상으로 취급(사용량 귀속·캡·규칙·IAM Deny `principal://iam.googleapis.com/projects/-/serviceAccounts/EMAIL`). 허브 런타임/집행 SA는 항상 보호 |
+| `SERVICE_ACCOUNT_SUBJECTS` | `false` | 서비스 계정을 계정별로 집계하고 한도, 규칙, 차단(`principal://iam.googleapis.com/projects/-/serviceAccounts/EMAIL`)의 대상으로 삼음. 이 API의 계정과 Google 서비스 에이전트는 차단하지 않음 |
+| `SERVICE_ACCOUNT_CAPS` | `explicit_only` | 기본 한도가 서비스 계정에 하는 일. `explicit_only`: 알림만. `inherit`: 사람처럼 차단. 저장된 정책이 우선 |
+| `BLOCK_BATCH_PREDICTION` | 새 설치 `true`, 업그레이드는 유지 | Gemini Platform 차단에 배치 예측 작업 생성도 포함. 저장된 정책이 우선 |
 
 ### 12.4 삭제
 
@@ -657,7 +670,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.8.2, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.9.0, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
@@ -677,6 +690,10 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 사용량 | GET | `/v1/usage/models` | `usage:read` 또는 `models:read` |
 | 사용량 | GET | `/v1/pricing` | `usage:read` 또는 `models:read` |
 | 캡 정책 | GET, PUT | `/v1/caps/policy` | `caps:read` / `caps:write` |
+| 정책 미리보기 | POST | `/v1/caps/policy/preview` | `caps:read` / `caps:write` |
+| 되돌리기 점검 | GET | `/v1/caps/rollback-check` | `caps:read` |
+| 보호된 서비스 계정 | GET | `/v1/caps/protected-service-accounts` | `caps:read` |
+| 보호된 서비스 계정 | PUT, DELETE | `/v1/caps/protected-service-accounts/{email}` | `caps:write` + `users:write` |
 | 사용자 캡 | GET | `/v1/caps/users` | `caps:read` |
 | 사용자 캡 | GET, PUT, DELETE | `/v1/caps/users/{email}` | `caps:read` / `caps:write` |
 | 사용자 캡 | POST | `/v1/caps/enforce` | `caps:write` |
@@ -828,6 +845,7 @@ scripts/e2e_live.sh all        # setup + 로컬 API + 검증 + 리포트(e2e-rep
 | [docs/quickstart.md](docs/quickstart.md) | 빠른 시작: 허브 고르기, 사전 준비, 설치, 내부 대시보드·고객용 콘솔·자체 포털 연결 |
 | [docs/architecture.md](docs/architecture.md) | 구성도, 데이터 흐름, 사용자 귀속, 그룹, 상태 저장소 |
 | [docs/enforcement-logic.md](docs/enforcement-logic.md) | 차단 엔진(IAM Deny v2 부착점, G1-G7, 프로젝트 한정 차단, 그룹, 복구 규칙) |
+| [docs/service-accounts.md](docs/service-accounts.md) | 서비스 계정 한도와 확인 절차, 미리보기, 측정과 차단 범위, 1.9.0 업그레이드와 되돌리기 |
 | [docs/cost-methodology.md](docs/cost-methodology.md) | 비용 산정 방식(수식, SKU 차원, 티어, 환율, override, 계산 예시) |
 | [docs/multi-project-deployment.md](docs/multi-project-deployment.md) | 허브-앤-스포크 설치, 사용자-프로젝트 N:M, 프로젝트별 캡, IAM, Terraform |
 | [docs/model-governance.md](docs/model-governance.md) | 동적 카탈로그, 모델 정책, 사용자·그룹 모델 규칙, 쿼터 API |

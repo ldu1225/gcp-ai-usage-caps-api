@@ -324,7 +324,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 ## 7. 레이트 리밋과 요청 제한
 
 - 호출자별(`key:<id>`, `oidc:<email>`) 토큰 버킷: `general` 300/분, `write` 60/분, `enforce` 20/분,
-  `usage_event` 6000/분. 초과 시 `429 rate_limited` + `Retry-After`.
+  `preview` 60/분, `usage_event` 6000/분. 초과 시 `429 rate_limited` + `Retry-After`.
 - `/v1/internal/usage-event`는 두 경우에 `429` + `Retry-After`로 Pub/Sub 재전송을 요청합니다: 집행 스로틀(30초)과,
   정지로 이어질 모델 규칙 위반이 Cloud Logging에서 아직 확인되지 않은 경우(최대 120초, §1.2).
 - 버킷은 **인스턴스 메모리**에 있으므로 실효 한도는 인스턴스 수(기본 최대 5)에 비례합니다. 엄격한 전역 제한이 필요하면

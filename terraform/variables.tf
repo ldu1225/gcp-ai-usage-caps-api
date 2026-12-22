@@ -443,5 +443,22 @@ variable "model_violation_block_scope" {
 variable "service_account_subjects" {
   type        = bool
   default     = false
-  description = "Treat service accounts as policy subjects (usage attribution from the inference log principal, caps, rules, IAM Deny). The hub runtime and enforcer service accounts are always protected."
+  description = "Treat service accounts as policy subjects (usage attribution from the inference log principal, caps, rules, IAM Deny). The hub runtime and enforcer service accounts and Google-managed service agents are never blocked."
+}
+
+variable "service_account_caps" {
+  type        = string
+  default     = "explicit_only"
+  description = "What default caps do to service accounts: explicit_only (alert only; a block needs a rule, group or manual block that names the account and was confirmed) or inherit (default caps block them like people). A value saved through PUT /v1/caps/policy wins."
+
+  validation {
+    condition     = contains(["explicit_only", "inherit"], var.service_account_caps)
+    error_message = "service_account_caps must be explicit_only or inherit."
+  }
+}
+
+variable "block_batch_prediction" {
+  type        = bool
+  default     = null
+  description = "Whether a block on Gemini Platform also denies creating batch prediction jobs (aiplatform.googleapis.com/batchPredictionJobs.create). null: on for a new installation, unchanged for an upgraded one. A value saved through PUT /v1/caps/policy wins."
 }

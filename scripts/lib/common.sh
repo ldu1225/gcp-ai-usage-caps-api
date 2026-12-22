@@ -165,6 +165,11 @@ init_defaults() {
   ENABLE_VERTEX_INFERENCE_LOGGING="${ENABLE_VERTEX_INFERENCE_LOGGING:-true}"
   VERTEX_LOGGING_ENDPOINT="${VERTEX_LOGGING_ENDPOINT:-https://aiplatform.googleapis.com/v1beta1}"
   SERVICE_ACCOUNT_SUBJECTS="${SERVICE_ACCOUNT_SUBJECTS:-}"
+  # explicit_only (default when unset): default caps only alert on service accounts. inherit: they block them.
+  SERVICE_ACCOUNT_CAPS="${SERVICE_ACCOUNT_CAPS:-}"
+  # true: a block on Gemini Platform also denies creating batch prediction jobs. deploy.sh turns it on for a new
+  # installation only; an upgrade never changes it.
+  BLOCK_BATCH_PREDICTION="${BLOCK_BATCH_PREDICTION:-}"
   # Optional runtime settings passed to Cloud Run only when set (environment or flags).
   ENFORCEMENT_BACKEND_EXPLICIT=0
   [[ -n "${ENFORCEMENT_BACKEND:-}" ]] && ENFORCEMENT_BACKEND_EXPLICIT=1
@@ -397,6 +402,11 @@ finalize_args() {
   if [[ -n "$DENY_OVERFLOW" ]]; then
     DENY_OVERFLOW="$(_norm_bool "$DENY_OVERFLOW")" || die "DENY_OVERFLOW must be true or false"
   fi
+  if [[ -n "$BLOCK_BATCH_PREDICTION" ]]; then
+    BLOCK_BATCH_PREDICTION="$(_norm_bool "$BLOCK_BATCH_PREDICTION")" || die "BLOCK_BATCH_PREDICTION must be true or false"
+  fi
+  [[ -z "$SERVICE_ACCOUNT_CAPS" || "$SERVICE_ACCOUNT_CAPS" == "explicit_only" || "$SERVICE_ACCOUNT_CAPS" == "inherit" ]] \
+    || die "SERVICE_ACCOUNT_CAPS must be explicit_only or inherit"
   [[ -z "$DENY_OVERFLOW_TAG_KEY" || "$DENY_OVERFLOW_TAG_KEY" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] \
     || die "DENY_OVERFLOW_TAG_KEY must be <org_id>/<tag_short_name>"
   [[ -z "$DENY_SHARD_PRINCIPALS" || ( "$DENY_SHARD_PRINCIPALS" =~ ^[0-9]{1,4}$ && "$DENY_SHARD_PRINCIPALS" -ge 25 && "$DENY_SHARD_PRINCIPALS" -le 2500 ) ]] \
@@ -542,6 +552,20 @@ for env in (containers[0].get("env") or []) if containers else []:
 ' 2>/dev/null || true)"
 }
 
+# state_bucket_label NAME: value of a label of the state bucket, empty when there is none or it cannot be read.
+state_bucket_label() {
+  CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HUB" --format=json \
+      </dev/null 2>/dev/null | python3 -c '
+import json, sys
+try:
+    labels = json.load(sys.stdin).get("labels")
+except Exception:
+    sys.exit(0)
+value = (labels or {}).get(sys.argv[1]) if isinstance(labels, dict) else None
+print(value if isinstance(value, str) else "")
+' "$1" 2>/dev/null || true
+}
+
 # check_existing_deployment: read-only guards for a re-run, BEFORE anything is changed (deploy.sh).
 #   1) another region: the service already runs in a different region and not in --region. A second deployment would
 #      share the state bucket and double the schedulers; stop and say how to re-run in the same region or move.
@@ -643,6 +667,7 @@ inherit_service_settings() {
   fi
   for var in WORKSPACE_TIMEZONE CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE \
              MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST SERVICE_ACCOUNT_SUBJECTS \
+             SERVICE_ACCOUNT_CAPS BLOCK_BATCH_PREDICTION \
              OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS \
              DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES \
              DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
@@ -656,8 +681,10 @@ inherit_service_settings() {
         [[ "$v" != "gcp-ai-caps-project-cap" && "$v" =~ ^gcp-ai-caps-[a-z0-9]([a-z0-9-]{0,45}[a-z0-9])?$ ]] || continue ;;
       DENY_OVERFLOW_TAG_KEY)
         [[ "$v" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] || continue ;;
-      DENY_OVERFLOW)
+      DENY_OVERFLOW|BLOCK_BATCH_PREDICTION)
         v="$(_norm_bool "$v")" || continue ;;
+      SERVICE_ACCOUNT_CAPS)
+        [[ "$v" == "explicit_only" || "$v" == "inherit" ]] || continue ;;
       DENY_SHARD_PRINCIPALS)
         [[ "$v" =~ ^[0-9]{1,4}$ && "$v" -ge 25 && "$v" -le 2500 ]] || continue ;;
       DENY_SHARD_BYTES)

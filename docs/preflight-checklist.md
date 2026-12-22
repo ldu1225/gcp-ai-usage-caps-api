@@ -521,6 +521,10 @@ Cloud Scheduler v1 `jobs.get`, Cloud Run v2 `services.get`/`jobs.get`.
 | `enforcement.scheduler` | H | `<service>-enforce-schedule` 작업 상태 `ENABLED` | `pass` / `warn`(일시중지 등) / `info`(미배포 → 실시간/수동 집행만) / `skip` | — |
 | `enforcement.cloudrun.service` | H | Cloud Run 서비스 URI·인그레스·`invokerIamDisabled` | `pass` / `info` / `skip` | — |
 | `enforcement.cloudrun.job` | H | `<service>-enforcer` Job | `pass` / `info` / `skip` | — |
+| `enforcement.batch_prediction` | X (배포된 서비스에서만) | `block_batch_prediction` 설정과 모든 관리 정책에 반영됐는지 | `pass` / `warn`(꺼짐 또는 일부만 반영) / `info`(다음 실행이 확인) / `skip` | — |
+| `enforcement.enforcer_version` | X (배포된 서비스에서만) | Enforcer Job이 1.9.0 이상으로 실행된 적이 있는지 | `warn`(실행 전이거나 이전 버전) | — |
+| `enforcement.service_account_caps` | X (배포된 서비스에서만) | 기본 한도가 서비스 계정을 막는 설정인지 | `pass` / `warn`(`inherit`) / `info`(서비스 계정을 집계하지 않음) | — |
+| `enforcement.unconfirmed_service_account_rules` | X (배포된 서비스에서만) | 업그레이드 뒤 확인을 기다리는 서비스 계정 규칙 | `warn`(있을 때만) | — |
 
 > [!IMPORTANT]
 > IAM v2(deny 정책) 읽기는 **quota 프로젝트당 분당 5회**로 매우 낮습니다. 사전 점검은 실행당 최대 4회

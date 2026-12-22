@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.8.2
+  version: 1.9.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -128,6 +128,14 @@ paths:
                       deny_attachment: { type: string }
                       last_run: { type: ["object", "null"] }
                   spend_caps_enabled: { type: boolean, description: "Whether optional Cloud Billing spend-cap sync is enabled (included when authenticated)" }
+                  capabilities:
+                    type: array
+                    items: { type: string }
+                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. 1.9.0: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests"
+                  service_account_subjects: { type: boolean, description: "Whether service accounts are metered and can have limits (SERVICE_ACCOUNT_SUBJECTS)" }
+                  service_account_caps: { type: string, enum: [explicit_only, inherit] }
+                  enforcer: { $ref: "#/components/schemas/EnforcerStatus" }
+                  batch_prediction_block: { $ref: "#/components/schemas/BatchPredictionBlock" }
 
   /v1/openapi.yaml:
     get:
@@ -535,7 +543,13 @@ paths:
     put:
       tags: [Spend Caps]
       summary: Update global default spend cap policy
-      description: Requires scope `caps:write`.
+      description: |
+        Requires scope `caps:write`. 409 codes:
+        - `policy_revision_mismatch`: `if_policy_revision` was sent and the policy changed since it was read.
+        - `enforcer_not_ready`: the Enforcer Job is older than this API or has not run yet, and the change could make it
+          suspend service accounts (or adds the batch prediction permission).
+        - `service_account_confirmation_required`: the change can block service accounts. Repeat it with
+          `confirm_service_account_impact: true`.
       requestBody:
         required: true
         content:
@@ -547,6 +561,139 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CapPolicy" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/caps/policy/preview:
+    post:
+      tags: [Spend Caps]
+      summary: Preview what a policy, rule, block or project cap change would do
+      description: |
+        Requires scope `caps:read` or `caps:write`. Saves nothing and changes nothing in Google Cloud. The body is a
+        `CapPolicyUpdate`, optionally with `change` for a rule, block or project cap (alone or together with policy
+        fields). The change is applied to an in-memory copy and the enforcement code itself is run on it.
+
+        `determinate: false` means the data is not good enough to tell what would happen; `reasons` says why. The lists
+        then hold only what could be seen. An empty list must not be shown as "nobody is affected".
+
+        In `auto` mode people in `deferred` and `held` are not in `would_suspend`: later runs can suspend them.
+
+        Previews made within 30 seconds of each other share the usage and the deny policies they read. The limit is 60
+        previews per minute and key.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: "#/components/schemas/CapPolicyUpdate" }
+                - type: object
+                  properties:
+                    change:
+                      type: object
+                      required: [target, id]
+                      properties:
+                        target: { type: string, enum: [user, group, project, user_block, group_block] }
+                        id: { type: string, description: "Email or principal, group id or project id" }
+                        method: { type: string, enum: [PUT, DELETE], default: PUT }
+                        body: { type: object, description: "Same body as the real endpoint" }
+      responses:
+        "200":
+          description: Effect of the change
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyPreview" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/caps/rollback-check:
+    get:
+      tags: [Spend Caps]
+      summary: What would go wrong if this deployment were put back to 1.8.x now
+      description: |
+        Requires scope `caps:read`. Read-only. `safe` is true only when every point was read and none is open; a point
+        that could not be read is `unknown` and makes the answer unsafe. Points: `batch_permission`,
+        `deleted_account_entries`, `protected_account_records`, `default_caps_on_service_accounts`, `project_caps_with_exempt` and, for
+        information only, `rules_that_stop_blocking`.
+      responses:
+        "200":
+          description: The result of the check
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, const: rollback_check }
+                  target: { type: string, example: "1.8.x" }
+                  safe: { type: boolean }
+                  checked_at: { type: string, format: date-time }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        status: { type: string, enum: [ok, info, unsafe, unknown] }
+                        detail: { type: string }
+                        action: { type: ["string", "null"], description: "What to do before the rollback" }
+                        affected: { type: array, items: { type: string }, description: "Service accounts, projects or groups concerned" }
+
+  /v1/caps/protected-service-accounts:
+    get:
+      tags: [Spend Caps]
+      summary: List protected service accounts
+      description: |
+        Requires scope `caps:read`. A protected service account is metered and reported but never written to a deny
+        policy: the Caps API's own identities and the accounts registered here. Google-managed service agents are
+        protected as well and are not listed one by one.
+      responses:
+        "200":
+          description: Protected service accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [list] }
+                  data: { type: array, items: { $ref: "#/components/schemas/ProtectedServiceAccount" } }
+                  total: { type: integer }
+                  max_registered: { type: integer, example: 100 }
+                  google_managed: { type: object }
+                  service_account_subjects: { type: boolean }
+                  enforcer: { $ref: "#/components/schemas/EnforcerStatus" }
+
+  /v1/caps/protected-service-accounts/{email}:
+    put:
+      tags: [Spend Caps]
+      summary: Protect a service account from every limit and block
+      description: |
+        Requires scopes `caps:write` and `users:write`. Idempotent. An existing block or suspension is lifted. The
+        account's own rules stay stored without effect (`dormant_records`). While `enforcer.ready` is false the entry is
+        stored but the Enforcer Job does not honour it yet.
+      parameters:
+        - { name: email, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { note: { type: string, maxLength: 200 } } }
+      responses:
+        "200":
+          description: The entry, plus `created`, `enforcement`, `dormant_records` and `enforcer`
+          content: { application/json: { schema: { $ref: "#/components/schemas/ProtectedServiceAccount" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Spend Caps]
+      summary: Stop protecting a registered service account
+      description: |
+        Requires scopes `caps:write` and `users:write`. Its limits and blocks apply again from the next run
+        (`active_records`). When one of them can block the account, the request needs
+        `confirm_service_account_impact`. Built-in entries return 409 `protected_builtin`.
+      parameters:
+        - { name: email, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
+      responses:
+        "200": { description: Removed }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/caps/users:
     get:
@@ -656,8 +803,18 @@ paths:
                   description: "total = one cap across all projects; per_project = the cap applies in each project"
                 project_caps:
                   type: object
-                  description: "Per-project caps for this user {project_id: {cost_cap, token_cap, request_cap}}"
-                  additionalProperties: { $ref: "#/components/schemas/CapTriplet" }
+                  description: "Per-project caps for this user {project_id: {cost_cap, token_cap, request_cap, on_limit, service_caps}}"
+                  additionalProperties: { $ref: "#/components/schemas/ProjectLimitEntry" }
+                service_caps:
+                  type: object
+                  description: "Amounts per service {service: {cost_cap, token_cap, request_cap, on_limit}}. Exceeding one denies only that service"
+                  additionalProperties: { $ref: "#/components/schemas/LimitEntry" }
+                on_limit: { $ref: "#/components/schemas/OnLimit" }
+                metered_services:
+                  type: array
+                  items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
+                  description: "Services whose usage counts for this rule (omit = metered_surfaces of the policy)"
+                confirm_service_account_impact: { type: boolean, default: false, description: "Required when the rule can block a service account" }
                 projects:
                   type: array
                   items: { type: string }
@@ -669,7 +826,9 @@ paths:
                 note: { type: string, maxLength: 200 }
       responses:
         "200":
-          description: Saved individual user cap rule
+          description: "Saved individual user cap rule. `rule.on_limit` is the action that applies; `rule.on_limit_source` says whether the rule or enforcement_mode set it"
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { description: "protected_principal, service_account_confirmation_required or enforcer_not_ready", $ref: "#/components/responses/Error" }
     delete:
       tags: [Spend Caps]
       summary: Remove individual spend cap override (revert to global policy)
@@ -679,10 +838,12 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
       responses:
         "200":
           description: Rule deleted
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/users/{email}/block:
     post:
@@ -710,18 +871,23 @@ paths:
                   description: "Block only in these managed projects (user assigned to several projects). Omit = all."
                 reason: { type: string, maxLength: 200 }
                 until: { type: ["string", "null"], format: date-time }
+                confirm_service_account_impact: { type: boolean, default: false, description: "Required to block a service account" }
       responses:
         "200":
           description: User block recorded and enforced
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UserBlockResponse" }
+        "409": { description: "protected_principal or service_account_confirmation_required", $ref: "#/components/responses/Error" }
 
   /v1/users/{email}/unblock:
     post:
       tags: [User Block / Unblock]
       summary: Immediately unblock a user on selected or all AI services
-      description: Requires scope `users:write`.
+      description: |
+        Requires scope `users:write`. Never asks for a confirmation. For a service account, a rule from before 1.9.0 is
+        put on hold (`rules_waiting_for_confirmation`) so that it cannot undo the unblock; a confirmed rule blocks
+        again at the next run while the account is over its limit, and `hint` says so.
       parameters:
         - name: email
           in: path
@@ -871,7 +1037,7 @@ paths:
       description: |
         Requires `users:write`. Membership changes are applied to IAM Deny immediately when the group carries an
         enforced policy (block, block/allow rule or shared pool): removed members are restored, new members blocked.
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       requestBody:
         required: true
         content:
@@ -880,21 +1046,23 @@ paths:
       responses:
         "200": { description: Updated group, content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
     delete:
       tags: [Groups]
       summary: Delete a group and every group policy (caps, block, model rule)
       description: Requires `users:write`. Group-derived blocks and pool suspensions are lifted for all members.
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       responses:
         "200": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}/members:
     post:
       tags: [Groups]
       summary: Add or remove explicit members
       description: Requires `users:write`. Emits `group.membership_changed`.
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       requestBody:
         required: true
         content:
@@ -903,6 +1071,7 @@ paths:
       responses:
         "200": { description: "Updated group incl. effective_added, effective_removed and enforcement" }
         "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}/exclusions:
     post:
@@ -912,7 +1081,7 @@ paths:
         Requires `users:write`. Excluded people are removed from the effective membership even if they are explicit
         members or members of the synced Google Group. Excluding a blocked or pool-suspended member restores access
         immediately (the person's own user-level blocks and caps still apply).
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       requestBody:
         required: true
         content:
@@ -920,6 +1089,7 @@ paths:
             schema: { $ref: "#/components/schemas/PeopleDelta" }
       responses:
         "200": { description: Updated group }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}/sync:
     post:
@@ -967,6 +1137,8 @@ paths:
                 projects: { type: array, items: { type: string } }
                 reason: { type: string, maxLength: 200 }
                 until: { type: ["string", "null"], format: date-time }
+                service_account_action: { $ref: "#/components/schemas/ServiceAccountAction" }
+                confirm_service_account_impact: { type: boolean, default: false }
       responses:
         "200":
           description: Group block applied
@@ -985,7 +1157,12 @@ paths:
                   until: { type: ["string", "null"], format: date-time }
                   members_blocked: { type: array, items: { type: string } }
                   members_not_affected: { type: array, items: { type: string } }
+                  service_account_action: { $ref: "#/components/schemas/ServiceAccountAction" }
+                  service_accounts: { $ref: "#/components/schemas/GroupServiceAccounts" }
+                  unconfirmed_service_accounts: { type: array, items: { type: string } }
+                  protected_skipped: { type: array, items: { type: string } }
                   enforcement: { type: object }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/groups/{group_id}/unblock:
     post:
@@ -1011,7 +1188,19 @@ paths:
                   group: { type: string }
                   status: { type: string, enum: [active] }
                   had_block: { type: boolean }
-                  members_still_blocked: { type: array, items: { type: string } }
+                  members_still_blocked: { type: array, items: { type: string }, description: "Every member who stays denied: this call lifts only the block of this group" }
+                  still_blocked_details:
+                    type: array
+                    description: Every member who is denied now (`when` now, the same as `members_still_blocked`) or will be denied by the next run because another limit is exceeded (`when` next_run)
+                    items:
+                      type: object
+                      properties:
+                        email: { type: string }
+                        when: { type: string, enum: [now, next_run] }
+                        source: { type: string, description: "user_block, user_limit, default_limit, `group:<id>` (another group's block), `limit of group:<id>`, `shared pool of group:<id>`, unblock_pending (IAM still denies the member because the lift failed or the Enforcer Job has not done it yet; the next run lifts it), unknown" }
+                        lift: { type: string, description: "The call that frees the member" }
+                  still_blocked_checked: { type: boolean, description: "false = the current state could not be read; the list then holds only what is stored" }
+                  rules_waiting_for_confirmation: { type: array, items: { type: string }, description: "Service accounts whose own rule from before 1.9.0 only alerts now, so that it cannot undo this unblock" }
                   reason: { type: ["string", "null"] }
                   enforcement: { type: ["object", "null"] }
                   restore_propagation: { $ref: "#/components/schemas/RestorePropagation" }
@@ -1096,15 +1285,16 @@ paths:
           (except user-level `allow`) is suspended in all managed projects (`scope: total`) or only in the over-cap
           projects (`scope: per_project` / `project_caps`). Each member's own cap still applies in addition.
         - `type: allow` / `type: block` - group-wide override (a user rule still wins).
-      parameters: [{ $ref: "#/components/parameters/GroupId" }]
+      parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/GroupCapRule" }
       responses:
-        "200": { description: Saved group cap rule }
+        "200": { description: "Saved group cap rule, plus what it does to the group's service accounts (service_accounts, unconfirmed_service_accounts, protected_skipped)" }
         "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
     delete:
       tags: [Groups, Spend Caps]
       summary: Remove the group spend cap (members fall back to their own rule or the global policy)
@@ -1112,9 +1302,11 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/GroupId" }
         - { name: reconcile, in: query, schema: { type: boolean, default: true }, description: "Set false to defer limit reconciliation until the next enforce cycle" }
+        - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
       responses:
         "200": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/usage/groups:
     get:
@@ -1246,12 +1438,19 @@ paths:
                   type: array
                   items: { type: string }
                   description: "Extra principals exempted from `gcp-ai-caps-project-cap` (control-plane SAs are always exempt; omitted/null preserves existing value on update, explicit [] clears)"
+                service_accounts:
+                  type: string
+                  enum: [block, exempt]
+                  default: block
+                  description: "What the hard cap does to service accounts. exempt = every service account of this deployment's organization keeps working when the cap is reached (needs ORG_ID); so do the project's Agent Engines, whichever identity they use. Service accounts of other organizations are not covered. With block, service accounts stop, and so do Agent Engines with their own service account or an agent identity; Agent Engines on the default Google service agent keep working in both cases. Omitted on update preserves the stored value"
+                confirm_service_account_impact: { type: boolean, default: false, description: "Required when the cap would stop service accounts that use the project, also when only an exception, a lift or an exemption is removed. With SERVICE_ACCOUNT_SUBJECTS=false nothing is asked; the response then carries the warning `hard_cap_stops_service_accounts`, because the service accounts of the project stop too and it is unknown which ones" }
                 reset_lift: { type: boolean, default: false, description: "Clear an active current-month lift" }
                 apply: { type: boolean, default: true }
                 dryRun: { type: boolean, default: false }
       responses:
         "200":
           description: Project spend cap saved and applied/planned
+        "409": { $ref: "#/components/responses/Error" }
         "422":
           description: Project outside the workspace scope (nothing saved)
     delete:
@@ -1448,6 +1647,9 @@ paths:
                       - group.blocked
                       - group.unblocked
                       - group.membership_changed
+                      - usage.unmetered_requests
+                      - protected_service_account.registered
+                      - protected_service_account.removed
                       - wtu.pool_threshold_reached
                       - wtu.pool_exhaustion_forecast
                       - wtu.pool_reset
@@ -1866,6 +2068,7 @@ paths:
         Introducing `on_violation: block_service` (a rule that suspends users) on a rule that is not already `block_service` also requires `users:write` (or `admin`); otherwise `403 forbidden`. This includes omitting `on_violation` on a deployment whose `models.violation_action` is `block_service`. Editing a rule that already is `block_service`, and every `notify` rule, needs only this endpoint's scope.
       parameters:
         - $ref: "#/components/parameters/Email"
+        - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelRuleInput" } } }
@@ -1873,15 +2076,18 @@ paths:
         "200": { description: Saved rule }
         "403": { description: "`on_violation: block_service` introduced without `users:write`", $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
     delete:
       tags: [Model Rules]
       summary: Remove a user's model rule
       description: Requires `models:write`.
       parameters:
         - $ref: "#/components/parameters/Email"
+        - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
       responses:
         "200": { description: Deleted }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   # ===========================================================================
   # Rate limits & quotas
@@ -2359,6 +2565,11 @@ paths:
 
 components:
   parameters:
+    ConfirmServiceAccountImpact:
+      name: confirm_service_account_impact
+      in: query
+      schema: { type: boolean, default: false }
+      description: "Confirms that service accounts may be blocked. Needed when a write lets the engine deny a service account more than before (another service, another project, a stricter project cap); without it such a write returns 409 `service_account_confirmation_required` and saves nothing. Also accepted as a field of a JSON body"
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
     Cursor: { name: cursor, in: query, schema: { type: string }, description: Opaque cursor from `next_cursor` }
     Start: { name: start, in: query, schema: { type: string, format: date } }
@@ -2396,6 +2607,7 @@ components:
                   type: { type: string }
                   code: { type: string }
                   message: { type: string }
+                  details: { type: object, description: "Present on some 409 codes: service_account_confirmation_required (see SaConfirmation) and enforcer_not_ready (`enforcer`)" }
 
   schemas:
     Warning:
@@ -2426,6 +2638,7 @@ components:
       properties:
         add: { type: array, items: { type: string } }
         remove: { type: array, items: { type: string } }
+        confirm_service_account_impact: { type: boolean, default: false, description: "Confirms that service accounts joining a service_account_action=block group may be denied. Without it they join as notify and are returned in unconfirmed_service_accounts" }
 
     Group:
       type: object
@@ -2435,7 +2648,11 @@ components:
         name: { type: string }
         description: { type: string }
         priority: { type: integer }
-        members: { type: array, items: { type: string } }
+        members: { type: array, items: { type: string }, description: "Explicit members, service accounts included. Can be written back unchanged" }
+        member_types: { type: object, additionalProperties: { type: string, enum: [user, service_account, workforce] } }
+        service_account_members: { type: array, items: { type: string } }
+        protected_members: { type: array, items: { type: string }, description: "Members no group record ever applies to" }
+        unconfirmed_service_accounts: { type: array, items: { type: string } }
         google_group: { type: ["string", "null"] }
         synced_members: { type: array, items: { type: string } }
         synced_at: { type: ["string", "null"], format: date-time }
@@ -2462,7 +2679,16 @@ components:
         scope: { type: ["string", "null"], enum: [total, per_project, null] }
         project_caps:
           type: object
-          additionalProperties: { $ref: "#/components/schemas/CapTriplet" }
+          additionalProperties: { $ref: "#/components/schemas/ProjectLimitEntry" }
+        service_caps: { type: object, additionalProperties: { $ref: "#/components/schemas/LimitEntry" }, description: "Amounts per service. Exceeding one denies only that service" }
+        on_limit: { $ref: "#/components/schemas/OnLimit" }
+        on_limit_source: { type: string, enum: [rule, enforcement_mode], readOnly: true }
+        effective_projects: { type: array, items: { type: string }, readOnly: true, description: "Only on a block rule with `confirmation_pending`: the projects where it still blocks (none = nowhere)" }
+        confirmation_pending: { type: boolean, readOnly: true, description: "Present and true on a service account rule from before 1.9.0 that only alerts until it is saved again (see `confirmation_pending` of UserCap)" }
+        metered_services: { type: array, items: { $ref: "#/components/schemas/Surface" }, description: "Services whose usage counts for this rule (omit = metered_surfaces of the policy)" }
+        service_account_action: { $ref: "#/components/schemas/ServiceAccountAction" }
+        confirm_service_account_impact: { type: boolean, default: false, writeOnly: true, description: "Required for service_account_action=block when the group has service accounts" }
+        confirmed_service_accounts: { type: object, readOnly: true, description: "Service accounts this rule may deny {email: {services, at, by}}" }
         services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
         projects: { type: ["array", "null"], items: { type: string }, description: "type=block only" }
         until: { type: ["string", "null"], format: date-time }
@@ -2501,6 +2727,12 @@ components:
         utilization_pct: { type: ["number", "null"] }
         over_cap: { type: ["boolean", "null"] }
         over_projects: { type: array, items: { type: string } }
+        on_limit: { type: ["string", "null"], enum: [notify, review, block, null], description: "Shared pool: strongest action" }
+        service_caps: { type: array, items: { type: object }, description: "Shared pool: per-service amounts with their usage" }
+        service_accounts: { $ref: "#/components/schemas/GroupServiceAccounts" }
+        unconfirmed_service_accounts: { type: array, items: { type: string }, description: "In a service_account_action=block group but not confirmed: alerted on, not blocked" }
+        protected_skipped: { type: array, items: { type: string } }
+        pool_service_accounts: { type: ["object", "null"], description: "Usage of the pool's service accounts, included in `usage`" }
         members:
           type: array
           items:
@@ -2511,6 +2743,9 @@ components:
               rule_source: { type: string }
               effective_source: { type: string, enum: [user, group, policy] }
               compared_to_default: { type: string, enum: [raised, lowered, same, exempt, blocked, mixed] }
+              principal_type: { type: string, enum: [user, service_account, workforce] }
+              protected: { type: boolean }
+              on_limit: { type: ["string", "null"], enum: [notify, review, block, null] }
               utilization_pct: { type: ["number", "null"] }
               estimated_cost: { type: ["number", "null"] }
         period: { type: object }
@@ -2578,6 +2813,171 @@ components:
           type: array
           items: { type: object }
         last_active: { type: ["string", "null"], format: date-time }
+
+    OnLimit:
+      type: string
+      enum: [notify, review, block]
+      description: |
+        What happens when the amount is reached. notify = send the threshold webhooks only; review = put the identity in
+        the review queue; block = deny. Overrides enforcement_mode in both directions, except that the notify_only
+        backend never blocks. Omitted: a person follows enforcement_mode (auto = block, manual = review), a service
+        account gets notify.
+    ServiceAccountAction:
+      type: string
+      enum: [notify, skip, block]
+      default: notify
+      description: "What a group record does to service accounts in the group. notify = alert only; skip = ignore them (their usage does not count in a shared pool either); block = deny the ones that were confirmed, alert on the others"
+    LimitEntry:
+      type: object
+      properties:
+        cost_cap: { type: ["number", "null"], minimum: 0 }
+        token_cap: { type: ["integer", "null"], minimum: 0 }
+        request_cap: { type: ["integer", "null"], minimum: 0 }
+        on_limit: { $ref: "#/components/schemas/OnLimit" }
+    ProjectLimitEntry:
+      allOf:
+        - { $ref: "#/components/schemas/LimitEntry" }
+        - type: object
+          properties:
+            service_caps:
+              type: object
+              additionalProperties: { $ref: "#/components/schemas/LimitEntry" }
+    GroupServiceAccounts:
+      type: object
+      properties:
+        blocked: { type: array, items: { type: string } }
+        notified: { type: array, items: { type: string } }
+        skipped: { type: array, items: { type: string } }
+    ProtectedServiceAccount:
+      type: object
+      properties:
+        object: { type: string, enum: [protected_service_account] }
+        email: { type: string }
+        source: { type: string, enum: [builtin, registered] }
+        reason: { type: string, enum: [caps_control_plane, google_managed_service_agent, registered] }
+        note: { type: string }
+        updated_at: { type: ["string", "null"], format: date-time }
+        updated_by: { type: ["string", "null"] }
+    EnforcerStatus:
+      type: object
+      description: "Whether the component that writes IAM understands protection and per-rule actions. The Enforcer Job is a separate deployment and can lag behind this API"
+      properties:
+        ready: { type: boolean }
+        mode: { type: string, enum: [job, in_process] }
+        version: { type: ["string", "null"] }
+        last_run_at: { type: ["string", "null"], format: date-time }
+        reason: { type: ["string", "null"], enum: [job_never_ran, job_outdated, null] }
+    BatchPredictionBlock:
+      type: object
+      description: "State of block_batch_prediction. `complete` becomes true only after a run read every managed policy back and all of them follow the setting. Turn the setting off and wait for complete=true before a rollback to 1.8.x"
+      properties:
+        setting: { type: boolean }
+        complete: { type: boolean }
+        policies_with_permission: { type: ["integer", "null"] }
+        checked_at: { type: ["string", "null"], format: date-time }
+    UnmeteredRequests:
+      type: ["object", "null"]
+      description: "Successful Gemini Platform calls without a token count (OpenAI-compatible chat, `predict`). They are in no cost, token or request count. null = the Data Access log was not readable. Batch prediction jobs are not visible here either"
+      properties:
+        total: { type: integer }
+        by_type: { type: object, additionalProperties: { type: integer } }
+        by_project: { type: object, additionalProperties: { type: integer } }
+    ExceededLimit:
+      type: object
+      properties:
+        scope: { type: string, enum: [all, project] }
+        project: { type: ["string", "null"] }
+        service: { type: ["string", "null"] }
+        dimension: { type: ["string", "null"], enum: [cost, tokens, requests, null] }
+        limit: { type: ["number", "null"] }
+        value: { type: ["number", "null"] }
+        on_limit: { $ref: "#/components/schemas/OnLimit" }
+        source: { type: ["string", "null"], description: "user, group:<id>, pool:<id>, policy, project_default" }
+    SaConfirmation:
+      type: object
+      description: "What a change would put at risk. Values that could not be read are null and telemetry is unknown"
+      properties:
+        required: { type: boolean }
+        what: { type: string }
+        service_accounts:
+          type: array
+          items:
+            type: object
+            properties:
+              email: { type: string }
+              projects: { type: array, items: { type: string } }
+              requests_24h: { type: ["integer", "null"] }
+              last_used: { type: ["string", "null"], format: date-time }
+        service_account_count: { type: integer }
+        telemetry: { type: string, enum: [ok, unknown] }
+        applies_to_future_service_accounts: { type: boolean }
+    PreviewRow:
+      type: object
+      properties:
+        email: { type: string }
+        uid: { type: string }
+        principal_type: { type: string, enum: [user, service_account, workforce] }
+        action: { type: string, enum: [cap, block, model_rule, release, none] }
+        effect: { type: string, enum: [denied_next_run, denied_later, held, review_queue, deferred] }
+        scope: { type: string, enum: [all, projects] }
+        projects: { type: array, items: { type: string }, description: "scope=all: projects used in this period; scope=projects: where it applies" }
+        services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+        added_services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+        added_operations: { type: array, items: { type: string, enum: [batch_prediction] } }
+        still_denied_services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+        cost: { type: ["number", "null"] }
+        limit: { type: ["number", "null"] }
+        currency: { type: string }
+        reasons: { type: array, items: { type: string } }
+        exceeded: { type: array, items: { $ref: "#/components/schemas/ExceededLimit" } }
+        held_reason: { type: string, enum: [capacity, surge_guard] }
+        reason: { type: string, description: "protected_skipped only: why the identity is protected" }
+        caused_by_change: { type: boolean, description: "false = the same happens without the change" }
+        amount_incomplete: { type: boolean }
+        unmetered_requests: { $ref: "#/components/schemas/UnmeteredRequests" }
+    PolicyPreview:
+      type: object
+      properties:
+        object: { type: string, enum: [policy_preview] }
+        determinate: { type: boolean }
+        reasons:
+          type: array
+          items: { type: string }
+          description: "telemetry_unavailable, telemetry_degraded, telemetry_truncated, telemetry_empty, telemetry_missing:<service>, tokens_unavailable:<service>, pricing_unavailable, pricing_incomplete, deny_state_unreadable, deny_state_stale, plan_aborted, enforcer_not_ready, model_rule_telemetry_unavailable, project_cap_telemetry_degraded, protected_list_unreadable"
+        enforcement_mode: { type: string, enum: [manual, auto] }
+        enforcement_backend: { type: string, enum: [iam_deny, notify_only] }
+        service_account_caps: { type: string, enum: [explicit_only, inherit] }
+        policy_revision: { type: string }
+        period: { type: object }
+        gates: { type: array, items: { $ref: "#/components/schemas/SafetyGate" } }
+        confirmation: { $ref: "#/components/schemas/SaConfirmation" }
+        counts: { type: object, description: "suspend, extend, restore, deferred, held, review, denied_next_run, amount_incomplete: {user, service_account, workforce}; protected_skipped, would_block_projects, caused_by_change: integer. Exact even when a list is truncated" }
+        truncated: { type: boolean }
+        would_suspend: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        would_extend: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        would_restore: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        deferred: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        held: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        review: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        protected_skipped: { type: array, items: { $ref: "#/components/schemas/PreviewRow" } }
+        amount_incomplete: { type: array, items: { $ref: "#/components/schemas/PreviewRow" }, description: "Limited identities with calls whose cost is unknown. Not safely under their limit" }
+        would_block_projects:
+          type: array
+          description: "Project hard caps the change would trip or make stricter. A hard cap blocks everybody in the project except its exceptions"
+          items:
+            type: object
+            properties:
+              project: { type: string }
+              services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+              amount: { type: ["number", "null"] }
+              currency: { type: string }
+              current_spend: { type: number }
+              service_accounts: { type: string, enum: [block, exempt] }
+              already_enforced: { type: boolean, description: "The cap blocks the project now and the change makes it stricter" }
+              added_services: { type: array, items: { $ref: "#/components/schemas/Surface" }, description: "Services the cap does not block now" }
+              stops_service_accounts: { type: boolean, description: "Service accounts were exempt and no longer are" }
+              removed_exceptions: { type: array, items: { type: string }, description: "Identities that lose their exception" }
+              caused_by_change: { type: boolean }
 
     CapTriplet:
       type: object
@@ -2651,7 +3051,19 @@ components:
       properties:
         project_id: { type: string }
         in_workspace: { type: boolean }
-        configured: { type: ["object", "null"] }
+        configured: { type: ["object", "null"], description: "Includes service_accounts: block | exempt" }
+        exempt_identities:
+          type: array
+          description: "Identities the hard cap does not stop, with their spend in the period. It counts towards the cap but is not limited by it"
+          items:
+            type: object
+            properties:
+              email: { type: string }
+              principal_type: { type: string, enum: [user, service_account, workforce] }
+              reason: { type: string, enum: [caps_control_plane, google_managed_service_agent, registered, exception, service_accounts_exempt] }
+              current_spend: { type: ["number", "null"] }
+              currency: { type: string }
+        unmetered_requests: { $ref: "#/components/schemas/UnmeteredRequests" }
         iam_deny_cap:
           type: ["object", "null"]
           description: "Billing-free log-token SKU cost + IAM Deny v2 (`gcp-ai-caps-project-cap`) enforcement status"
@@ -3016,6 +3428,16 @@ components:
         webhook_thresholds:
           type: array
           items: { type: integer }
+        service_account_caps: { type: string, enum: [explicit_only, inherit], description: "Default caps on service accounts. explicit_only (default, also when nothing is stored) = they only alert; inherit = they act as for people" }
+        block_batch_prediction: { type: boolean, description: "Also deny creating batch prediction jobs to whoever is blocked on gemini_platform. Without it a blocked caller can still run paid batch jobs" }
+        batch_prediction_block: { $ref: "#/components/schemas/BatchPredictionBlock" }
+        policy_revision: { type: string, description: "Changes with every saved policy change. Send it back as if_policy_revision" }
+        explicit_block_rules:
+          type: object
+          description: "Rules with an explicit on_limit=block. They block in manual mode too"
+          properties:
+            count: { type: integer }
+            subjects: { type: array, items: { type: string }, description: "user:<email> or group:<id>, first 100" }
         cap_scope: { type: string, enum: [total, per_project] }
         project_defaults: { type: object, additionalProperties: { $ref: "#/components/schemas/CapTriplet" } }
         metered_surfaces: { type: array, items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] } }
@@ -3045,6 +3467,10 @@ components:
     CapPolicyUpdate:
       type: object
       properties:
+        service_account_caps: { type: string, enum: [explicit_only, inherit], description: "Default caps on service accounts. explicit_only (default, also when nothing is stored) = they only alert; inherit = they act as for people" }
+        block_batch_prediction: { type: boolean, description: "Also deny creating batch prediction jobs to whoever is blocked on gemini_platform. Without it a blocked caller can still run paid batch jobs" }
+        if_policy_revision: { type: string, description: "Save only if the policy still has this revision (409 policy_revision_mismatch otherwise)" }
+        confirm_service_account_impact: { type: boolean, default: false }
         cost_cap: { type: number, minimum: 0 }
         token_cap: { type: integer, minimum: 0 }
         request_cap: { type: integer, minimum: 0 }
@@ -3169,6 +3595,24 @@ components:
         block_source:
           type: ["string", "null"]
           description: "manual, model_policy, rule, group:<id> or auto_cap"
+        principal_type: { type: string, enum: [user, service_account, workforce] }
+        protected: { type: boolean, description: "Never written to a deny policy. Usage is still reported" }
+        protected_reason: { type: ["string", "null"], enum: [caps_control_plane, google_managed_service_agent, registered, null] }
+        google_agent_suspected: { type: boolean, description: "Named like a Google service agent but not in the known list, so NOT protected" }
+        on_limit: { type: ["string", "null"], enum: [notify, review, block, null], description: "Strongest action any limit of this identity can take" }
+        limit_actions:
+          type: object
+          description: "Action and origin per amount of `limit` {cost_cap|token_cap|request_cap: {on_limit, source}}"
+          additionalProperties: { type: object }
+        metered_services: { type: array, items: { $ref: "#/components/schemas/Surface" } }
+        service_caps: { type: array, items: { type: object }, description: "Per-service amounts with usage, on_limit and over_cap" }
+        exceeded: { type: array, items: { $ref: "#/components/schemas/ExceededLimit" } }
+        unapplied_services: { type: array, items: { $ref: "#/components/schemas/Surface" }, description: "Services on the block list that this existing suspension does not cover" }
+        confirmation_pending: { type: boolean, description: "This service account has a rule from before 1.9.0 that did not decide what happened to it until the upgrade. It keeps what is denied now, adds nothing and only alerts, until the rule is saved again" }
+        unapplied_group_blocks: { type: array, items: { type: string }, description: "Group blocks that only alert on this service account" }
+        dormant_records: { type: array, items: { type: string }, description: "Stored rules or blocks without effect while protected" }
+        unmetered_requests: { $ref: "#/components/schemas/UnmeteredRequests" }
+        amount_incomplete: { type: boolean, description: "There are calls whose cost is unknown: the amounts are a lower bound" }
         utilization_pct: { type: ["number", "null"] }
         limit: { type: object }
         usage: { type: object }
@@ -3206,6 +3650,7 @@ components:
         unblocked_projects: { type: ["array", "null"], items: { type: string } }
         remaining_group_blocks: { type: array, items: { type: string } }
         hint: { type: ["string", "null"] }
+        rules_waiting_for_confirmation: { type: array, items: { type: string }, description: "Service accounts whose own rule from before 1.9.0 only alerts now, so that it cannot undo this unblock" }
         reason: { type: ["string", "null"] }
         enforcement: { type: object }
         had_block: { type: boolean, description: "false = nothing was blocked (no state change, no user.unblocked webhook)" }
@@ -3247,6 +3692,11 @@ components:
         review: { type: array, items: { type: string } }
         deferred: { type: array, items: { type: string } }
         capacity_held: { type: array, items: { type: string } }
+        surge_held: { type: array, items: { type: string } }
+        extend: { type: array, items: { type: string }, description: "Already denied identities that get more services" }
+        narrow: { type: array, items: { type: string }, description: "Denied identities that lose some services" }
+        service_changes: { type: object, description: "{email: {add, remove}} after a change of default_block_services" }
+        targets: { type: object, description: "Per-identity result for limits evaluated service by service {email: {denied, suspended}}; keys are * or a project id" }
         withheld_restores: { type: boolean }
         change_budget: { type: integer }
         aborted: { type: boolean }

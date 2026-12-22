@@ -33,6 +33,11 @@ ERROR_STATUS = {
     "console_required": 409,
     "not_applicable": 409,
     "quota_request_pending": 409,
+    "protected_principal": 409,
+    "protected_builtin": 409,
+    "policy_revision_mismatch": 409,
+    "enforcer_not_ready": 409,
+    "service_account_confirmation_required": 409,
     "precondition_failed": 412,
     "unprocessable": 422,
     "lockout_prevented": 422,
@@ -66,15 +71,17 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class ApiError(Exception):
-    """Error rendered in the common AI admin API style: {"error": {"type", "code", "message"}}."""
+    """Error rendered in the common AI admin API style: {"error": {"type", "code", "message"[, "details"]}}."""
 
-    def __init__(self, code: str, message: str, status: int | None = None, headers=None, error_type: str | None = None):
+    def __init__(self, code: str, message: str, status: int | None = None, headers=None, error_type: str | None = None,
+                 details: dict | None = None):
         super().__init__(message)
         self.code = code if code in ERROR_STATUS else "internal"
         self.message = message
         self.status = int(status or ERROR_STATUS[self.code])
         self.error_type = error_type or ERROR_TYPE.get(self.status, "api_error")
         self.headers = list(headers or [])
+        self.details = details
 
 
 def utc_now() -> _dt.datetime:
@@ -495,6 +502,8 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def send_error_json(self, err: ApiError, extra_headers=()):
         payload = {"error": {"type": err.error_type, "code": err.code, "message": err.message}}
+        if err.details is not None:
+            payload["error"]["details"] = err.details
         self.send_json(err.status, payload, list(err.headers) + list(extra_headers))
 
     def read_body_bytes(self, limit: int = MAX_BODY_BYTES) -> bytes:

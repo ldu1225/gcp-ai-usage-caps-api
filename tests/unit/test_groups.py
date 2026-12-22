@@ -334,10 +334,13 @@ class ServiceAccountSubjectTests(_GroupBase):
         from usage_caps_api import identity
         self.assertEqual(identity.deny_principal(self.SA),
                          "principal://iam.googleapis.com/projects/-/serviceAccounts/" + self.SA)
-        self.assertIsNone(identity.person_key("caps-api@hub.iam.gserviceaccount.com"))  # hub SA protected
+        # hub SA: metered and reported like any other, but never deniable (contract change in 1.9.0)
+        self.assertEqual(identity.builtin_protection("caps-api@hub.iam.gserviceaccount.com"), "caps_control_plane")
+        self.assertIsNone(identity.deny_principal("caps-api@hub.iam.gserviceaccount.com"))
         now = dt.datetime.now(dt.timezone.utc)
         self.gcp.log_entries += [make_vertex_entry(principal=self.SA, ts=now, insert_id="sa%d" % i) for i in range(3)]
-        st, r = self.req("PUT", "/v1/caps/users/%s" % self.SA, {"type": "limit", "request_cap": 2})
+        st, r = self.req("PUT", "/v1/caps/users/%s" % self.SA, {
+            "type": "limit", "request_cap": 2, "on_limit": "block", "confirm_service_account_impact": True})
         self.assertEqual(st, 200, r)
         st, cap = self.req("GET", "/v1/caps/users/%s" % self.SA)
         self.assertEqual((cap["status"], cap["usage"]["requests"]), ("over_cap", 3))

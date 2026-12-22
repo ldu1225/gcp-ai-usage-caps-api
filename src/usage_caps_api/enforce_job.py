@@ -106,7 +106,10 @@ def acquire_lease(store, holder: str, *, now: float | None = None) -> bool:
         cur = doc.get("holder")
         exp = doc.get("expires_at") if isinstance(doc.get("expires_at"), (int, float)) else 0
         if not cur or cur == holder or exp <= now:
-            doc.update(holder=holder, expires_at=now + LEASE_TTL_SECONDS, acquired_at=now, rerun=False)
+            # `version` tells the API which Job version really runs. A 1.8.x Job leaves it untouched but moves
+            # `acquired_at`, so the two times differ and the stale version is not trusted.
+            doc.update(holder=holder, expires_at=now + LEASE_TTL_SECONDS, acquired_at=now, rerun=False,
+                       version=__version__, version_at=now)
             got["ok"] = True
         else:
             doc["rerun"] = True

@@ -1,0 +1,150 @@
+"""GET /v1/caps/rollback-check: what would go wrong when this deployment is put back to 1.8.x now.
+
+Read-only. `safe` is true only when every point was checked and none is open: a point that could not be read counts as
+open, because a rollback on a guess can stop enforcement for everybody or block service accounts."""
+
+from __future__ import annotations
+
+import logging
+
+from .. import identity
+from ..httpkit import iso_z
+from . import enforcers, limits, protection
+
+LOG = logging.getLogger("usage_caps_api.rollback")
+TARGET = "1.8.x"
+
+
+def _item(item_id: str, status: str, detail: str, *, action: str | None = None, affected=()) -> dict:
+    return {"id": item_id, "status": status, "detail": detail, "action": action if status != "ok" else None,
+            "affected": sorted(affected)}
+
+
+class _Reads:
+    """All deny policies, read once per check: IAM allows only a few reads per minute."""
+
+    def __init__(self, ctx):
+        self.ctx, self._read = ctx, None
+
+    def get(self):
+        if self._read is None:
+            self._read = enforcers.read_every_policy(self.ctx)
+        return self._read
+
+
+REPEAT = "Repeat this check. If it stays, see enforcement.deny_policies in GET /v1/admin/readiness."
+
+
+def _batch(ctx, reads: _Reads) -> dict:
+    found = enforcers.count_batch_permission(ctx, read=reads.get())
+    action = "PUT /v1/caps/policy {\"block_batch_prediction\": false}, then repeat this check."
+    if found["setting"] or found["policies_with_permission"]:
+        return _item("batch_permission", "unsafe",
+                     "%d deny policies contain the batch prediction permission%s. 1.8.x takes such a policy for somebody "
+                     "else's and stops enforcing for everybody." % (
+                         found["policies_with_permission"], ", and the setting is on" if found["setting"] else ""),
+                     action=action)
+    if found["unreadable"]:
+        return _item("batch_permission", "unknown", "%d deny policies could not be read." % found["unreadable"],
+                     action=REPEAT)
+    return _item("batch_permission", "ok", "No deny policy contains the batch prediction permission.")
+
+
+def _deleted(_ctx, reads: _Reads) -> dict:
+    """IAM itself renames the entry of a deleted account to `deleted:...?uid=`; 1.8.x takes the policy for foreign."""
+    state, project_caps, unreadable = reads.get()
+    affected = set(state.deleted_people())
+    projects = sorted(pid for pid, st in project_caps.items() if st.deleted)
+    affected |= {identity.cleanup_key(u) or u for st in project_caps.values() for u in st.deleted}
+    if affected:
+        return _item(
+            "deleted_account_entries", "unsafe",
+            "Deny policies still name accounts that were deleted%s. 1.8.x takes such a policy for somebody else's and can "
+            "neither block nor unblock there." % (
+                " (project caps of: %s)" % ", ".join(projects) if projects else ""),
+            action="With enforcement_mode manual, for every account in `affected`: POST /v1/users/{email}/unblock, delete "
+                   "its rule and model rule, and remove it from its groups, from project cap exceptions and from the "
+                   "protected list. Then repeat this check.", affected=affected)
+    if unreadable:
+        return _item("deleted_account_entries", "unknown", "%d deny policies could not be read." % unreadable, action=REPEAT)
+    return _item("deleted_account_entries", "ok", "No deny policy names a deleted account.")
+
+
+def _dormant(ctx, _reads) -> dict:
+    snap = protection.load(ctx, fresh=True)
+    known = set(snap.registered) | set(identity.control_plane_accounts())
+    from . import caps, user_model_rules
+    caps_doc, _ = ctx.store.load(caps.USER_CAPS_DOC, fresh=True)
+    rules_doc, _ = ctx.store.load(user_model_rules.RULES_DOC, fresh=True)
+    for section in (caps_doc.get("rules"), caps_doc.get("blocks"), rules_doc.get("rules")):
+        known |= {em for em in section or {} if snap.reason(em)}
+    affected = [em for em in known if protection._records_of(ctx, em)]  # pylint: disable=protected-access
+    if affected:
+        return _item("protected_account_records", "unsafe",
+                     "Rules or blocks are stored for protected service accounts. 1.8.x does not know the protected list "
+                     "and applies them, a manual block also in manual mode.",
+                     action="Delete these records (`dormant_records` in GET /v1/caps/users).", affected=affected)
+    return _item("protected_account_records", "ok", "No rule or block is stored for a protected service account.")
+
+
+def _mode(ctx, _reads) -> dict:
+    from . import caps
+    policy = caps.effective_policy(ctx)
+    if (policy.get("enforcement_mode") or "manual") == "auto" and identity.service_account_subjects() \
+            and (policy.get("enforcement_backend") or "iam_deny") == "iam_deny":
+        return _item("default_caps_on_service_accounts", "unsafe",
+                     "enforcement_mode is auto. 1.8.x also blocks service accounts through default and group limits.",
+                     action="PUT /v1/caps/policy {\"enforcement_mode\": \"manual\"}")
+    return _item("default_caps_on_service_accounts", "ok", "1.8.x would not block a service account by itself.")
+
+
+def _project_caps(ctx, _reads) -> dict:
+    from . import spend_caps
+    doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=True)
+    stored = {pid: spend_caps.decode_cap(cap) for pid, cap in (doc.get("projects") or {}).items()}
+    exempt = {pid for pid, cap in stored.items() if spend_caps.exempts_service_accounts(cap)}
+    live = enforcers.read_project_cap_state(
+        ctx, sorted((set(stored) | set(doc.get("active_deny_projects") or ())) & set(ctx.all_projects)), fresh=True,
+        client=enforcers.DenyPolicyClient(ctx, read_only=True))
+    exempt |= {pid for pid, st in live.items() if any(enforcers.is_account_set(x) for x in st.exceptions)}
+    unread = {pid for pid, st in live.items() if st.error is not None or st.foreign}
+    if exempt:
+        return _item("project_caps_with_exempt", "unsafe",
+                     "Project hard caps exempt service accounts. 1.8.x cannot read or remove their deny policy, so a "
+                     "project that is blocked now would stay blocked, and it does not enforce the stored cap.",
+                     action="Set service_accounts to block (service accounts stop too) or delete the cap, then repeat "
+                            "this check.", affected=exempt)
+    if unread:
+        return _item("project_caps_with_exempt", "unknown", "The deny policy of some projects could not be read.",
+                     action="Repeat this check.", affected=unread)
+    return _item("project_caps_with_exempt", "ok", "No project hard cap exempts service accounts.")
+
+
+def _open_rules(ctx, _reads) -> dict:
+    from . import caps
+    doc, _ = ctx.store.load(caps.USER_CAPS_DOC, fresh=True)
+    affected = {name for section in ("rules", "group_rules") for name, rec in (doc.get(section) or {}).items()
+                if isinstance(rec, dict) and rec.get("effective_type") and limits.can_block(limits.decode_rule(rec))}
+    if affected:
+        return _item("rules_that_stop_blocking", "info",
+                     "1.8.x cannot express these limits and will not block at them. They work again after the next "
+                     "upgrade.", affected=affected)
+    return _item("rules_that_stop_blocking", "ok", "1.8.x understands every stored limit that can block.")
+
+
+def rollback_check(ctx) -> dict:
+    """GET /v1/caps/rollback-check"""
+    items, reads = [], _Reads(ctx)
+    for item_id, step in (("batch_permission", _batch), ("deleted_account_entries", _deleted),
+                          ("protected_account_records", _dormant),
+                          ("default_caps_on_service_accounts", _mode), ("project_caps_with_exempt", _project_caps),
+                          ("rules_that_stop_blocking", _open_rules)):
+        try:
+            items.append(step(ctx, reads))
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.warning("rollback check %s failed: %s", item_id, type(err).__name__)
+            items.append(_item(item_id, "unknown", "This point could not be checked (%s)." % type(err).__name__,
+                               action="Repeat this check."))
+    from . import caps
+    return {"object": "rollback_check", "target": TARGET, "safe": all(i["status"] in ("ok", "info") for i in items),
+            "checked_at": iso_z(caps.utcnow()), "items": items}

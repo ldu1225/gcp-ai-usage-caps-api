@@ -49,6 +49,9 @@ def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
         ))
     if dry_run:
         return out
+    # After every policy of this run was written: record whether all of them follow `block_batch_prediction`.
+    from . import enforcers
+    out["batch_permission"] = _step("batch_permission", lambda: enforcers.verify_batch_setting(ctx) or {"skipped": True})
     out["group_sync"] = _step("group_sync", lambda: groups.sync_all(ctx))
     out["quota_requests"] = _step("quota_requests", lambda: quotas.refresh_pending(ctx))
     out["rate_limit_thresholds"] = _step("rate_limit_thresholds", lambda: quotas.check_thresholds(ctx))

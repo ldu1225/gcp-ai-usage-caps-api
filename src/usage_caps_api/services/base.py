@@ -120,7 +120,7 @@ class Ctx:
         self._tz_name: str | None = None
 
     def child(self, *, params=None, path_params=None, body=None, rng=None) -> "Ctx":
-        return Ctx(
+        return self.__class__(
             self.app, self.config, self.caller,
             params=self.params if params is None else params,
             path_params=self.path_params if path_params is None else path_params,

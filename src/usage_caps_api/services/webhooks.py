@@ -53,6 +53,9 @@ SUPPORTED_EVENTS = (
     "wtu.pool_threshold_reached",
     "wtu.pool_exhaustion_forecast",
     "wtu.pool_reset",
+    "usage.unmetered_requests",
+    "protected_service_account.registered",
+    "protected_service_account.removed",
 )
 SUPPORTED_EVENTS_SET = frozenset(SUPPORTED_EVENTS)
 MAX_WEBHOOKS = 50
@@ -239,6 +242,8 @@ def _default_sender(url: str, body: bytes, headers: dict) -> int:
 
 def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[dict]:
     """Delivers an event to every enabled webhook subscribed to `event_type`. Never raises."""
+    if getattr(ctx, "simulation", False):
+        return []
     if event_type not in SUPPORTED_EVENTS_SET:
         return []
     doc, _ = ctx.store.load(WEBHOOKS_DOC)
@@ -309,12 +314,17 @@ def _dispatch_once(ctx, key: str, event_type: str, payload: dict) -> bool:
 
 
 def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: int,
-                          utilization_pct: float, usage: dict, limit: dict, project: str | None = None) -> bool:
+                          utilization_pct: float, usage: dict, limit: dict, project: str | None = None,
+                          service: str | None = None, on_limit: str | None = None,
+                          principal_type: str | None = None) -> bool:
     """Emits `cap.threshold_reached` (or `cap.exceeded` at >=100%) at most once per (user, [project,] period,
     threshold). `project` is set for per-project caps (user assigned to several projects)."""
     dedupe_key = "%s|%s|%d" % (email.lower(), period_start or "all", int(threshold_pct))
     if project:
         dedupe_key += "|" + project
+    if service:
+        dedupe_key += "|service:" + service
+    extra = {k: v for k, v in (("service", service), ("on_limit", on_limit), ("principal_type", principal_type)) if v}
     event_name = "cap.exceeded" if int(threshold_pct) >= 100 else "cap.threshold_reached"
     return _dispatch_once(ctx, dedupe_key, event_name, {
         "email": email,
@@ -325,6 +335,7 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
         "project": project,
         "usage": usage,
         "limit": limit,
+        **extra,
     })
 
 

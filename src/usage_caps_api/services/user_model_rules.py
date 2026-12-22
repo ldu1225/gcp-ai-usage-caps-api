@@ -32,7 +32,7 @@ import secrets
 
 from .. import config, identity, timeutil
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
-from . import audit, model_registry as reg, webhooks
+from . import audit, model_registry as reg, sa_exposure, webhooks
 
 LOG = logging.getLogger("usage_caps_api.user_model_rules")
 
@@ -182,9 +182,11 @@ def require_block_authority(ctx, rule: dict, previous: dict | None) -> None:
 
 def load_rules(ctx) -> dict:
     from . import groups as groups_svc
+    from . import protection
     doc, _ = ctx.store.load(RULES_DOC)
     groups = groups_svc.load_groups(ctx)
     return {
+        "protected": protection.load_for_run(ctx),
         "default": doc.get("default") if isinstance(doc.get("default"), dict) else None,
         "rules": {k: v for k, v in (doc.get("rules") or {}).items() if isinstance(v, dict)},
         "group_rules": {k: v for k, v in (doc.get("group_rules") or {}).items() if isinstance(v, dict) and k in groups},
@@ -206,8 +208,13 @@ def _has_rules(state: dict) -> bool:
 
 def effective_rule(state: dict, email: str, now: dt.datetime | None = None) -> tuple[dict | None, str]:
     """Resolution: user rule > first group rule (group priority) > workspace default.
-    A rule with mode=inherit keeps the base allow/deny list and overrides only limits / actions."""
+    A rule with mode=inherit keeps the base allow/deny list and overrides only limits / actions.
+
+    A service account is blocked only by a rule that names it. Group and default rules are recorded and notified for it,
+    and an `inherit` rule on it carries its own limits only (otherwise it would turn the workspace list into a block)."""
     now = now or utcnow()
+    if identity.is_service_account(email):
+        return _service_account_rule(state, email, now)
     user = state["rules"].get(email)
     if user and not _expired(user, now) and user.get("mode") != "inherit":
         return user, "user"
@@ -234,6 +241,23 @@ def effective_rule(state: dict, email: str, now: dt.datetime | None = None) -> t
         return merged, "user+" + (base_src if base_src != "none" else "default")
     if base is not None:
         return base, base_src
+    return None, "none"
+
+
+def _service_account_rule(state: dict, email: str, now: dt.datetime) -> tuple[dict | None, str]:
+    user = state["rules"].get(email)
+    if user and not _expired(user, now):
+        if user.get("mode") != "inherit":
+            return user, "user"
+        return dict(user, mode="unrestricted", models=[]), "user"
+    gids = (state.get("membership") or {}).get(email, [])
+    candidates = [((state.get("group_rules") or {}).get(gid), "group:" + gid) for gid in gids]
+    candidates.append((state.get("default"), "default"))
+    for rule, source in candidates:
+        if rule and not _expired(rule, now) and not (source != "default" and rule.get("mode") == "inherit"
+                                                     and not rule.get("limits")):
+            mode = "unrestricted" if rule.get("mode") == "inherit" else rule.get("mode")
+            return dict(rule, mode=mode, on_violation="notify"), source
     return None, "none"
 
 
@@ -323,6 +347,12 @@ def limit_violations(rule: dict, stats: dict, *, metrics=LIMIT_METRICS) -> list[
 # Actions
 # ---------------------------------------------------------------------------
 
+def can_block(rule: dict) -> bool:
+    """True when this rule, taken alone, can suspend somebody."""
+    return (rule.get("on_violation") == "block_service" and not _expired(rule, utcnow())
+            and (rule.get("mode") in ("allow_list", "deny_list", "inherit") or bool(rule.get("limits"))))
+
+
 def blocking_enabled(ctx) -> bool:
     """Deployment-wide ceiling for model-rule blocking. `models.violation_action` (env MODEL_VIOLATION_ACTION) must be
     explicitly `block_service` for ANY model rule (default / group / user, rate limits included) to add an IAM Deny
@@ -362,14 +392,16 @@ def _violation_key(email: str, v: dict, window_id: str) -> str:
     return "%s|%s|%s|%s|%s" % (email, v["type"], v.get("metric") or "-", target, window_id)
 
 
-def _protected(ctx, email: str) -> bool:
+def _protected(ctx, email: str, snapshot=None) -> bool:
+    from . import protection
+    if (snapshot or protection.load(ctx)).reason(email):
+        return True
     prot = {str(p).strip().lower() for p in (ctx.config.get("models") or {}).get("protected_principals") or [] if p}
     hub = ctx.config.get("hub") or {}
     for key in ("runtime_service_account", "enforcer_service_account"):
         sa = str(hub.get(key) or "").strip().lower()
         if sa:
             prot.add(sa)
-    prot |= set(identity._STATE.get("protected") or ())  # pylint: disable=protected-access
     if email in prot:
         return True
     domain = email.split("@", 1)[-1] if "@" in email else ""
@@ -394,7 +426,9 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
     now = utcnow()
     policy = caps_svc.effective_policy(ctx)
     backend = policy.get("enforcement_backend") or "iam_deny"
+    from . import protection
     state = load_rules(ctx)
+    prot = protection.load_for_run(ctx, fresh=True)
     actioned = state["actioned"]
     caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     caps_rules = caps_svc._load_user_caps_state(ctx)["rules"]  # pylint: disable=protected-access (group-aware)
@@ -416,6 +450,8 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
                 continue
             action = rule.get("on_violation") or "notify"
             reason = None
+            if action == "block_service" and prot.unreadable and identity.is_service_account(email):
+                continue    # not known whether it is protected: leave the violation for the next run
             if unverified:
                 # The event could not be compared with the authoritative log: record + notify, never suspend.
                 action, reason = "notify", "usage event not confirmed in Cloud Logging (%s)" % unverified
@@ -424,7 +460,7 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
                     action, reason = "notify", "model-rule blocking disabled (models.violation_action=notify)"
                 elif backend == "notify_only":
                     action, reason = "notify", "enforcement_backend=notify_only"
-                elif _protected(ctx, email) or (caps_rules.get(email) or {}).get("type") == "allow":
+                elif _protected(ctx, email, prot) or (caps_rules.get(email) or {}).get("type") == "allow":
                     action, reason = "notify", "protected principal / allow override"
             v_projects = sorted({p for p in (v.get("projects") or []) if p and p != "unknown"})
             rec = {
@@ -759,6 +795,11 @@ def _email(ctx) -> str:
     return email
 
 
+def _direct_email(ctx, *, removing: bool = False) -> str:
+    from . import caps as caps_svc
+    return caps_svc.direct_target(ctx, removing=removing)
+
+
 def _rule_view(rule: dict | None) -> dict | None:
     return dict(rule) if rule else None
 
@@ -841,6 +882,42 @@ def release_model_policy_blocks(ctx, *, emails: set[str] | None = None, deny_cli
     return {"released": sorted(rel_set), "enforcement": enforcement}
 
 
+def _blocks_without_own_rule(ctx, blocks: dict, now: dt.datetime) -> list[str]:
+    """Service accounts blocked by a group or default model rule (possible before 1.9.0). Such rules only notify now."""
+    accounts = [em for em in blocks if identity.is_service_account(em)]
+    if not accounts:
+        return []
+    state = load_rules(ctx)
+    return [em for em in accounts
+            if not ((effective_rule(state, em, now)[0] or {}).get("on_violation") == "block_service")]
+
+
+def _release_named(ctx, emails: list[str]) -> dict:
+    from . import caps as caps_svc
+    wanted, globals_, projs, extra = set(emails), [], {}, set()
+
+    def drop(doc):
+        blocks = dict(doc.get("blocks") or {})
+        for em in list(blocks):
+            b = blocks[em]
+            if em in wanted and isinstance(b, dict) and b.get("source") == "model_policy":
+                blocks.pop(em)
+                ps = [p for p in (b.get("projects") or []) if isinstance(p, str) and p]
+                if ps:
+                    projs[em] = ps
+                    extra.update(ps)
+                else:
+                    globals_.append(em)
+        doc["blocks"] = blocks
+        return doc
+    with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+        ctx.store.mutate(caps_svc.USER_CAPS_DOC, drop)
+        caps_svc._queue_breakglass(ctx, globals_, projs or None, None, extra_projects=extra or None)  # pylint: disable=protected-access
+    audit.write_audit(ctx, "user_model_rule.blocks_released", target="global", details={
+        "released": sorted(wanted), "reason": "group and default model rules only notify for service accounts"})
+    return {"released": sorted(wanted), "expiry_set": []}
+
+
 def sanitize_model_policy_blocks(ctx, *, now: dt.datetime | None = None) -> dict:
     """Enforce-cycle safety net for model-policy blocks already stored (e.g. written by an older version or while
     blocking was enabled):
@@ -856,6 +933,12 @@ def sanitize_model_policy_blocks(ctx, *, now: dt.datetime | None = None) -> dict
     mp = {em: b for em, b in blocks.items() if isinstance(b, dict) and b.get("source") == "model_policy"}
     if not mp:
         return {"released": [], "expiry_set": []}
+    not_named = _blocks_without_own_rule(ctx, mp, now)
+    if not_named:
+        out = _release_named(ctx, not_named)
+        mp = {em: b for em, b in mp.items() if em not in set(not_named)}
+        if not mp:
+            return out
     if not blocking_enabled(ctx):
         released, globals_, projs, extra = [], [], {}, set()
 
@@ -982,10 +1065,18 @@ def get_user_rule(ctx) -> dict:
             "effective_rule": rule, "effective_source": source, "today": today, "recent_violations": recent}
 
 
+def _confirm_service_account(ctx, email: str, rule: dict) -> None:
+    if rule.get("on_violation") == "block_service" and identity.is_service_account(email):
+        from . import sa_impact
+        sa_impact.require(ctx, [email], what="This model rule can block service account '%s'" % email)
+
+
+@sa_exposure.asks_first()
 def put_user_rule(ctx) -> dict:
     """PUT /v1/users/{email}/model-rules"""
-    email = _email(ctx)
+    email = _direct_email(ctx)
     rule = validate_rule(ctx, ctx.body or {})
+    _confirm_service_account(ctx, email, rule)
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
@@ -1006,9 +1097,10 @@ def put_user_rule(ctx) -> dict:
     return out
 
 
+@sa_exposure.asks_first()
 def delete_user_rule(ctx) -> dict:
     """DELETE /v1/users/{email}/model-rules"""
-    email = _email(ctx)
+    email = _direct_email(ctx, removing=True)
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
@@ -1038,12 +1130,18 @@ def get_user_rate_limits(ctx) -> dict:
 
 def put_user_rate_limits(ctx) -> dict:
     """PUT /v1/rate-limits/users/{email} {limits: [...], on_violation?, block_minutes?}"""
-    email = _email(ctx)
+    email = _direct_email(ctx)
     if not isinstance((ctx.body or {}).get("limits"), list):
         # WS3-08: `limits` is required (an empty list clears them; DELETE removes the user's own limits).
         raise ApiError("bad_request", "Field 'limits' is required and must be a list.")
     patch_fields = {k: v for k, v in (ctx.body or {}).items()
                     if k in ("limits", "on_violation", "block_minutes", "block_services")}
+
+    if identity.is_service_account(email):
+        stored, _ = ctx.store.load(RULES_DOC)
+        base_now = (stored.get("rules") or {}).get(email)
+        _confirm_service_account(ctx, email, validate_rule(
+            ctx, dict(base_now if isinstance(base_now, dict) else {"mode": "inherit"}, **patch_fields)))
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
@@ -1061,7 +1159,7 @@ def put_user_rate_limits(ctx) -> dict:
 
 def delete_user_rate_limits(ctx) -> dict:
     """DELETE /v1/rate-limits/users/{email}: clears the user's own limits (default rule limits apply again)."""
-    email = _email(ctx)
+    email = _direct_email(ctx, removing=True)
 
     def save(doc):
         rules = dict(doc.get("rules") or {})

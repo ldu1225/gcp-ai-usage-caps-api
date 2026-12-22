@@ -22,6 +22,7 @@ point (`per_attachment` in `plan` / `apply`).
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import random
 import re
@@ -44,8 +45,13 @@ SERVICE_PERMISSIONS = {
     "gemini_platform": "aiplatform.googleapis.com/endpoints.predict",
     "gemini_enterprise": "discoveryengine.googleapis.com/assistants.assist",
 }
-PERMISSION_TO_SERVICE = {v: k for k, v in SERVICE_PERMISSIONS.items()}
-KNOWN_PERMISSIONS = frozenset(SERVICE_PERMISSIONS.values())
+# Creating a batch prediction job is a separate permission: a caller denied `endpoints.predict` can still run paid batch
+# jobs (measured). Added to the Gemini Platform rules only while the policy setting `block_batch_prediction` is on: a
+# 1.8.x Enforcer Job treats a policy that names this permission as foreign and stops working on it.
+BATCH_PERMISSION = "aiplatform.googleapis.com/batchPredictionJobs.create"
+BATCH_SERVICE = "gemini_platform"
+PERMISSION_TO_SERVICE = dict({v: k for k, v in SERVICE_PERMISSIONS.items()}, **{BATCH_PERMISSION: BATCH_SERVICE})
+KNOWN_PERMISSIONS = frozenset(PERMISSION_TO_SERVICE)
 SERVICE_ORDER = ("antigravity", "gemini_platform", "gemini_enterprise")
 
 DISPLAY_NAME = "GCP AI Usage Caps API (managed)"
@@ -68,6 +74,9 @@ READ_RETRY_SECONDS = 1
 # 429 RESOURCE_EXHAUSTED on IAM v2 policy reads (per-project read quota): exponential backoff with jitter.
 QUOTA_WAIT_SECONDS = (5, 10, 20, 40)          # Enforcer Job (no client waiting)
 HTTP_QUOTA_WAIT_SECONDS = (1, 2, 4, 8, 15)    # API requests (~30 s worst case)
+# Previews read every policy once. Giving up before the quota minute is over would answer "cannot be determined", and the
+# console then refuses the change.
+PREVIEW_QUOTA_WAIT_SECONDS = (1, 2, 4, 8, 15, 15, 20)
 QUOTA_JITTER = 0.5
 DENY_CACHE_TTL = 45.0
 # While the IAM read quota is under pressure (a 429 within DENY_QUOTA_COOLDOWN seconds), fresh=True reads younger than
@@ -460,11 +469,59 @@ def _valid_operation(name) -> bool:
     return ".." not in name and "%2e" not in name.lower() and "." not in name.split("/")
 
 
+def permissions_of(service: str, batch: bool | None) -> list[str]:
+    out = [SERVICE_PERMISSIONS[service]]
+    if batch and service == BATCH_SERVICE:
+        out.append(BATCH_PERMISSION)
+    return out
+
+
+def batch_marks(rules) -> tuple[bool, bool]:
+    """(some Gemini Platform rule names the batch permission, some does not) for a stored policy's rules."""
+    named = unnamed = False
+    for rule in rules if isinstance(rules, list) else ():
+        perms = ((rule.get("denyRule") or {}).get("deniedPermissions") if isinstance(rule, dict) else None) or ()
+        if BATCH_PERMISSION in perms:
+            named = True
+        elif SERVICE_PERMISSIONS[BATCH_SERVICE] in perms:
+            unnamed = True
+    return named, unnamed
+
+
+def batch_mismatch(st, batch: bool | None) -> bool:
+    """True when a stored policy or shard does not follow the setting. `batch` None = setting unknown, never rewrite."""
+    if batch is None:
+        return False
+    return bool(st.batch_unnamed) if batch else bool(st.batch_named)
+
+
+def batch_setting(ctx) -> bool:
+    """The policy setting `block_batch_prediction` as stored now."""
+    if getattr(ctx, "store", None) is None or not hasattr(ctx.store, "load"):
+        return False
+    from . import caps as caps_svc
+    return caps_svc.effective_policy(ctx).get("block_batch_prediction") is True
+
+
 def _deny_form(value) -> bool:
+    """True for a principal URI this service writes: a person or a service account, by syntax only.
+
+    Whether the identity is protected, or whether service accounts are subjects right now, is deliberately not asked
+    here. Both can change after a denial was written. Asking made the whole policy look foreign, which stopped
+    blocking and unblocking for everyone until somebody repaired the policy by hand. What may be WRITTEN is decided in
+    `_desired_by_attachment`, `protection.filter_desired` and `protection.guard_policy`."""
     if not isinstance(value, str):
         return False
     found = identity.parse(value)
-    return bool(found is not None and found.is_person and identity.deny_principal(value) == value)
+    return bool(found is not None and found.kind in (identity.GOOGLE_USER, identity.WORKFORCE,
+                                                     identity.SERVICE_ACCOUNT, identity.AGENT)
+                and identity.principal_uri(value) == value)
+
+
+def writable_form(value) -> bool:
+    """`_deny_form`, and never a built-in protected identity."""
+    return (_deny_form(value) and identity.builtin_protection(value) is None
+            and identity.parse(value).kind != identity.AGENT)
 
 
 def normalize_desired_map(desired) -> dict[str, frozenset[str]]:
@@ -498,8 +555,12 @@ class DenyPolicyClient:
         self.polls = max(0, int(polls))
         self.read_only = bool(read_only)
         self.stale_reads: list[str] = []   # attachment points served from the last good read (429)
+        self.withheld: set[str] = set()    # principals removed from a write by the protection guard
+        self.batch: bool | None = None     # write Gemini Platform rules with the batch permission (set by apply)
         if quota_waits is None:
-            if self.read_only:
+            if getattr(ctx, "simulation", False) is True:
+                quota_waits = PREVIEW_QUOTA_WAIT_SECONDS
+            elif self.read_only:
                 quota_waits = READ_ONLY_QUOTA_WAIT_SECONDS
             else:
                 quota_waits = QUOTA_WAIT_SECONDS if getattr(ctx, "deny_quota_patience", False) is True else HTTP_QUOTA_WAIT_SECONDS
@@ -544,6 +605,12 @@ class DenyPolicyClient:
         return None
 
     def get(self, ap: str, pid: str, *, fresh: bool = False) -> dict | None:
+        shared = getattr(self.ctx.app, "deny_reads", None) if getattr(self.ctx, "simulation", False) is True else None
+        if shared is not None:      # previews only (policy_preview.DenyReads)
+            return shared.get(self, ap, pid, lambda: self._get(ap, pid, fresh=fresh))
+        return self._get(ap, pid, fresh=fresh)
+
+    def _get(self, ap: str, pid: str, *, fresh: bool) -> dict | None:
         cache, ttl = self._cache()
         ckey = self._ckey(ap, pid)
         if cache is not None and ttl > 0:
@@ -593,7 +660,19 @@ class DenyPolicyClient:
             self._cache_put(ap, pid, val)
             return copy.deepcopy(val)
 
+    def _guarded(self, ap: str, pid: str, policy: dict) -> dict:
+        """The policy without identities that are protected at this moment (services/protection.py)."""
+        if pid == PROJECT_CAP_POLICY_ID:
+            return policy       # denies public:all; protected identities are its exceptionPrincipals
+        from . import protection
+        clean, removed = protection.guard_policy(self, ap, pid, policy)
+        self.withheld.update(removed)
+        return clean
+
     def create(self, ap: str, pid: str, policy: dict) -> dict:
+        policy = self._guarded(ap, pid, policy)
+        if not policy.get("rules"):
+            return {"name": None, "done": True, "error": None, "response": None}
         self._cache_drop(ap, pid)
         op = self.ctx.rest("POST", _collection_url(ap), json_body=policy,
                            params={"policyId": _checked_id(pid)}, timeout=REQUEST_TIMEOUT)
@@ -603,6 +682,10 @@ class DenyPolicyClient:
         return res
 
     def update(self, ap: str, pid: str, policy: dict) -> dict:
+        had_rules = bool(policy.get("rules"))
+        policy = self._guarded(ap, pid, policy)
+        if had_rules and not policy.get("rules"):
+            return self.delete(ap, pid, etag=policy.get("etag"))
         self._cache_drop(ap, pid)
         res = self.wait(self.ctx.rest("PUT", _policy_url(ap, pid), json_body=policy, timeout=REQUEST_TIMEOUT))
         if res["done"] and res["error"] is None and isinstance(res["response"], dict) and res["response"].get("etag"):
@@ -656,6 +739,9 @@ class AttachmentState:
     etag: str | None = None
     error: str | None = None
     foreign: bool = False
+    deleted: frozenset = field(default_factory=frozenset)   # plain URIs IAM shows as `deleted:...?uid=`
+    batch_named: bool = False
+    batch_unnamed: bool = False
 
     @property
     def principals(self) -> frozenset[str]:
@@ -738,8 +824,50 @@ class DenyState:
                 out.setdefault(pkey, {})[pid] = svcs
         return out
 
+    def deleted_people(self) -> set[str]:
+        """Person keys whose entry IAM marks as deleted at any point that was read."""
+        uris = set().union(*(st.deleted for st in self.attachments)) if self.attachments else set()
+        for host in (self.physical or {}).values():
+            for sh in host.shards.values():
+                uris |= set(getattr(sh, "deleted", None) or ())
+        return {key for key in (identity.cleanup_key(u) for u in uris) if key}
+
+    def forget(self, people) -> None:
+        """Treats the `deleted:` entries of `people` as absent, so the next write names the account again. Used when an
+        account was deleted and created anew under the same address: IAM keeps the old entry bound to the old uid."""
+        people = set(people or ())
+        if not people:
+            return
+
+        def gone(uri) -> bool:
+            return identity.cleanup_key(uri) in people
+
+        self.attachments = [
+            st if not any(gone(u) for u in st.deleted) else dataclasses.replace(
+                st, by_principal={p: s for p, s in st.by_principal.items() if not (p in st.deleted and gone(p))},
+                deleted=frozenset(u for u in st.deleted if not gone(u)))
+            for st in self.attachments]
+        for host in (self.physical or {}).values():
+            for sh in host.shards.values():
+                drop = {u for u in (getattr(sh, "deleted", None) or ()) if gone(u)}
+                if drop:
+                    sh.deleted -= drop
+                    for ps in sh.rules.values():
+                        ps -= drop
+
     def max_principals(self) -> int:
         return max((len(st.principals) for st in self._usable()), default=0)
+
+
+def live_form(principals) -> tuple[list[str], set[str]]:
+    """(principals with `deleted:` entries turned into their plain form, the plain forms that were deleted)."""
+    plain, gone = [], set()
+    for p in principals:
+        restored = identity.deleted_principal(p)
+        if restored:
+            gone.add(restored)
+        plain.append(restored or p)
+    return plain, gone
 
 
 def _state_of(ap: str, policy: dict) -> AttachmentState:
@@ -750,6 +878,7 @@ def _state_of(ap: str, policy: dict) -> AttachmentState:
     max_rules = (1 << len(SERVICE_ORDER)) - 1
     foreign = not isinstance(rules, list) or len(rules) > max_rules
     by_p: dict[str, set[str]] = {}
+    deleted: set[str] = set()
     for rule in (rules if isinstance(rules, list) else ()):
         deny = rule.get("denyRule") if isinstance(rule, dict) else None
         if not isinstance(deny, dict) or any(v for k, v in rule.items() if k not in _RULE_KEYS):
@@ -760,7 +889,12 @@ def _state_of(ap: str, policy: dict) -> AttachmentState:
             if k not in _DENY_LISTS:
                 foreign = foreign or bool(v)
             elif isinstance(v, list) and all(isinstance(item, str) for item in v):
-                (r_principals if k == "deniedPrincipals" else r_perms).update(v)
+                if k == "deniedPrincipals":
+                    plain, gone = live_form(v)
+                    r_principals.update(plain)
+                    deleted |= gone
+                else:
+                    r_perms.update(v)
             elif v:
                 foreign = True
         if not r_perms <= KNOWN_PERMISSIONS or not all(_deny_form(p) for p in r_principals):
@@ -770,7 +904,9 @@ def _state_of(ap: str, policy: dict) -> AttachmentState:
         for p in r_principals:
             by_p.setdefault(p, set()).update(r_services)
     frozen_map = {p: frozenset(svcs) for p, svcs in by_p.items() if svcs}
-    return AttachmentState(ap, exists=True, by_principal=frozen_map, etag=etag, foreign=foreign)
+    named, unnamed = batch_marks(rules)
+    return AttachmentState(ap, exists=True, by_principal=frozen_map, etag=etag, foreign=foreign,
+                           deleted=frozenset(deleted), batch_named=named, batch_unnamed=unnamed)
 
 
 def _error_kind(err) -> str:
@@ -830,7 +966,8 @@ def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None,
 # Policy building, planning, invariant checks, and atomic apply
 # ---------------------------------------------------------------------------
 
-def build_policy(desired_by_principal: dict[str, frozenset[str]], etag: str | None = None) -> dict:
+def build_policy(desired_by_principal: dict[str, frozenset[str]], etag: str | None = None, *,
+                 batch: bool | None = False) -> dict:
     """Builds an IAM Deny v2 policy with one clean rule per non-empty service."""
     grouped = by_service_map(desired_by_principal)
     rules = []
@@ -842,7 +979,7 @@ def build_policy(desired_by_principal: dict[str, frozenset[str]], etag: str | No
             "description": "Deny %s access (managed by gcp-ai-usage-caps-api)" % svc,
             "denyRule": {
                 "deniedPrincipals": sorted(principals),
-                "deniedPermissions": [SERVICE_PERMISSIONS[svc]],
+                "deniedPermissions": permissions_of(svc, batch),
             },
         })
     pol: dict = {"displayName": DISPLAY_NAME, "rules": rules}
@@ -911,7 +1048,7 @@ def _desired_for(ap: str, desired: dict, per_attachment: dict | None) -> dict[st
 
 
 def plan(state: DenyState, desired_by_principal: dict[str, frozenset[str]],
-         per_attachment: dict | None = None) -> list[dict]:
+         per_attachment: dict | None = None, *, batch: bool | None = None) -> list[dict]:
     base_desired = normalize_desired_map(desired_by_principal)
     items = []
     for st in state.attachments:
@@ -934,7 +1071,7 @@ def plan(state: DenyState, desired_by_principal: dict[str, frozenset[str]],
             elif not st.exists:
                 item.update(op="create", add=add, count=len(desired_principals))
             else:
-                changed = desired != st.by_principal
+                changed = desired != st.by_principal or batch_mismatch(st, batch)
                 item.update(op="update" if changed else "none", add=add, remove=remove, count=len(desired_principals))
         items.append(item)
     return items
@@ -946,7 +1083,7 @@ def check_invariants(cfg: dict, items: list[dict], desired_by_principal: dict[st
     pid = policy_id(cfg)
     if not (pid.startswith(POLICY_PREFIX) and config.DENY_POLICY_ID_RE.fullmatch(pid)):
         out.append("Deny policy id '%s' does not have required prefix '%s'." % (pid, POLICY_PREFIX))
-    bad_p = sorted({p for p in desired_by_principal if not _deny_form(p)})
+    bad_p = sorted({p for p in desired_by_principal if not writable_form(p)})
     if bad_p:
         out.append("%d principal(s) are not valid person deny URIs." % len(bad_p))
     bad_s = sorted({s for svcs in desired_by_principal.values() for s in svcs if s not in SERVICE_PERMISSIONS})
@@ -1033,9 +1170,9 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             return _done(item, "failed", "missing_etag", missing)
         try:
             if op == "create":
-                res = client.create(st.attachment, pid, build_policy(desired))
+                res = client.create(st.attachment, pid, build_policy(desired, batch=client.batch))
             elif op == "update":
-                res = client.update(st.attachment, pid, build_policy(desired, etag=st.etag))
+                res = client.update(st.attachment, pid, build_policy(desired, etag=st.etag, batch=client.batch))
             else:
                 res = client.delete(st.attachment, pid, etag=st.etag)
         except GcpError as err:
@@ -1071,7 +1208,7 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             missing.append(gone)
             desired = {k: v for k, v in desired.items() if k != gone}
             changes.pop(gone, None)
-            item = plan(DenyState([st]), desired)[0]
+            item = plan(DenyState([st]), desired, batch=client.batch)[0]
         elif attempt >= WRITE_ATTEMPTS or not retryable:
             return _done(item, "failed", kind, missing)
         else:
@@ -1080,8 +1217,9 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             attempt += 1
             st = _read_one(client, st.attachment, pid, fresh=True)
             if st.error is None and not st.foreign:
-                desired = _rebase(st, changes)
-            item = plan(DenyState([st]), desired)[0]
+                # A protected entry another writer left behind is dropped here, not carried along.
+                desired = {p: s for p, s in _rebase(st, changes).items() if writable_form(p)}
+            item = plan(DenyState([st]), desired, batch=client.batch)[0]
         if check_invariants(cfg, [item], desired, allowed):
             return _done(item, "failed", "invariant_violation", missing)
         if item["error"] or item["op"] == "none":
@@ -1093,15 +1231,33 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
           per_attachment: dict | None = None) -> dict:
     cfg = ctx.config
     desired = normalize_desired_map(desired_by_principal)
+    from . import protection
+    desired, per_attachment, guard = protection.filter_desired(ctx, state, desired, per_attachment)
+    client = client or DenyPolicyClient(ctx)
+    client.withheld = set()
+    client.batch = batch_setting(ctx)
+    res = _apply(ctx, state, cfg, desired, dry_run=dry_run, client=client, attachments=attachments,
+                 per_attachment=per_attachment)
+    withheld = set(guard["withheld"]) | set(client.withheld)
+    if withheld:
+        # New denials of service accounts left out: protected in the meantime, or the protected list is unreadable.
+        res["withheld"] = sorted(withheld)
+    if guard["skipped"]:
+        res["protected_skipped"] = sorted(guard["skipped"])
+    return res
+
+
+def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]], *, dry_run: bool,
+           client: DenyPolicyClient, attachments, per_attachment: dict | None) -> dict:
     try:
         from . import deny_capacity
         if deny_capacity.needs_layout(ctx, state, per_attachment, desired):
             return deny_capacity.apply_layout(ctx, state, desired, per_attachment, dry_run=dry_run,
-                                              client=client or DenyPolicyClient(ctx), attachments=attachments)
+                                              client=client, attachments=attachments)
     except ValueError as err:
         return {"items": [], "applied": False, "violations": [str(err)], "missing": []}
     allowed = list(attachments) if attachments is not None else allowed_attachments(ctx)
-    items = plan(state, desired, per_attachment)
+    items = plan(state, desired, per_attachment, batch=client.batch)
     union: dict[str, frozenset[str]] = dict(desired)
     for ap_map in (per_attachment or {}).values():
         for p, svcs in normalize_desired_map(ap_map).items():
@@ -1114,7 +1270,6 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
     if dry_run:
         return {"items": [_done(i, "skipped", i["error"]) for i in items], "applied": False,
                 "violations": [], "missing": []}
-    client = client or DenyPolicyClient(ctx)
     pid = policy_id(cfg)
     by_ap = state.by_attachment
     results = [None] * len(items)
@@ -1182,7 +1337,7 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
                     u_map.setdefault(p, set()).add(s)
                 u_frozen = {p: frozenset(svcs) for p, svcs in u_map.items()}
                 if len(u_frozen) <= DENY_PRINCIPAL_LIMIT:
-                    u_item = plan(DenyState([by_ap[ap]]), u_frozen)[0]
+                    u_item = plan(DenyState([by_ap[ap]]), u_frozen, batch=client.batch)[0]
                     if u_item["op"] != "none" and not u_item.get("error"):
                         wave1_specs.append((i, by_ap[ap], u_item, u_frozen))
                         unioned_indices.add(i)
@@ -1229,7 +1384,7 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
                 if st_fresh.error or st_fresh.foreign:
                     results[i] = _done(items[i], "failed", st_fresh.error or "foreign_policy")
                     continue
-                it_fresh = plan(DenyState([st_fresh]), want_m)[0]
+                it_fresh = plan(DenyState([st_fresh]), want_m, batch=client.batch)[0]
                 if it_fresh["op"] == "none":
                     results[i] = _done(it_fresh, "skipped", it_fresh.get("error"))
                     continue
@@ -1316,6 +1471,9 @@ class ProjectCapPolicyState:
     etag: str | None = None
     error: str | None = None
     foreign: bool = False
+    batch_named: bool = False
+    batch_unnamed: bool = False
+    deleted: frozenset = field(default_factory=frozenset)   # exceptions IAM shows as `deleted:...?uid=` (plain form)
 
 
 _SERVICE_AGENT_SET_RE = re.compile(
@@ -1323,9 +1481,43 @@ _SERVICE_AGENT_SET_RE = re.compile(
 )
 
 
+_ORG_ACCOUNT_SET_RE = re.compile(
+    r"^principalSet://cloudresourcemanager\.googleapis\.com/organizations/[0-9]{1,30}/type/ServiceAccount$"
+)
+
+
+_AGENT_IDENTITY_SET_RE = re.compile(
+    r"^principalSet://agents\.global\.org-[0-9]{1,30}\.system\.id\.goog/attribute\.platformContainer/aiplatform"
+    r"/projects/[0-9]{1,30}$"
+)
+
+
+def is_project_set(value) -> bool:
+    """An exception set that needs the project number (service agents, agent identities)."""
+    return isinstance(value, str) and bool(_SERVICE_AGENT_SET_RE.fullmatch(value) or _AGENT_IDENTITY_SET_RE.fullmatch(value))
+
+
+def project_agent_identities(org_id: str, project_number: str) -> str:
+    """Agent Engines of one project that call under their own agent identity (measured as an exception)."""
+    return "principalSet://agents.global.org-%s.system.id.goog/attribute.platformContainer/aiplatform/projects/%s" % (
+        org_id, project_number)
+
+
+def organization_service_accounts(org_id: str) -> str:
+    """Every service account of the organization, default and future ones included (measured as an exception to a deny
+    on public:all). Service accounts of other organizations are not in it."""
+    return "principalSet://cloudresourcemanager.googleapis.com/organizations/%s/type/ServiceAccount" % org_id
+
+
+def is_account_set(value) -> bool:
+    """An exception set that only `service_accounts: exempt` writes (1.8.x does not know it)."""
+    return isinstance(value, str) and bool(_ORG_ACCOUNT_SET_RE.fullmatch(value) or _AGENT_IDENTITY_SET_RE.fullmatch(value))
+
+
 def _valid_exception_uri(value) -> bool:
     return isinstance(value, str) and (
         identity.principal_uri(value) == value or bool(_SERVICE_AGENT_SET_RE.fullmatch(value))
+        or is_account_set(value)
     )
 
 
@@ -1335,6 +1527,7 @@ def _project_cap_state_of(ap: str, policy: dict) -> ProjectCapPolicyState:
     foreign = not isinstance(rules, list) or not (1 <= len(rules) <= len(SERVICE_ORDER))
     svcs: set[str] = set()
     excs: set[str] = set()
+    deleted: set[str] = set()
     for rule in (rules if isinstance(rules, list) else ()):
         deny = rule.get("denyRule") if isinstance(rule, dict) else None
         if not isinstance(deny, dict) or any(v for k, v in rule.items() if k not in _RULE_KEYS):
@@ -1346,6 +1539,9 @@ def _project_cap_state_of(ap: str, policy: dict) -> ProjectCapPolicyState:
         r_denied = deny.get("deniedPrincipals")
         r_perms = deny.get("deniedPermissions")
         r_exc = deny.get("exceptionPrincipals") or []
+        if isinstance(r_exc, list) and all(isinstance(p, str) for p in r_exc):
+            r_exc, gone = live_form(r_exc)
+            deleted |= gone
         if (not isinstance(r_denied, list) or r_denied != [PUBLIC_ALL_PRINCIPAL]
                 or not isinstance(r_perms, list) or not r_perms
                 or not all(isinstance(p, str) and p in KNOWN_PERMISSIONS for p in r_perms)
@@ -1356,6 +1552,8 @@ def _project_cap_state_of(ap: str, policy: dict) -> ProjectCapPolicyState:
         excs.update(r_exc)
     return ProjectCapPolicyState(
         ap, exists=True, services=frozenset(svcs), exceptions=frozenset(excs), etag=etag, foreign=foreign,
+        batch_named=batch_marks(rules)[0], batch_unnamed=batch_marks(rules)[1],
+        deleted=frozenset(deleted),
     )
 
 
@@ -1389,13 +1587,13 @@ def read_project_cap_state(ctx, projects, *, client: DenyPolicyClient | None = N
     return out
 
 
-def build_project_cap_policy(services, exceptions=(), etag: str | None = None) -> dict:
+def build_project_cap_policy(services, exceptions=(), etag: str | None = None, *, batch: bool | None = False) -> dict:
     """Builds the dedicated project-cap IAM Deny v2 policy denying PUBLIC_ALL except protected/exempt principals."""
     clean_svcs = [s for s in SERVICE_ORDER if s in (services or ())]
     clean_exc = sorted({p for p in (exceptions or ()) if _valid_exception_uri(p)})
     deny_rule: dict = {
         "deniedPrincipals": [PUBLIC_ALL_PRINCIPAL],
-        "deniedPermissions": [SERVICE_PERMISSIONS[s] for s in clean_svcs],
+        "deniedPermissions": [p for s in clean_svcs for p in permissions_of(s, batch)],
     }
     if clean_exc:
         deny_rule["exceptionPrincipals"] = clean_exc
@@ -1421,6 +1619,7 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
     want_svcs = frozenset(s for s in (services or ()) if s in SERVICE_PERMISSIONS)
     want_exc = frozenset(p for p in (exceptions or ()) if _valid_exception_uri(p))
     client = client or DenyPolicyClient(ctx)
+    batch = batch_setting(ctx)
     st = _read_project_cap_one(client, ap, fresh=True)
 
     def _plan_op(cur: ProjectCapPolicyState, svcs: frozenset[str], exc: frozenset[str]) -> str:
@@ -1430,7 +1629,7 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
             return "delete" if cur.exists else "none"
         if not cur.exists:
             return "create"
-        return "update" if (cur.services != svcs or cur.exceptions != exc) else "none"
+        return "update" if (cur.services != svcs or cur.exceptions != exc or batch_mismatch(cur, batch)) else "none"
 
     op = _plan_op(st, want_svcs, want_exc)
     base = {"project": pid, "attachment": ap, "policy_id": PROJECT_CAP_POLICY_ID,
@@ -1447,6 +1646,14 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
     attempt = 0
     while True:
         attempt += 1
+        if want_svcs:
+            # This policy denies everybody but its exceptions: read the protected list again right before writing it.
+            from . import protection
+            try:
+                registered = {identity.principal_uri(em) for em in protection.load(ctx, fresh=True).registered}
+            except protection.ProtectedListUnavailable:
+                return dict(base, op="none", status="failed", error="protected_list_unreadable")
+            want_exc |= {uri for uri in registered if uri and uri not in dropped_exc}
         op = _plan_op(st, want_svcs, want_exc)
         base["op"] = op
         base["exceptions"] = sorted(want_exc)
@@ -1460,9 +1667,11 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
         rpc_code = None
         try:
             if op == "create":
-                res = client.create(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc))
+                res = client.create(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc,
+                                                                                               batch=batch))
             elif op == "update":
-                res = client.update(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(want_svcs, want_exc, etag=st.etag))
+                res = client.update(ap, PROJECT_CAP_POLICY_ID, build_project_cap_policy(
+                    want_svcs, want_exc, etag=st.etag, batch=batch))
             else:
                 res = client.delete(ap, PROJECT_CAP_POLICY_ID, etag=st.etag)
         except GcpError as err:
@@ -1506,3 +1715,90 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
             client.sleep(wait + random.uniform(0, wait / 2))
         st = _read_project_cap_one(client, ap, fresh=True)
 
+
+
+# ---------------------------------------------------------------------------
+# block_batch_prediction: proof that every managed policy follows the setting
+# ---------------------------------------------------------------------------
+
+BATCH_STATE_DOC = "batch_permission"
+
+
+def read_every_policy(ctx, *, client: DenyPolicyClient | None = None) -> tuple[DenyState, dict, int]:
+    """Every managed deny policy (user policies, shards, project caps) as it is now: (user state, {project: project cap
+    state}, number of policies that could not be read). An old copy served because of a 429 counts as not read."""
+    client = client or DenyPolicyClient(ctx, read_only=True)
+    state = extend_state_loose(ctx, read_state(ctx, client=client, fresh=True),
+                               reconcile_points(ctx, for_enforcement=True), client=client, fresh=True)
+    unreadable = len(state.skipped) + sum(1 for st in state.attachments if st.error is not None or st.foreign)
+    unreadable += sum(1 for host in (state.physical or {}).values() if host.error or host.foreign)
+    from . import spend_caps
+    caps_doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC)
+    projects = sorted(set(caps_doc.get("projects") or {}) | set(caps_doc.get("active_deny_projects") or ()))
+    project_caps = read_project_cap_state(ctx, projects, client=client, fresh=True)
+    unreadable += sum(1 for st in project_caps.values() if st.error is not None or st.foreign)
+    return state, project_caps, unreadable + len(set(client.stale_reads))
+
+
+def count_batch_permission(ctx, *, client: DenyPolicyClient | None = None, read=None) -> dict:
+    """Counts the managed deny policies with the batch prediction permission. Writes nothing. `read`: the result of
+    `read_every_policy` when the caller has it already."""
+    state, project_caps, unreadable = read or read_every_policy(ctx, client=client)
+    named = unnamed = 0
+    if state.physical is not None:
+        for host in state.physical.values():
+            for sh in host.shards.values():
+                named += int(sh.batch_named)
+                unnamed += int(sh.batch_unnamed)
+    else:
+        named += sum(1 for st in state.attachments if st.batch_named)
+        unnamed += sum(1 for st in state.attachments if st.batch_unnamed)
+    for st in project_caps.values():
+        named += int(st.batch_named)
+        unnamed += int(st.batch_unnamed)
+    return {"setting": batch_setting(ctx), "policies_with_permission": named, "policies_without_permission": unnamed,
+            "unreadable": unreadable}
+
+
+def verify_batch_setting(ctx, *, client: DenyPolicyClient | None = None, force: bool = False) -> dict | None:
+    """Reads every managed deny policy back and records whether all of them follow `block_batch_prediction`.
+
+    `complete` is stored only when every policy was readable and none differs. Turning the setting off and seeing
+    `complete: true` is the condition for a rollback to 1.8.x. Skipped while the recorded state already is complete for
+    the current setting."""
+    wanted = batch_setting(ctx)
+    doc, _ = ctx.store.load(BATCH_STATE_DOC, fresh=True)
+    if not force and ((not doc and not wanted) or (doc.get("complete") is True and doc.get("setting") is wanted)):
+        return None     # never switched on, or already confirmed
+    found = count_batch_permission(ctx, client=client or DenyPolicyClient(ctx))
+    named, unnamed, unreadable = (found[k] for k in ("policies_with_permission", "policies_without_permission",
+                                                     "unreadable"))
+    out = {"setting": wanted, "complete": unreadable == 0 and (unnamed if wanted else named) == 0,
+           "policies_with_permission": named, "policies_without_permission": unnamed, "unreadable": unreadable,
+           "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    def save(cur):
+        cur.clear()
+        cur.update(out)
+        return cur
+    ctx.store.mutate(BATCH_STATE_DOC, save)
+    return out
+
+
+def mark_batch_change(ctx, wanted: bool) -> None:
+    """Called when the setting is saved: nothing is confirmed any more until a run read every policy back."""
+    def save(cur):
+        cur.clear()
+        cur.update({"setting": wanted, "complete": False})
+        return cur
+    ctx.store.mutate(BATCH_STATE_DOC, save)
+
+
+def batch_state(ctx) -> dict:
+    """What GET /v1/caps/policy and /v1/health report. `complete` is false until a run confirmed the current setting."""
+    wanted = batch_setting(ctx)
+    doc, _ = ctx.store.load(BATCH_STATE_DOC)
+    current = doc.get("setting") is wanted
+    return {"setting": wanted, "complete": bool((current and doc.get("complete") is True) or (not doc and not wanted)),
+            "policies_with_permission": doc.get("policies_with_permission") if doc else None,
+            "checked_at": doc.get("checked_at") if doc else None}

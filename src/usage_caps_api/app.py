@@ -16,8 +16,8 @@ from .gcp import Gcp
 from .httpkit import (ApiError, BaseHandler, RawResponse, Router, Server, now_iso, parse_json_object,
                       parse_query)
 from .schema import SchemaRegistry
-from .services import (audit, base as svc_base, caps, chargeback, groups, model_access, model_registry, operations,
-                       pricing_sync, quotas, readiness, scope as scope_svc, spend_caps, surface_models, usage,
+from .services import (audit, base as svc_base, caps, chargeback, enforcers, groups, model_access, model_registry, operations,
+                       policy_preview, pricing_sync, protection, quotas, readiness, rollback, scope as scope_svc, spend_caps, surface_models, usage,
                        usage_events, usage_facts, user_model_rules, user_quota, vertex_logging, webhooks, wtu)
 from .store import StoreConflict, StoreError, make_doc_store
 
@@ -37,6 +37,11 @@ def validate_bool_params(params: dict) -> None:
 
 
 LOG = logging.getLogger("usage_caps_api.app")
+
+# Features a client may rely on. Clients decide from this list, never from the version: 1.8.x ignores unknown fields.
+CAPABILITIES = ("service_account_caps", "policy_preview", "protected_service_accounts", "rule_actions",
+                "rule_metered_services", "service_caps", "group_service_account_action", "project_cap_service_accounts",
+                "policy_revision", "block_batch_prediction", "unmetered_requests", "rollback_check")
 
 ROUTER = Router()
 
@@ -98,6 +103,11 @@ def _health(ctx) -> dict:
                 "last_run": doc.get("last_run"),
             },
             "spend_caps_enabled": spend_caps.enabled(ctx.config),
+            "capabilities": list(CAPABILITIES),
+            "service_account_subjects": identity.service_account_subjects(),
+            "service_account_caps": caps.service_account_caps(pol),
+            "enforcer": protection.enforcer_status(ctx),
+            "batch_prediction_block": enforcers.batch_state(ctx),
         })
     return base
 
@@ -168,6 +178,15 @@ ROUTER.route("GET", "/v1/usage/exports/{export_id}/download", scope="usage:read"
 
 ROUTER.route("GET", "/v1/caps/policy", scope="caps:read", rate="general")(caps.get_policy)
 ROUTER.route("PUT", "/v1/caps/policy", scope="caps:write", rate="write")(caps.update_policy)
+ROUTER.route("POST", "/v1/caps/policy/preview", scope=("caps:read", "caps:write"),
+             rate="preview")(policy_preview.preview_handler)
+ROUTER.route("GET", "/v1/caps/rollback-check", scope="caps:read", rate="enforce")(rollback.rollback_check)
+ROUTER.route("GET", "/v1/caps/protected-service-accounts", scope="caps:read",
+             rate="general")(protection.list_protected)
+ROUTER.route("PUT", "/v1/caps/protected-service-accounts/{email}", scope="caps:write",
+             rate="write")(protection.put_protected)
+ROUTER.route("DELETE", "/v1/caps/protected-service-accounts/{email}", scope="caps:write",
+             rate="write")(protection.delete_protected)
 ROUTER.route("GET", "/v1/caps/users", scope="caps:read", rate="general")(caps.list_user_caps)
 ROUTER.route("GET", "/v1/caps/users/{email}", scope="caps:read", rate="general")(caps.get_user_cap)
 ROUTER.route("PUT", "/v1/caps/users/{email}", scope="caps:write", rate="write")(caps.put_user_cap)

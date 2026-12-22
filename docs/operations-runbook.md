@@ -204,7 +204,7 @@ done
 | 웹훅이 도착하지 않음 | 공개 HTTPS가 아님(사설/루프백/메타데이터 주소 거부), 5초 타임아웃, 비 2xx 응답, VPC egress에 Cloud NAT 없음 | API 로그 `webhook delivery failed id=... event=... error=...`, readiness `network.nat` | 2xx를 5초 안에 응답하고 처리는 비동기로. **재시도 없음(단발 전송)** 이므로 수신 측 가용성 확보 |
 | 그룹 해제 후에도 일부 멤버가 차단됨 | 개인 수동 차단, 개인 캡 초과 정지, 차단 규칙, 다른 그룹의 차단 | 해제 응답의 `members_still_blocked`, `GET /v1/caps/users/{email}`의 `block_source` | 개인 차단은 `POST /v1/users/{email}/unblock`. §11.1 |
 | Google Group 멤버가 그룹에 반영되지 않음 (`sync_error` 값 존재) | Cloud Identity API 비활성, 런타임 SA에 Groups Reader 관리자 역할 없음, 그룹 이메일 오타 | `GET /v1/groups/{id}`의 `sync_error`, `synced_at` | §11.3 |
-| `429 rate_limited` | 호출자별 토큰 버킷 초과 (`general` 300/분, `write` 60/분, `enforce` 20/분, `usage_event` 6000/분) | 응답 `Retry-After` 헤더 | 백오프 후 재시도, 호출자별 키 분리 |
+| `429 rate_limited` | 호출자별 토큰 버킷 초과 (`general` 300/분, `write` 60/분, `enforce` 20/분, `preview` 60/분, `usage_event` 6000/분) | 응답 `Retry-After` 헤더 | 백오프 후 재시도, 호출자별 키 분리 |
 
 ## 6. 웹훅 서명 검증
 
@@ -368,6 +368,9 @@ gcloud run jobs execute $SVC-enforcer --region $REGION --project $HUB --wait
 
 ### 9.3 롤백
 
+> [!WARNING]
+> 1.9.0 이상에서 1.8.x로 되돌릴 때는 먼저 `GET /v1/caps/rollback-check`를 실행하고, `safe: true`가 될 때까지 표시된 조치를 하세요. 건너뛰면 집행 전체가 멈추거나, 막힌 프로젝트를 풀 수 없거나, 서비스 계정이 차단될 수 있습니다. 항목별 이유는 [service-accounts.md 11장](service-accounts.md#11-18x로-되돌리기)에 있습니다.
+
 ```bash
 # API 서비스: 이전 리비전으로 트래픽 전환
 gcloud run services update-traffic $SVC --region $REGION --project $HUB --to-revisions=<PREVIOUS_REVISION>=100
@@ -474,7 +477,7 @@ curl -s "$BASE/v1/caps/users/erin%40example.com" -H "Authorization: Bearer $KEY"
 curl -s -X POST "$BASE/v1/users/erin%40example.com/unblock" -H "Authorization: Bearer $KEY"
 ```
 
-* 그룹 해제는 **그 그룹 때문에만** 존재하던 차단·정지를 제거합니다. 개인 수동 차단, 개인 캡 초과 정지, 다른 그룹(`block_source: group:<다른 id>`)의 차단은 남으며 `members_still_blocked`에 나열됩니다.
+* 그룹 해제는 **그 그룹 때문에만** 존재하던 차단·정지를 제거합니다. 개인 수동 차단, 개인 캡 초과 정지, 다른 그룹(`block_source: group:<다른 id>`)의 차단은 남으며 `members_still_blocked`에 나열됩니다. `still_blocked_details`에는 멤버별 이유(`source`), 풀 수 있는 호출(`lift`), 지금 막혀 있는지 다음 실행에서 막히는지(`when`)가 있습니다. IAM 변경이 실패했거나 Enforcer Job이 아직 처리하지 않아 지금도 막혀 있는 멤버는 `source`가 `unblock_pending`이며, 다음 실행에서 풀립니다. 상태를 읽지 못했으면 `still_blocked_checked`가 `false`입니다.
 * `type=block` 그룹 캡 규칙도 unblock으로 함께 제거됩니다. 공유 풀 캡으로 인한 정지를 풀려면 캡을 올리거나(`PUT /v1/caps/groups/{id}`) 삭제(`DELETE /v1/caps/groups/{id}`)합니다. 기간 리셋 시에는 자동 복구됩니다.
 * IAM Deny 전파에는 보통 1–2분이 걸립니다.
 

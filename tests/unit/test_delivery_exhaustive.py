@@ -98,7 +98,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
                     openapi_ops.add((m.upper(), path))
         router_ops = set(ROUTER.routes()) | {("GET", "/v1/openapi.yaml"), ("GET", "/v1/openapi.json")}
         self.assertEqual(router_ops, openapi_ops, "Router and openapi.yaml operation drift detected!")
-        self.assertEqual(len(router_ops), 106)  # + GET /v1/openapi.json (documented, QA WS3-05)
+        self.assertEqual(len(router_ops), 111)  # + GET /v1/openapi.json (documented, QA WS3-05)
 
         # Create one scoped key per non-admin scope
         scope_keys = {}
@@ -121,7 +121,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
             # Iterate every single route in ROUTER
             all_routes = list(ROUTER._exact.items()) + [((rt.method, rt.pattern), (rt.fn, rt.opts))
                                                         for rt in ROUTER._dynamic]
-            self.assertEqual(len(all_routes), 104)
+            self.assertEqual(len(all_routes), 109)
             for (method, pattern), (_fn, opts) in all_routes:
                 path = _sample_path(pattern)
                 if opts.get("public"):
@@ -143,6 +143,11 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
                 # 3) Exact required scope (or admin for admin/internal-only) -> passes auth & scope gate (not 401 / insufficient_scope)
                 valid_scope = next((s for s in req_set if s in scope_keys), None)
                 valid_tok = scope_keys[valid_scope] if valid_scope else ADMIN
+                if pattern.startswith("/v1/caps/protected-service-accounts") and method != "GET":
+                    # 1.9.0: changing the protected list needs both scopes; one alone is refused (asserted in
+                    # test_service_account_protection_v190).
+                    valid_tok = auth.create_api_key(app.store, name="k-both-" + method,
+                                                    scopes=["caps:write", "users:write"])["key"]
                 st, resp, _ = srv.request(method, path, token=valid_tok,
                                           body={} if method in ("POST", "PUT", "PATCH") else None)
                 self.assertNotEqual(st, 401, "Valid scope rejected 401 on %s %s" % (method, pattern))
@@ -504,9 +509,11 @@ class DeliveryBugRegressionsTests(unittest.TestCase):
 
     def test_protected_control_plane_sa_and_spend_caps_gemini_platform_name(self):
         app = _make_app()
-        # Control plane runtime & enforcer SAs are rejected as subjects by identity.person_key AND protected in rules
-        self.assertIsNone(identity.person_key("runtime-sa@test-ai-project.iam.gserviceaccount.com"))
-        self.assertIsNone(identity.person_key("enforcer-sa@test-ai-project.iam.gserviceaccount.com"))
+        # Control plane runtime & enforcer SAs are metered (1.9.0) but can never be denied AND are protected in rules
+        for sa in ("runtime-sa@test-ai-project.iam.gserviceaccount.com",
+                   "enforcer-sa@test-ai-project.iam.gserviceaccount.com"):
+            self.assertEqual(identity.builtin_protection(sa), "caps_control_plane")
+            self.assertIsNone(identity.deny_principal(sa))
         # Normal SA IS allowed when service_account_subjects=True
         self.assertEqual(identity.person_key("tester@test-ai-project.iam.gserviceaccount.com"),
                          "tester@test-ai-project.iam.gserviceaccount.com")
