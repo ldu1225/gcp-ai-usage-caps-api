@@ -259,8 +259,11 @@ class ServerCostTests(unittest.TestCase):
     def test_basis_matches_the_amount_in_edge_cases(self):
         rec = result(row(usd=0.03, wtu_=15000)).users["alice@company.com"]
         empty = pricing.Pricing(table=pricing.PriceTable("USD", {}))
-        self.assertEqual(pricing.estimate_cost(rec, empty)[0], None)
-        self.assertEqual(pricing.cost_basis(MODEL, rec["by_model"][MODEL], empty), "unpriced")
+        self.assertEqual(pricing.estimate_cost(rec, empty)[0], 0.03)
+        self.assertEqual(pricing.cost_basis(MODEL, rec["by_model"][MODEL], empty), "server_reported")
+        empty_krw = pricing.Pricing(currency="KRW", table=pricing.PriceTable("KRW", {}))
+        self.assertEqual(pricing.estimate_cost(rec, empty_krw)[0], None)
+        self.assertEqual(pricing.cost_basis(MODEL, rec["by_model"][MODEL], empty_krw), "unpriced")
         mixed = result(row(), row(usd=0.03, wtu_=15000, quota="OVERAGE_QUOTA", iid="b")).users["alice@company.com"]
         waived = price(exclude_included_quota=True)
         self.assertEqual(pricing.estimate_cost(mixed, waived)[0], 0.03)

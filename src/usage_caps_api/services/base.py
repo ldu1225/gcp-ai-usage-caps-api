@@ -385,7 +385,7 @@ class Ctx:
                     exclude_projects=exclude_projects, fresh=fresh,
                 )
             except GcpError as err:
-                if not optional or err.kind in ("denied", "timeout", "unavailable"):
+                if not optional or err.kind != "not_found":
                     self.warn_error("bigquery:%s.%s" % (central, dataset), err, "Audit dataset")
                 return None
             return src
@@ -410,7 +410,7 @@ class Ctx:
             elif isinstance(val, GcpError):
                 if val.kind in ("not_found", "denied"):
                     self._dataset_failed[pid] = True
-                if (not optional and pid == self.project) or val.kind in ("denied", "timeout", "unavailable"):
+                if (not optional and pid == self.project) or val.kind != "not_found":
                     self.warn_error("bigquery:%s.%s" % (pid, dataset), val, "Audit dataset")
         if not found:
             return None

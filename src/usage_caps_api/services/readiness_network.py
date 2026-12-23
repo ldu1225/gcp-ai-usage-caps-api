@@ -44,6 +44,16 @@ ORG_EGRESS_SERVICES = ("orgpolicy.googleapis.com", "logging.googleapis.com", "cl
                        "iam.googleapis.com")
 
 
+def _use_bq(run) -> bool:
+    return bool(getattr(run, "use_bigquery", True))
+
+
+def _filter_bq(services, run) -> tuple[str, ...]:
+    if _use_bq(run):
+        return tuple(services)
+    return tuple(s for s in services if s != "bigquery.googleapis.com")
+
+
 # ---------------------------------------------------------------------------
 # Access Context Manager readers
 # ---------------------------------------------------------------------------
@@ -157,7 +167,7 @@ def vpcsc_checks(run, pid: str, *, include_accessible: bool = True) -> list[dict
     run.set_fact(pid, "perimeter", loc["enforced"])
     run.set_fact(pid, "bridges", loc["bridges"])
     out = []
-    used = HUB_SERVICES if run.is_hub(pid) else PRODUCT_SERVICES
+    used = _filter_bq(HUB_SERVICES if run.is_hub(pid) else PRODUCT_SERVICES, run)
     partial_err = run.fact("org:" + org, "perimeters_partial_err")
     if loc["enforced"] is None and partial_err is not None:
         run.set_fact(pid, "perimeter_unknown", True)
@@ -253,7 +263,8 @@ def caller_access_check(run, pid: str, per: dict, summ: dict) -> dict | None:
     if getattr(run, "identity_mode", "caller") == "caller":
         return None
     restricted = set(summ.get("restricted_services") or [])
-    probe = next(((svc, url) for svc, url in CALLER_PROBES if svc in restricted), None)
+    probes = CALLER_PROBES if _use_bq(run) else tuple((s, u) for s, u in CALLER_PROBES if s != "bigquery.googleapis.com")
+    probe = next(((svc, url) for svc, url in probes if svc in restricted), None)
     title = ("설치 워크스테이션의 VPC-SC 경계 접근", "Installer workstation access through the VPC-SC perimeter")
     if probe is None:
         return check("vpcsc.caller_access", "vpcsc", "pass", *title,
@@ -308,7 +319,7 @@ def _accessible_services(run, pid, summ) -> list[dict]:
     allowed = [str(s) for s in vas.get("allowedServices") or []]
     if "RESTRICTED-SERVICES" in allowed:
         allowed = sorted(set(allowed) | set(summ["restricted_services"]))
-    missing = [s for s in HUB_SERVICES if s not in allowed and "*" not in allowed]
+    missing = [s for s in _filter_bq(HUB_SERVICES, run) if s not in allowed and "*" not in allowed]
     title = ("VPC 접근 가능 서비스 제한", "VPC accessible services restriction")
     uses_vpc = bool(run.vpc_network and run.vpc_subnet) or bool(_get_adaptation(run, "vpc_egress_required"))
     if not missing:
@@ -505,7 +516,7 @@ def _sink_writers(run, managed: str, man_num: str) -> tuple[list[str], bool]:
                 parts = dest.split("/")
                 proj = parts[parts.index("projects") + 1] if (
                     "projects" in parts and parts.index("projects") + 1 < len(parts)) else ""
-                if (dest.startswith("bigquery.googleapis.com/") and proj in target_projects) or (
+                if (_use_bq(run) and dest.startswith("bigquery.googleapis.com/") and proj in target_projects) or (
                         dest.startswith("pubsub.googleapis.com/") and proj == run.hub):
                     norm_w = w if ":" in w else "serviceAccount:" + w
                     if norm_w not in found:
@@ -551,8 +562,10 @@ def cross_project_check(run, managed: str) -> dict | None:
         restricted |= set(_restricted(man_per["status"]))
     if hub_per:
         restricted |= set(_restricted(hub_per["status"]))
-    services = [s for s in PRODUCT_SERVICES if s in restricted]
-    sink_services = [s for s in SINK_SERVICES if hub_per and s in _restricted(hub_per["status"])]
+    prod_svcs = _filter_bq(PRODUCT_SERVICES, run)
+    sink_svcs = _filter_bq(SINK_SERVICES, run)
+    services = [s for s in prod_svcs if s in restricted]
+    sink_services = [s for s in sink_svcs if hub_per and s in _restricted(hub_per["status"])]
     if not services and not sink_services:
         item = check(cid, "vpcsc", "pass", *title,
                      "Hub and %s are in different perimeters, but no service this product uses is restricted." % managed)
@@ -569,7 +582,7 @@ def cross_project_check(run, managed: str) -> dict | None:
     man_num = run.project_number(managed)
     writers, writer_unknown = _sink_writers(run, managed, man_num)
     writers_display = ", ".join(w.split(":", 1)[-1] for w in writers)
-    man_sink_services = [s for s in SINK_SERVICES if man_per and s in _restricted(man_per["status"])]
+    man_sink_services = [s for s in sink_svcs if man_per and s in _restricted(man_per["status"])]
     needs = []  # (key, ok, description)
     if man_per and services:
         ok = _rules_cover(man_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", sas, services,
@@ -699,7 +712,7 @@ def network_checks(run) -> list[dict]:
     title = ("Cloud Run VPC 서브넷", "Cloud Run VPC subnet")
     if not (run.vpc_network and run.vpc_subnet):
         hub_per = run.fact(run.hub, "perimeter")
-        if hub_per and _restricted(hub_per["status"]):
+        if hub_per and (set(_restricted(hub_per["status"])) & set(_filter_bq(HUB_SERVICES, run))):
             out.append(check("network.vpc.subnet", "network", "fail", *title,
                              "The hub is inside VPC-SC perimeter '%s' but Cloud Run has no VPC egress: its Google API "
                              "calls then come from Google public addresses that the perimeter treats as outside "

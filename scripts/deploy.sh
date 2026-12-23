@@ -345,10 +345,31 @@ if [[ "${DRY_RUN:-0}" != "1" && " ${FAILED_OPTIONAL_APIS:-} " == *" ${HUB}:pubsu
   PUBSUB_AVAILABLE=0
 fi
 
+# Preserve custom PUBLIC_BASE_URL from env or the running service while ensuring RUN_URL stays accepted for
+# internal Cloud Scheduler / Pub/Sub OIDC audience verification.
+EFFECTIVE_PUBLIC_BASE_URL="${RUN_URL%/}"
+if [[ -n "${PUBLIC_BASE_URL:-}" ]]; then
+  _pbu_out=""
+  _pbu_has_run=0
+  _pbu_old_ifs="$IFS"; IFS=','
+  for _pbu_item in $PUBLIC_BASE_URL; do
+    _pbu_item="$(trim "$_pbu_item")"
+    _pbu_item="${_pbu_item%/}"
+    [[ -n "$_pbu_item" ]] || continue
+    [[ "$_pbu_item" == "${RUN_URL%/}" ]] && _pbu_has_run=1
+    [[ ",${_pbu_out}," == *",${_pbu_item},"* ]] || _pbu_out="${_pbu_out:+${_pbu_out},}${_pbu_item}"
+  done
+  IFS="$_pbu_old_ifs"
+  if [[ -n "$_pbu_out" ]]; then
+    [[ "$_pbu_has_run" == "1" ]] || _pbu_out="${_pbu_out},${RUN_URL%/}"
+    EFFECTIVE_PUBLIC_BASE_URL="$_pbu_out"
+  fi
+fi
+
 # Env vars use a custom delimiter (^|^) because SCAN_PROJECTS / SCOPE_IDS contain commas.
 ENV_PAIRS=(
   "PROJECT_ID=${HUB}" "HUB_REGION=${REGION}" "SERVICE_NAME=${SERVICE_NAME}"
-  "AUDIT_DATASET_ID=${DATASET}" "DATASET_MODE=${DATASET_MODE}" "SETTINGS_BUCKET=${STATE_BUCKET}" "PUBLIC_BASE_URL=${RUN_URL}"
+  "AUDIT_DATASET_ID=${DATASET}" "DATASET_MODE=${DATASET_MODE}" "SETTINGS_BUCKET=${STATE_BUCKET}" "PUBLIC_BASE_URL=${EFFECTIVE_PUBLIC_BASE_URL}"
   "RUNTIME_SERVICE_ACCOUNT=${API_SA}" "ENFORCER_SERVICE_ACCOUNT=${ENFORCER_SA}"
   "ENFORCEMENT_BACKEND=${ENFORCEMENT_BACKEND}" "ENFORCEMENT_MODE=${MODE}" "ENFORCEMENT_JOB=${ENFORCER_JOB_REF}"
   "USAGE_SOURCE=${USAGE_SOURCE}"
@@ -365,6 +386,10 @@ if [[ "$REALTIME" == "1" && "$PUBSUB_AVAILABLE" == "1" ]]; then
   ENV_PAIRS+=("USAGE_EVENTS_TOPIC=${TOPIC}" "USAGE_EVENTS_SUBSCRIPTION=${SUB_REF}")
 elif [[ "$REALTIME" != "1" ]]; then
   ENV_PAIRS+=("REALTIME=false")
+else
+  # Transient pubsub.googleapis.com failure: emit REALTIME=true so the next upgrade retries instead of
+  # permanently latching REALTIME=0 via the legacy-no-realtime fallback.
+  ENV_PAIRS+=("REALTIME=true")
 fi
 [[ -n "$QUOTA_CONTACT_EMAIL" ]] && ENV_PAIRS+=("QUOTA_CONTACT_EMAIL=${QUOTA_CONTACT_EMAIL}")
 [[ -n "${REGION_KMS_KEY:-}" ]] && ENV_PAIRS+=("KMS_KEY=${REGION_KMS_KEY}")
@@ -494,11 +519,13 @@ if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticate
 fi
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
   ACTUAL_URL="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" --format='value(status.url)' 2>/dev/null || true)"
-  if [[ -n "$ACTUAL_URL" && "${ACTUAL_URL%/}" != "${RUN_URL%/}" ]]; then
-    validate_env_pair "PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}"
+  ACTUAL_URL="${ACTUAL_URL%/}"
+  if [[ -n "$ACTUAL_URL" && ",${EFFECTIVE_PUBLIC_BASE_URL}," != *",${ACTUAL_URL},"* ]]; then
+    EFFECTIVE_PUBLIC_BASE_URL="${EFFECTIVE_PUBLIC_BASE_URL},${ACTUAL_URL}"
+    validate_env_pair "PUBLIC_BASE_URL=${EFFECTIVE_PUBLIC_BASE_URL}"
     info "Cloud Run reports secondary URL ${ACTUAL_URL}; allowing both in PUBLIC_BASE_URL for OIDC audience checks"
     run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-      --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" --quiet
+      --update-env-vars="^|^PUBLIC_BASE_URL=${EFFECTIVE_PUBLIC_BASE_URL}" --quiet
   fi
 fi
 JOB_VERB="create"
@@ -568,10 +595,16 @@ elif [[ "$REALTIME" == "1" ]]; then
   done
   # Only needed for projects created before 2021-04-08; the agent may not exist yet in a brand-new project.
   if [[ "$DRY_RUN" != "1" ]]; then
-    curl -sS -o /dev/null --max-time 30 -X POST -H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)" \
-      -H "X-Goog-User-Project: ${HUB}" \
-      "https://serviceusage.googleapis.com/v1beta1/projects/${PROJECT_NUMBER}/services/pubsub.googleapis.com:generateServiceIdentity" \
-      >/dev/null 2>&1 || true
+    _ps_tok="$(gcloud auth print-access-token 2>/dev/null || true)"
+    (
+      _ps_hdr="$(_write_bearer_header_file "$_ps_tok")"
+      trap 'rm -f "$_ps_hdr"' EXIT
+      curl -sS -o /dev/null --max-time 30 -X POST -H "@${_ps_hdr}" \
+        -H "X-Goog-User-Project: ${HUB}" \
+        "https://serviceusage.googleapis.com/v1beta1/projects/${PROJECT_NUMBER}/services/pubsub.googleapis.com:generateServiceIdentity" \
+        >/dev/null 2>&1 || true
+    )
+    unset _ps_tok
   fi
   _retry_iam_grant gcloud iam service-accounts add-iam-policy-binding "$API_SA" --project="$HUB" \
     --member="serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-pubsub.iam.gserviceaccount.com" \

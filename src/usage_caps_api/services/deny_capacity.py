@@ -1966,6 +1966,8 @@ def _execute_ops(ctx, client, ops: list, tkey: str, *, base: str = "", physical:
                     val.get("ours_now") or 0, val.get("ours_bytes_now") or 0, val.get("avg_entry_bytes") or 100,
                 )
             eff = dict(o, op=val.get("op", o["op"]), want=val.get("want", o["want"]))
+            if val.get("status") == "skipped" and eff["op"] == "none" and eff.get("want") and eff.get("policy_id") == base:
+                extra_ops.append(eff)
             results.append(_item(eff, val["status"], val.get("error")))
         return (results, learned_shard, learned_res_bytes, learned_foreign, learned_foreign_bytes,
                 learned_foreign_rules, learned_foreign_meta, missing, extra_ops)
@@ -2112,7 +2114,7 @@ def _execute_ops(ctx, client, ops: list, tkey: str, *, base: str = "", physical:
                 # Note: status == "pending" (done=False LRO) intentionally does NOT increment cov_count so
                 # dependent source removals cannot run before the destination LRO commits!
                 eff = dict(o, op=eff_op, want=eff_want)
-                if is_revert:
+                if is_revert or (status == "skipped" and eff_op == "none" and eff_want and eff.get("policy_id") == base):
                     extra_ops.append(eff)
                 results.append(_item(eff, status, val.get("error")))
             if made_progress:
@@ -2382,6 +2384,27 @@ def _strip_principal(want: dict, principal: str) -> dict:
     return out
 
 
+def _rules_to_triples(rules: dict) -> set[tuple[str, str, object]]:
+    out: set[tuple[str, str, object]] = set()
+    for (svcs, cond), ps in (rules or {}).items():
+        for p in ps:
+            for s in svcs:
+                out.add((p, s, cond))
+    return out
+
+
+def _triples_to_rules(triples: set[tuple[str, str, object]], missing_set: set[str], writable_fn) -> dict:
+    by_pc: dict[tuple[str, object], set[str]] = {}
+    for p, s, cond in triples:
+        if p not in missing_set and writable_fn(p):
+            by_pc.setdefault((p, cond), set()).add(s)
+    out: dict = {}
+    for (p, cond), svcs in by_pc.items():
+        if svcs:
+            out.setdefault((frozenset(svcs), cond), set()).add(p)
+    return out
+
+
 def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
                live_counts: dict | None = None, live_bytes: dict | None = None,
                lock: threading.Lock | None = None) -> dict:
@@ -2390,10 +2413,10 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
     cur_op = o["op"]
     orig_have = {k: set(v) for k, v in (o.get("have") or {}).items() if v}
     cur_want = {k: set(v) for k, v in (o.get("want") or {}).items() if v}
-    base_pairs = {(p, k) for k, ps in orig_have.items() for p in ps}
-    want_pairs = {(p, k) for k, ps in cur_want.items() for p in ps}
-    added_pairs = want_pairs - base_pairs
-    removed_pairs = base_pairs - want_pairs
+    base_triples = _rules_to_triples(orig_have)
+    want_triples = _rules_to_triples(cur_want)
+    added_triples = want_triples - base_triples
+    removed_triples = base_triples - want_triples
     with lock if lock is not None else _NULL_LOCK:
         etag = etags.get((ap, pid), o.get("etag"))
     local_missing: list[str] = []
@@ -2420,6 +2443,16 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
                             if live_bytes is not None:
                                 live_bytes.pop((ap, pid), None)
                         return {"status": "applied", "op": cur_op, "want": cur_want, "missing": local_missing}
+                    if orig_have:
+                        cur_want = _triples_to_rules(added_triples, set(local_missing), enforcers.writable_form)
+                        if not cur_want:
+                            with lock if lock is not None else _NULL_LOCK:
+                                if live_counts is not None:
+                                    live_counts.pop((ap, pid), None)
+                                if live_bytes is not None:
+                                    live_bytes.pop((ap, pid), None)
+                            return {"status": "skipped", "op": "none", "want": {}, "rebased_live": {},
+                                    "missing": local_missing}
                     cur_op = "create"
         status_code = None
         rpc_code = None
@@ -2496,8 +2529,8 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
             if gone in _principals_of(cur_want) and len(local_missing) < enforcers.MAX_MISSING_PRINCIPALS:
                 local_missing.append(gone)
                 cur_want = _strip_principal(cur_want, gone)
-                added_pairs = {pk for pk in added_pairs if pk[0] != gone}
-                removed_pairs = {pk for pk in removed_pairs if pk[0] != gone}
+                added_triples = {t for t in added_triples if t[0] != gone}
+                removed_triples = {t for t in removed_triples if t[0] != gone}
                 if not cur_want:
                     if cur_op == "create":
                         return {"status": "skipped", "op": "none", "want": {}, "missing": local_missing}
@@ -2536,7 +2569,11 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
             if cur_foreign:
                 return {"status": "failed", "error": "foreign_policy", "missing": local_missing}
         etag = cur.get("etag") if isinstance(cur, dict) else None
-        should_rebase = (kind in enforcers.RETRY_KINDS) or (cur_sh is not None and etag != prev_etag)
+        should_rebase = (
+            (kind in enforcers.RETRY_KINDS)
+            or (cur_sh is not None and etag != prev_etag)
+            or (cur is None and bool(orig_have))
+        )
         if cur is None:
             if cur_op == "delete":
                 with lock if lock is not None else _NULL_LOCK:
@@ -2547,11 +2584,7 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
                 return {"status": "applied", "op": cur_op, "want": {}, "missing": local_missing}
             if cur_op == "update":
                 if should_rebase:
-                    rebased: dict = {}
-                    for p_r, k_r in added_pairs:
-                        if p_r not in local_missing and enforcers.writable_form(p_r):
-                            rebased.setdefault(k_r, set()).add(p_r)
-                    cur_want = rebased
+                    cur_want = _triples_to_rules(added_triples, set(local_missing), enforcers.writable_form)
                     if not cur_want:
                         with lock if lock is not None else _NULL_LOCK:
                             if live_counts is not None:
@@ -2562,15 +2595,12 @@ def _write_one(ctx, client, o: dict, tkey: str, display: str, etags: dict,
                                 "missing": local_missing}
                 cur_op = "create"
         elif should_rebase and cur_sh is not None:
-            # Re-apply only OUR delta on top of the freshly read shard so concurrent writers' updates are not lost.
+            # Re-apply only OUR triple-level delta on top of the freshly read shard so concurrent writers'
+            # partial-service updates/unblocks are never lost or resurrected.
             live_rules_cur = {k: set(v) for k, v in (cur_sh.rules or {}).items() if v}
-            live_pairs = {(p_l, k_l) for k_l, ps_l in live_rules_cur.items() for p_l in ps_l}
-            merged_pairs = (live_pairs - removed_pairs) | added_pairs
-            rebased_map: dict = {}
-            missing_set = set(local_missing)
-            for p_r, k_r in merged_pairs:
-                if p_r not in missing_set and enforcers.writable_form(p_r):
-                    rebased_map.setdefault(k_r, set()).add(p_r)
+            live_triples = _rules_to_triples(live_rules_cur)
+            merged_triples = (live_triples - removed_triples) | added_triples
+            rebased_map = _triples_to_rules(merged_triples, set(local_missing), enforcers.writable_form)
             if len(_principals_of(rebased_map)) > dl.IAM_RESOURCE_PRINCIPAL_LIMIT:
                 return {"status": "failed", "error": "invariant_violation", "missing": local_missing}
             cur_want = rebased_map
@@ -2608,15 +2638,37 @@ def _post_ledger(ctx, ops: list, results: list, base: str, *, physical: dict | N
                  scope_points: set[str] | None = None, client=None) -> None:
     from . import enforcers
     scope_points = set(scope_points) if scope_points is not None else set(enforcers.attachment_points(ctx))
+    def _is_empty_skipped(r: dict) -> bool:
+        return (
+            r.get("op") == "none"
+            and r.get("status") == "skipped"
+            and not r.get("want")
+            and not r.get("rebased_live")
+            and int(r.get("count") or 0) == 0
+        )
+
+    def _is_live_skipped(r: dict) -> bool:
+        return (
+            r.get("op") == "none"
+            and r.get("status") == "skipped"
+            and not _is_empty_skipped(r)
+        )
+
     gone = {
         (r["attachment"], r["policy_id"])
         for r in results
         if (r.get("op") == "delete" and r.get("status") == "applied")
-        or (r.get("op") == "none" and r.get("status") == "skipped")
+        or _is_empty_skipped(r)
     }
+    live_skipped = {
+        (r["attachment"], r["policy_id"])
+        for r in results
+        if _is_live_skipped(r)
+    } - gone
     ok_writes = (
         {(r["attachment"], r["policy_id"]) for r in results
          if r.get("op") in ("create", "update") and r.get("status") in ("applied", "pending")}
+        | live_skipped
         | {(o["attachment"], o["policy_id"]) for o in ops
            if o.get("is_bridge") and o.get("op") in ("create", "update")
            and (o.get("applied") or o.get("keep_in_ledger"))}
@@ -2640,7 +2692,15 @@ def _post_ledger(ctx, ops: list, results: list, base: str, *, physical: dict | N
                 written_base_rules[o["attachment"]] = None
             elif (o["attachment"], base) in ok_writes:
                 written_base_rules[o["attachment"]] = o.get("want") or {}
-    base_alive = {ap for ap, rules in written_base_rules.items() if rules}
+    for r in results:
+        if r.get("policy_id") == base and (r["attachment"], base) in live_skipped:
+            live_r = r.get("rebased_live") or r.get("want")
+            if live_r:
+                written_base_rules[r["attachment"]] = live_r
+    base_alive = (
+        {ap for ap, rules in written_base_rules.items() if rules}
+        | {ap for ap, pid in live_skipped if pid == base}
+    )
 
     def _raw_phantom_shard(ap: str, pid: str) -> bool:
         if (ap, pid) in gone or (ap, pid) in ok_writes or (ap, pid) in ambiguous_creates:

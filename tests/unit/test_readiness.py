@@ -77,8 +77,10 @@ def green_project(pid: str, hub: bool) -> dict:
     ]
     bindings = [{"role": r, "members": ["serviceAccount:%s" % RUNTIME]}
                 for r in RUNTIME_ROLES + ["projects/%s/roles/%s" % (pid, VERTEX_READER)]]
-    bindings += [{"role": r, "members": ["serviceAccount:%s" % ENFORCER]}
-                 for r in ("roles/logging.viewer", "roles/logging.privateLogViewer")]
+    enforcer_roles = ("roles/logging.viewer", "roles/logging.privateLogViewer") + (
+        ("roles/bigquery.jobUser", "roles/bigquery.dataViewer") if hub else ()
+    )
+    bindings += [{"role": r, "members": ["serviceAccount:%s" % ENFORCER]} for r in enforcer_roles]
     model = {
         "number": NUMBERS[pid],
         "state": "ACTIVE",

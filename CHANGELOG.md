@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.10.1] - 2026-12-23
+*프로덕션 레드팀 감사 및 라이브 검증 기반 신뢰성·정확성·스케일 하드닝 / Production reliability, billing accuracy, IAM Deny concurrency, and enterprise scale hardening*
+
+**고침**
+
+- **저장 전 미리보기(`POST /v1/caps/policy/preview`)**: Gemini Enterprise를 쓰지 않거나 `--usage-source logging`으로 설치된 허브에서 `telemetry_missing:gemini_enterprise`로 인해 정책·그룹·프로젝트 한도 저장이 막히던 문제. `logging` 모드 기본 `metered_surfaces`에서 `gemini_enterprise`를 제외하고, GE 요청 수 체크를 GE 계측 한도로 한정하며, 오류 없이 테이블이 비어 있는 선택 서피스와 실제 텔레메트리 장애를 구분합니다. `group_delete` 미리보기 대상과 관련 없는 프로젝트/미가격 항목의 과도한 차단을 해소했습니다.
+- **IAM Deny 동시성·원장 무결성**: 412/409 no-op 리베이스 시 비어 있지 않은 샤드가 원장에서 빠지던 문제, 404 리베이스 누락, `(principal, service, cond)` 3중 델타 리베이스, 레거시 2,500명 합집합 상한 오적용, 25개 초과 프로젝트 미커버 경고 누락, 혼합 대소문자 WIF 주체의 소문자 변환 누락을 수정했습니다.
+- **한도 증액 요청·동시성**: 120초 초과 지연 승인 시 이미 롤포워드된 `approved` 규칙이 되돌려지던 경합, Phase 2a-2c TOCTOU, `duration="permanent"`의 이전 `until` 잔존, 생성 `Idempotency-Key` 호출자·TTL 스코핑, `DocStore` 동시 로드/변이 세대 역전을 수정했습니다.
+- **비용·사용량·실시간·WTU 정확성**: `policy.currency != pricing.currency`일 때 `model_overrides` 및 수동 기본 단가 FX 환산 누락, 인제스천 파티션 `_PARTITIONTIME IS NULL`(스트리밍 버퍼) 및 자정 스큐 누락, `spend_caps` `logging`/서피스 장애 및 FX 누락 시 fail-open, 실시간 푸시 월간 프로젝트 캡 윈도우 불일치 및 멀티 인스턴스 RPM/TPM 공유 `DocStore` 윈도우, Logging tail 장애 시 BQ 백필 및 degraded 캐시 오염 방지, `usage_facts` 잘림 시 BQ 덮어쓰기 방지, `pricing` 접두사/모달리티 혼합 및 `wtu` 클럭 버전·만료 경계를 수정했습니다.
+- **대규모·설치기·Terraform**: 웹훅 0개일 때 불필요한 GCS 쓰기 제거, 웹훅 선점 클레임 및 결정적 `Idempotency-Key`, 배치 `restore_expired`, 콤팩트 JSON 직렬화, `enforce_cycle` Job 위임 전 중복 작업 및 락 점유 해소, `install.sh`/`prepare.sh` 업그레이드 시 기존 설정 상속, `logging` 모드 Readiness의 BigQuery VPC-SC 오탐 제거, `KMS_KEY` 환경변수 인식, `ensure_cmek` `--no-realtime`·기존 Scheduler CMEK 보호, `teardown.sh` 실행 서비스 탐색·안전 기본값, `preflight` `--client token` 강제, Terraform `scan_all_projects`/상태 버킷 리전/CMEK/입력 검증 패리티 및 OpenAPI `CapPolicyUpdate`(`cycle_days`/`cycle_start`) 동기화를 완료했습니다.
+
+**회귀 테스트**
+
+- `tests/unit/test_v1101_money_hardening.py`, `tests/unit/test_v1101_enforce_hardening.py`, `tests/unit/test_v1101_chaos_scale.py`, `tests/unit/test_v1101_ops_hardening.py` (총 89개 신규 단위·퍼징·카오스·스케일 테스트 추가).
+
 ## [1.10.0] - 2026-12-23
 *모두 같은 시각에 초기화되는 주간 한도 · Google이 기록한 금액으로 비용 계산 · 여러 그룹 중 가장 엄격한 한도 · 한도 증액 요청 · BigQuery 없는 설치 / One shared weekly reset, cost taken from the amount Google logged, strictest limit across groups, cap increase requests, and an install without BigQuery*
 

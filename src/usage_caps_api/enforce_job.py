@@ -99,6 +99,8 @@ def summarize(out: dict) -> dict:
         "deferred": len(plan.get("deferred") or []) + len(plan.get("capacity_held") or []),
         "review": len(plan.get("review") or []),
         "aborted": bool(plan.get("aborted")),
+        "incompleteCoverage": bool(out.get("incomplete_coverage")),
+        "omittedProjects": int(out.get("omitted_projects") or 0),
     }
 
 
@@ -328,7 +330,7 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
 
     summary["exitCode"] = exit_code
     summary["durationMs"] = int((time.monotonic() - started) * 1000)
-    summary["severity"] = "ERROR" if exit_code else ("WARNING" if summary.get("aborted") else "INFO")
+    summary["severity"] = "ERROR" if exit_code else ("WARNING" if (summary.get("aborted") or summary.get("incompleteCoverage")) else "INFO")
     summary["message"] = "GCP AI spend cap enforcement job finished: %s" % summary.get("result")
     sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
     sys.stdout.flush()

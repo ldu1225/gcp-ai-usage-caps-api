@@ -218,17 +218,30 @@ def _agy_logging(ctx, ranges: dict, *, ok_out: set | None = None) -> tuple[list[
                    for p in ranges})
     out, truncated = [], False
     hub_err = None
+    first_err = None
+    any_ok = False
     for p in ranges:
         ok, val = res.get(p, (False, None))
         if not ok:
             ctx.warn_error("api:logging.entries:%s" % p, val, "Antigravity Cloud Logging usage facts")
-            if p == ctx.project and isinstance(val, GcpError):
-                hub_err = val
+            if isinstance(val, GcpError):
+                if first_err is None:
+                    first_err = val
+                if p == ctx.project:
+                    hub_err = val
             continue
+        any_ok = True
         entries, trunc = val
         truncated = truncated or trunc
         if ok_out is not None:
-            ok_out.add(p)
+            if not trunc:
+                ok_out.add(p)
+            else:
+                src_key = "api:logging.entries:%s" % p
+                if hasattr(ctx, "degraded"):
+                    ctx.degraded.add(src_key)
+                ctx.warn(src_key, "truncated",
+                         "Antigravity Cloud Logging usage facts were truncated for %s; keeping BigQuery tail atoms." % p)
         for e in entries:
             item = usage.parse_agy_entry(e, long_ctx, included_values)
             if not item or item["person"] is None:
@@ -244,8 +257,10 @@ def _agy_logging(ctx, ranges: dict, *, ok_out: set | None = None) -> tuple[list[
                       sessions=[traj] if traj else ())
             if a:
                 out.append(a)
-    if hub_err is not None and ok_out is None:
+    if hub_err is not None and (ok_out is None or not any_ok):
         raise hub_err
+    if ranges and not any_ok:
+        raise first_err or GcpError("unavailable", message="Antigravity Cloud Logging usage facts unreadable")
     return out, truncated
 
 
@@ -291,10 +306,15 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
                     tail_ok: set[str] = set()
                     try:
                         extra, tail_trunc = _agy_logging(ctx, tail, ok_out=tail_ok)
-                        if tail_ok:
+                        uncovered_tail = {p for p in tail if p not in covered}
+                        replace_ok = tail_ok - uncovered_tail
+                        if replace_ok:
                             atoms = [a for a in atoms
-                                     if not (a["project"] in tail_ok and a["ts"] >= tail[a["project"]][0])]
-                            atoms.extend(a for a in extra if a["project"] in tail_ok)
+                                     if not (a["project"] in replace_ok and a["ts"] >= tail[a["project"]][0])]
+                        keep_extra = replace_ok | uncovered_tail
+                        if keep_extra and extra:
+                            atoms.extend(a for a in extra if a["project"] in keep_extra)
+                        if tail_ok or extra:
                             ctx.add_source("api:logging.entries")
                     except GcpError as err:
                         ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage facts")
@@ -658,15 +678,15 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
         return got, set(sub.sources), list(sub.warnings), iso(dt.datetime.now(UTC))
 
     ckey = ("usage_facts_atoms", ctx.version, tuple(ctx.projects), iso(start), iso(end),
-            tuple(sorted(surfaces or ())))
+            tuple(sorted(surfaces or ())), usage.agy_included_quota_values(ctx))
     cache = getattr(ctx.app, "cache", None)
     ttl = usage._usage_cache_ttl(ctx)  # pylint: disable=protected-access
     if cache is not None and ttl > 0 and not fresh:
         (got, sources, warnings, computed_at), _ = cache.get_or_compute(
-            ckey, ttl, compute, cacheable=lambda item: bool(item[0].get("ok")))
+            ckey, ttl, compute, cacheable=lambda item: bool(item[0].get("ok")) and not bool(item[0].get("degraded")))
     else:
         got, sources, warnings, computed_at = compute()
-        if cache is not None and ttl > 0 and got.get("ok"):
+        if cache is not None and ttl > 0 and got.get("ok") and not got.get("degraded"):
             cache.set(ckey, (got, sources, warnings, computed_at), ttl)
     for s in sources:
         ctx.add_source(s)

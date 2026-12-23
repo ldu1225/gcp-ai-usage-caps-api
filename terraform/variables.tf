@@ -1,18 +1,30 @@
 variable "project_id" {
   type        = string
   description = "Primary GCP project ID hosting the API service."
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.project_id))
+    error_message = "project_id must be a valid standard GCP project ID (6-30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit)."
+  }
 }
 
 variable "region" {
   type        = string
   default     = "asia-northeast3"
   description = "Cloud Run and Cloud Scheduler region."
+  validation {
+    condition     = can(regex("^[a-z]+(-[a-z]+)+[0-9]{1,2}$", var.region))
+    error_message = "region must be a valid GCP region name (for example asia-northeast3 or us-central1)."
+  }
 }
 
 variable "service_name" {
   type        = string
   default     = "gcp-ai-usage-caps-api"
   description = "Cloud Run service name prefix."
+  validation {
+    condition     = can(regex("^[a-z]([-a-z0-9]{0,47}[a-z0-9])?$", var.service_name))
+    error_message = "service_name must be lowercase letters, digits, and hyphens, start with a letter, end with a letter or digit, and be at most 49 characters."
+  }
 }
 
 variable "container_image" {
@@ -42,6 +54,18 @@ variable "linked_projects" {
   description = "Deprecated alias of managed_projects (merged)."
 }
 
+variable "enable_cloudidentity_api" {
+  type        = bool
+  default     = false
+  description = "Optional: enable cloudidentity.googleapis.com on the hub project (required only for GET /v1/groups/discover; matches DEF-D-21 optional handling in deploy.sh)."
+}
+
+variable "scan_all_projects" {
+  type        = bool
+  default     = true
+  description = "Whether the API scans all configured/accessible projects (defaults to true, matching scripts/deploy.sh)."
+}
+
 variable "enable_managed_apis" {
   type        = bool
   default     = true
@@ -64,6 +88,10 @@ variable "scope_type" {
   type        = string
   default     = "projects"
   description = "Workspace project scope: projects | folder | organization."
+  validation {
+    condition     = contains(["projects", "folder", "organization"], var.scope_type)
+    error_message = "scope_type must be one of: projects, folder, organization."
+  }
 }
 
 variable "scope_ids" {
@@ -216,16 +244,28 @@ variable "memory" {
 variable "enforcement_backend" {
   type    = string
   default = "iam_deny"
+  validation {
+    condition     = contains(["iam_deny", "notify_only"], var.enforcement_backend)
+    error_message = "enforcement_backend must be one of: iam_deny, notify_only."
+  }
 }
 
 variable "enforcement_mode" {
   type    = string
   default = "manual"
+  validation {
+    condition     = contains(["manual", "auto"], var.enforcement_mode)
+    error_message = "enforcement_mode must be one of: manual, auto."
+  }
 }
 
 variable "deny_attachment" {
   type    = string
   default = "projects"
+  validation {
+    condition     = contains(["projects", "scope", "auto"], var.deny_attachment)
+    error_message = "deny_attachment must be one of: projects, scope, auto."
+  }
 }
 
 variable "deny_policy_id" {
@@ -372,6 +412,56 @@ variable "model_violation_action" {
   type        = string
   default     = "notify"
   description = "Model-rule violation action ceiling: notify (default, safe) or block_service (opt-in IAM Deny blocks)."
+  validation {
+    condition     = contains(["notify", "block_service"], var.model_violation_action)
+    error_message = "model_violation_action must be one of: notify, block_service."
+  }
+}
+
+variable "kms_key" {
+  type        = string
+  default     = ""
+  description = "Optional regional Cloud KMS crypto key resource name (projects/P/locations/L/keyRings/R/cryptoKeys/K) for CMEK encryption of the GCS state bucket, bootstrap secret, Pub/Sub topic, Cloud Run service/job, and (unless dataset_kms_key is set) BigQuery dataset."
+  validation {
+    condition     = var.kms_key == "" || can(regex("^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$", var.kms_key))
+    error_message = "kms_key must be empty or projects/P/locations/L/keyRings/R/cryptoKeys/K."
+  }
+}
+
+variable "dataset_kms_key" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud KMS crypto key resource name for the BigQuery audit dataset when dataset_location differs from region (defaults to kms_key)."
+  validation {
+    condition     = var.dataset_kms_key == "" || can(regex("^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$", var.dataset_kms_key))
+    error_message = "dataset_kms_key must be empty or projects/P/locations/L/keyRings/R/cryptoKeys/K."
+  }
+}
+
+variable "model_publishers" {
+  type        = list(string)
+  default     = []
+  description = "Optional MODEL_PUBLISHERS list scanned for the live Model Garden catalog (empty = application default)."
+}
+
+variable "long_context_threshold_tokens" {
+  type        = number
+  default     = null
+  description = "Optional LONG_CONTEXT_THRESHOLD_TOKENS override (>= 1000; null = application default 200000)."
+  validation {
+    condition     = var.long_context_threshold_tokens == null ? true : var.long_context_threshold_tokens >= 1000
+    error_message = "long_context_threshold_tokens must be null or at least 1000."
+  }
+}
+
+variable "provisioned_throughput_cost" {
+  type        = string
+  default     = ""
+  description = "Optional PROVISIONED_THROUGHPUT_COST: on_demand | zero (empty = application default)."
+  validation {
+    condition     = contains(["", "on_demand", "zero"], var.provisioned_throughput_cost)
+    error_message = "provisioned_throughput_cost must be empty, on_demand, or zero."
+  }
 }
 
 variable "realtime_enforcement" {
@@ -395,8 +485,15 @@ variable "enforcement_schedule" {
 }
 
 variable "pricing_sync_schedule" {
-  type    = string
-  default = "0 3 * * *"
+  type        = string
+  default     = "17 3 * * *"
+  description = "Cron schedule for the daily official SKU pricing sync (matches scripts/lib/common.sh default)."
+}
+
+variable "pricing_sync_time_zone" {
+  type        = string
+  default     = "Etc/UTC"
+  description = "Time zone for the daily pricing sync scheduler job (matches scripts/lib/common.sh default)."
 }
 
 # v1.2 -------------------------------------------------------------------------------------------------------------

@@ -117,6 +117,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--spend-caps", action="store_true",
                    help="the installer runs with --spend-caps (billingbudgets API and billing-account grants are needed)")
     p.add_argument("--billing-account", default=None, help="billing account id used for project spend caps")
+    p.add_argument("--no-realtime", action="store_true",
+                   help="the installer runs without the real-time Pub/Sub pipeline (skip pubsub.topics.create check)")
     p.add_argument("--client", choices=("auto", "adc", "token"), default="auto")
     p.add_argument("--output", default=None, help="write the formatted report to FILE")
     p.add_argument("--env-file", default=None, help="also write PREFLIGHT_* shell variables to FILE")
@@ -129,10 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_config(args) -> dict:
     cfg = copy.deepcopy(config.DEFAULTS)
+    ms_explicit = False
     if args.config:
         if not os.path.isfile(args.config):
             raise FileNotFoundError("config file not found: %s" % args.config)
         layer = config._load_yaml_file(args.config)  # pylint: disable=protected-access
+        if isinstance(layer.get("caps"), dict) and "metered_surfaces" in layer["caps"]:
+            ms_explicit = True
         cfg = config.deep_merge(cfg, layer)
     ws, hub, caps = cfg["workspace"], cfg["hub"], cfg["caps"]
     ws["project_id"] = args.project.strip().lower()
@@ -190,8 +195,12 @@ def build_config(args) -> dict:
     if qce and config.valid_email(qce):
         # WS2-03: check the value the deployment will really use (flag or inherited from the running service).
         cfg["quotas"]["contact_email"] = qce
+    if getattr(args, "no_realtime", False):
+        caps["realtime"] = False
+    elif os.environ.get("REALTIME") not in (None, ""):
+        caps["realtime"] = config._parse_bool(os.environ.get("REALTIME"))  # pylint: disable=protected-access
     cfg["storage"]["backend"] = "memory"
-    return config.finalize(cfg)
+    return config.finalize(cfg, metered_surfaces_explicit=ms_explicit)
 
 
 def installer_account() -> str:

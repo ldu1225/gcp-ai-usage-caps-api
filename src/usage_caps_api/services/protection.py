@@ -144,24 +144,68 @@ def filter_desired(ctx, state, desired: dict, per_attachment: dict | None) -> tu
         per = None if per_attachment is None else {ap: clean(m, {}) for ap, m in per_attachment.items()}
         return clean(desired, {}), per, info
     # Unreadable list: what already is denied differs per attachment point, so every point gets its own map.
-    # Include existing org-level denials when evaluating project-scoped points so an org->project move does not drop
-    # an existing denial while the protected list is unreadable (project-to-project widening stays blocked).
+    # Include existing org-level and matching ancestor folder-level denials when evaluating descendant points so an
+    # org->project, org->folder, or folder->project move does not drop an existing denial while the protected list is
+    # unreadable (lateral project-to-project or unrelated-folder widening stays blocked).
     org_have: dict[str, set] = {}
+    folder_have: dict[str, dict[str, set]] = {}
     for st in state.attachments:
-        if "/organizations/" in st.attachment and st.error is None and not st.foreign:
+        if st.error is not None or st.foreign:
+            continue
+        if "/organizations/" in st.attachment:
             for uri, svcs in (st.by_principal or {}).items():
                 org_have.setdefault(uri, set()).update(svcs or ())
+        elif "/folders/" in st.attachment:
+            fmap = folder_have.setdefault(st.attachment, {})
+            for uri, svcs in (st.by_principal or {}).items():
+                fmap.setdefault(uri, set()).update(svcs or ())
+    hmap: dict[str, list[str]] = {}
+    if folder_have:
+        try:
+            from . import deny_capacity
+            proj_ids = list(getattr(ctx, "all_projects", None) or ())
+            for ap in [st.attachment for st in state.attachments] + list((per_attachment or {}).keys()):
+                if "/projects/" in ap:
+                    pid = ap.rsplit("/projects/", 1)[-1]
+                    if pid not in proj_ids:
+                        proj_ids.append(pid)
+            hmap = deny_capacity._cached_ancestors(ctx, proj_ids, deny_capacity.layout_doc(ctx)) or {}  # pylint: disable=protected-access
+        except Exception:  # pylint: disable=broad-except
+            hmap = {}
+
+    def _ancestor_have(ap: str) -> dict[str, set]:
+        anc: dict[str, set] = {}
+        if org_have and ("/projects/" in ap or "/folders/" in ap):
+            for uri, svcs in org_have.items():
+                anc.setdefault(uri, set()).update(svcs)
+        if folder_have and "/projects/" in ap:
+            pid = ap.rsplit("/projects/", 1)[-1]
+            for parent_ap in (hmap.get(pid) or ()):
+                fmap = folder_have.get(parent_ap)
+                if fmap:
+                    for uri, svcs in fmap.items():
+                        anc.setdefault(uri, set()).update(svcs)
+        elif folder_have and "/folders/" in ap:
+            for ancs in hmap.values():
+                if ap in (ancs or ()):
+                    idx = list(ancs).index(ap)
+                    for parent_ap in ancs[idx + 1:]:
+                        fmap = folder_have.get(parent_ap)
+                        if fmap:
+                            for uri, svcs in fmap.items():
+                                anc.setdefault(uri, set()).update(svcs)
+        return anc
+
     per = {}
     for st in state.attachments:
         want = per_attachment[st.attachment] if (per_attachment is not None and st.attachment in per_attachment) \
             else (desired or {})
         have = dict(st.by_principal or {})
-        if org_have and "/projects/" in st.attachment:
-            for uri, svcs in org_have.items():
-                have[uri] = frozenset(have.get(uri) or ()) | svcs
+        for uri, svcs in _ancestor_have(st.attachment).items():
+            have[uri] = frozenset(have.get(uri) or ()) | svcs
         per[st.attachment] = clean(want, have)
     for ap, m in (per_attachment or {}).items():
-        per.setdefault(ap, clean(m, org_have if "/projects/" in ap else {}))
+        per.setdefault(ap, clean(m, _ancestor_have(ap)))
     return clean(desired, {}), per, info
 
 

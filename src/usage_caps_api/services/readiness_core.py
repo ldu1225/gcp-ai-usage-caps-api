@@ -81,8 +81,7 @@ DOCS = {
     "antigravity_logging": "https://cloud.google.com/gemini/enterprise/docs/ai-developer-tools",
 }
 
-_VPCSC_RE = re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|prohibited by organization",
-                       re.I)
+_VPCSC_RE = re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED", re.I)
 _DISABLED_RE = re.compile(r"SERVICE_DISABLED|has not been used in project|it is disabled|API has not been used", re.I)
 _SERVICE_NAME_RE = re.compile(r"(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*\.googleapis\.com)(?![a-z0-9.-])", re.I)
 _NON_SERVICE_HOSTS = frozenset({
@@ -441,7 +440,16 @@ class Run:
         self.enforcement_backend = caps.get("enforcement_backend") or "iam_deny"
         self.usage_source = caps.get("usage_source") or "auto"
         self.use_bigquery = self.usage_source != "logging"
-        self.realtime = bool(caps.get("usage_events_subscription") or hub.get("usage_events_topic"))
+        self.on_cloud_run = bool(self.env.get("K_SERVICE") or self.env.get("CLOUD_RUN_JOB"))
+        raw_rt = caps.get("realtime")
+        if raw_rt is None and self.env.get("REALTIME") not in (None, ""):
+            raw_rt = config._parse_bool(self.env.get("REALTIME"))  # pylint: disable=protected-access
+        if raw_rt is not None:
+            self.realtime = bool(raw_rt)
+        elif self.on_cloud_run:
+            self.realtime = bool(caps.get("usage_events_subscription") or hub.get("usage_events_topic"))
+        else:
+            self.realtime = True
         self.projects = list(projects)
         self.categories = set(categories)
         self.quota = ctx.quota_project
@@ -452,7 +460,6 @@ class Run:
         self._lock = threading.Lock()
         self._memo: dict = {}
         self._iam_v2_left = IAM_V2_READ_BUDGET
-        self.on_cloud_run = bool(self.env.get("K_SERVICE") or self.env.get("CLOUD_RUN_JOB"))
         # The identity the run tests: inside Cloud Run the caller IS the runtime SA (testIamPermissions);
         # elsewhere (CLI preflight) the caller is the deployer, and the runtime SA is evaluated from IAM bindings.
         self.identity_mode = "caller" if self.on_cloud_run else "bindings"

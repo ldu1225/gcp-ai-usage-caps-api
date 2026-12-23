@@ -44,6 +44,25 @@ def to_cents(value, currency: str = "USD") -> int | None:
     return int(amount.quantize(_CENT, rounding=decimal.ROUND_HALF_UP))
 
 
+def _to_cents_ceil(value, currency: str = "USD") -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    scale = 1 if _is_zero_decimal(currency) else 100
+    try:
+        amount = decimal.Decimal(repr(float(value))) * scale
+    except (TypeError, ValueError, decimal.InvalidOperation):
+        return None
+    if not amount.is_finite():
+        return None
+    if amount <= 0:
+        return 0
+    # Strip sub-micro-minor float representation dust (e.g. 0.1 + 0.2) before ceiling.
+    cleaned = amount.quantize(decimal.Decimal("0.0001"), rounding=decimal.ROUND_HALF_UP)
+    if cleaned <= 0:
+        return 1
+    return int(cleaned.quantize(_CENT, rounding=decimal.ROUND_CEILING))
+
+
 def money(cents: int | None, currency: str = "USD") -> float | None:
     if cents is None:
         return None
@@ -131,7 +150,7 @@ def _surface_breakdown(prec: dict, pricing, currency: str = "USD") -> dict[str, 
     out: dict[str, dict] = {}
     for sname, srec in sorted((prec.get("by_surface") or {}).items()):
         scost, _ = pricing_svc.estimate_cost(srec, pricing)
-        scents = to_cents(scost, currency) if (scost is not None and pricing and pricing.configured) else None
+        scents = to_cents(scost, currency) if (scost is not None and pricing and pricing.can_price_record(srec)) else None
         out[sname] = {
             "requests": int(srec.get("requests") or 0),
             "total_tokens": int(srec.get("total_tokens") or 0),
@@ -253,7 +272,7 @@ def billing_users_report(ctx) -> dict:
         if project_f == "all" and is_partial:
             partial_users.add(email)
         total_cost = gemini_cost + other_cost
-        cost_cents = to_cents(total_cost, cur) if (full_known and pricing.configured) else None
+        cost_cents = to_cents(total_cost, cur) if (full_known and pricing.can_price_record(full_rec)) else None
 
         by_proj = sorted((pid, prec) for pid, prec in (full_rec.get("by_project") or {}).items()
                          if not usage_svc.only_failed(prec))
@@ -275,9 +294,14 @@ def billing_users_report(ctx) -> dict:
             if mode == "list" or included_mode or credit_per_user <= 0 or credit_fx_missing:
                 c_parts = [0] * len(by_proj)
             else:
+                # Allocate total eligible Antigravity Gemini credit across projects (using a ceiling per-project
+                # guard to prevent cross-subsidy onto non-eligible spend) so sub-minor-unit rows like $0.004 x 100
+                # do not starve the $0.40 total credit.
+                per_proj_cap = [min(gross_parts[i], max(0, _to_cents_ceil(proj_agy_gemini[i], cur) or 0))
+                                for i in range(len(by_proj))]
+                total_elig_cents = min(cost_cents, max(0, to_cents(sum(proj_agy_gemini), cur) or 0), sum(per_proj_cap))
+                elig_caps = _allocate_capped(total_elig_cents, proj_agy_gemini, per_proj_cap)
                 credit_used = min(sum(proj_agy_gemini), credit_per_user)
-                elig_caps = [min(gross_parts[i], max(0, to_cents(proj_agy_gemini[i], cur) or 0))
-                             for i in range(len(by_proj))]
                 credit_cents = min(cost_cents, to_cents(credit_used, cur) or 0, sum(elig_caps))
                 c_parts = _allocate_capped(credit_cents, proj_agy_gemini, elig_caps)
             ch_parts = [gross_parts[i] - c_parts[i] for i in range(len(by_proj))]

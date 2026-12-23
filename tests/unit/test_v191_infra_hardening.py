@@ -258,14 +258,14 @@ class TestCapsTerraformHardening(unittest.TestCase):
             self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
 
             bad = subprocess.run(
-                [tf, "plan", "-input=false", "-var=project_id=p", "-var=container_image=i",
+                [tf, "plan", "-input=false", "-var=project_id=demo-proj-1", "-var=container_image=i",
                  "-var=vertex_logging_endpoint=https://attacker.example/v1beta1"],
                 cwd=tmp, capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(bad.returncode, 0, "arbitrary vertex_logging_endpoint should be rejected")
 
             apply_res = subprocess.run(
-                [tf, "apply", "-auto-approve", "-input=false", "-var=project_id=p", "-var=container_image=i",
+                [tf, "apply", "-auto-approve", "-input=false", "-var=project_id=demo-proj-1", "-var=container_image=i",
                  "-var=vertex_logging_endpoint=https://us-central1-aiplatform.googleapis.com/v1beta1",
                  "-var=public_base_url=https://a.example.com/, https://b.example.com/"],
                 cwd=tmp, capture_output=True, text=True, check=False,
@@ -707,6 +707,8 @@ class DefD13EnforcerSkipCommandsTests(unittest.TestCase):
                 return ({"bindings": [
                     {"role": "roles/logging.viewer", "members": ["serviceAccount:" + self.enforcer_sa]},
                     {"role": "roles/logging.privateLogViewer", "members": ["serviceAccount:" + self.enforcer_sa]},
+                    {"role": "roles/bigquery.jobUser", "members": ["serviceAccount:" + self.enforcer_sa]},
+                    {"role": "roles/bigquery.dataViewer", "members": ["serviceAccount:" + self.enforcer_sa]},
                 ]}, None)
             def ancestry(self, pid): return [{"type": "organization", "id": "555555"}]
             def org_of(self, pid): return "555555"

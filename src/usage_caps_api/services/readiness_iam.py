@@ -62,6 +62,8 @@ ENFORCER_PERMISSIONS = (
     ("iam.denypolicies.delete", "roles/iam.denyAdmin", "required", "caps_enforcement", "all"),
     ("logging.logEntries.list", "roles/logging.viewer", "required", "usage", "all"),
     ("logging.privateLogEntries.list", "roles/logging.privateLogViewer", "required", "usage", "all"),
+    ("bigquery.jobs.create", "roles/bigquery.jobUser", "required", "usage", "hub"),
+    ("bigquery.tables.getData", "roles/bigquery.dataViewer", "required", "usage", "dataset"),
 )
 DEPLOYER_HUB = (
     ("serviceusage.services.enable", "roles/serviceusage.serviceUsageAdmin"),
@@ -417,6 +419,8 @@ def deployer_permission_check(run, pid: str) -> dict | None:
     table = DEPLOYER_HUB if run.is_hub(pid) else DEPLOYER_MANAGED
     if not getattr(run, "use_bigquery", True):
         table = tuple((p, r) for p, r in table if not p.startswith("bigquery."))
+    if not getattr(run, "realtime", True):
+        table = tuple((p, r) for p, r in table if p != "pubsub.topics.create")
     asked = list(dict.fromkeys([p for p, _ in table] + [p for p, _ in DEPLOYER_OPTIONAL]))
     try:
         granted, valid = test_permissions(run, "%s/projects/%s:testIamPermissions" % (

@@ -193,9 +193,9 @@ class DefA03ConfigYamlAndDefA04OpenApiTests(unittest.TestCase):
 
     def test_openapi_yaml_matches_code_contracts_and_keeps_version_190(self):
         spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(spec["info"]["version"], "1.10.0")
+        self.assertEqual(spec["info"]["version"], "1.10.1")
         health_ver = spec["paths"]["/v1/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["version"]["example"]
-        self.assertEqual(health_ver, "1.10.0")
+        self.assertEqual(health_ver, "1.10.1")
 
         for path in ("/v1/projects/{project_id}/vertex-logging/enable", "/v1/vertex-logging/enable"):
             desc = spec["paths"][path]["post"]["description"]
@@ -319,7 +319,14 @@ class DefA06A07A08A18WebhookTests(unittest.TestCase):
         store_b = DocStore(backend, read_ttl=60.0)
         app_a = App(cfg=make_test_config(), gcp=FakeGcp(), store=store_a, environ={})
         app_b = App(cfg=make_test_config(), gcp=FakeGcp(), store=store_b, environ={})
-        # Warm store_b cache with empty webhooks doc
+        store_a.mutate(webhooks.WEBHOOKS_DOC, lambda d: d.update({
+            "webhooks": [{"id": "wh_aaaaaaaaaaaa", "name": "h", "url": "https://ok.example.com/h",
+                          "events": ["user.blocked"], "enabled": True, "secret": "whsec_1"}],
+            "notified": {},
+        }))
+        app_a.webhook_sender = lambda u, b, h: 200
+        app_b.webhook_sender = lambda u, b, h: 200
+        # Warm store_b cache with webhooks doc before instance A notifies
         store_b.load(webhooks.WEBHOOKS_DOC)
         self.assertTrue(webhooks.notify_once(_admin_ctx(app_a), "k-fresh", "user.blocked", {}))
         # Instance B must load fresh and see it already recorded

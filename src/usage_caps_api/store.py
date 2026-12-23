@@ -216,7 +216,7 @@ class GcsBackend:
         from .gcp import GcpError
         obj = self._obj(name)
         url = "https://storage.googleapis.com/upload/storage/v1/b/%s/o" % urllib.parse.quote(self.bucket, safe="")
-        body = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
         try:
             payload, _ = self.gcp.request(
                 "POST", url, quota_project=self.quota_project_fn(),
@@ -239,6 +239,8 @@ class DocStore:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[dict, int, float]] = {}
         self._gens: dict[str, tuple[int, float]] = {}
+        self._epochs: dict[str, int] = {}
+        self._global_epoch = 0
         self._key_locks: dict[str, threading.Lock] = {}
 
     @property
@@ -263,8 +265,20 @@ class DocStore:
                 self._key_locks[name] = lk
             return lk
 
+    def _epoch(self, name: str) -> int:
+        return self._epochs.get(name, 0) + self._global_epoch
+
+    def _bump_epoch(self, name: str | None = None) -> int:
+        if name is None:
+            self._global_epoch += 1
+            return self._global_epoch
+        nxt = self._epochs.get(name, 0) + 1
+        self._epochs[name] = nxt
+        return nxt + self._global_epoch
+
     def clear_cache(self, name: str | None = None):
         with self._lock:
+            self._bump_epoch(name)
             if name is None:
                 self._cache.clear()
                 self._gens.clear()
@@ -280,6 +294,7 @@ class DocStore:
         now = time.monotonic()
         with self._lock:
             hit = self._gens.get(name)
+            start_epoch = self._epoch(name)
         if hit and now - hit[1] < max_age:
             return hit[0]
         probe = getattr(self.backend, "generation", None)
@@ -288,7 +303,12 @@ class DocStore:
         except Exception:  # pylint: disable=broad-except
             return None
         with self._lock:
-            self._gens[name] = (gen, now)
+            if self._epoch(name) == start_epoch:
+                self._gens[name] = (gen, now)
+            else:
+                newer = self._gens.get(name)
+                if newer is not None:
+                    return newer[0]
         return gen
 
     def load(self, name: str, fresh: bool = False) -> tuple[dict, int]:
@@ -302,15 +322,16 @@ class DocStore:
                 return copy.deepcopy(hit[0]), hit[1]
         with self._key_lock(name):
             now = time.monotonic()
-            if not fresh and self.kind != "memory":
-                with self._lock:
-                    hit = self._cache.get(name)
-                if hit and now - hit[2] < self.read_ttl:
-                    return copy.deepcopy(hit[0]), hit[1]
+            with self._lock:
+                hit = self._cache.get(name)
+                start_epoch = self._epoch(name)
+            if not fresh and self.kind != "memory" and hit and now - hit[2] < self.read_ttl:
+                return copy.deepcopy(hit[0]), hit[1]
             doc, gen = self.backend.load(name)
             with self._lock:
-                self._cache[name] = (copy.deepcopy(doc), gen, now)
-                self._gens[name] = (gen, now)
+                if self._epoch(name) == start_epoch:
+                    self._cache[name] = (copy.deepcopy(doc), gen, now)
+                    self._gens[name] = (gen, now)
             return copy.deepcopy(doc), gen
 
     def mutate(self, name: str, fn, attempts: int = 8):
@@ -318,11 +339,18 @@ class DocStore:
         for attempt in range(attempts):
             doc, gen = self.load(name, fresh=True)
             result = fn(doc)
+            with self._lock:
+                save_epoch = self._epoch(name)
             try:
                 new_gen = self.backend.save(name, doc, gen)
                 with self._lock:
-                    self._cache[name] = (copy.deepcopy(doc), new_gen, time.monotonic())
-                    self._gens[name] = (new_gen, time.monotonic())
+                    cur_cached = self._cache.get(name)
+                    unchanged = (self._epoch(name) == save_epoch)
+                    self._bump_epoch(name)
+                    if unchanged or (cur_cached is not None and cur_cached[1] == gen):
+                        ts = time.monotonic()
+                        self._cache[name] = (copy.deepcopy(doc), new_gen, ts)
+                        self._gens[name] = (new_gen, ts)
                 return result
             except StoreConflict:
                 self.clear_cache(name)

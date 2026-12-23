@@ -705,7 +705,7 @@ def usage_by_model(ctx) -> dict:
         m = models.get(model)
         if m is None:
             m = dict(usage_svc._new_counters(), model=model, publisher=mrec.get("publisher"),  # pylint: disable=protected-access
-                     surface=mrec.get("surface") or "antigravity", users=set(), projects=set(), groups={},
+                     surface=mrec.get("surface") or None, users=set(), projects=set(), groups={},
                      unattributed_requests=0, unattributed_tokens=0)
             models[model] = m
         if not m.get("publisher") and mrec.get("publisher"):
@@ -732,7 +732,7 @@ def usage_by_model(ctx) -> dict:
                     for t, tr in _traffic_slices(mrec).items():
                         add_group(m, t, tr)
                 elif group_by:
-                    add_group(m, {"user": email, "project": proj, "surface": mrec.get("surface") or "antigravity"}[group_by], mrec)
+                    add_group(m, {"user": email, "project": proj, "surface": mrec.get("surface") or "unknown"}[group_by], mrec)
     for proj, prec in res.unattributed.items():
         for model, mrec in project_model_slices(prec):
             m = bucket(model, mrec)

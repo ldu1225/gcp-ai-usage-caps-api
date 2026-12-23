@@ -1,3 +1,3 @@
 """GCP AI Usage & Spend Caps Headless REST API."""
 
-__version__ = "1.10.0"
+__version__ = "1.10.1"

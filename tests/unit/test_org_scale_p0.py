@@ -344,11 +344,17 @@ class BigQuerySchemaOrgScaleTests(unittest.TestCase):
         src = schema.TableSource(HUB, "ge_analytics", svc_base.VERTEX_INFERENCE_SINK,
                                  self._schema(ingestion_partitioned=True))
         cte = src.cte("s")
-        self.assertIn("_PARTITIONTIME >= TIMESTAMP_TRUNC(@start_ts, DAY)", cte)
-        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)", cte)
+        self.assertIn(
+            "((_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@start_ts, DAY), INTERVAL 1 DAY) "
+            "AND _PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)) OR _PARTITIONTIME IS NULL)",
+            cte,
+        )
         cte_w = src.cte("s", start="w_start", end="w_end")
-        self.assertIn("_PARTITIONTIME >= TIMESTAMP_TRUNC(@w_start, DAY)", cte_w)
-        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@w_end, INTERVAL 3 DAY)", cte_w)
+        self.assertIn(
+            "((_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@w_start, DAY), INTERVAL 1 DAY) "
+            "AND _PARTITIONTIME < TIMESTAMP_ADD(@w_end, INTERVAL 3 DAY)) OR _PARTITIONTIME IS NULL)",
+            cte_w,
+        )
 
     def test_central_org_dataset_omits_in_allowlist_and_supports_excluded_projects(self):
         tbl_schema = self._schema()
@@ -496,7 +502,7 @@ class VersionAndSmartOrgDenyTests(unittest.TestCase):
         self.addCleanup(lambda: enforcers._QUOTA_PRESSURE.update(at=None))  # pylint: disable=protected-access
 
     def test_version_is_1_5_1_and_config_accepts_deny_attachment_auto(self):
-        self.assertEqual(__version__, "1.10.0")
+        self.assertEqual(__version__, "1.10.1")
         cfg = config.load_config(
             {"PROJECT_ID": HUB, "DENY_ATTACHMENT": "auto", "ORG_ID": "123456789012"},
             config_path="/nonexistent.yaml",
@@ -510,7 +516,7 @@ class VersionAndSmartOrgDenyTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             st, body, _ = srv.request("GET", "/v1/health", token=ADMIN)
             self.assertEqual(st, 200, body)
-            self.assertEqual(body["version"], "1.10.0")
+            self.assertEqual(body["version"], "1.10.1")
             self.assertEqual(body["enforcement"]["deny_attachment"], "auto")
 
     def test_deny_attachment_auto_uses_single_org_policy_for_300_projects_and_coexists_with_scoped_rules(self):

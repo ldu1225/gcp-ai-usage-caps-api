@@ -229,8 +229,10 @@ class Rev02WebhookRetryOnFailureTests(unittest.TestCase):
     def test_notify_once_still_marks_when_no_webhooks_subscribed(self):
         app, _ = build_test_app(cfg=make_test_config())
         ctx = _ctx(app)
-        self.assertTrue(webhooks.notify_once(ctx, "k-empty", "user.blocked", {"email": "a@b.com"}))
+        # CC-P1-14: skip webhooks.json mutation completely when 0 webhooks subscribe to the event.
         self.assertFalse(webhooks.notify_once(ctx, "k-empty", "user.blocked", {"email": "a@b.com"}))
+        doc, _ = app.store.load(webhooks.WEBHOOKS_DOC, fresh=True)
+        self.assertNotIn("notified", doc)
 
 
 class Rev03ServiceAgentExceptionTests(unittest.TestCase):

@@ -280,7 +280,8 @@ def _matches_project_number_in_email(email: str, number: str) -> bool:
     return bool(re.search(r"(?<![0-9])" + re.escape(number) + r"(?![0-9])", local))
 
 
-def exempt_identities(ctx, policy: dict, project: str, cfg_item: dict | None, usage_res, prot) -> list[dict]:
+def exempt_identities(ctx, policy: dict, project: str, cfg_item: dict | None, usage_res, prot, *,
+                      _resolved_pricing: tuple | None = None) -> list[dict]:
     """Identities the project hard cap does not stop, with what they spent in the current period. Their spend counts
     towards the cap but is not limited by it, so it must be visible."""
     if not isinstance(cfg_item, dict):
@@ -313,16 +314,20 @@ def exempt_identities(ctx, policy: dict, project: str, cfg_item: dict | None, us
             reasons.setdefault(em, "service_accounts_exempt")
     out = []
     services = {project: _cap_services(cfg_item)}
+    resolved = _resolved_pricing
     for em, reason in sorted(reasons.items()):
         rec = (usage_res.users or {}).get(em)
-        spend = 0.0
+        spend: float | None = 0.0
         if rec:
+            if resolved is None:
+                resolved = _resolve_spend_pricing(ctx, policy, cur)
             one = usage_svc.UsageResult("one")
             one.users[em] = rec
             spend = _project_spend_in_currency(ctx, policy, {
-                p: c for p, c in _project_counters(one, services).items() if p == project}, cur).get(project, 0.0)
+                p: c for p, c in _project_counters(one, services).items() if p == project}, cur,
+                _resolved=resolved).get(project, 0.0)
         out.append({"email": em, "principal_type": identity.principal_type(em), "reason": reason,
-                    "current_spend": spend if usage_res.ok else None, "currency": cur})
+                    "current_spend": spend if (usage_res.ok and spend is not None) else None, "currency": cur})
     return out
 
 
@@ -472,12 +477,15 @@ def _project_counters(usage_res: usage_svc.UsageResult,
     return by_proj
 
 
-def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], currency: str) -> dict[str, float]:
+def _resolve_spend_pricing(ctx, policy: dict, currency: str) -> tuple:
+    """Resolves `(pricing, factor, pol_cur, cur)` once per currency (hoisted out of per-project/identity loops).
+
+    When FX conversion from `pol_cur` to `cur` is unavailable, returns `(None, None, pol_cur, cur)` so callers
+    never coerce missing FX to 0.0 or apply raw USD overrides to another currency."""
     cur = (currency or "USD").upper()
     pol_cur = str(policy.get("currency") or (ctx.config.get("pricing") or {}).get("currency") or "USD").upper()
     if cur == pol_cur:
-        pricing = pricing_svc.resolve_pricing(ctx, policy)
-        return {pid: _precise(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0)) for pid, rec in counters.items()}
+        return pricing_svc.resolve_pricing(ctx, policy), 1.0, pol_cur, cur
 
     def _usd_to(code: str) -> float | None:
         if code == "USD":
@@ -485,38 +493,73 @@ def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], cur
         pdoc, _ = ctx.store.load("pricing")
         item = ((pdoc.get("fx") or {}).get("rates") or {}).get(code) or {}
         r_doc = item.get("rate")
-        if isinstance(r_doc, (int, float)) and r_doc > 0:
+        if isinstance(r_doc, (int, float)) and not isinstance(r_doc, bool) and r_doc > 0:
             return float(r_doc)
         tbl = pricing_svc.resolve_pricing(ctx, dict(policy, currency=code, pricing_source="auto")).table
         rate = ((tbl.fx or {}) if tbl else {}).get("rate")
-        return float(rate) if isinstance(rate, (int, float)) and rate > 0 else None
+        return float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0 else None
 
     r_from, r_to = _usd_to(pol_cur), _usd_to(cur)
     if r_from and r_to:
-        pol_pricing = pricing_svc.resolve_pricing(ctx, policy)
-        factor = r_to / r_from
-        return {pid: _precise(float(pricing_svc.estimate_cost(rec, pol_pricing)[0] or 0.0) * factor)
-                for pid, rec in counters.items()}
-    # FX unavailable: never treat policy-currency contract overrides (e.g. USD) as raw target currency (e.g. KRW).
-    if counters:
+        return pricing_svc.resolve_pricing(ctx, policy), r_to / r_from, pol_cur, cur
+    return None, None, pol_cur, cur
+
+
+def _counter_is_empty(rec: dict | None) -> bool:
+    if not isinstance(rec, dict):
+        return True
+    return (int(rec.get("total_tokens") or 0) == 0
+            and int(rec.get("requests") or 0) == 0
+            and not rec.get("by_model"))
+
+
+def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], currency: str, *,
+                               _resolved: tuple | None = None) -> dict[str, float | None]:
+    if not counters:
+        return {}
+    pricing, factor, pol_cur, cur = _resolved if _resolved is not None else _resolve_spend_pricing(ctx, policy, currency)
+    if pricing is None or factor is None:
+        # FX unavailable: never treat policy-currency overrides as raw target currency or coerce to 0.0.
         ctx.warn("pricing", "fx_rate_unavailable",
                  "Could not convert project spend from %s to %s because no FX rate is available; "
                  "contract overrides in %s were excluded." % (pol_cur, cur, pol_cur))
-    pricing = pricing_svc.resolve_pricing(ctx, dict(policy, currency=cur, model_prices=[], pricing_source="auto"))
-    if pricing.models or pricing.cached_models or pricing.override_details:
-        pricing = pricing_svc.Pricing(
-            currency=pricing.currency, input_per_million=0.0, output_per_million=0.0,
-            models=(), cached_models=(), override_details=(), source=pricing.source,
-            table=pricing.table, provisioned=pricing.provisioned,
-            exclude_included_quota=pricing.exclude_included_quota,
-        )
-    return {pid: _precise(float(pricing_svc.estimate_cost(rec, pricing)[0] or 0.0)) for pid, rec in counters.items()}
+        return {pid: (0.0 if _counter_is_empty(rec) else None) for pid, rec in counters.items()}
+    out: dict[str, float | None] = {}
+    for pid, rec in counters.items():
+        if _counter_is_empty(rec):
+            out[pid] = 0.0
+            continue
+        est = pricing_svc.estimate_cost(rec, pricing)[0]
+        if est is None:
+            out[pid] = None
+        else:
+            out[pid] = _precise(float(est) * factor)
+    return out
+
+
+_SCOPED_BQ_SOURCE_RE = re.compile(r"^bigquery:([a-z0-9][a-z0-9.:\-]{1,99})\.[A-Za-z0-9_.*\-]+\Z")
+_SCOPED_LOG_SOURCE_RE = re.compile(r"^logging:([a-z0-9][a-z0-9.:\-]{1,99})(?:[:/].*)?\Z")
+_SCOPED_PROJ_SOURCE_RE = re.compile(r"^projects/([a-z0-9][a-z0-9.:\-]{1,99})(?:/.*)?\Z")
 
 
 def _source_mentions_project(source: str, project: str) -> bool:
     if not source or not project:
         return False
     return bool(re.search(r"(?<![A-Za-z0-9_-])" + re.escape(project) + r"(?![A-Za-z0-9_-])", source))
+
+
+def _explicit_other_project_source(text: str, project: str, central_audit_project: str) -> bool:
+    """True ONLY when `text` unambiguously scopes to a single *different* project/dataset (not `project` and not
+    `central_audit_project`). Any unscoped entry (e.g. `api:logging.entries`, surface names, `bigquery`, `logging`)
+    returns False so callers fail closed."""
+    for pat in (_SCOPED_BQ_SOURCE_RE, _SCOPED_LOG_SOURCE_RE, _SCOPED_PROJ_SOURCE_RE):
+        m = pat.match(text)
+        if m:
+            src_proj = m.group(1).lower()
+            if src_proj != project.lower() and (not central_audit_project or src_proj != central_audit_project.lower()):
+                return True
+            return False
+    return False
 
 
 def _telemetry_degraded_for(usage_res: usage_svc.UsageResult, project: str, *,
@@ -529,22 +572,28 @@ def _telemetry_degraded_for(usage_res: usage_svc.UsageResult, project: str, *,
         return True
     degraded = getattr(usage_res, "degraded", ()) or ()
     for src in degraded:
-        text = str(src or "")
-        if text in ("bigquery", "logging"):
+        text = str(src or "").strip()
+        if not text:
             return True
         if _source_mentions_project(text, project):
             return True
         if central_audit_project and _source_mentions_project(text, central_audit_project):
             return True
+        if not _explicit_other_project_source(text, project, central_audit_project):
+            return True
     return False
 
 
-def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_map: dict[str, dict[str, float]],
+def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_map: dict[str, dict[str, float | None]],
                          live_st: enforcers.ProjectCapPolicyState | None, backend: str) -> dict:
     amount, cur = _cap_amount_currency(cfg_item)
-    spend = (spend_map.get(cur) or {}).get(pid, 0.0)
-    spend_usd = (spend_map.get("USD") or {}).get(pid, spend if cur == "USD" else 0.0)
-    util = round((spend / amount) * 100.0, 2) if (amount is not None and amount > 0) else (100.0 if (amount == 0 and cfg_item) else None)
+    cur_map = spend_map.get(cur) or {}
+    spend = cur_map[pid] if pid in cur_map else 0.0
+    usd_map = spend_map.get("USD") or {}
+    spend_usd = usd_map[pid] if pid in usd_map else (spend if cur == "USD" else 0.0)
+    util = (round((spend / amount) * 100.0, 2)
+            if (spend is not None and amount is not None and amount > 0)
+            else (100.0 if (amount == 0 and cfg_item) else None))
     live_enforced = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign and live_st.services)
     lifted_period = cfg_item.get("lifted_period") if isinstance(cfg_item, dict) else None
     enforced_period = cfg_item.get("enforced_period") if isinstance(cfg_item, dict) else None
@@ -557,14 +606,14 @@ def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_
         enf_status = "none"
     elif action == "notify":
         state = CONFIGURED
-        enf_status = "notify_only" if (amount is not None and spend >= amount) else "none"
+        enf_status = "notify_only" if (spend is not None and amount is not None and spend >= amount) else "none"
     elif lifted_period == period:
         state = AWAITING_NEXT_PERIOD
         enf_status = "propagating" if live_enforced else "none"
     elif live_enforced:
         state = ENFORCED
         enf_status = "enforced"
-    elif enforced_period == period or (amount is not None and spend >= amount):
+    elif enforced_period == period or (spend is not None and amount is not None and spend >= amount):
         state = ENFORCED
         enf_status = "notify_only" if backend == "notify_only" else ("propagating" if pending_action == "enforce" else "none")
     else:
@@ -640,7 +689,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
     for pid in targets:
         cfg_item = stored.get(pid)
         amount, cur = _cap_amount_currency(cfg_item)
-        spend = (spend_map.get(cur) or {}).get(pid, 0.0)
+        cur_map = spend_map.get(cur) or {}
+        spend = cur_map[pid] if pid in cur_map else 0.0
         live_st = live_states.get(pid)
         live_exists = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign)
         lifted = bool(cfg_item and cfg_item.get("lifted_period") == period)
@@ -649,6 +699,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         want_svcs = frozenset(cfg_item.get("services") or config.VALID_SERVICES) if cfg_item else frozenset()
         degraded = _telemetry_degraded_for(usage_res, pid, central_audit_project=central_audit,
                                            enforced=bool(prev_enforced or live_exists))
+        if spend is None:
+            degraded = True
 
         if cfg_item is None:
             desired_state, desired_svcs = None, frozenset()
@@ -658,11 +710,11 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         elif lifted:
             desired_state = AWAITING_NEXT_PERIOD
             desired_svcs = frozenset()
-        elif amount is not None and spend >= amount:
+        elif amount is not None and spend is not None and spend >= amount:
             desired_state = ENFORCED
             desired_svcs = want_svcs
         elif (prev_enforced or live_exists) and degraded:
-            # G3 fail-closed: hold existing project-cap enforcement while telemetry is degraded.
+            # G3 fail-closed: hold existing project-cap enforcement while telemetry or pricing/FX is degraded.
             desired_state = ENFORCED
             desired_svcs = want_svcs or (live_st.services if live_st else frozenset(config.VALID_SERVICES))
         else:
@@ -671,11 +723,18 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
 
         live_exc = live_st.exceptions if live_st else ()
         plan_error = None
-        if desired_svcs and not live_exists and not live_exc and backend != "notify_only":
-            if _project_number_or_none(ctx, pid) is None:
-                # Never create `gcp-ai-caps-project-cap` (public:all) without Google ServiceAgent / Agent Engine sets.
+        if desired_svcs and backend != "notify_only":
+            needs_project_num = not live_exists and not live_exc
+            if exempts_service_accounts(cfg_item):
+                has_sa_set = any(enforcers.is_service_agent_set(x) for x in live_exc)
+                org_id = enforcers.configured_org_id(ctx.config)
+                has_agent_set = (not org_id) or any(enforcers.is_agent_identity_set(x) for x in live_exc)
+                if not has_sa_set or not has_agent_set:
+                    needs_project_num = True
+            if needs_project_num and _project_number_or_none(ctx, pid) is None:
+                # Never write `gcp-ai-caps-project-cap` (public:all) without Google ServiceAgent / Agent Engine sets.
                 plan_error = "project_number_unavailable"
-                LOG.warning("Refusing initial project-cap create for %s: project number could not be resolved", pid)
+                LOG.warning("Refusing project-cap write for %s: project number could not be resolved", pid)
 
         exceptions = (_protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid,
                                             prot=prot, live=live_exc,
@@ -698,7 +757,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
             "iam_op": iam_op, "live_st": live_st, "live": live_exists, "degraded": degraded,
             "error": plan_error,
-            "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs and (amount is None or spend < amount)),
+            "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs
+                                  and (amount is None or spend is None or spend < amount)),
         })
 
     if dry_run:
@@ -1176,7 +1236,9 @@ def list_project_caps(ctx) -> dict:
     usage_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=fresh)
     counters = _project_counters(usage_res, _services_map(stored))
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in ws_projects if stored.get(p)}
-    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
+    resolved_by_cur = {cur: _resolve_spend_pricing(ctx, policy, cur) for cur in sorted(currencies)}
+    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur, _resolved=resolved_by_cur[cur])
+                 for cur in sorted(currencies)}
     iam_targets = [p for p in ws_projects if p in stored or p in set(doc.get("active_deny_projects") or ())]
     live_iam = (enforcers.read_project_cap_state(ctx, iam_targets, fresh=fresh,
                                                    client=enforcers.DenyPolicyClient(ctx, read_only=True))
@@ -1192,11 +1254,14 @@ def list_project_caps(ctx) -> dict:
         iam_view = (_format_iam_deny_cap(pid, cfg_item, period=period, spend_map=spend_map,
                                          live_st=live_iam.get(pid), backend=backend)
                     if pid in set(ctx.all_projects) else None)
+        _, item_cur = _cap_amount_currency(cfg_item)
+        item_resolved = resolved_by_cur.get(item_cur)
         rows.append({
             "project_id": pid,
             "in_workspace": pid in set(ctx.all_projects),
             "configured": cfg_item,
-            "exempt_identities": exempt_identities(ctx, policy, pid, cfg_item, usage_res, prot),
+            "exempt_identities": exempt_identities(ctx, policy, pid, cfg_item, usage_res, prot,
+                                                   _resolved_pricing=item_resolved),
             # Successful Gemini Platform calls without a token count: not in `current_spend`.
             "unmetered_requests": usage_svc.unmetered_view(usage_res, project=pid) if pid in ws_projects else None,
             "iam_deny_cap": iam_view,
@@ -1355,14 +1420,15 @@ def put_project_cap(ctx) -> dict:
             backend = pol.get("enforcement_backend") or "iam_deny"
             period, start_utc, end_utc = current_period(ctx, pol)
             u_res = usage_svc.collect_usage(ctx.child(params={"project": project}), start_utc, end_utc, fresh=True)
-            spend = _project_spend_in_currency(ctx, pol, _project_counters(u_res, {project: frozenset(services)}),
-                                               currency).get(project, 0.0)
+            spend_d = _project_spend_in_currency(ctx, pol, _project_counters(u_res, {project: frozenset(services)}),
+                                                 currency)
+            spend = spend_d[project] if project in spend_d else 0.0
             lifted = bool(prev_cap.get("lifted_period") == period and not reset_lift)
             live_st = (enforcers.read_project_cap_state(ctx, [project], fresh=True,
                                                         client=enforcers.DenyPolicyClient(ctx, read_only=True)).get(project)
                        if backend != "notify_only" else None)
             live_exists = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign)
-            will_enforce = action == "hard_cap" and not lifted and spend >= amount
+            will_enforce = action == "hard_cap" and not lifted and spend is not None and spend >= amount
             state = AWAITING_NEXT_PERIOD if lifted else (ENFORCED if will_enforce else CONFIGURED)
             if will_enforce:
                 op = "update" if live_exists else "create"
@@ -1538,11 +1604,12 @@ def lift_project_cap(ctx) -> dict:
     live_exists = bool(live_iam and live_iam.exists and not live_iam.error and not live_iam.foreign)
     amount, cur = _cap_amount_currency(cfg_item)
     u_res = usage_svc.collect_usage(ctx, start_utc, end_utc, fresh=True)
-    spend = _project_spend_in_currency(ctx, policy, _project_counters(u_res, {project: _cap_services(cfg_item)}),
-                                       cur).get(project, 0.0)
+    spend_d = _project_spend_in_currency(ctx, policy, _project_counters(u_res, {project: _cap_services(cfg_item)}),
+                                         cur)
+    spend = spend_d[project] if project in spend_d else 0.0
     is_enforced = live_exists or cfg_item.get("enforced_period") == period or (
         cfg_item.get("action", "hard_cap") == "hard_cap" and cfg_item.get("lifted_period") != period
-        and amount is not None and spend >= amount
+        and amount is not None and spend is not None and spend >= amount
     )
     if not is_enforced:
         cur_state = AWAITING_NEXT_PERIOD if cfg_item.get("lifted_period") == period else CONFIGURED

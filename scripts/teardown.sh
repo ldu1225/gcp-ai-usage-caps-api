@@ -19,9 +19,8 @@ sinks and (unless --keep-log-sinks) the BigQuery AI log sinks in the hub and eve
 
   -y, --yes     Do not ask for confirmation (same flag as the AI Control Plane teardown). In a terminal the script
                 asks you to type the hub project id before it deletes anything; without a terminal (CI, pipes) it
-                proceeds without asking, as before, so existing automation keeps working (it prints a notice: a
-                later release will stop without --yes, like the AI Control Plane teardown. Set
-                CAPS_API_TEARDOWN_REQUIRE_YES=1 to get that behaviour now).
+                refuses to delete unless --yes is passed (set CAPS_API_TEARDOWN_REQUIRE_YES=0 to opt back into the
+                legacy non-interactive behaviour without --yes).
   --dry-run     Print what would be removed and change nothing (never asks).
 
 제거: Cloud Scheduler 작업, Pub/Sub 구독·토픽, Cloud Run 서비스·Enforcer Job, 실시간 Pub/Sub 싱크,
@@ -59,17 +58,90 @@ if [[ "$YES" != "1" && "$DRY_RUN" != "1" ]]; then
       exit 1
     fi
     unset _answer
-  elif [[ "${CAPS_API_TEARDOWN_REQUIRE_YES:-0}" == "1" ]]; then
-    # Opt-in strict mode, the behaviour of the AI Control Plane teardown: without a terminal nothing is removed
-    # unless --yes is given. Not the default yet: releases up to v1.6.3 had no --yes flag at all ("Unknown option"),
-    # so automation written for them cannot pass it and would break without a migration window.
-    echo "error: no terminal to confirm on and CAPS_API_TEARDOWN_REQUIRE_YES=1: pass --yes to remove ${SERVICE_NAME} from ${PROJECT_ID} (or --dry-run to see what would be removed). Nothing was removed." >&2
-    echo "  [안내] 터미널이 없는 실행(CI·파이프)이고 CAPS_API_TEARDOWN_REQUIRE_YES=1 이라 확인 없이 삭제하지 않습니다. 삭제하려면 --yes, 삭제 대상만 보려면 --dry-run 을 붙여 다시 실행하세요. 아무것도 삭제하지 않았습니다." >&2
+  elif [[ "${CAPS_API_TEARDOWN_REQUIRE_YES:-1}" == "1" ]]; then
+    echo "error: no terminal to confirm on and CAPS_API_TEARDOWN_REQUIRE_YES=1 (default): pass --yes to remove ${SERVICE_NAME} from ${PROJECT_ID} (or --dry-run to see what would be removed, or CAPS_API_TEARDOWN_REQUIRE_YES=0 for legacy non-interactive behaviour). Nothing was removed." >&2
+    echo "  [안내] 터미널이 없는 실행(CI·파이프)이라 확인 없이 삭제하지 않습니다. 삭제하려면 --yes, 삭제 대상만 보려면 --dry-run 을 붙여 다시 실행하세요(기존 자동화 호환이 필요하면 CAPS_API_TEARDOWN_REQUIRE_YES=0). 아무것도 삭제하지 않았습니다." >&2
     exit 1
   else
-    echo "    notice: no terminal, proceeding without confirmation (kept for existing automation). Add --yes to your automation now: a later release will require it without a terminal, as the AI Control Plane teardown already does. To get that behaviour today set CAPS_API_TEARDOWN_REQUIRE_YES=1."
-    echo "    [안내] 터미널이 아니므로 확인 없이 진행합니다(기존 자동화 호환). 자동화 스크립트에는 지금 --yes 를 추가하세요: 이후 릴리스에서는 AI Control Plane teardown 처럼 터미널 없이 --yes 가 없으면 중단할 예정입니다. 지금부터 그렇게 동작시키려면 CAPS_API_TEARDOWN_REQUIRE_YES=1 을 설정하세요."
+    echo "    notice: no terminal, proceeding without confirmation (CAPS_API_TEARDOWN_REQUIRE_YES=0). Add --yes to your automation now."
+    echo "    [안내] 터미널이 아니므로 확인 없이 진행합니다(기존 자동화 호환). 자동화 스크립트에는 지금 --yes 를 추가하세요: CAPS_API_TEARDOWN_REQUIRE_YES=0 없이 실행하면 중단됩니다."
   fi
+fi
+
+# Inherit topology and naming from the running service when flags were omitted so teardown does not orphan spoke
+# or aggregated sinks or report the wrong dataset/service accounts (OPS-11).
+load_current_service_env
+if [[ -n "$CURRENT_SERVICE_ENV" || -n "${CURRENT_SERVICE_SA:-}" ]]; then
+  _td_v=""
+  if [[ "${SCOPE_TYPE_EXPLICIT:-0}" != "1" && -z "$SCOPE_IDS" ]]; then
+    _td_st="$(current_service_env SCOPE_TYPE)"
+    _td_sids="$(current_service_env SCOPE_IDS)"
+    if [[ ( "$_td_st" == "folder" || "$_td_st" == "organization" ) && -n "$_td_sids" && "$_td_sids" =~ ^[0-9,[:space:]]+$ ]]; then
+      SCOPE_TYPE="$_td_st"
+      SCOPE_IDS="$_td_sids"
+    fi
+  fi
+  if [[ -z "$MANAGED_PROJECTS" && "${MANAGED_PROJECTS_CLEAR:-0}" != "1" ]]; then
+    _td_v="$(current_service_env SCAN_PROJECTS)"
+    [[ "$_td_v" =~ ^[a-z0-9.:,-]+$ ]] && MANAGED_PROJECTS="$_td_v"
+  fi
+  if [[ "${DATASET_EXPLICIT:-0}" != "1" ]]; then
+    _td_v="$(current_service_env AUDIT_DATASET_ID)"
+    [[ -n "$_td_v" && "$_td_v" =~ ^[A-Za-z0-9_]+$ && ${#_td_v} -le 1024 ]] && DATASET="$_td_v"
+  fi
+  if [[ "${DATASET_MODE_EXPLICIT:-0}" != "1" ]]; then
+    _td_v="$(current_service_env DATASET_MODE)"
+    if [[ "$_td_v" == "per_project" ]]; then
+      DATASET_MODE="per_project"
+      AUDIT_PROJECT=""
+    elif [[ "$_td_v" == "central" ]]; then
+      DATASET_MODE="central"
+    fi
+  fi
+  if [[ "$DATASET_MODE" == "central" && "${AUDIT_PROJECT_EXPLICIT:-0}" != "1" ]]; then
+    _td_v="$(current_service_env AUDIT_PROJECT_ID)"
+    [[ -n "$_td_v" && "$_td_v" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] && AUDIT_PROJECT="$_td_v"
+  fi
+  if [[ -z "$ORG_ID" ]]; then
+    _td_v="$(current_service_env ORG_ID)"
+    [[ "$_td_v" =~ ^[0-9]+$ ]] && ORG_ID="$_td_v"
+  fi
+  if [[ -z "$BILLING_ACCOUNT" ]]; then
+    _td_v="$(current_service_env BILLING_ACCOUNT_ID)"
+    [[ "$_td_v" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]] && BILLING_ACCOUNT="$_td_v"
+  fi
+  if [[ -z "$DENY_OVERFLOW_TAG_KEY" ]]; then
+    _td_v="$(current_service_env DENY_OVERFLOW_TAG_KEY)"
+    [[ "$_td_v" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] && DENY_OVERFLOW_TAG_KEY="$_td_v"
+  fi
+  _td_dom="$(sa_domain "$HUB")"
+  if [[ "${API_SA_ID_EXPLICIT:-0}" != "1" ]]; then
+    _td_v="$(current_service_env RUNTIME_SERVICE_ACCOUNT)"
+    [[ -n "$_td_v" ]] || _td_v="${CURRENT_SERVICE_SA:-}"
+    if [[ "$_td_v" == *"@${_td_dom}" && "${_td_v%@*}" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ ]]; then
+      API_SA_ID="${_td_v%@*}"; API_SA="$_td_v"
+    fi
+  fi
+  if [[ "${ENFORCER_SA_ID_EXPLICIT:-0}" != "1" ]]; then
+    _td_v="$(current_service_env ENFORCER_SERVICE_ACCOUNT)"
+    if [[ "$_td_v" == *"@${_td_dom}" && "${_td_v%@*}" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ ]]; then
+      ENFORCER_SA_ID="${_td_v%@*}"; ENFORCER_SA="$_td_v"
+    fi
+  fi
+  unset _td_v _td_st _td_sids _td_dom
+fi
+if [[ "$SCOPE_TYPE" != "projects" && "$AGGREGATED_SINK" != "1" && "$KEEP_LOG_SINKS" != "1" ]]; then
+  # Probe whether an aggregated sink exists on the inherited/configured folder or organization scope.
+  _td_probe_sid=""
+  while IFS= read -r _td_probe_sid; do
+    [[ -n "$_td_probe_sid" ]] || continue
+    if [[ "$SCOPE_TYPE" == "folder" ]]; then
+      probe gcloud logging sinks describe "$AI_SINK" --folder="$_td_probe_sid" && { AGGREGATED_SINK=1; break; }
+    else
+      probe gcloud logging sinks describe "$AI_SINK" --organization="$_td_probe_sid" && { AGGREGATED_SINK=1; break; }
+    fi
+  done < <(split_csv "$SCOPE_IDS")
+  unset _td_probe_sid
 fi
 if [[ "$SCOPE_TYPE" != "projects" ]]; then
   # Resolve every project under the folder/org scope (read-only preflight) so their sinks are removed too.
@@ -123,6 +195,14 @@ SUMMARY
       echo "       gcloud projects get-iam-policy ${pid} --flatten='bindings[].members' --filter='bindings.members:serviceAccount:${sa}' --format='value(bindings.role)'"
     done
   done
+  echo "       # 빌드 서비스 계정 바인딩 (${HUB}):"
+  echo "       gcloud projects get-iam-policy ${HUB} --flatten='bindings[].members' --filter='bindings.members:serviceAccount:${build_sa}' --format='value(bindings.role)'"
+  if [[ -n "${AUDIT_PROJECT:-}" && "$AUDIT_PROJECT" != "$HUB" ]]; then
+    echo "       # 별도 감사 데이터세트 프로젝트 바인딩 (${AUDIT_PROJECT}):"
+    for sa in "$API_SA" "$ENFORCER_SA"; do
+      echo "       gcloud projects get-iam-policy ${AUDIT_PROJECT} --flatten='bindings[].members' --filter='bindings.members:serviceAccount:${sa}' --format='value(bindings.role)'"
+    done
+  fi
   echo "       gcloud projects remove-iam-policy-binding <PROJECT> --member=serviceAccount:<SA> --role=<ROLE> --condition=None"
   echo "       # 조직 수준 (--grant-org-roles 로 부여한 경우): Deny Admin / Deny Reviewer / Organization Policy Administrator"
   local o="${org:-<ORGANIZATION_ID>}"
@@ -130,11 +210,19 @@ SUMMARY
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=roles/iam.denyAdmin --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/iam.denyReviewer --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/orgpolicy.policyAdmin --condition=None"
+  echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=organizations/${o}/roles/${VERTEX_READER_ROLE_ID} --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=organizations/${o}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
-  echo "       # 대규모 차단 태그 키 바인딩 (${DENY_TAG_ORG}/${DENY_TAG_SHORT}):"
+  echo "       # 결제 계정 수준 (--spend-caps --billing-account 로 부여한 경우):"
+  echo "       gcloud billing accounts remove-iam-policy-binding ${BILLING_ACCOUNT:-<BILLING_ACCOUNT_ID>} --member=serviceAccount:${API_SA} --role=roles/billing.costsManager"
+  echo "       # 대규모 차단 태그 키 바인딩·값·키 정리 (${DENY_TAG_ORG}/${DENY_TAG_SHORT}):"
   echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagAdmin"
   echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${ENFORCER_SA} --role=roles/resourcemanager.tagUser"
   echo "       gcloud resource-manager tags keys remove-iam-policy-binding ${DENY_TAG_ORG}/${DENY_TAG_SHORT} --member=serviceAccount:${API_SA} --role=roles/resourcemanager.tagViewer"
+  echo "       gcloud resource-manager tags values list --parent=${DENY_TAG_ORG}/${DENY_TAG_SHORT} --format='value(name)'"
+  echo "       gcloud resource-manager tags bindings list --parent=//cloudresourcemanager.googleapis.com/projects/<PROJECT_NUMBER>"
+  echo "       gcloud resource-manager tags bindings delete --tag-value=<TAG_VALUE_NAME> --parent=//cloudresourcemanager.googleapis.com/projects/<PROJECT_NUMBER>"
+  echo "       gcloud resource-manager tags values delete <TAG_VALUE_NAME>"
+  echo "       gcloud resource-manager tags keys delete ${DENY_TAG_ORG}/${DENY_TAG_SHORT}"
   if [[ "$SCOPE_TYPE" != "projects" ]]; then
     echo "       # 폴더/조직 스코프에 부여한 역할: 아래로 확인 후 회수"
     for sa in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
@@ -161,8 +249,10 @@ SUMMARY
     done
   fi
   cat <<SUMMARY
-  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
+  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${VERTEX_READER_ROLE_ID} / ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
        gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --project=<PROJECT>
+       gcloud iam roles delete ${SPEND_CAP_ROLE_ID} --project=<PROJECT>
+       gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --organization=${o}
        gcloud iam roles delete ${TAG_BINDER_ROLE_ID} --organization=${o}
   7) 그대로 유지되는 설정: Gemini Platform 데이터 액세스 감사 로그(auditConfigs), 추론 요청 메타데이터 로깅(ENABLED;
      끄려면 setPublisherModelConfig 로 state DISABLED), 활성화한 API, CMEK 키(--kms-key auto 로 만든 키 링은 삭제할 수 없음)

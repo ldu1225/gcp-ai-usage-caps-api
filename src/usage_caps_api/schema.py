@@ -257,8 +257,11 @@ class TableSource:
         if self.sharded:
             clauses.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % (sfx_start, sfx_end))
         elif self.schema.ingestion_partitioned:
-            clauses.append("_PARTITIONTIME >= TIMESTAMP_TRUNC(@%s, DAY)" % start)
-            clauses.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
+            clauses.append(
+                "((_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@%s, DAY), INTERVAL 1 DAY) "
+                "AND _PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)) OR _PARTITIONTIME IS NULL)"
+                % (start, end)
+            )
         pfilt = project_filter_sql(self.schema, self.filter_projects, alias="t",
                                    exclude_projects=self.exclude_projects)
         if pfilt:

@@ -420,6 +420,8 @@ class CompatibilityRegressionTests(unittest.TestCase):
                 return ({"bindings": [
                     {"role": "roles/logging.viewer", "members": ["serviceAccount:" + self.enforcer_sa]},
                     {"role": "roles/logging.privateLogViewer", "members": ["serviceAccount:" + self.enforcer_sa]},
+                    {"role": "roles/bigquery.jobUser", "members": ["serviceAccount:" + self.enforcer_sa]},
+                    {"role": "roles/bigquery.dataViewer", "members": ["serviceAccount:" + self.enforcer_sa]},
                 ]}, None)
             def ancestry(self, pid):
                 return [{"type": "organization", "id": "123456"}]

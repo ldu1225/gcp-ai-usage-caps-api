@@ -926,9 +926,9 @@ class Feature3CapIncreaseRequestsTests(unittest.TestCase):
         put_calls = []
         orig_put = caps.put_user_cap
 
-        def slow_put(sub_ctx):
+        def slow_put(sub_ctx, **kwargs):
             put_calls.append(sub_ctx.path_params.get("email"))
-            return orig_put(sub_ctx)
+            return orig_put(sub_ctx, **kwargs)
 
         barrier = threading.Barrier(2)
         results = []
@@ -1300,8 +1300,8 @@ class Feature3CapIncreaseRequestsTests(unittest.TestCase):
         caller = auth.Caller("admin", "Admin", "bootstrap", frozenset(auth.ALL_SCOPES), "boot")
         ctx = svc_base.Ctx(self.app, self.app.config, caller)
 
-        # Writes in restore_expired: 1=mark_started(cap_requests), 2=apply_restore(user_caps),
-        # 3=audit_local(cap_request.restored), 4=mark_done(cap_requests).
+        # Writes in restore_expired: 1=mark_started(cap_requests), 2=apply_all_restores(user_caps),
+        # 3=mark_done(cap_requests), 4=audit_local(cap_request.restored).
         for kill_at in (1, 2, 3, 4):
             for has_prev in (True, False):
                 with self.subTest(kill_at=kill_at, has_prev=has_prev):
@@ -1330,7 +1330,7 @@ class Feature3CapIncreaseRequestsTests(unittest.TestCase):
 
                     # Next cycle recovers cleanly and MUST report `restored` (NOT `skipped_admin_modified`!).
                     res2 = cap_requests.restore_expired(ctx, now=after + dt.timedelta(seconds=30))
-                    if kill_at in (1, 2, 3):
+                    if kill_at in (1, 2):
                         self.assertEqual(res2, {"restored": 1, "skipped": 0})
                     else:
                         self.assertEqual(res2, {"restored": 0, "skipped": 0})
@@ -1808,7 +1808,7 @@ class Feature5ExternalDenyChangeDetectionTests(unittest.TestCase):
         delivered_a: list[dict] = []
         delivered_b: list[dict] = []
 
-        def _fake_deliver(ctx, hooks, event_type, payload, sender=None):
+        def _fake_deliver(ctx, hooks, event_type, payload, sender=None, **_kw):
             if event_type == "enforcement.external_change":
                 target = delivered_a if ctx.app is app_a else delivered_b
                 target.append({"event": event_type, "data": copy.deepcopy(payload)})
@@ -1960,7 +1960,7 @@ class Feature5ExternalDenyChangeDetectionTests(unittest.TestCase):
         self._register_external_webhook(app)
         delivered: list[dict] = []
 
-        def _fake_deliver(ctx, hooks, event_type, payload, sender=None):
+        def _fake_deliver(ctx, hooks, event_type, payload, sender=None, **_kw):
             if event_type == "enforcement.external_change":
                 delivered.append(copy.deepcopy(payload))
             return [{"webhook_id": h["id"], "status": 200, "delivered": True} for h in hooks]
@@ -2298,7 +2298,7 @@ class Feature5ExternalDenyChangeDetectionTests(unittest.TestCase):
         self._register_external_webhook(app)
         delivered: list[dict] = []
 
-        def _fake_deliver(ctx, hooks, event_type, payload, sender=None):
+        def _fake_deliver(ctx, hooks, event_type, payload, sender=None, **_kw):
             if event_type == "enforcement.external_change":
                 delivered.append(payload)
             return [{"webhook_id": h["id"], "status": 200, "delivered": True} for h in hooks]
@@ -2523,7 +2523,7 @@ class Feature5ExternalDenyChangeDetectionTests(unittest.TestCase):
             attempts: dict[str, int] = {"wh_111111111111": 0, "wh_222222222222": 0}
             delivered_ok: dict[str, int] = {"wh_111111111111": 0, "wh_222222222222": 0}
 
-            def _flaky_deliver(ctx, hooks, event_type, payload, sender=None):
+            def _flaky_deliver(ctx, hooks, event_type, payload, sender=None, **_kw):
                 res_list = []
                 for h in hooks:
                     wid = h["id"]

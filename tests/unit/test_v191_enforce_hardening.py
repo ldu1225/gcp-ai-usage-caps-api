@@ -695,11 +695,12 @@ class DefC07ToC18AndA15Tests(unittest.TestCase):
         dr2 = policy_preview.DenyReads.of(ctx)
         self.assertNotEqual(dr1._prefix, dr2._prefix)  # pylint: disable=protected-access
 
-        # 2) _telemetry_reasons detects request_cap inside project_caps, service_caps, and group_pools.
+        # 2) _telemetry_reasons detects request_cap inside project_caps, service_caps, and group_pools when GE is unavailable.
         ures = usage_svc.UsageResult("logs")
         ures.ok = True
         ures.records = 1
-        ures.token_sources = {}
+        ures.token_sources = {GE: "unavailable"}
+        ures.absent_surfaces = set()
         met = caps.Metering([GE], ures)
         for sample_users, sample_pools in (
             ([{"limit_actions": {}, "projects": [{"limit": {"request_cap": 5}}], "service_caps": []}], {}),

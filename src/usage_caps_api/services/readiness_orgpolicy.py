@@ -212,11 +212,12 @@ def _resource_locations(run, pid, pol) -> list[dict]:
         return [skipped(cid, "orgpolicy", *title, err, what="constraints/gcp.resourceLocations")]
     run.set_fact(pid, "resource_locations", p)
     checks = []  # (what, location, fix flag)
-    ds_loc = _dataset_location(run, pid)
     if run.is_hub(pid):
         checks.append(("Cloud Run/GCS/Secret Manager/Artifact Registry region", run.region, "--region <allowed region>"))
-    if getattr(run, "use_bigquery", True) and ds_loc and (run.is_hub(pid) and run.dataset_project == pid or (not run.central and not run.is_hub(pid))):
-        checks.append(("BigQuery audit dataset location", ds_loc, "--dataset-location <allowed location>"))
+    if getattr(run, "use_bigquery", True):
+        ds_loc = _dataset_location(run, pid)
+        if ds_loc and (run.is_hub(pid) and run.dataset_project == pid or (not run.central and not run.is_hub(pid))):
+            checks.append(("BigQuery audit dataset location", ds_loc, "--dataset-location <allowed location>"))
     if not p["set"] or not checks:
         detail = "No location restriction." if not p["set"] else "No regional resources are created in this project."
         return [check(cid, "orgpolicy", "pass" if not p["set"] else "info", *title, detail)]

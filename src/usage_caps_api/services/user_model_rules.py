@@ -269,6 +269,30 @@ def _has_rules(state: dict) -> bool:
     return bool(state.get("default") or state.get("rules") or state.get("group_rules"))
 
 
+def _rule_has_realtime_limits(rule: dict | None, surface: str | None = None) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    if surface is not None and surface not in (rule.get("surfaces") or config.VALID_SERVICES):
+        return False
+    return any(isinstance(lim, dict) and any(m in lim for m in REALTIME_METRICS) for lim in rule.get("limits") or ())
+
+
+def has_realtime_rules(ctx, person: str | None = None, *, surface: str | None = None,
+                       now: dt.datetime | None = None) -> bool:
+    """True when active user_model_rules include at least one RPM or TPM limit (for `person`, or any rule if None)."""
+    now = now or utcnow()
+    state = load_rules(ctx)
+    if not _has_rules(state):
+        return False
+    if person is not None:
+        rule, _ = effective_rule(state, person, now)
+        return _rule_has_realtime_limits(rule, surface=surface)
+    for r in (state.get("default"), *(state.get("rules") or {}).values(), *(state.get("group_rules") or {}).values()):
+        if r and not _expired(r, now) and _rule_has_realtime_limits(r, surface=surface):
+            return True
+    return False
+
+
 def effective_rule(state: dict, email: str, now: dt.datetime | None = None) -> tuple[dict | None, str]:
     """Resolution: user rule > first group rule (group priority) > workspace default.
     A rule with mode=inherit keeps the base allow/deny list and overrides only limits / actions.
@@ -713,11 +737,11 @@ def _slice_rec_for_surfaces(usage_svc, rec: dict, allowed_surfaces: set[str]) ->
     if any((prec or {}).get("by_surface") for prec in (rec.get("by_project") or {}).values()):
         return usage_svc.slice_user(rec, allowed_surfaces)
     out_models = {m: dict(mr) for m, mr in (rec.get("by_model") or {}).items()
-                  if (mr.get("surface") or "antigravity") in allowed_surfaces}
+                  if mr.get("surface") in allowed_surfaces}
     out_projs = {}
     for proj, prec in (rec.get("by_project") or {}).items():
         pm = {m: dict(mr) for m, mr in (prec.get("by_model") or {}).items()
-              if (mr.get("surface") or "antigravity") in allowed_surfaces}
+              if mr.get("surface") in allowed_surfaces}
         if pm:
             out_projs[proj] = dict(prec, by_model=pm)
     return {"by_model": out_models, "by_project": out_projs,
@@ -784,10 +808,10 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
                         model_surface_projects.setdefault((model, surf), set()).add(proj)
             else:
                 for model, pmrec in (prec.get("by_model") or {}).items():
-                    model_surface_projects.setdefault((model, pmrec.get("surface") or "antigravity"), set()).add(proj)
+                    model_surface_projects.setdefault((model, pmrec.get("surface") or "unknown"), set()).add(proj)
         # Check access per (model, surface) so dual-surface models are not masked by the first surface.
         for model, mrec in usage_svc._surface_model_split(rec):  # pylint: disable=protected-access
-            surface = mrec.get("surface") or "antigravity"
+            surface = mrec.get("surface") or "unknown"
             kind = access_violation(rule, model, surface, mrec.get("publisher"))
             if kind:
                 day_violations.append({"type": kind, "model": model, "publisher": mrec.get("publisher"),
@@ -821,12 +845,12 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
                 lv["projects"] = sorted({p for m in lv["models"] for p in (month_proj.get(m) or ())})
                 month_violations.append(lv)
                 for m in lv["models"]:
-                    month_hits |= (month_surf.get(m) or (rule_surfaces if len(rule_surfaces) == 1 else {"antigravity"}))
+                    month_hits |= (month_surf.get(m) or (rule_surfaces if len(rule_surfaces) == 1 else set()))
             else:
                 lv["projects"] = sorted({p for m in lv["models"] for p in (day_proj.get(m) or ())})
                 day_violations.append(lv)
                 for m in lv["models"]:
-                    day_hits |= (day_surf.get(m) or (rule_surfaces if len(rule_surfaces) == 1 else {"antigravity"}))
+                    day_hits |= (day_surf.get(m) or (rule_surfaces if len(rule_surfaces) == 1 else set()))
         if day_violations:
             found.append({"email": email, "rule": rule, "rule_source": source, "violations": day_violations,
                           "surface_hits": day_hits, "window_id": day_id})
@@ -847,7 +871,7 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
 
 def _event_violations(rule: dict, item: dict, recent_items: list[dict]) -> tuple[list[dict], str | None, list[dict]]:
     """Violations of one event against a rule -> (violations, access violation type, the minute window used)."""
-    surface = item.get("surface") or "antigravity"
+    surface = item.get("surface") or "unknown"
     project = item.get("project")
     allowed_surfaces = set(rule.get("surfaces") or config.VALID_SERVICES)
     violations = []
@@ -861,13 +885,13 @@ def _event_violations(rule: dict, item: dict, recent_items: list[dict]) -> tuple
         ceiling = item["ts"]
         floor = ceiling - dt.timedelta(seconds=60)
         window = [it for it in recent_items
-                  if floor <= it["ts"] <= ceiling and (it.get("surface") or "antigravity") in allowed_surfaces]
+                  if floor <= it["ts"] <= ceiling and (it.get("surface") or "unknown") in allowed_surfaces]
         if not any(it.get("key") == item.get("key") for it in window):
             window.append(item)
         stats = {}
         for it in window:
             s = stats.setdefault(it["model"], {"minute_requests": 0, "minute_tokens": 0})
-            s["minute_requests"] += 1
+            s["minute_requests"] += int(it.get("requests") or 1)
             s["minute_tokens"] += int(it.get("total_tokens") or 0)
             if it.get("publisher") and not s.get("publisher"):
                 s["publisher"] = it["publisher"]
@@ -895,7 +919,7 @@ def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, fina
     _warm_publisher_hints(ctx, (rule,))
     from . import caps as caps_svc
     caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    surface = item.get("surface") or "antigravity"
+    surface = item.get("surface") or "unknown"
     project = item.get("project")
     blk = (caps_doc.get("blocks") or {}).get(email)
     if isinstance(blk, dict) and surface in (blk.get("services") or []) and not _expired(blk, now) and \
@@ -916,7 +940,7 @@ def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, fina
                 rule, real, [known[it["key"]] for it in recent_items if it.get("key") in known])
             if real_violations:
                 item, violations, kind = real, real_violations, real_kind
-                surface, project = item.get("surface") or "antigravity", item.get("project")
+                surface, project = item.get("surface") or "unknown", item.get("project")
             else:
                 unverified = "not_a_violation_in_source"
         elif unverified is None:

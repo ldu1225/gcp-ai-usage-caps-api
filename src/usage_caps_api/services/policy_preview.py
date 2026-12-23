@@ -14,6 +14,7 @@ seen, and an empty list must not be read as "nobody is affected".
 from __future__ import annotations
 
 import copy
+import json
 
 from .. import config, identity
 from ..cache import TTLCache
@@ -28,7 +29,7 @@ REUSE_SECONDS = 30.0    # how old usage and deny policies in a preview can be
 _SHARED_NAMESPACES = frozenset(("crm_quick_search", "scope_discovery", "deny_ancestry", "org_deny_probe",
                                 "crm_customer_id", "token_prices"))
 _READ_POSTS = (":list", ":getIamPolicy", ":testIamPermissions", ":search", ":query", ":batchGet", "/queries")
-CHANGE_TARGETS = ("user", "group", "project", "user_block", "group_block")
+CHANGE_TARGETS = ("user", "group", "group_delete", "project", "user_block", "group_block")
 _NOT_POLICY = frozenset(("change", "if_policy_revision", sa_impact.FIELD))
 
 
@@ -162,9 +163,13 @@ def _parse_change(raw) -> dict | None:
         return None
     if not isinstance(raw, dict):
         raise ApiError("bad_request", "Field 'change' must be an object {target, id, method, body}.")
-    target, method = raw.get("target"), str(raw.get("method") or "PUT").upper()
+    target = raw.get("target")
+    default_method = "DELETE" if target == "group_delete" else "PUT"
+    method = str(raw.get("method") or default_method).upper()
     if target not in CHANGE_TARGETS:
         raise ApiError("bad_request", "Field 'change.target' must be one of: %s." % ", ".join(CHANGE_TARGETS))
+    if target == "group_delete" and method != "DELETE":
+        raise ApiError("bad_request", "Field 'change.method' must be 'DELETE' for target 'group_delete'.")
     if method not in ("PUT", "DELETE") or (method == "DELETE" and target.endswith("_block")):
         raise ApiError("bad_request", "Field 'change.method' must be 'PUT' or 'DELETE' ('PUT' only for blocks).")
     if not isinstance(raw.get("id"), str) or not raw["id"].strip():
@@ -176,11 +181,12 @@ def _parse_change(raw) -> dict | None:
 
 def _apply_change(sim: SimulationCtx, change: dict) -> dict | None:
     """Runs the real handler of the change on the copy, with its real validation. Returns the confirmation it needs."""
-    key = {"user": "email", "user_block": "email", "group": "group_id", "group_block": "group_id",
-           "project": "project_id"}[change["target"]]
+    key = {"user": "email", "user_block": "email", "group": "group_id", "group_delete": "group_id",
+           "group_block": "group_id", "project": "project_id"}[change["target"]]
     handler = {
         ("user", "PUT"): caps.put_user_cap, ("user", "DELETE"): caps.delete_user_cap,
         ("group", "PUT"): groups.put_group_cap, ("group", "DELETE"): groups.delete_group_cap,
+        ("group_delete", "DELETE"): groups.delete_group,
         ("project", "PUT"): spend_caps.put_project_cap, ("project", "DELETE"): spend_caps.delete_project_cap,
         ("user_block", "PUT"): caps.block_user, ("group_block", "PUT"): groups.block_group,
     }[(change["target"], change["method"])]
@@ -310,29 +316,129 @@ def _counts(rows: list[dict]) -> dict:
 # Preview
 # ---------------------------------------------------------------------------
 
-def _telemetry_reasons(internal: dict, users: list[dict]) -> list[str]:
+_SURFACE_WARN_TOKENS = {
+    "antigravity": ("antigravity", "businessaicode", "agy"),
+    "gemini_platform": ("gemini_platform", "gemini platform", "vertex", "aiplatform"),
+    "gemini_enterprise": ("gemini_enterprise", "gemini enterprise", "discoveryengine"),
+}
+_BENIGN_WARN_CODES = frozenset(("logging_mode_scale_limit", "webhook_host_unresolved", "incomplete_deny_coverage"))
+
+
+def _surface_degraded_or_warned(res, svc: str, warnings=(), ctx_degraded=()) -> bool:
+    degraded = [str(d or "").lower() for d in (getattr(res, "degraded", None) or ())]
+    degraded.extend(str(d or "").lower() for d in (ctx_degraded or ()))
+    tokens = _SURFACE_WARN_TOKENS.get(svc, (svc,))
+    for d in degraded:
+        if d in (svc, "bigquery", "logging", "api:logging.entries"):
+            return True
+        if any(t in d for t in tokens):
+            return True
+    for w in (warnings or ()):
+        if not isinstance(w, dict):
+            continue
+        code = str(w.get("code") or "")
+        if code in _BENIGN_WARN_CODES:
+            continue
+        src = str(w.get("source") or "").lower()
+        msg = str(w.get("message") or "").lower()
+        if src == svc or any(t in src or t in msg for t in tokens):
+            return True
+    return False
+
+
+def _telemetry_reasons(internal: dict, users: list[dict], *, ctx=None, usage_source: str | None = None) -> list[str]:
     usage, metering = internal["usage"], internal["metering"]
+    cfg = (getattr(ctx, "config", None) or {}) if ctx is not None else {}
+    eff_source = usage_source
+    if not eff_source:
+        eff_source = (
+            (cfg.get("caps") or {}).get("usage_source")
+            or (cfg.get("usage") or {}).get("source")
+            or (internal.get("policy") or {}).get("usage_source")
+            or ""
+        )
+    is_logging = str(eff_source or "").strip().lower() == "logging"
+    warnings = list(getattr(ctx, "warnings", None) or ()) if ctx is not None else []
+    ctx_degraded = list(getattr(ctx, "degraded", None) or ()) if ctx is not None else []
     out = []
     parts = [(usage, sorted(metering.metered))]
     if metering.extra is not None:
         parts.append((metering.extra, sorted(metering.extra_services)))
-    def _rule_has_req(rule) -> bool:
-        return isinstance(rule, dict) and any(int(e.get("request_cap") or 0) > 0 for e in limits.rule_entries(rule))
+    global_metered = set(metering.metered)
+
+    def _rule_counts_ge_req(rule, default_metered: set[str]) -> bool:
+        if not isinstance(rule, dict):
+            return False
+        rm = set(rule.get("metered_services")) if rule.get("metered_services") is not None else default_metered
+        if int(rule.get("request_cap") or 0) > 0 and "gemini_enterprise" in rm:
+            return True
+        for sname, sc in (rule.get("service_caps") or {}).items():
+            if config.normalize_service(sname) == "gemini_enterprise" and isinstance(sc, dict):
+                if int(sc.get("request_cap") or 0) > 0:
+                    return True
+        for pcap in (rule.get("project_caps") or {}).values():
+            if not isinstance(pcap, dict):
+                continue
+            if int(pcap.get("request_cap") or 0) > 0 and "gemini_enterprise" in rm:
+                return True
+            for sname, sc in (pcap.get("service_caps") or {}).items():
+                if config.normalize_service(sname) == "gemini_enterprise" and isinstance(sc, dict):
+                    if int(sc.get("request_cap") or 0) > 0:
+                        return True
+        return False
+
+    def _user_counts_ge_req(u: dict) -> bool:
+        checks = u.get("_checks")
+        if checks is not None:
+            return any(
+                c.dimension == "request_cap" and "gemini_enterprise" in (c.metered or ())
+                for c in checks
+            )
+        rule = u.get("rule")
+        if isinstance(rule, dict) and rule.get("metered_services") is not None:
+            u_metered = set(rule.get("metered_services") or ())
+        elif u.get("metered_services") is not None:
+            u_metered = set(u.get("metered_services") or ())
+        else:
+            u_metered = global_metered
+        if "request_cap" in (u.get("limit_actions") or {}) and "gemini_enterprise" in u_metered:
+            return True
+        if ("gemini_enterprise" in u_metered
+                and any(int((p.get("limit") or {}).get("request_cap") or 0) > 0 for p in (u.get("projects") or ()))):
+            return True
+        for sc in (u.get("service_caps") or ()):
+            if int((sc.get("limit") or {}).get("request_cap") or 0) <= 0:
+                continue
+            sc_svc = sc.get("service")
+            if sc_svc is None:
+                if "gemini_enterprise" in u_metered:
+                    return True
+            elif config.normalize_service(sc_svc) == "gemini_enterprise":
+                return True
+        return _rule_counts_ge_req(rule, u_metered)
+
+    def _pool_counts_ge_req(pool: dict) -> bool:
+        p_checks = pool.get("checks")
+        if p_checks is not None:
+            return any(
+                c.dimension == "request_cap" and "gemini_enterprise" in (c.metered or ())
+                for c in p_checks
+            )
+        p_rule = pool.get("rule")
+        p_metered = (
+            set(p_rule.get("metered_services") or ())
+            if isinstance(p_rule, dict) and p_rule.get("metered_services") is not None
+            else global_metered
+        )
+        if int((pool.get("limit") or {}).get("request_cap") or 0) > 0 and "gemini_enterprise" in p_metered:
+            return True
+        return _rule_counts_ge_req(p_rule, p_metered)
 
     active_pool_ids = {g for u in users for g in (u.get("group_pools") or ())}
-    counts_requests = (
-        any(
-            d == "request_cap" for u in users for d in (u.get("limit_actions") or {})
-        )
+    counts_ge_requests = (
+        any(_user_counts_ge_req(u) for u in users)
         or any(
-            any(int((p.get("limit") or {}).get("request_cap") or 0) > 0 for p in (u.get("projects") or ()))
-            or any(int((s.get("limit") or {}).get("request_cap") or 0) > 0 for s in (u.get("service_caps") or ()))
-            or any(c.dimension == "request_cap" for c in (u.get("_checks") or ()))
-            or _rule_has_req(u.get("rule"))
-            for u in users
-        )
-        or any(
-            int((pool.get("limit") or {}).get("request_cap") or 0) > 0 or _rule_has_req(pool.get("rule"))
+            _pool_counts_ge_req(pool)
             for gid, pool in (internal.get("group_pools") or {}).items()
             if isinstance(pool, dict) and (gid in active_pool_ids or bool(pool.get("members")))
         )
@@ -345,14 +451,28 @@ def _telemetry_reasons(internal: dict, users: list[dict]) -> list[str]:
             out.append("telemetry_degraded")
         if res.truncated:
             out.append("telemetry_truncated")
+        has_absent_attr = hasattr(res, "absent_surfaces")
+        absent_surfaces = set(getattr(res, "absent_surfaces", None) or ())
         for svc in services:
+            if svc == "gemini_enterprise" and is_logging:
+                # Gemini Enterprise logs exist only in BigQuery; never treat as missing in logging mode.
+                continue
             source = res.token_sources.get(svc)
+            failed = _surface_degraded_or_warned(res, svc, warnings, ctx_degraded)
+            if svc in absent_surfaces and not failed and not res.truncated:
+                continue
+            cleanly_absent = (
+                not failed
+                and not res.truncated
+                and (source is None or (source == "unavailable" and not has_absent_attr and ctx is not None))
+            )
             if svc == "gemini_enterprise":
-                # Licensed per seat: it never adds cost or tokens, so a missing log matters for request limits only.
-                if source is None and counts_requests:
+                # Licensed per seat: it never adds cost or tokens, so a missing log matters for GE request limits only.
+                if counts_ge_requests and source in (None, "unavailable") and not cleanly_absent:
                     out.append("telemetry_missing:%s" % svc)
             elif source in (None, "unavailable"):
-                out.append("telemetry_missing:%s" % svc)
+                if not cleanly_absent:
+                    out.append("telemetry_missing:%s" % svc)
             elif source == "requests_only":
                 out.append("tokens_unavailable:%s" % svc)
     if usage.ok and usage.records <= 0 and not (metering.extra is not None and metering.extra.records > 0):
@@ -432,9 +552,38 @@ def _mark_caused(lists: dict, projects: list[dict], base: tuple | None) -> int:
     return len(caused)
 
 
+_PROJECT_CAP_POLICY_KEYS = frozenset({
+    "enforcement_backend", "currency", "exclude_included_quota",
+    "antigravity_included_quota_values", "model_prices", "block_batch_prediction",
+})
+
+
+def _touches_project_caps(body: dict, change: dict | None) -> bool:
+    if change is not None:
+        if change.get("target") == "project":
+            return True
+        policy_keys = {k for k in body if k not in ("change", "if_policy_revision")}
+        return bool(policy_keys & _PROJECT_CAP_POLICY_KEYS)
+    policy_keys = {k for k in body if k not in ("change", "if_policy_revision")}
+    if not policy_keys:
+        return True
+    return bool(policy_keys & _PROJECT_CAP_POLICY_KEYS)
+
+
+def _user_limit_sig(u: dict) -> tuple:
+    return (
+        u.get("limit_source"),
+        json.dumps(u.get("limit") or {}, sort_keys=True),
+        json.dumps(u.get("projects") or [], sort_keys=True),
+        json.dumps(u.get("service_caps") or [], sort_keys=True),
+        json.dumps(u.get("group_pools") or [], sort_keys=True),
+    )
+
+
 def preview(ctx, body: dict) -> dict:
     now = caps.utcnow()
     change = _parse_change(body.get("change"))
+    touches_projects = _touches_project_caps(body, change)
     batch_before = enforcers.batch_setting(ctx)
     sim = simulate(ctx)
     caps.prepare_cycle(sim, now)
@@ -445,7 +594,7 @@ def preview(ctx, body: dict) -> dict:
     if confirmation is None and identity.service_account_subjects():
         sa_exposure.ask(sim, sa_exposure.Exposure(ctx), sa_exposure.Exposure(sim))
         confirmation = sim.confirmation
-    lists, projects, reasons, facts = _outcome(ctx, sim, now, batch_before)
+    lists, projects, reasons, facts = _outcome(ctx, sim, now, batch_before, touches_projects=touches_projects)
 
     base = None
     try:
@@ -453,9 +602,18 @@ def preview(ctx, body: dict) -> dict:
         if not {"exclude_included_quota", "antigravity_included_quota_values"} & set(body):
             plain.app.cache = sim.app.cache.for_same_data()     # same logs: do not read them twice
         caps.prepare_cycle(plain, now)
-        base = _outcome(ctx, plain, now, batch_before)
+        base = _outcome(ctx, plain, now, batch_before, touches_projects=touches_projects)
     except (GcpError, ApiError, protection.ProtectedListUnavailable):
         pass
+    # For targeted user/group changes, only require complete pricing for users whose effective limit actually changed.
+    if (change is not None and change.get("target") in ("user", "group", "group_delete", "user_block", "group_block")
+            and base is not None and any(r in ("pricing_unavailable", "pricing_incomplete") for r in reasons)):
+        base_sigs = base[3].get("user_limit_sigs") or {}
+        sim_counted = facts.get("counted_users") or []
+        sim_internal = facts.get("internal")
+        changed_users = [u for u in sim_counted if base_sigs.get(u["email"]) != _user_limit_sig(u)]
+        scoped_pricing = _pricing_reasons(sim_internal, changed_users) if sim_internal is not None else []
+        reasons = [r for r in reasons if r not in ("pricing_unavailable", "pricing_incomplete")] + scoped_pricing
     caused = _mark_caused(lists, projects, base)
 
     out = {
@@ -486,7 +644,7 @@ def preview(ctx, body: dict) -> dict:
     return out
 
 
-def _outcome(ctx, sim: SimulationCtx, now, batch_before: bool) -> tuple[dict, list, list, dict]:
+def _outcome(ctx, sim: SimulationCtx, now, batch_before: bool, *, touches_projects: bool = True) -> tuple[dict, list, list, dict]:
     """What an enforcement run on the documents of `sim` would do: (lists, project caps, reasons, facts)."""
     sim.invalidate_tz_cache()
 
@@ -498,7 +656,7 @@ def _outcome(ctx, sim: SimulationCtx, now, batch_before: bool) -> tuple[dict, li
     mode = policy.get("enforcement_mode") or "manual"
     counted = [u for u in payload["users"] if not u["protected"]]
 
-    reasons = _telemetry_reasons(internal, counted) + _pricing_reasons(internal, counted)
+    reasons = _telemetry_reasons(internal, counted, ctx=sim) + _pricing_reasons(internal, counted)
     if plan["aborted"] and backend == "iam_deny":
         reasons.append("deny_state_unreadable" if not internal["deny_state"].readable else "plan_aborted")
     if client.stale_reads:
@@ -583,7 +741,8 @@ def _outcome(ctx, sim: SimulationCtx, now, batch_before: bool) -> tuple[dict, li
     suspend += [r for r in model_rows if r["email"] not in known]
     reasons += model_reasons
     projects, project_reasons = _project_caps(sim, backend)
-    reasons += project_reasons
+    if touches_projects:
+        reasons += project_reasons
 
     skipped = [dict(_row(u, action="none", services=(), currency=currency), reason=u["protected_reason"])
                for u in payload["users"] if u["protected"]]
@@ -595,7 +754,9 @@ def _outcome(ctx, sim: SimulationCtx, now, batch_before: bool) -> tuple[dict, li
     lists = {"would_suspend": suspend, "would_extend": extend, "would_restore": restore, "deferred": deferred,
              "held": held, "review": review, "protected_skipped": skipped, "amount_incomplete": incomplete}
     facts = {"mode": mode, "backend": backend, "service_account_caps": caps.service_account_caps(policy),
-             "period": payload["period"], "gates": payload["gates"]}
+             "period": payload["period"], "gates": payload["gates"],
+             "counted_users": counted, "internal": internal,
+             "user_limit_sigs": {u["email"]: _user_limit_sig(u) for u in counted}}
     return lists, projects, reasons, facts
 
 

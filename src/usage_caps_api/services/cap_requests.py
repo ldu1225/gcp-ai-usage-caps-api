@@ -38,9 +38,14 @@ DURATIONS = ("period_end", "permanent")
 STATUSES = ("open", "approved", "rejected", "cancelled")
 MAX_REQUESTS = 2000
 CLAIM_TTL_SECONDS = 120
+IDEM_TTL_SECONDS = 86400
 MAX_REASON_LEN = 500
 MAX_NOTE_LEN = 500
 MAX_IDEM_LEN = 128
+
+
+class _SkipCapReqWrite(Exception):
+    """Internal sentinel used to abort `store.mutate` without writing when no state change is required."""
 
 
 def utcnow() -> dt.datetime:
@@ -205,12 +210,27 @@ def _current_snapshot(ctx, email: str, now: dt.datetime) -> dict:
     }
 
 
+def _same_create_idem(existing: dict, caller_id: str, idem: str, now: dt.datetime) -> bool:
+    """True when `existing` matches `(caller_id, idem)` within `IDEM_TTL_SECONDS`."""
+    if existing.get("idempotency_key") != idem:
+        return False
+    owner = existing.get("idempotency_caller") or existing.get("created_by")
+    if owner != caller_id:
+        return False
+    created_at = timeutil.parse_rfc3339(existing.get("created_at"))
+    if created_at is None:
+        return False
+    return (now - created_at).total_seconds() < IDEM_TTL_SECONDS
+
+
 def overlay_expired_restores(ctx, raw_rules: dict, now: dt.datetime) -> dict:
     """Read-only overlay: for any expired temporary `period_end` cap-request rule in `raw_rules` whose `restore_at`
     has already passed (before `prepare_cycle` runs `restore_expired`), returns an updated shallow copy of `raw_rules`
     with the saved `_previous_rule` (or removal if none) so snapshots, quota-status, and push reflect the restored rule
     immediately without a gap."""
-    doc, _ = ctx.store.load(CAP_REQUESTS_DOC)
+    if not raw_rules:
+        return raw_rules
+    doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     out = None
     for rec in doc.get("requests") or []:
         if not isinstance(rec, dict):
@@ -255,10 +275,23 @@ def create_request(ctx) -> dict:
     duration = _validate_duration(body.get("duration"), default="period_end")
     idem = _validate_idem(ctx, body)
     now = utcnow()
-    recover_stale_journals(ctx, email=email, now=now)
-    restore_expired(ctx, now=now)
-    current = _current_snapshot(ctx, email, now)
+    caller_id = ctx.caller.id
     fp = _create_fingerprint(email, requested, reason, duration)
+
+    # Check idempotency BEFORE running journal recovery, restores, or snapshot reads.
+    if idem is not None:
+        snap, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
+        for existing in snap.get("requests") or []:
+            if isinstance(existing, dict) and _same_create_idem(existing, caller_id, idem, now):
+                if existing.get("create_fingerprint") != fp:
+                    raise ApiError("conflict",
+                                   "Idempotency-Key '%s' was already used for a different cap request." % idem,
+                                   status=409)
+                return dict(_public(existing), idempotent_replay=True)
+
+    recover_stale_journals(ctx, email=email, now=now)
+    restore_expired(ctx, now=now, email=email)
+    current = _current_snapshot(ctx, email, now)
 
     outcome: dict = {}
 
@@ -267,13 +300,13 @@ def create_request(ctx) -> dict:
         items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
         if idem is not None:
             for existing in items:
-                if existing.get("idempotency_key") == idem:
+                if _same_create_idem(existing, caller_id, idem, now):
                     if existing.get("create_fingerprint") != fp:
                         raise ApiError("conflict",
                                        "Idempotency-Key '%s' was already used for a different cap request." % idem,
                                        status=409)
                     outcome.update(replay=True, rec=copy.deepcopy(existing))
-                    return doc
+                    raise _SkipCapReqWrite()
         for existing in items:
             if existing.get("email") == email and existing.get("status") == "open":
                 raise ApiError("cap_request_open",
@@ -289,13 +322,14 @@ def create_request(ctx) -> dict:
             "reason": reason,
             "duration": duration,
             "created_at": iso_z(now),
-            "created_by": ctx.caller.id,
+            "created_by": caller_id,
             "decided_at": None,
             "decided_by": None,
             "note": None,
             "restore_at": None,
             "restore_status": None,
             "idempotency_key": idem,
+            "idempotency_caller": caller_id if idem is not None else None,
             "create_fingerprint": fp,
         }
         items.append(rec)
@@ -303,7 +337,10 @@ def create_request(ctx) -> dict:
         outcome.update(replay=False, rec=copy.deepcopy(rec))
         return doc
 
-    ctx.store.mutate(CAP_REQUESTS_DOC, save)
+    try:
+        ctx.store.mutate(CAP_REQUESTS_DOC, save)
+    except _SkipCapReqWrite:
+        pass
     rec = outcome["rec"]
     if outcome.get("replay"):
         return dict(_public(rec), idempotent_replay=True)
@@ -402,8 +439,6 @@ def _build_put_body(existing_own: dict | None, approved: dict, *,
             body["project_caps"] = copy.deepcopy(existing_own["project_caps"])
         if existing_own.get("service_caps"):
             body["service_caps"] = copy.deepcopy(existing_own["service_caps"])
-        if duration == "permanent" and existing_own.get("until"):
-            body["until"] = existing_own["until"]
         if existing_own.get("note"):
             body["note"] = existing_own["note"]
     elif inherited_on_limit in limits.ACTIONS:
@@ -412,6 +447,8 @@ def _build_put_body(existing_own: dict | None, approved: dict, *,
         body[dim] = val
     if duration == "period_end":
         body["until"] = restore_at
+    elif duration == "permanent":
+        body["until"] = None
     if note:
         body["note"] = note[:200]
     elif not body.get("note"):
@@ -422,11 +459,12 @@ def _build_put_body(existing_own: dict | None, approved: dict, *,
 
 
 def _semantic_rule(raw: dict | None) -> dict | None:
-    """Canonical stored user rule without `updated_at`, used to verify whether a journaled `put_user_cap` landed."""
+    """Canonical stored user rule without volatile fields, used to verify whether a journaled `put_user_cap` landed."""
     if not isinstance(raw, dict):
         return None
     out = copy.deepcopy(raw)
     out.pop("updated_at", None)
+    out.pop("raw_principal", None)
     return out
 
 
@@ -594,8 +632,7 @@ def recover_stale_journals(ctx, *, request_id: str | None = None, email: str | N
                     written_raw=cur_raw,
                     written_fp=written_fp,
                 )
-                if j["duration"] == "period_end":
-                    _supersede_earlier_pending(items, em, rid, j.get("superseded_request_id"), now_s)
+                _supersede_earlier_pending(items, em, rid, j.get("superseded_request_id"), now_s)
                 cdoc["requests"] = _trim_requests(items, MAX_REQUESTS)
                 outcome.update(action="rolled_forward", rec=copy.deepcopy(target))
             else:
@@ -665,10 +702,24 @@ def approve_request(ctx) -> dict:
     now_s = iso_z(now)
     claim_token = secrets.token_hex(8)
 
-    # Phase 0: deterministically recover any stale mid-approve journal and restore any due expired `period_end`
-    # requests before claiming, so chained approvals after `restore_at` never lose the user's true original rule.
-    recover_stale_journals(ctx, now=now)
-    restore_expired(ctx, now=now)
+    # Phase 0: check idempotency FIRST (0 writes on replay), then scope stale-journal recovery and expired-restore
+    # to this request's email only.
+    snap0, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
+    snap_target = next((r for r in (snap0.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid), None)
+    if snap_target is not None and idem is not None and snap_target.get("decision_idempotency_key") == idem:
+        eff_app0 = approved_override or copy.deepcopy(snap_target.get("requested") or {})
+        eff_dur0 = duration_override or snap_target.get("duration") or "period_end"
+        dfp0 = _decision_fingerprint("approved", eff_app0, eff_dur0, note)
+        if snap_target.get("status") == "approved" and snap_target.get("decision_fingerprint") == dfp0:
+            return dict(_public(snap_target), idempotent_replay=True)
+        raise ApiError("conflict",
+                       "Idempotency-Key '%s' was already used for a different decision on '%s'." % (idem, rid),
+                       status=409)
+    if snap_target is not None and snap_target.get("status") == "open":
+        target_email = snap_target.get("email")
+        if target_email:
+            recover_stale_journals(ctx, email=target_email, now=now)
+            restore_expired(ctx, now=now, email=target_email)
 
     # Phase 1: atomic claim so at most one concurrent approver proceeds (or replay on matching Idempotency-Key).
     claimed: dict = {}
@@ -685,7 +736,7 @@ def approve_request(ctx) -> dict:
         if idem is not None and target.get("decision_idempotency_key") == idem:
             if target.get("status") == "approved" and target.get("decision_fingerprint") == dfp:
                 claimed.update(replay=True, rec=copy.deepcopy(target))
-                return doc
+                raise _SkipCapReqWrite()
             raise ApiError("conflict",
                            "Idempotency-Key '%s' was already used for a different decision on '%s'." % (idem, rid),
                            status=409)
@@ -701,7 +752,10 @@ def approve_request(ctx) -> dict:
         claimed.update(replay=False, rec=copy.deepcopy(target), approved=eff_app, duration=eff_dur, dfp=dfp)
         return doc
 
-    ctx.store.mutate(CAP_REQUESTS_DOC, claim)
+    try:
+        ctx.store.mutate(CAP_REQUESTS_DOC, claim)
+    except _SkipCapReqWrite:
+        pass
     if claimed.get("replay"):
         return dict(_public(claimed["rec"]), idempotent_replay=True)
 
@@ -728,7 +782,8 @@ def approve_request(ctx) -> dict:
         eff = caps_svc.resolve_effective_limits(email, state, policy, now=now)
         caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
         raw_existing = (caps_doc.get("rules") or {}).get(email)
-        previous_raw = copy.deepcopy(raw_existing) if isinstance(raw_existing, dict) else None
+        orig_raw_for_cas = copy.deepcopy(raw_existing) if isinstance(raw_existing, dict) else None
+        previous_raw = copy.deepcopy(orig_raw_for_cas)
         decoded_existing = limits.decode_rule(previous_raw) if isinstance(previous_raw, dict) else None
         if isinstance(decoded_existing, dict) and caps_svc._rule_expired(decoded_existing, now):  # pylint: disable=protected-access
             decoded_existing = None
@@ -819,9 +874,12 @@ def approve_request(ctx) -> dict:
         ctx.store.mutate(CAP_REQUESTS_DOC, save_journal)
         journal_persisted = True
 
-        # Phase 2c: apply the raised cap through the existing `caps.put_user_cap` path.
+        # Phase 2c: apply the raised cap through the existing `caps.put_user_cap` path with optimistic guard so a
+        # concurrent admin edit or deletion of `user_caps.rules[email]` fails with 409 instead of being overwritten.
         sub = ctx.child(path_params={"email": email}, body=put_body)
-        put_res = caps_svc.put_user_cap(sub)
+        expected_ua = orig_raw_for_cas.get("updated_at") if isinstance(orig_raw_for_cas, dict) else None
+        expected_fp = _rule_fingerprint(orig_raw_for_cas)
+        put_res = caps_svc.put_user_cap(sub, expected_updated_at=expected_ua, expected_fingerprint=expected_fp)
         ctx.absorb(sub)
         cap_written = True
 
@@ -833,9 +891,20 @@ def approve_request(ctx) -> dict:
         final_holder: dict = {}
 
         def finalize(doc):
+            final_holder.clear()
             items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
             target = next((r for r in items if r.get("id") == rid), None)
-            if target is None or not isinstance(target.get("_claim"), dict) or target["_claim"].get("token") != claim_token:
+            if target is None:
+                raise ApiError("conflict", "Approval claim for '%s' was lost; retry." % rid, status=409)
+            if (target.get("status") == "approved"
+                    and target.get("decision_fingerprint") == dfp
+                    and target.get("decided_by") == ctx.caller.id
+                    and (idem is None or target.get("decision_idempotency_key") == idem)):
+                # Already rolled forward (e.g. by recover_stale_journals after a >120s slow reconcile): return
+                # cleanly without reverting `user_caps` or re-emitting audit/webhooks.
+                final_holder.update(rec=copy.deepcopy(target), already_finalized=True)
+                raise _SkipCapReqWrite()
+            if not isinstance(target.get("_claim"), dict) or target["_claim"].get("token") != claim_token:
                 raise ApiError("conflict", "Approval claim for '%s' was lost; retry." % rid, status=409)
             _apply_approved_fields(
                 target,
@@ -851,34 +920,51 @@ def approve_request(ctx) -> dict:
                 written_raw=written_raw,
                 written_fp=written_fp,
             )
-            if eff_duration == "period_end":
-                _supersede_earlier_pending(items, email, rid, superseded_id, now_s)
+            _supersede_earlier_pending(items, email, rid, superseded_id, now_s)
             doc["requests"] = _trim_requests(items, MAX_REQUESTS)
-            final_holder["rec"] = copy.deepcopy(target)
+            final_holder.update(rec=copy.deepcopy(target), already_finalized=False)
             return doc
 
-        ctx.store.mutate(CAP_REQUESTS_DOC, finalize)
+        try:
+            ctx.store.mutate(CAP_REQUESTS_DOC, finalize)
+        except _SkipCapReqWrite:
+            pass
     except Exception:
-        reverted = True
-        if cap_written and written_fp:
-            reverted = _revert_user_rule(ctx, email, written_fp, previous_raw)
-        elif journal_persisted and journal is not None:
-            # `put_user_cap` may have failed AFTER mutating `USER_CAPS_DOC` (e.g. during reconcile or audit).
-            # Verify against fresh `USER_CAPS_DOC`: revert if the write landed, and only release claim+journal
-            # when either the write did not land or the revert succeeded (otherwise keep journal for recovery).
-            try:
-                cur_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-                cur_raw = (cur_doc.get("rules") or {}).get(email)
-                if _rule_matches_journal(cur_raw, journal):
-                    reverted = _revert_user_rule(ctx, email, _rule_fingerprint(cur_raw), previous_raw)
-            except Exception:  # pylint: disable=broad-except
-                reverted = False
-        if reverted:
-            _release_claim(ctx, rid, claim_token)
+        # Re-read `cap_requests` fresh: NEVER revert `user_caps` if `rid` is already `status == "approved"`
+        # (e.g. rolled forward by `recover_stale_journals` or response-path failure after GCS commit).
+        already_approved = False
+        try:
+            fresh_cdoc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
+            fresh_target = next(
+                (r for r in (fresh_cdoc.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid),
+                None,
+            )
+            if fresh_target is not None and fresh_target.get("status") == "approved":
+                already_approved = True
+        except Exception:  # pylint: disable=broad-except
+            already_approved = True
+        if not already_approved:
+            reverted = True
+            if cap_written and written_fp:
+                reverted = _revert_user_rule(ctx, email, written_fp, previous_raw)
+            elif journal_persisted and journal is not None:
+                # `put_user_cap` may have failed AFTER mutating `USER_CAPS_DOC` (e.g. during reconcile or audit).
+                # Verify against fresh `USER_CAPS_DOC`: revert if the write landed, and only release claim+journal
+                # when either the write did not land or the revert succeeded (otherwise keep journal for recovery).
+                try:
+                    cur_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
+                    cur_raw = (cur_doc.get("rules") or {}).get(email)
+                    if _rule_matches_journal(cur_raw, journal):
+                        reverted = _revert_user_rule(ctx, email, _rule_fingerprint(cur_raw), previous_raw)
+                except Exception:  # pylint: disable=broad-except
+                    reverted = False
+            if reverted:
+                _release_claim(ctx, rid, claim_token)
         raise
 
     final_rec = final_holder["rec"]
-    _emit_approved_events(ctx, final_rec)
+    if not final_holder.get("already_finalized"):
+        _emit_approved_events(ctx, final_rec)
     return dict(_public(final_rec), rule=put_res.get("rule"), enforcement=put_res.get("enforcement"))
 
 
@@ -998,18 +1084,21 @@ def _already_restored(cur: dict | None, desired: dict | None, *, restore_in_prog
     return bool(restore_in_progress and cur is None)
 
 
-def restore_expired(ctx, now: dt.datetime | None = None) -> dict:
+def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = None) -> dict:
     """Restores previous user rules for approved `period_end` cap requests whose `restore_at` has passed.
 
     Never overwrites a user's rule if an administrator modified or deleted it since the cap request was approved.
     Crash-safe: records `_restore_in_progress` before modifying `user_caps`, so dying between the `user_caps` write
     and `mark_done` still reports `restored` (not `skipped_admin_modified`) on recovery.
+    Batches all due rule updates into a single `user_caps` mutation. When `email` is provided, scopes to that user.
     Idempotent; safe to run in every enforcement cycle and in `policy_preview` simulations."""
     now = now or utcnow()
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     due: list[dict] = []
     for rec in doc.get("requests") or []:
         if not isinstance(rec, dict):
+            continue
+        if email is not None and rec.get("email") != email:
             continue
         if (rec.get("status") == "approved" and rec.get("duration") == "period_end"
                 and rec.get("restore_status") == "pending"):
@@ -1045,58 +1134,57 @@ def restore_expired(ctx, now: dt.datetime | None = None) -> dict:
             if rec["id"] in starting_ids:
                 rec["_restore_in_progress"] = True
 
-    restored_count = 0
-    skipped_count = 0
-    changed_rules = False
     outcomes: dict[str, str] = {}
+    batch_state: dict = {"changed": False}
+    due_meta: dict[str, tuple[str, bool]] = {
+        rec["id"]: (rec["email"], rec.get("_previous_rule") is not None) for rec in due
+    }
 
-    for rec in due:
-        rid = rec["id"]
-        email = rec["email"]
-        expected_ts = rec.get("_applied_rule_updated_at")
-        expected_fp = rec.get("_applied_rule_fingerprint")
-        prev_rule = rec.get("_previous_rule")
-        desired = _desired_restored_rule(prev_rule, now)
-        in_prog = bool(rec.get("_restore_in_progress"))
-        result_holder: dict = {}
-
-        def apply_restore(udoc):
-            result_holder.clear()
-            rules = dict(udoc.get("rules") or {})
-            cur = rules.get(email)
+    def apply_all_restores(udoc):
+        outcomes.clear()
+        batch_state["changed"] = False
+        rules = dict(udoc.get("rules") or {})
+        any_wrote = False
+        for rec in due:
+            rid = rec["id"]
+            em = rec["email"]
+            expected_ts = rec.get("_applied_rule_updated_at")
+            expected_fp = rec.get("_applied_rule_fingerprint")
+            desired = _desired_restored_rule(rec.get("_previous_rule"), now)
+            in_prog = bool(rec.get("_restore_in_progress"))
+            cur = rules.get(em)
             untouched = (isinstance(cur, dict) and cur.get("updated_at") == expected_ts
                          and _rule_fingerprint(cur) == expected_fp)
             if untouched:
                 if desired is None:
-                    rules.pop(email, None)
+                    rules.pop(em, None)
                 else:
-                    rules[email] = copy.deepcopy(desired)
-                udoc["rules"] = rules
-                result_holder.update(outcome="restored", wrote=True)
-                return udoc
-            if _already_restored(cur, desired, restore_in_progress=in_prog):
-                result_holder.update(outcome="restored", wrote=False)
-                return udoc
-            result_holder.update(outcome="skipped_admin_modified", wrote=False)
-            return udoc
+                    rules[em] = copy.deepcopy(desired)
+                outcomes[rid] = "restored"
+                any_wrote = True
+            elif _already_restored(cur, desired, restore_in_progress=in_prog):
+                outcomes[rid] = "restored"
+            else:
+                outcomes[rid] = "skipped_admin_modified"
+        if not any_wrote:
+            raise _SkipCapReqWrite()
+        udoc["rules"] = rules
+        batch_state["changed"] = True
+        return udoc
 
-        ctx.store.mutate(caps_svc.USER_CAPS_DOC, apply_restore)
-        out = result_holder["outcome"]
-        outcomes[rid] = out
-        if out == "restored":
-            restored_count += 1
-            if result_holder.get("wrote"):
-                changed_rules = True
-            audit.write_audit(ctx, "cap_request.restored", target=email,
-                              details={"id": rid, "had_previous_rule": prev_rule is not None})
-        else:
-            skipped_count += 1
-            audit.write_audit(ctx, "cap_request.restore_skipped", target=email,
-                              details={"id": rid, "reason": "admin_modified"})
+    try:
+        ctx.store.mutate(caps_svc.USER_CAPS_DOC, apply_all_restores)
+    except _SkipCapReqWrite:
+        pass
 
+    restored_count = sum(1 for v in outcomes.values() if v == "restored")
+    skipped_count = sum(1 for v in outcomes.values() if v != "restored")
+    changed_rules = bool(batch_state["changed"])
     now_s = iso_z(now)
+    transitioned: list[tuple[str, str]] = []
 
     def mark_done(cdoc):
+        transitioned.clear()
         items = [r for r in cdoc.get("requests") or [] if isinstance(r, dict)]
         for r in items:
             rid = r.get("id")
@@ -1107,10 +1195,25 @@ def restore_expired(ctx, now: dt.datetime | None = None) -> dict:
                 r.pop("_applied_rule_updated_at", None)
                 r.pop("_applied_rule_fingerprint", None)
                 r.pop("_restore_in_progress", None)
+                transitioned.append((rid, outcomes[rid]))
+        if not transitioned:
+            raise _SkipCapReqWrite()
         cdoc["requests"] = _trim_requests(items, MAX_REQUESTS)
         return cdoc
 
-    ctx.store.mutate(CAP_REQUESTS_DOC, mark_done)
+    try:
+        ctx.store.mutate(CAP_REQUESTS_DOC, mark_done)
+    except _SkipCapReqWrite:
+        pass
+
+    for rid, out in transitioned:
+        em, had_prev = due_meta[rid]
+        if out == "restored":
+            audit.write_audit(ctx, "cap_request.restored", target=em,
+                              details={"id": rid, "had_previous_rule": had_prev})
+        else:
+            audit.write_audit(ctx, "cap_request.restore_skipped", target=em,
+                              details={"id": rid, "reason": "admin_modified"})
     if changed_rules:
         caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     return {"restored": restored_count, "skipped": skipped_count}

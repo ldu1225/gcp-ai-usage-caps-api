@@ -499,15 +499,31 @@ def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str
             for principal in rps:
                 cur_live_keys.setdefault(principal, {}).setdefault(pid, set()).add(rk)
 
+    # Pass 1: pin sticky users whose desired keys are already a subset of their live shard keys first so a user
+    # expanding onto a brand-new rule key cannot consume `max_rules` ahead of an unchanged live rule key.
     pending = []
     for principal in sorted(by_person):
+        keys = by_person[principal]
+        homes = sorted(cur_live_keys.get(principal) or ())
+        placed_exact = False
+        for h in homes:
+            if keys <= cur_live_keys[principal][h] and fits(h, principal, keys):
+                place(h, principal, keys)
+                placed_exact = True
+                break
+        if not placed_exact:
+            pending.append(principal)
+
+    still_pending = []
+    for principal in pending:
         keys = by_person[principal]
         homes = sorted(cur_live_keys.get(principal) or ())
         home = homes[0] if homes else None
         if home is not None and fits(home, principal, keys):
             place(home, principal, keys)
         else:
-            pending.append(principal)
+            still_pending.append(principal)
+    pending = still_pending
 
     # Prioritize already-live (sticky) users ahead of brand-new additions so shrinkage never lets a new user displace
     # an existing blocked user. Within each group, sort by exact rule signature to minimize rule duplication.
@@ -552,17 +568,43 @@ def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str
                         pinned_exact |= exact_hit
                 remaining_keys -= pinned_exact
                 if remaining_keys:
+                    live_rule_total = sum(len(sh.rules) for sh in cur_shards.values() if getattr(sh, "exists", bool(sh.rules)))
+                    rule_cap = max(max_rules, live_rule_total)
                     for pid, live_k in sorted(live_map.items()):
                         for k in list(remaining_keys):
                             for lk in sorted(live_k, key=lambda x: (sorted(x[0]), repr(x[1]))):
-                                if k[1] == lk[1] and (frozenset(k[0]) & frozenset(lk[0])):
-                                    overlap = (frozenset(k[0]) & frozenset(lk[0]), lk[1])
+                                common_svcs = frozenset(k[0]) & frozenset(lk[0])
+                                if not common_svcs:
+                                    continue
+                                if k[1] == lk[1]:
+                                    common_cond = lk[1]
+                                    rem_conds: list = []
+                                elif (isinstance(k[1], tuple) and len(k[1]) == 2 and k[1][0] == "projects"
+                                      and isinstance(lk[1], tuple) and len(lk[1]) == 2 and lk[1][0] == "projects"):
+                                    inter = frozenset(k[1][1]) & frozenset(lk[1][1])
+                                    if not inter:
+                                        continue
+                                    common_cond = ("projects", inter)
+                                    diff_p = frozenset(k[1][1]) - inter
+                                    rem_conds = [("projects", diff_p)] if diff_p else []
+                                else:
+                                    continue
+                                overlap = (common_svcs, common_cond)
+                                if total_rules + new_rules_for(pid, {overlap}) <= rule_cap:
                                     place(pid, principal, {overlap})
-                                    leftover = frozenset(k[0]) - frozenset(lk[0])
-                                    remaining_keys.discard(k)
-                                    if leftover:
-                                        remaining_keys.add((leftover, k[1]))
-                                    break
+                                elif total_rules + new_rules_for(pid, {lk}) <= rule_cap:
+                                    # Splitting into a new rule key would exceed max_rules; keep the original live
+                                    # rule key fail-closed instead of tripping the host rule-capacity invariant.
+                                    place(pid, principal, {lk})
+                                else:
+                                    continue
+                                leftover_svcs = frozenset(k[0]) - common_svcs
+                                remaining_keys.discard(k)
+                                if leftover_svcs:
+                                    remaining_keys.add((leftover_svcs, common_cond))
+                                for rc in rem_conds:
+                                    remaining_keys.add((frozenset(k[0]), rc))
+                                break
                 if not remaining_keys:
                     continue
             if unpacked is not None:

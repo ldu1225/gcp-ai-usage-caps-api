@@ -33,7 +33,7 @@ import urllib.parse
 from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, paginate_list
-from ..schema import expr, quote_ident
+from ..schema import MultiTableSource, TableSource, expr, quote_ident
 from . import pricing as pricing_svc
 from .base import (AGY_SINK, AUDIT_DATA_ACCESS, GE_ACTIVITY, GE_MESSAGE, VERTEX_INFERENCE_SINK, human_sql, iso,
                    to_int)
@@ -229,7 +229,9 @@ def failed_counts(requests: int = 1) -> dict:
 def _with_metering(counts: dict, cost_nano: int, wtu: int, included: bool) -> dict:
     extra = pricing_svc.metered_extra(counts, cost_nano, wtu)
     if extra:
-        _attach_extra(counts, extra, INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
+        merged = dict(counts.get("extra") or {})
+        merged.update(extra)
+        _attach_extra(counts, merged, INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
     return counts
 
 
@@ -573,6 +575,7 @@ class UsageResult:
         self.attribution: dict[str, int] = {k: 0 for k in ATTRIBUTION_KINDS}
         self.token_sources: dict[str, str] = {}     # surface -> "logs" | "requests_only" | "unavailable"
         self.degraded: set[str] = set()             # log sources that failed while reading (partial telemetry)
+        self.absent_surfaces: set[str] = set()      # optional BQ table absent with zero error/degradation
         # Gemini Platform copies of Antigravity requests left out because the Antigravity log already counts them.
         self.excluded_agy_origin_requests = 0
         # Successful calls without a token entry: {person or "" (no identity): {project: {type: requests}}}. None
@@ -731,6 +734,10 @@ class UsageResult:
             self.unmetered = self.unmetered if self.unmetered is not None else {}
         self.token_sources.update(other.token_sources)
         self.degraded |= set(getattr(other, "degraded", ()) or ())
+        self.absent_surfaces |= set(getattr(other, "absent_surfaces", ()) or ())
+        for svc, src_kind in self.token_sources.items():
+            if src_kind in ("logs", "requests_only"):
+                self.absent_surfaces.discard(svc)
         self.excluded_agy_origin_requests = (int(getattr(self, "excluded_agy_origin_requests", 0) or 0)
                                              + int(getattr(other, "excluded_agy_origin_requests", 0) or 0))
 
@@ -1029,12 +1036,15 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
              for p in projects}
     res = ctx.run(tasks)
     hub_err = None
+    first_err = None
     any_ok = False
     for p in projects:
         ok, val = res.get(p, (False, None))
         if not ok:
             ctx.warn_error("api:logging.entries:%s" % p, val, "Antigravity Cloud Logging usage")
             usage.degraded.add("api:logging.entries:%s" % p)
+            if isinstance(val, GcpError) and first_err is None:
+                first_err = val
             if p == ctx.project:
                 hub_err = val
             continue
@@ -1055,9 +1065,45 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
                 _add_daily_ts(usage, item["person"], item["ts"], rng, tz, 1, item["counts"]["total_tokens"])
     if hub_err is not None and (not is_tail or not any_ok):
         raise hub_err
+    if projects and not any_ok:
+        raise first_err or GcpError("unavailable", message="Antigravity Cloud Logging usage unreadable")
     usage.token_sources["antigravity"] = "logs"
     usage.ok = True
     return usage
+
+
+def _audit_dataset_degraded(ctx, extra_degraded=()) -> bool:
+    """True when `audit_source` recorded a dataset-level lookup error (as opposed to an absent optional table)."""
+    ds = getattr(ctx, "audit_dataset", "") or ""
+    if not ds:
+        return False
+    deg = set(getattr(ctx, "degraded", ()) or ()) | set(extra_degraded or ())
+    suffix = ".%s" % ds
+    return any(isinstance(d, str) and d.startswith("bigquery:") and d.endswith(suffix) for d in deg)
+
+
+def _backfill_source(src, failed_projects: set[str], is_central: bool):
+    """Scopes `src` to `failed_projects` for best-effort BQ tail backfill without double-counting succeeded projects."""
+    if src is None or not failed_projects:
+        return None
+    parts = _sources_of(src)
+    if not is_central:
+        matched = [s for s in parts if s.project in failed_projects]
+        if not matched:
+            return None
+        return matched[0] if len(matched) == 1 else MultiTableSource(matched)
+    cloned = []
+    want = sorted(failed_projects)
+    for s in parts:
+        if isinstance(s, TableSource):
+            cloned.append(TableSource(
+                s.project, s.dataset, s.table, s.schema, sharded=s.sharded, created=s.created,
+                filter_projects=want, exclude_projects=s.exclude_projects,
+                location=s.location, sample_table=s.sample_table,
+            ))
+        else:
+            return None
+    return cloned[0] if len(cloned) == 1 else MultiTableSource(cloned)
 
 
 def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | None = None,
@@ -1066,6 +1112,7 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     skip_log = _skip_logging_fanout(ctx)
     src = ctx.audit_source(AGY_SINK, optional=True, fresh=fresh) if mode in ("auto", "bigquery") else None
+    bq_failed = False
     if src is not None:
         try:
             # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once
@@ -1076,7 +1123,8 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
             if mode == "auto" and not skip_log:
                 # Cloud Logging for (a) managed projects that have no per-project sink table yet (always) and
                 # (b) the fresh=True window after the settled horizon (entries not yet streamed to BigQuery).
-                covered = set(ctx.projects) if ctx.central_audit_project else {s.project for s in _sources_of(src)}
+                is_central = bool(ctx.central_audit_project)
+                covered = set(ctx.projects) if is_central else {s.project for s in _sources_of(src)}
                 tail_ranges = {}
                 for p in ctx.projects:
                     if p not in covered:
@@ -1088,14 +1136,37 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
                         extra = _logging_antigravity(ctx, start, end, email=email, rng=rng, ranges=tail_ranges)
                         usage.merge(extra)
                         ctx.add_source("api:logging.entries")
+                        if bq_end < end:
+                            failed_cov = {
+                                p for p in covered
+                                if p in tail_ranges and tail_ranges[p][0] == bq_end
+                                and ("api:logging.entries:%s" % p) in extra.degraded
+                            }
+                            if failed_cov:
+                                bf_src = src if failed_cov == covered else _backfill_source(src, failed_cov, is_central)
+                                if bf_src is not None:
+                                    try:
+                                        usage.merge(_bq_antigravity(ctx, bf_src, bq_end, end, email=email, rng=rng))
+                                    except GcpError as berr:
+                                        ctx.warn_error(src.label, berr, "Antigravity BigQuery tail backfill")
+                                        usage.degraded.add(src.label)
                     except GcpError as err:
                         ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage")
                         usage.degraded.add("api:logging.entries")
+                        if bq_end < end:
+                            try:
+                                usage.merge(_bq_antigravity(ctx, src, bq_end, end, email=email, rng=rng))
+                            except GcpError as berr:
+                                ctx.warn_error(src.label, berr, "Antigravity BigQuery tail backfill")
+                                usage.degraded.add(src.label)
             return usage
         except GcpError as err:
+            bq_failed = True
             if mode == "bigquery" or skip_log:
                 ctx.warn_error(src.label, err, "Antigravity BigQuery usage")
-                return UsageResult("unavailable")
+                out = UsageResult("unavailable")
+                out.token_sources["antigravity"] = "unavailable"
+                return out
     if mode == "logging" or (mode == "auto" and not skip_log):
         if mode == "logging":
             warn_logging_scale(ctx)
@@ -1105,7 +1176,14 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
             return usage
         except GcpError as err:
             ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage")
-    return UsageResult("unavailable")
+        out = UsageResult("unavailable")
+        out.token_sources["antigravity"] = "unavailable"
+        return out
+    out = UsageResult("unavailable")
+    out.token_sources["antigravity"] = "unavailable"
+    if not bq_failed and src is None and not _audit_dataset_degraded(ctx):
+        out.absent_surfaces.add("antigravity")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1363,7 +1441,7 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
     # missing so schema drift never silently drops errors, cache/modality/traffic fields, or origin labels.
     _refresh_cols = ("g_prompt", "g_cand", "g_total", "g_thoughts", "g_cached", "g_tool",
                      "c_in", "c_out", "c_cr", "c_cw", "c_cw5m", "c_cw1h",
-                     "mod_in", "mod_out", "traffic", "error", "error_msg", "error_status", "client_label")
+                     "mod_in", "mod_out", "mod_cached", "traffic", "error", "error_msg", "error_status", "client_label")
     if not all(f.get(k) for k in _refresh_cols) or not user_sql or not origin_sql:
         if _refresh_vertex_schema(ctx, src):
             f = _vertex_fields(src)
@@ -1503,6 +1581,7 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
         principal = "COALESCE(NULLIF(%s, ''), IF(%s, %s, NULL))" % (principal, subj_ok, subject)
     op_id = expr("t", s, "operation.id", cast="STRING")
     op_first = expr("t", s, "operation.first", cast="BOOL")
+    op_last = expr("t", s, "operation.last", cast="BOOL")
     code = expr("t", s, "protopayload_auditlog.status.code", cast="INT64")
     model_sql = "REGEXP_EXTRACT(%s, r'models/([^/:@]+)')" % resource if resource else "CAST(NULL AS STRING)"
     pub_sql = "REGEXP_EXTRACT(%s, r'publishers/([^/]+)/')" % resource if resource else "CAST(NULL AS STRING)"
@@ -1512,29 +1591,36 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
         service, method, MODEL_CALL_METHODS)
     if op_id:
         # Streaming calls emit multiple entries per operation.id (first/last). Deduplicate by (operation.id, project)
-        # even when operation.first is absent from the inferred schema, and propagate failure from any chunk.
+        # even when operation.first is absent from the inferred schema, drop trailing-only continuations (operation.last
+        # without operation.first in this window), and propagate failure from any chunk.
         op_key = "NULLIF(%s, '')" % op_id
         order_by = ("IF(IFNULL(%s, FALSE), 0, 1), %s ASC" % (op_first, ts)) if op_first else ("%s ASC" % ts)
         part_by = "%s, IFNULL(%s, '')" % (op_key, proj_sql)
+        qualify = "ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) = 1" % (part_by, order_by)
+        if op_first and op_last:
+            qualify = ("NOT (LOGICAL_OR(IFNULL(%s, FALSE)) OVER (PARTITION BY %s) "
+                       "AND NOT LOGICAL_OR(IFNULL(%s, FALSE)) OVER (PARTITION BY %s)) AND %s"
+                       % (op_last, part_by, op_first, part_by, qualify))
         v_cte = (
-            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
+            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS raw_principal, %s AS model, %s AS publisher, %s AS project, "
             "REGEXP_EXTRACT(%s, r'%s') AS method_kind, "
             "IF(%s IS NOT NULL, LOGICAL_OR(%s) OVER (PARTITION BY %s), %s) AS failed "
             "FROM da_src t WHERE %s "
-            "QUALIFY %s IS NULL OR ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) = 1)"
-            % (ts, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE,
-               op_key, row_failed, part_by, row_failed, base_filter, op_key, part_by, order_by)
+            "QUALIFY %s IS NULL OR (%s))"
+            % (ts, principal, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE,
+               op_key, row_failed, part_by, row_failed, base_filter, op_key, qualify)
         )
     else:
         v_cte = (
-            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
+            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS raw_principal, %s AS model, %s AS publisher, %s AS project, "
             "REGEXP_EXTRACT(%s, r'%s') AS method_kind, %s AS failed "
             "FROM da_src t WHERE %s)"
-            % (ts, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE, row_failed, base_filter)
+            % (ts, principal, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE, row_failed, base_filter)
         )
     sql = (
         "WITH %s,\n%s\n"
-        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, email, model, publisher, project, method_kind, failed, "
+        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, email, ANY_VALUE(raw_principal) AS raw_principal, "
+        "model, publisher, project, method_kind, failed, "
         "COUNT(*) AS requests, MAX(ts) AS last_ts FROM v WHERE email IS NOT NULL AND %s "
         "GROUP BY minute, email, model, publisher, project, method_kind, failed"
         % (dsrc.cte("da_src", start="w_start", end="w_end"), v_cte,
@@ -1548,7 +1634,8 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
         pub, model = clean_model(r.get("model"), r.get("publisher"))
         minute = r.get("minute") if isinstance(r.get("minute"), dt.datetime) else r.get("last_ts")
         failed = bool(r.get("failed"))
-        out.append({"email": r.get("email"), "project": r.get("project") or dsrc.project, "model": model,
+        out.append({"email": r.get("email"), "raw_principal": r.get("raw_principal") or r.get("email"),
+                    "project": r.get("project") or dsrc.project, "model": model,
                     "publisher": pub, "requests": to_int(r.get("requests")), "minute": _minute(minute),
                     "ts": r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute,
                     "failed": failed,
@@ -1601,7 +1688,8 @@ def parse_audit_entry(entry: dict, *, include_continuation: bool = False) -> dic
     pub, model = clean_model(proto.get("resourceName"))
     ts = timeutil.parse_rfc3339(entry.get("timestamp"))
     failed = bool(status.get("code"))
-    out = {"email": str(email).lower(), "project": entry_project(entry.get("logName")), "model": model,
+    out = {"email": str(email).lower(), "raw_principal": str(email).strip() or None,
+           "project": entry_project(entry.get("logName")), "model": model,
            "publisher": pub, "requests": 1, "minute": _minute(ts), "ts": ts, "failed": failed,
            "unmetered": None if failed else UNMETERED_METHODS.get(method.rpartition(".")[2])}
     if include_continuation:
@@ -2061,7 +2149,8 @@ def _vertex_audit_only(ctx, audit_rows: list[dict], *, email: str | None, rng) -
         usage.records += r["requests"]
         counts = token_counts(prompt=0, cand=0, cached=0, total=0, requests=r["requests"])
         usage.add_counts(person, counts, surface="gemini_platform", project=r.get("project") or ctx.project,
-                         model=r.get("model") or "unspecified", publisher=r.get("publisher"), ts=r.get("ts"))
+                         model=r.get("model") or "unspecified", publisher=r.get("publisher"), ts=r.get("ts"),
+                         raw_principal=r.get("raw_principal") or r.get("email"))
         _add_daily_ts(usage, person, r.get("ts"), rng, tz, r["requests"], 0)
     usage.token_sources["gemini_platform"] = "requests_only"
     usage.ok = True
@@ -2077,7 +2166,7 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
     skip_log = _skip_logging_fanout(ctx)
     inf_rows = audit_rows = None
     truncated = False
-    src = None
+    src = dsrc = None
     bq_ok = False
     # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once
     # (skipped at org/central multi-project scale to avoid crushing the 60 QPM Cloud Logging Read quota).
@@ -2106,6 +2195,8 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 ctx.warn_error(dsrc.label, res["aud"][1], "Gemini Platform Data Access audit logs")
     # Never treat a valid empty BigQuery result (`inf_rows == []`) as "table missing" (prevents 600 Logging calls).
     if inf_rows is None and (mode == "logging" or (mode == "auto" and not skip_log)):
+        if mode == "logging":
+            warn_logging_scale(ctx)
         try:
             log_inf, log_audit, truncated = _logging_vertex(ctx, start, end, need_audit=(audit_rows is None))
             if log_inf or inf_rows is None:
@@ -2130,7 +2221,27 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
             elif bq_end < end:
                 tail_ranges[p] = (bq_end, end)
         if tail_ranges:
+            def _backfill_vertex(bf_inf_src, bf_aud_src):
+                nonlocal audit_rows
+                bf_tasks = {}
+                if bf_inf_src is not None:
+                    bf_tasks["inf"] = lambda: _bq_vertex_inference(ctx, bf_inf_src, bq_end, end)
+                if bf_aud_src is not None:
+                    bf_tasks["aud"] = lambda: _bq_vertex_audit(ctx, bf_aud_src, bq_end, end)
+                bf_res = ctx.run(bf_tasks) if bf_tasks else {}
+                if "inf" in bf_res:
+                    if bf_res["inf"][0]:
+                        inf_rows.extend(bf_res["inf"][1])
+                    else:
+                        ctx.warn_error(src.label, bf_res["inf"][1], "Gemini Platform inference tail backfill")
+                if "aud" in bf_res:
+                    if bf_res["aud"][0] and bf_res["aud"][1] is not None:
+                        audit_rows = (audit_rows or []) + bf_res["aud"][1]
+                    elif not bf_res["aud"][0]:
+                        ctx.warn_error(dsrc.label, bf_res["aud"][1], "Gemini Platform audit tail backfill")
+
             try:
+                deg_before = set(getattr(ctx, "degraded", ()) or ())
                 tail_inf, tail_aud, tail_trunc = _logging_vertex(ctx, start, end, need_audit=True, ranges=tail_ranges)
                 if tail_inf:
                     inf_rows.extend(tail_inf)
@@ -2138,8 +2249,21 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 if tail_aud:
                     audit_rows = (audit_rows or []) + tail_aud
                 truncated = truncated or tail_trunc
+                if bq_end < end:
+                    deg_now = set(getattr(ctx, "degraded", ()) or ()) - deg_before
+                    failed_cov = {
+                        p for p in bq_covered
+                        if p in tail_ranges and tail_ranges[p][0] == bq_end and ("api:logging.entries:%s" % p) in deg_now
+                    }
+                    if failed_cov:
+                        is_central = bool(audit_proj)
+                        bf_inf = src if failed_cov == bq_covered else _backfill_source(src, failed_cov, is_central)
+                        bf_aud = (dsrc if failed_cov == bq_covered else _backfill_source(dsrc, failed_cov, is_central)) if dsrc is not None else None
+                        _backfill_vertex(bf_inf, bf_aud)
             except GcpError as err:
                 ctx.warn_error("api:logging.entries", err, "Gemini Platform inference request logs")
+                if bq_end < end:
+                    _backfill_vertex(src, dsrc)
     return inf_rows, audit_rows, truncated
 
 
@@ -2238,6 +2362,13 @@ def _build_vertex_usage_rows(ctx, inf_rows: list[dict] | None, audit_rows: list[
     usage.truncated = truncated
     usage.excluded_agy_origin_requests = removed
     tz = timeutil.get_zone(ctx.tz_name)
+    raw_by_person: dict[str, str] = {}
+    for a in audit_rows or []:
+        rp = a.get("raw_principal")
+        if isinstance(rp, str) and rp.strip():
+            pk = identity.person_key(rp)
+            if pk:
+                raw_by_person.setdefault(pk, rp.strip())
     for person, kind, row, counts in attribute_vertex(inf_rows, audit_rows or [], directory):
         usage.records += int(counts.get("requests") or 0)
         proj = row.get("project") or ctx.project
@@ -2247,10 +2378,17 @@ def _build_vertex_usage_rows(ctx, inf_rows: list[dict] | None, audit_rows: list[
             continue
         if email and person != email:
             continue
+        raw_p = None
+        if kind == "header_label" and isinstance(row.get("user_label"), str) and identity.person_key(row["user_label"]) == person:
+            raw_p = row["user_label"].strip()
+        elif kind == "log_identity" and isinstance(row.get("principal"), str) and identity.person_key(row["principal"]) == person:
+            raw_p = row["principal"].strip()
+        if raw_p is None:
+            raw_p = raw_by_person.get(person)
         usage.add_counts(person, counts, surface="gemini_platform", project=proj, model=row["model"],
-                         publisher=row.get("publisher"), ts=row.get("ts"), attribution=kind)
-        _add_daily_ts(usage, person, row.get("ts"), rng, tz, int(counts.get("requests") or 0),
-                      int(counts.get("total_tokens") or 0))
+                         publisher=row.get("publisher"), ts=row.get("ts"), raw_principal=raw_p, attribution=kind)
+        _add_daily_ts(usage, person, row.get("log_ts") or row.get("ts"), rng, tz,
+                      int(counts.get("requests") or 0), int(counts.get("total_tokens") or 0))
     usage.token_sources["gemini_platform"] = "logs"
     usage.ok = True
     return usage
@@ -2292,11 +2430,12 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
         if clean_excl:
             where += " AND IFNULL(project, '') NOT IN (%s)" % ", ".join("'%s'" % p for p in clean_excl)
     base = (
-        "WITH %s,\ng AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS project FROM ge_src t)"
-        % (src.cte("ge_src", start="w_start", end="w_end"), ts, user_col, model_col or "CAST(NULL AS STRING)",
-           proj_sql)
+        "WITH %s,\ng AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS raw_principal, %s AS model, %s AS project FROM ge_src t)"
+        % (src.cte("ge_src", start="w_start", end="w_end"), ts, user_col, user_col,
+           model_col or "CAST(NULL AS STRING)", proj_sql)
     )
-    sql = base + "\nSELECT email, model, project, COUNT(*) AS requests, MAX(ts) AS last_ts FROM g WHERE %s GROUP BY email, model, project" % where
+    sql = (base + "\nSELECT email, ANY_VALUE(raw_principal) AS raw_principal, model, project, "
+           "COUNT(*) AS requests, MAX(ts) AS last_ts FROM g WHERE %s GROUP BY email, model, project" % where)
     usage = UsageResult("bigquery")
     rows = ctx.query(sql, params, "usage")
     for r in rows:
@@ -2312,6 +2451,7 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
         usage.add_record(
             person, surface="gemini_enterprise", project=proj,
             model=model, publisher=pub, requests=req, total=0, prompt=0, cand=0, cached=0, ts=r.get("last_ts"),
+            raw_principal=r.get("raw_principal") or r.get("email"),
         )
     if rng is not None:
         from .base import bucket_sql
@@ -2340,7 +2480,9 @@ def _gemini_enterprise_usage(ctx, start: dt.datetime, end: dt.datetime, *, email
                              rng=None, fresh: bool = False) -> UsageResult:
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     if mode == "logging":
-        return UsageResult("unavailable")
+        out = UsageResult("unavailable")
+        out.token_sources["gemini_enterprise"] = "unavailable"
+        return out
     asrc = ctx.audit_source(GE_ACTIVITY, optional=True, fresh=fresh)
     msrc = ctx.audit_source(GE_MESSAGE, optional=True, fresh=fresh)
     act_sources = _sources_of(asrc)
@@ -2351,7 +2493,11 @@ def _gemini_enterprise_usage(ctx, start: dt.datetime, end: dt.datetime, *, email
         seen_src = {one.project for one in act_sources}
         msg_sources = [one for one in msg_sources if one.project not in seen_src]
     if not act_sources and not msg_sources:
-        return UsageResult("unavailable")
+        out = UsageResult("unavailable")
+        out.token_sources["gemini_enterprise"] = "unavailable"
+        if not _audit_dataset_degraded(ctx):
+            out.absent_surfaces.add("gemini_enterprise")
+        return out
     merged = UsageResult("bigquery")
     any_ok = False
     act_projects: set[str] = set()
@@ -2412,6 +2558,8 @@ def _gemini_enterprise_usage(ctx, start: dt.datetime, end: dt.datetime, *, email
     if any_ok:
         merged.token_sources["gemini_enterprise"] = "requests_only"
         merged.ok = True
+    else:
+        merged.token_sources["gemini_enterprise"] = "unavailable"
     return merged
 
 
@@ -2445,8 +2593,14 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
             any_ok = True
             agy_ok = agy_ok or name == "antigravity"
             combined.merge(val)
-        elif not ok:
-            ctx.warn_error(name, val, "%s usage" % name)
+        else:
+            if not ok:
+                ctx.warn_error(name, val, "%s usage" % name)
+            elif isinstance(val, UsageResult):
+                combined.token_sources.update(val.token_sources)
+                combined.degraded |= set(val.degraded)
+                combined.absent_surfaces |= set(val.absent_surfaces)
+            combined.token_sources.setdefault(name, "unavailable")
     if "gemini_platform" in res:
         ok, val = res["gemini_platform"]
         if ok:
@@ -2467,9 +2621,20 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
                 combined.merge(vx)
             else:
                 combined.token_sources.update(vx.token_sources)
+                combined.token_sources.setdefault("gemini_platform", "unavailable")
+                combined.degraded |= set(vx.degraded)
                 combined.unmetered = vx.unmetered
+                mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
+                all_deg = set(getattr(ctx, "degraded", ()) or ()) | combined.degraded
+                if ((mode == "bigquery" or (mode == "auto" and _skip_logging_fanout(ctx)))
+                        and not _audit_dataset_degraded(ctx, combined.degraded)
+                        and not any(isinstance(d, str) and d.startswith("bigquery:")
+                                    and (VERTEX_INFERENCE_SINK in d or AUDIT_DATA_ACCESS in d)
+                                    for d in all_deg)):
+                    combined.absent_surfaces.add("gemini_platform")
         else:
             ctx.warn_error("gemini_platform", val, "Gemini Platform usage")
+            combined.token_sources.setdefault("gemini_platform", "unavailable")
     combined.ok = any_ok
     combined.computed_at = dt.datetime.now(dt.timezone.utc)
     if any_ok and not email:
@@ -2506,6 +2671,7 @@ def collect_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | Non
         email or "",
         tuple(sorted(wanted)),
         (rng.start.isoformat(), rng.end.isoformat(), rng.granularity, rng.tz_name) if rng is not None else None,
+        agy_included_quota_values(ctx),
     )
 
     def compute():
@@ -2514,17 +2680,21 @@ def collect_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | Non
         usage.degraded |= set(sub.degraded)
         return usage, set(sub.sources), list(sub.warnings)
 
+    def _is_cacheable(item) -> bool:
+        u = item[0]
+        return bool(u.ok) and not bool(getattr(u, "degraded", ()))
+
     if cache is not None and ttl > 0:
         reused = cache.get(ckey) if (fresh and getattr(ctx, "reuse_usage", False)) else (False, None)
         if reused[0]:
             usage, sources, warnings = reused[1]
         elif fresh:
             usage, sources, warnings = compute()
-            if usage.ok:
+            if usage.ok and not usage.degraded:
                 cache.set(ckey, (usage, sources, warnings), ttl)
         else:
             (usage, sources, warnings), _ = cache.get_or_compute(
-                ckey, ttl, compute, cacheable=lambda item: bool(item[0].ok),
+                ckey, ttl, compute, cacheable=_is_cacheable,
             )
     else:
         usage, sources, warnings = compute()

@@ -47,6 +47,12 @@ SNAPSHOT_TTL = dt.timedelta(seconds=60)
 MIN_TRIGGER_INTERVAL = dt.timedelta(seconds=30)
 SEEN_TTL = dt.timedelta(minutes=30)
 SEEN_MAX = 20000
+# Shared DocStore sliding-window document used only when active user_model_rules define RPM or TPM limits so multiple
+# Cloud Run instances share exact 60s counts without adding external runtime dependencies.
+RPM_WINDOW_DOC = "rpm_tpm_window"
+RPM_WINDOW_TTL_SECONDS = 120.0
+RPM_WINDOW_MAX_PER_USER = 1200
+RPM_WINDOW_MAX_EVENTS = 5000
 # Read-back of pushed entries from Cloud Logging before a model-rule suspension (see module docstring).
 CONFIRM_GRACE = dt.timedelta(seconds=120)      # how long an entry Cloud Logging does not return yet is retried (429)
 CONFIRM_RETRY_AFTER = 10                       # seconds, Retry-After of that 429
@@ -210,6 +216,209 @@ class RealtimeTracker:
 TRACKER = RealtimeTracker()
 
 
+def _epoch(ts: dt.datetime) -> float:
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts = ts.astimezone(dt.timezone.utc)
+    return round(ts.timestamp(), 6)
+
+
+def _decode_shared_window(doc: dict, person: str, cutoff: float) -> list[dict]:
+    out: list[dict] = []
+    uevents = ((doc.get("u") or {}).get(person)) if isinstance(doc.get("u"), dict) else None
+    if isinstance(uevents, dict):
+        for key, ev in uevents.items():
+            if not isinstance(ev, dict):
+                continue
+            t = ev.get("t")
+            if not isinstance(t, (int, float)) or t < cutoff:
+                continue
+            out.append({
+                "person": person,
+                "key": key,
+                "ts": dt.datetime.fromtimestamp(float(t), tz=dt.timezone.utc),
+                "model": str(ev.get("m") or "unspecified"),
+                "publisher": ev.get("p"),
+                "surface": str(ev.get("s") or "antigravity"),
+                "project": ev.get("pr"),
+                "total_tokens": int(ev.get("k") or 0),
+                "insert_id": str(ev.get("i") or ""),
+                "log_project": str(ev.get("lp") or ""),
+                "log_id": str(ev.get("li") or ""),
+            })
+    ubuckets = ((doc.get("b") or {}).get(person)) if isinstance(doc.get("b"), dict) else None
+    if isinstance(ubuckets, dict):
+        for bkey, vals in ubuckets.items():
+            if not isinstance(vals, list) or len(vals) < 2:
+                continue
+            parts = str(bkey).split("|", 2)
+            if len(parts) != 3:
+                continue
+            try:
+                sec = int(parts[0])
+            except ValueError:
+                continue
+            if sec + 1.0 < cutoff:
+                continue
+            req = int(vals[0] or 0)
+            tok = int(vals[1] or 0)
+            pub = vals[2] if len(vals) > 2 else None
+            if req <= 0:
+                continue
+            out.append({
+                "person": person,
+                "key": "__bucket__|%s" % bkey,
+                "ts": dt.datetime.fromtimestamp(float(sec), tz=dt.timezone.utc),
+                "model": parts[1] or "unspecified",
+                "publisher": pub,
+                "surface": parts[2] or "antigravity",
+                "project": None,
+                "requests": req,
+                "total_tokens": tok,
+                "insert_id": "",
+                "log_project": "",
+                "log_id": "",
+            })
+    return out
+
+
+def _roll_into_bucket(buckets: dict, person: str, ev: dict) -> None:
+    sec = int(float(ev.get("t") or 0))
+    model = str(ev.get("m") or "unspecified").replace("|", "_")
+    surf = str(ev.get("s") or "antigravity").replace("|", "_")
+    bkey = "%d|%s|%s" % (sec, model, surf)
+    pb = buckets.setdefault(person, {})
+    cur = pb.get(bkey)
+    tok = int(ev.get("k") or 0)
+    pub = ev.get("p")
+    if isinstance(cur, list) and len(cur) >= 2:
+        cur[0] = int(cur[0] or 0) + 1
+        cur[1] = int(cur[1] or 0) + tok
+        if pub and (len(cur) < 3 or not cur[2]):
+            if len(cur) < 3:
+                cur.append(pub)
+            else:
+                cur[2] = pub
+    else:
+        pb[bkey] = [1, tok, pub] if pub else [1, tok]
+
+
+def _record_shared_rpm_tpm(ctx, item: dict, now: dt.datetime) -> list[dict]:
+    """Atomically records `item` in `rpm_tpm_window` via CAS `store.mutate`, pruning to the last 120s."""
+    person = item["person"]
+    cutoff = _epoch(now) - RPM_WINDOW_TTL_SECONDS
+    cutoff_sec = int(math.floor(cutoff))
+    item_t = _epoch(item["ts"])
+    encoded = {
+        "t": item_t,
+        "m": str(item.get("model") or "unspecified"),
+        "s": str(item.get("surface") or "antigravity"),
+        "k": int(item.get("total_tokens") or 0),
+    }
+    if item.get("publisher"):
+        encoded["p"] = str(item["publisher"])
+    if item.get("project"):
+        encoded["pr"] = str(item["project"])
+    if item.get("insert_id"):
+        encoded["i"] = str(item["insert_id"])
+    if item.get("log_project"):
+        encoded["lp"] = str(item["log_project"])
+    if item.get("log_id"):
+        encoded["li"] = str(item["log_id"])
+
+    def _mutate(doc: dict) -> list[dict]:
+        users = doc.get("u") if isinstance(doc.get("u"), dict) else {}
+        buckets = doc.get("b") if isinstance(doc.get("b"), dict) else {}
+        clean_u: dict[str, dict] = {}
+        for who, evs in users.items():
+            if not isinstance(evs, dict):
+                continue
+            kept = {k: v for k, v in evs.items()
+                    if isinstance(v, dict) and isinstance(v.get("t"), (int, float)) and v["t"] >= cutoff}
+            if kept:
+                clean_u[who] = kept
+        clean_b: dict[str, dict] = {}
+        for who, pb in buckets.items():
+            if not isinstance(pb, dict):
+                continue
+            kept_b = {}
+            for bk, vals in pb.items():
+                try:
+                    sec = int(str(bk).split("|", 1)[0])
+                except ValueError:
+                    continue
+                if sec + 1 >= cutoff_sec and isinstance(vals, list) and len(vals) >= 2 and int(vals[0] or 0) > 0:
+                    kept_b[bk] = vals
+            if kept_b:
+                clean_b[who] = kept_b
+        if item_t >= cutoff:
+            pe = clean_u.setdefault(person, {})
+            if item["key"] not in pe:
+                pe[item["key"]] = encoded
+            if len(pe) > RPM_WINDOW_MAX_PER_USER:
+                order = sorted(pe.items(), key=lambda kv: (float(kv[1].get("t") or 0), kv[0]))
+                for old_k, old_v in order[:len(pe) - RPM_WINDOW_MAX_PER_USER]:
+                    del pe[old_k]
+                    _roll_into_bucket(clean_b, person, old_v)
+        total_events = sum(len(evs) for evs in clean_u.values())
+        if total_events > RPM_WINDOW_MAX_EVENTS:
+            all_refs = [(float(v.get("t") or 0), who, k) for who, evs in clean_u.items() for k, v in evs.items()]
+            all_refs.sort()
+            for _, who, old_k in all_refs[:total_events - RPM_WINDOW_MAX_EVENTS]:
+                old_v = clean_u[who].pop(old_k)
+                _roll_into_bucket(clean_b, who, old_v)
+                if not clean_u[who]:
+                    del clean_u[who]
+        doc.clear()
+        doc["v"] = 1
+        doc["u"] = clean_u
+        if clean_b:
+            doc["b"] = clean_b
+        return _decode_shared_window(doc, person, cutoff)
+
+    return ctx.store.mutate(RPM_WINDOW_DOC, _mutate)
+
+
+def _merge_recent_items(shared_items: list[dict], local_items: list[dict], current: dict) -> list[dict]:
+    by_key: dict[str, dict] = {}
+    for it in shared_items:
+        by_key[it["key"]] = it
+    for it in local_items:
+        by_key[it["key"]] = it
+    by_key.setdefault(current["key"], current)
+    return list(by_key.values())
+
+
+def _combine_cost(base_cost_raw, added_cost, pricing) -> float | None:
+    """Combines snapshot cost with unseen push delta; uses `added_cost` as a lower bound when base is None."""
+    if base_cost_raw is not None:
+        return round(float(base_cost_raw) + float(added_cost or 0.0), 6)
+    if pricing is not None and pricing.configured and added_cost is not None:
+        return round(float(added_cost), 6)
+    return None
+
+
+def _apply_unseen_cost_lower_bound(checks: list, unseen_items: list[dict], pricing) -> None:
+    """When a cost check is None (e.g. snapshot held only unpriced tokens), substitute priced unseen delta lower bound."""
+    if pricing is None or not pricing.configured:
+        return
+    for c in checks:
+        if c.dimension != "cost_cap" or c.value is not None:
+            continue
+        subset = [
+            it for it in unseen_items
+            if (it.get("surface") or "antigravity") in c.metered
+            and (c.scope == limits.ALL or (it.get("project") or "").strip().lower() == c.scope)
+        ]
+        if not subset:
+            continue
+        sub_cost, _ = pricing_svc.estimate_cost(_aggregate_items(subset), pricing)
+        if sub_cost is not None:
+            c.value = round(float(sub_cost), 6)
+            c.over = c.value >= float(c.limit)
+
+
 def reset():
     global TRACKER  # pylint: disable=global-statement
     TRACKER = RealtimeTracker()
@@ -277,8 +486,44 @@ def _exact_checks(person: str, eff: dict, unseen_items: list[dict], *, policy: d
             total=it.get("total_tokens", 0)), surface=it.get("surface") or "antigravity", project=it.get("project"),
                           model=it["model"], publisher=it.get("publisher"), ts=it.get("ts"))
     record = merged.users[person]
-    return caps_svc.evaluate_checks(eff, record, set(record.get("by_project") or {}) - {"unknown"}, mode=mode,
-                                    policy=policy, pricing=pricing, metering=metering)["checks"]
+    checks = caps_svc.evaluate_checks(eff, record, set(record.get("by_project") or {}) - {"unknown"}, mode=mode,
+                                      policy=policy, pricing=pricing, metering=metering)["checks"]
+    _apply_unseen_cost_lower_bound(checks, unseen_items, pricing)
+    return checks
+
+
+def _pool_exact_checks(gid: str, pool: dict, pool_unseen: list[dict], *, policy: dict, pricing, metering,
+                       mode: str) -> list:
+    """Evaluates every shared-pool check (including `service_caps`) on pooled snapshot usage plus unseen events."""
+    pooled = usage_svc.UsageResult("pool")
+    for member in pool.get("members") or ():
+        one = usage_svc.UsageResult("member")
+        one.users[gid] = metering.full_record(member)
+        pooled.merge(one)
+    for it in pool_unseen:
+        pooled.add_counts(
+            gid,
+            it.get("counts") or usage_svc.token_counts(
+                prompt=it.get("input_tokens", 0), cand=it.get("output_tokens", 0),
+                cached=it.get("cached_tokens", 0), total=it.get("total_tokens", 0)),
+            surface=it.get("surface") or "antigravity", project=it.get("project"),
+            model=it["model"], publisher=it.get("publisher"), ts=it.get("ts"),
+        )
+    record = pooled.users.get(gid) or usage_svc.slice_user(None, ())
+    rule = pool.get("rule") or {}
+    eff = limits.merge_chain([("pool:" + gid, rule)], defaults={}, default_action=None, default_scope="total",
+                             project_defaults={})
+    checks = limits.build_checks(
+        eff, set(record.get("by_project") or {}) - {"unknown"}, {},
+        mode=mode, metered=metering.metered, default_services=policy.get("default_block_services"),
+    )
+    limits.run_checks(checks, record, slice_user=usage_svc.slice_user,
+                      cost_of=lambda r: pricing_svc.estimate_cost(r, pricing)[0])
+    for c in checks:
+        if not metering.ok(c.metered):
+            c.value = c.over = None
+    _apply_unseen_cost_lower_bound(checks, pool_unseen, pricing)
+    return checks
 
 
 def confirm_items(ctx, items: list[dict], normalize) -> dict:
@@ -368,6 +613,20 @@ def handle_usage_event(ctx) -> dict:
     final = (now - min(first_seen, item["ts"])) >= CONFIRM_GRACE
     try:
         recent = TRACKER.unseen(item["person"], None, now - dt.timedelta(minutes=2), item)
+        if user_model_rules.has_realtime_rules(ctx, item["person"], surface=item["surface"], now=now):
+            try:
+                shared_recent = _record_shared_rpm_tpm(ctx, item, now)
+                recent = _merge_recent_items(shared_recent, recent, item)
+            except Exception as serr:  # pylint: disable=broad-except
+                LOG.warning("shared rpm/tpm window write failed (%s); merging latest snapshot", type(serr).__name__)
+                try:
+                    sdoc, _ = ctx.store.load(RPM_WINDOW_DOC, fresh=True)
+                    recent = _merge_recent_items(
+                        _decode_shared_window(sdoc, item["person"], _epoch(now) - RPM_WINDOW_TTL_SECONDS),
+                        recent, item,
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    pass
         model_res = user_model_rules.check_event(ctx, item, recent, confirm=confirm, final=final)
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("model rule check failed: %s", type(err).__name__)
@@ -431,7 +690,8 @@ def handle_usage_event(ctx) -> dict:
         measured_apart = metering is not None and surf in metering.extra_services
         return _last_counted(metering.extra if measured_apart else usage_res, who, surf, proj)
 
-    def _unseen_matching(*, since, people=None, surfaces=None, project=None) -> list[dict]:
+    def _unseen_matching(*, since, people=None, surfaces=None, project=None, after_fn=None) -> list[dict]:
+        resolve_after = after_fn or _after_for
         out: list[dict] = []
         for it in all_seen:
             who = it.get("person")
@@ -446,7 +706,7 @@ def handle_usage_event(ctx) -> dict:
             ts = it.get("ts")
             if since is not None and (ts is None or ts < since):
                 continue
-            after = _after_for(who, surf, proj)
+            after = resolve_after(who, surf, proj)
             if after is not None and (ts is None or ts <= after):
                 continue
             out.append(it)
@@ -493,7 +753,7 @@ def handle_usage_event(ctx) -> dict:
         base_tokens = (row["usage"]["total_tokens"] if row else 0) + added["total_tokens"]
         base_req = (row["usage"]["requests"] if row else 0) + added["requests"]
         base_cost_raw = row["usage"]["estimated_cost"] if row else (0.0 if pricing.configured else None)
-        base_cost = None if base_cost_raw is None else round(float(base_cost_raw) + float(added_cost or 0.0), 6)
+        base_cost = _combine_cost(base_cost_raw, added_cost, pricing)
         over, ratio_val, _reasons = caps_svc.cap_check(
             base_tokens, base_req, int(lim.get("token_cap") or 0), int(lim.get("request_cap") or 0),
             base_cost, float(lim.get("cost_cap") or 0.0))
@@ -530,7 +790,7 @@ def handle_usage_event(ctx) -> dict:
         p_tokens = int(pu.get("total_tokens") or 0) + p_added["total_tokens"]
         p_req = int(pu.get("requests") or 0) + p_added["requests"]
         p_cost_raw = pu.get("estimated_cost") if pu.get("estimated_cost") is not None else (0.0 if pricing.configured else None)
-        p_cost = None if p_cost_raw is None else round(float(p_cost_raw) + float(p_added_cost or 0.0), 6)
+        p_cost = _combine_cost(p_cost_raw, p_added_cost, pricing)
         p_over, p_ratio, _ = caps_svc.cap_check(p_tokens, p_req, int(p_lim.get("token_cap") or 0),
                                                 int(p_lim.get("request_cap") or 0), p_cost,
                                                 float(p_lim.get("cost_cap") or 0.0))
@@ -557,13 +817,70 @@ def handle_usage_event(ctx) -> dict:
         pool_added = _aggregate_items(pool_unseen)
         pool_added_cost, _ = pricing_svc.estimate_cost(pool_added, pricing)
         scope = pool.get("scope") or "total"
-        # People in the pool follow its action; a pool that only alerts never starts an enforcement run.
-        pool_blocks = any(c.action == "block" for c in pool.get("checks") or ()) if pool.get("uses_new_fields") else \
-            mode == "auto"
+        # Pools using 1.9+ fields (`service_caps`, per-rule `on_limit`, etc.) are evaluated check-by-check so a
+        # `service_caps` check fires accurately and an exceeded `notify` check never triggers enforcement on behalf
+        # of an unexceeded `block` check.
+        if pool.get("uses_new_fields") and metering is not None:
+            p_checks = _pool_exact_checks(gid, pool, pool_unseen, policy=policy, pricing=pricing,
+                                          metering=metering, mode=mode)
+            for c in p_checks:
+                if c.ratio is None:
+                    continue
+                if c.service is not None:
+                    for thr in thresholds:
+                        if c.ratio * 100.0 >= thr:
+                            dkey = ("%s|%s|svc:%s|%s|%d" % (gid, c.scope, c.service, win["start_iso"] or "all", thr)
+                                    if c.scope != limits.ALL
+                                    else "%s|svc:%s|%s|%d" % (gid, c.service, win["start_iso"] or "all", thr))
+                            body = {"group": gid, "service": c.service, "dimension": limits.REASON_OF[c.dimension],
+                                    "threshold_pct": thr, "utilization_pct": round(c.ratio * 100, 2),
+                                    "value": c.value, "limit": c.limit, "period_start": win["start_iso"],
+                                    "trigger": "usage_event"}
+                            if c.scope != limits.ALL:
+                                body["project"] = c.scope
+                            webhooks.notify_once(ctx, dkey,
+                                                 "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
+                                                 body)
+            tot_ratios = [c.ratio for c in p_checks if c.scope == limits.ALL and c.service is None and c.ratio is not None]
+            if tot_ratios:
+                g_ratio = max(tot_ratios)
+                for thr in thresholds:
+                    if g_ratio * 100.0 >= thr:
+                        webhooks.notify_once(ctx, "%s|%s|%d" % (gid, win["start_iso"] or "all", thr),
+                                             "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
+                                             {"group": gid, "threshold_pct": thr, "utilization_pct": round(g_ratio * 100, 2),
+                                              "limit": pool.get("limit") or {}, "period_start": win["start_iso"],
+                                              "trigger": "usage_event"})
+            if event_project:
+                gp_ratios = [c.ratio for c in p_checks
+                             if c.scope == event_project and c.service is None and c.ratio is not None]
+                if gp_ratios:
+                    gp_ratio = max(gp_ratios)
+                    p_pool_row = next((pr for pr in (pool.get("projects") or []) if pr.get("project") == event_project), None)
+                    for thr in thresholds:
+                        if gp_ratio * 100.0 >= thr:
+                            webhooks.notify_once(
+                                ctx, "%s|%s|%s|%d" % (gid, event_project, win["start_iso"] or "all", thr),
+                                "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
+                                {"group": gid, "project": event_project, "threshold_pct": thr,
+                                 "utilization_pct": round(gp_ratio * 100, 2),
+                                 "limit": (p_pool_row or {}).get("limit") or {},
+                                 "period_start": win["start_iso"], "trigger": "usage_event"})
+            over_any = over_any or any(c.over and c.action == "block" for c in p_checks)
+            over_quiet = over_quiet or any(c.over and c.action != "block" for c in p_checks)
+            continue
+
+        # Legacy pools (no per-check fields): follow global `enforcement_mode` (or pre-evaluated checks if metering absent).
+        if pool.get("uses_new_fields"):
+            p_checks = list(pool.get("checks") or ())
+            over_any = over_any or any(c.over and c.action == "block" for c in p_checks)
+            over_quiet = over_quiet or any(c.over and c.action != "block" for c in p_checks)
+            continue
+        pool_blocks = mode == "auto"
         if scope == "total":
             g_lim = pool.get("limit") or {}
             g_cost_raw = (pool.get("usage") or {}).get("estimated_cost")
-            g_cost = None if g_cost_raw is None else round(float(g_cost_raw) + float(pool_added_cost or 0.0), 6)
+            g_cost = _combine_cost(g_cost_raw, pool_added_cost, pricing)
             g_over, g_ratio, _ = caps_svc.cap_check(
                 int((pool.get("usage") or {}).get("total_tokens") or 0) + pool_added["total_tokens"],
                 int((pool.get("usage") or {}).get("requests") or 0) + pool_added["requests"],
@@ -597,7 +914,7 @@ def handle_usage_event(ctx) -> dict:
                 gp_cost_raw = ((p_pool_row or {}).get("estimated_cost")
                                if (p_pool_row is not None and p_pool_row.get("estimated_cost") is not None)
                                else (0.0 if pricing.configured else None))
-                gp_cost = None if gp_cost_raw is None else round(float(gp_cost_raw) + float(p_added_cost or 0.0), 6)
+                gp_cost = _combine_cost(gp_cost_raw, p_added_cost, pricing)
                 gp_over, gp_ratio, _ = caps_svc.cap_check(
                     gp_tokens, gp_req,
                     int(gp_lim.get("token_cap") or 0), int(gp_lim.get("request_cap") or 0),
@@ -626,19 +943,35 @@ def handle_usage_event(ctx) -> dict:
             if pcfg.get("lifted_period") != period:
                 p_amt, p_cur = spend_caps_svc._cap_amount_currency(pcfg)
                 if p_amt is not None:
-                    u_res = internal.get("usage")
-                    p_svcs = spend_caps_svc._cap_services(pcfg)  # pylint: disable=protected-access
-                    if metering is not None and metering.extra is not None and (p_svcs - metering.metered):
-                        combined_u = usage_svc.UsageResult("project_cap")
-                        if u_res is not None:
-                            combined_u.merge(u_res)
-                        combined_u.merge(metering.extra)
-                        u_res = combined_u
+                    p_svcs = set(spend_caps_svc._cap_services(pcfg))  # pylint: disable=protected-access
+                    covered_svcs = ((set(metering.metered) | set(metering.extra_services))
+                                    if metering is not None else metered_surfaces)
+                    need_fetch = (win.get("start") != p_start) or bool(p_svcs - covered_svcs)
+                    if need_fetch:
+                        try:
+                            u_res = usage_svc.collect_usage(
+                                ctx.child(params={"project": event_project}), p_start, now, surfaces=sorted(p_svcs),
+                            )
+                        except (GcpError, ApiError) as uerr:
+                            LOG.warning("project cap usage fetch failed for %s (%s); using push delta only",
+                                        event_project, type(uerr).__name__)
+                            u_res = None
+                        proj_after_fn = (lambda who, surf, proj, _u=u_res: _last_counted(_u, who, surf, proj))
+                    else:
+                        u_res = internal.get("usage")
+                        if metering is not None and metering.extra is not None and (p_svcs - metering.metered):
+                            combined_u = usage_svc.UsageResult("project_cap")
+                            if u_res is not None:
+                                combined_u.merge(u_res)
+                            combined_u.merge(metering.extra)
+                            u_res = combined_u
+                        proj_after_fn = _after_for
                     counters = (spend_caps_svc._project_counters(u_res, {event_project: p_svcs})  # pylint: disable=protected-access
                                 if u_res is not None else {})
-                    base_spend = spend_caps_svc._project_spend_in_currency(ctx, policy, counters, p_cur).get(event_project, 0.0)
+                    base_spend_raw = spend_caps_svc._project_spend_in_currency(ctx, policy, counters, p_cur).get(event_project, 0.0)
+                    base_spend = float(base_spend_raw) if base_spend_raw is not None else 0.0
                     proj_unseen = _aggregate_items(_unseen_matching(since=p_start, surfaces=p_svcs,
-                                                                    project=event_project))
+                                                                    project=event_project, after_fn=proj_after_fn))
                     pol_cur = (pricing.currency or policy.get("currency") or "USD").upper()
                     if p_cur == pol_cur:
                         ev_cost = float(pricing_svc.estimate_cost(proj_unseen, pricing)[0] or 0.0)

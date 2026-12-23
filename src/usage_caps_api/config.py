@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
@@ -288,10 +289,23 @@ def quota_project(cfg: dict) -> str:
     return ws.get("quota_project_id") or ws.get("project_id") or ""
 
 
+_DENIED_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),    # NAT64 well-known prefix (RFC 6052)
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # NAT64 local-use prefix (RFC 8215)
+    ipaddress.IPv6Network("fec0::/10"),       # deprecated site-local (RFC 3879)
+    ipaddress.IPv6Network("2001:20::/28"),    # ORCHIDv2 (RFC 7343)
+    ipaddress.IPv6Network("2002::/16"),       # 6to4 (RFC 3056)
+    ipaddress.IPv6Network("2001::/32"),       # Teredo (RFC 4380)
+)
+
+
 def _is_public_address(ip) -> bool:
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        elif getattr(ip, "is_site_local", False) or any(ip in net for net in _DENIED_IPV6_NETWORKS):
+            return False
     return bool(
         ip.is_global
         and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
@@ -622,7 +636,9 @@ def _apply_env(cfg: dict, env: dict) -> dict:
                           ("SETTINGS_BUCKET", "state_bucket")):
         if get(env_name):
             hub[key] = get(env_name)
-    if get("BIGQUERY_KMS_KEY"):
+    if get("KMS_KEY"):
+        hub["kms_key"] = get("KMS_KEY")
+    elif get("BIGQUERY_KMS_KEY"):
         hub["kms_key"] = get("BIGQUERY_KMS_KEY")
     if get("SERVICE_ACCOUNT_SUBJECTS"):
         hub["service_account_subjects"] = _parse_bool(get("SERVICE_ACCOUNT_SUBJECTS"))
@@ -676,7 +692,38 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     return out
 
 
-def finalize(cfg: dict, environ=None) -> dict:
+def _float_cfg(raw, default: float, name: str, *, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(raw, bool):
+        LOG.warning("Resetting invalid float config %s to default %s", name, default)
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        LOG.warning("Resetting invalid float config %s to default %s", name, default)
+        return default
+    if not math.isfinite(val):
+        LOG.warning("Resetting non-finite float config %s to default %s", name, default)
+        return default
+    if lo is not None and val < lo:
+        LOG.warning("Clamping %s (%s) to %s", name, val, lo)
+        val = lo
+    if hi is not None and val > hi:
+        LOG.warning("Clamping %s (%s) to %s", name, val, hi)
+        val = hi
+    return val
+
+
+def _bool_cfg(raw, default: bool) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return _parse_bool(raw)
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return default
+
+
+def finalize(cfg: dict, environ=None, *, metered_surfaces_explicit: bool | None = None) -> dict:
     out = copy.deepcopy(cfg)
     srv = out.setdefault("server", copy.deepcopy(DEFAULTS["server"]))
     raw_port = srv.get("port", DEFAULTS["server"]["port"])
@@ -693,12 +740,53 @@ def finalize(cfg: dict, environ=None) -> dict:
     if not port_ok:
         LOG.warning("Resetting invalid server.port to default %d (expected 1..65535)", DEFAULTS["server"]["port"])
         srv["port"] = DEFAULTS["server"]["port"]
+    srv["cache_ttl_seconds"] = max(0, _int_env(
+        srv.get("cache_ttl_seconds", DEFAULTS["server"]["cache_ttl_seconds"]),
+        DEFAULTS["server"]["cache_ttl_seconds"], "server.cache_ttl_seconds")) if not isinstance(
+        srv.get("cache_ttl_seconds"), bool) else DEFAULTS["server"]["cache_ttl_seconds"]
 
-    excluded = [str(p).strip().lower() for p in (out.get("pricing") or {}).get("excluded_sku_patterns") or [] if p]
+    pricing_out = out.get("pricing")
+    if not isinstance(pricing_out, dict):
+        pricing_out = copy.deepcopy(DEFAULTS["pricing"])
+        out["pricing"] = pricing_out
+    excluded = [str(p).strip().lower() for p in pricing_out.get("excluded_sku_patterns") or [] if p]
     for mandatory in MANDATORY_EXCLUDED_SKU_PATTERNS:
         if mandatory not in excluded:
             excluded.append(mandatory)
-    out["pricing"]["excluded_sku_patterns"] = excluded
+    pricing_out["excluded_sku_patterns"] = excluded
+    if pricing_out.get("source", "auto") not in ("auto", "manual"):
+        LOG.warning("Resetting invalid pricing.source to default 'auto'")
+        pricing_out["source"] = "auto"
+    raw_pcur = str(pricing_out.get("currency", "USD") or "USD").strip().upper()
+    if CURRENCY_RE.fullmatch(raw_pcur):
+        pricing_out["currency"] = raw_pcur
+    else:
+        LOG.warning("Resetting invalid pricing.currency to default 'USD'")
+        pricing_out["currency"] = "USD"
+    pricing_out["input_price_per_million"] = _float_cfg(
+        pricing_out.get("input_price_per_million", 0.0), 0.0, "pricing.input_price_per_million", lo=0.0)
+    pricing_out["output_price_per_million"] = _float_cfg(
+        pricing_out.get("output_price_per_million", 0.0), 0.0, "pricing.output_price_per_million", lo=0.0)
+    raw_lct = pricing_out.get("long_context_threshold_tokens", DEFAULTS["pricing"]["long_context_threshold_tokens"])
+    pricing_out["long_context_threshold_tokens"] = (
+        DEFAULTS["pricing"]["long_context_threshold_tokens"] if isinstance(raw_lct, bool)
+        else max(1000, _int_env(raw_lct, DEFAULTS["pricing"]["long_context_threshold_tokens"],
+                                "pricing.long_context_threshold_tokens"))
+    )
+    if pricing_out.get("provisioned_throughput_cost", "on_demand") not in ("on_demand", "zero"):
+        LOG.warning("Resetting invalid pricing.provisioned_throughput_cost to default 'on_demand'")
+        pricing_out["provisioned_throughput_cost"] = "on_demand"
+    if "fx_sources" in pricing_out:
+        raw_fx = pricing_out.get("fx_sources")
+        if isinstance(raw_fx, list):
+            clean_fx = [u for u in raw_fx if isinstance(u, str) and valid_https_url(u)]
+            if len(clean_fx) != len(raw_fx):
+                LOG.warning("Dropping invalid non-HTTPS/non-public pricing.fx_sources entries")
+            pricing_out["fx_sources"] = clean_fx
+        else:
+            LOG.warning("Resetting invalid pricing.fx_sources to default")
+            pricing_out["fx_sources"] = list(DEFAULTS["pricing"]["fx_sources"])
+
     ws_out = out["workspace"]
     if not valid_timezone(ws_out.get("timezone")):
         ws_out["timezone"] = "UTC"
@@ -709,6 +797,79 @@ def finalize(cfg: dict, environ=None) -> dict:
     else:
         LOG.warning("Resetting invalid workspace.scope_type to default 'projects'")
         ws_out["scope_type"] = "projects"
+    if "projects" in ws_out:
+        raw_projs = ws_out.get("projects")
+        ws_out["projects"] = [p.strip().lower() for p in raw_projs if isinstance(p, str) and valid_project(p.strip().lower())] if isinstance(raw_projs, list) else []
+    if "excluded_projects" in ws_out:
+        raw_ex = ws_out.get("excluded_projects")
+        ws_out["excluded_projects"] = [p.strip().lower() for p in raw_ex if isinstance(p, str) and valid_project(p.strip().lower())] if isinstance(raw_ex, list) else []
+    if "scan_all_projects" in ws_out:
+        ws_out["scan_all_projects"] = _bool_cfg(ws_out["scan_all_projects"], True)
+    raw_ds = ws_out.get("audit_dataset", DEFAULTS["workspace"]["audit_dataset"])
+    if not valid_dataset(raw_ds):
+        LOG.warning("Resetting invalid workspace.audit_dataset to default")
+        ws_out["audit_dataset"] = DEFAULTS["workspace"]["audit_dataset"]
+    raw_ap = ws_out.get("audit_project", "")
+    if raw_ap and not valid_project(str(raw_ap).strip().lower()):
+        LOG.warning("Resetting invalid workspace.audit_project to empty")
+        ws_out["audit_project"] = ""
+    if "scope_ids" in ws_out:
+        raw_sids = ws_out.get("scope_ids")
+        ws_out["scope_ids"] = [str(s).strip() for s in raw_sids if SCOPE_ID_RE.fullmatch(str(s).strip())] if isinstance(raw_sids, list) else []
+    raw_smp = ws_out.get("scope_max_projects", DEFAULTS["workspace"]["scope_max_projects"])
+    ws_out["scope_max_projects"] = (
+        DEFAULTS["workspace"]["scope_max_projects"] if isinstance(raw_smp, bool)
+        else max(1, min(5000, _int_env(raw_smp, DEFAULTS["workspace"]["scope_max_projects"], "workspace.scope_max_projects")))
+    )
+    if ws_out.get("scope_filter", "none") not in ("none", "gemini_enterprise"):
+        LOG.warning("Resetting invalid workspace.scope_filter to default 'none'")
+        ws_out["scope_filter"] = "none"
+    if "default_range_days" in ws_out:
+        raw_drd = ws_out.get("default_range_days")
+        ws_out["default_range_days"] = (
+            DEFAULTS["workspace"]["default_range_days"] if isinstance(raw_drd, bool)
+            else max(1, min(3650, _int_env(raw_drd, DEFAULTS["workspace"]["default_range_days"], "workspace.default_range_days")))
+        )
+    if "discovery_engine_locations" in ws_out:
+        raw_locs = ws_out.get("discovery_engine_locations")
+        clean_locs = [str(loc).strip().lower() for loc in raw_locs if LOCATION_RE.fullmatch(str(loc).strip().lower())] if isinstance(raw_locs, list) else []
+        ws_out["discovery_engine_locations"] = clean_locs or ["global"]
+    if isinstance(ws_out.get("billing"), dict):
+        raw_acct = str(ws_out["billing"].get("account_id") or "").strip().upper()
+        if raw_acct and not ACCOUNT_RE.fullmatch(raw_acct):
+            LOG.warning("Resetting invalid workspace.billing.account_id to empty")
+            ws_out["billing"]["account_id"] = ""
+        else:
+            ws_out["billing"]["account_id"] = raw_acct
+
+    st_out = out.get("storage")
+    if isinstance(st_out, dict):
+        if st_out.get("backend", "auto") not in ("auto", "gcs", "file", "memory"):
+            LOG.warning("Resetting invalid storage.backend to default 'auto'")
+            st_out["backend"] = "auto"
+
+    bq_out = out.get("bigquery")
+    if isinstance(bq_out, dict) and "max_bytes_billed" in bq_out:
+        raw_mbb = bq_out.get("max_bytes_billed")
+        bq_out["max_bytes_billed"] = (
+            DEFAULTS["bigquery"]["max_bytes_billed"] if isinstance(raw_mbb, bool)
+            else max(10_000_000, _int_env(raw_mbb, DEFAULTS["bigquery"]["max_bytes_billed"], "bigquery.max_bytes_billed"))
+        )
+
+    auth_out = out.get("auth")
+    if isinstance(auth_out, dict):
+        raw_pbu = auth_out.get("public_base_url", "")
+        if not isinstance(raw_pbu, str) or CONTROL_RE.search(raw_pbu):
+            LOG.warning("Resetting invalid auth.public_base_url to empty")
+            auth_out["public_base_url"] = ""
+        else:
+            auth_out["public_base_url"] = raw_pbu.strip().rstrip("/")
+        for ak in ("oidc_allowed_service_accounts", "oidc_internal_service_accounts"):
+            if ak in auth_out:
+                raw_sas = auth_out.get(ak)
+                auth_out[ak] = [e.strip().lower() for e in raw_sas if isinstance(e, str) and valid_email(e)] if isinstance(raw_sas, list) else []
+        if "allow_local_insecure" in auth_out:
+            auth_out["allow_local_insecure"] = _bool_cfg(auth_out["allow_local_insecure"], False)
 
     caps_out = out["caps"]
     if caps_out.get("usage_source") not in USAGE_SOURCES:
@@ -717,6 +878,12 @@ def finalize(cfg: dict, environ=None) -> dict:
     if caps_out.get("group_resolution") not in GROUP_RESOLUTIONS:
         LOG.warning("Resetting invalid caps.group_resolution to default 'priority'")
         caps_out["group_resolution"] = DEFAULTS["caps"]["group_resolution"]
+    if caps_out.get("cap_scope", "total") not in ("total", "per_project"):
+        LOG.warning("Resetting invalid caps.cap_scope to default 'total'")
+        caps_out["cap_scope"] = "total"
+    if caps_out.get("service_account_caps", "explicit_only") not in ("explicit_only", "inherit"):
+        LOG.warning("Resetting invalid caps.service_account_caps to default 'explicit_only'")
+        caps_out["service_account_caps"] = "explicit_only"
     if caps_out.get("period") not in PERIODS + ("wtu_cycle",):
         caps_out["period"] = "monthly"
     if caps_out.get("window") not in WINDOWS:
@@ -729,17 +896,35 @@ def finalize(cfg: dict, environ=None) -> dict:
         caps_out["enforcement_backend"] = DEFAULTS["caps"]["enforcement_backend"]
     if caps_out.get("deny_attachment") not in DENY_ATTACHMENTS:
         caps_out["deny_attachment"] = "projects"
+    if "default_block_services" in caps_out:
+        raw_dbs = caps_out.get("default_block_services")
+        clean_dbs = [x for x in normalize_services(raw_dbs) if x in VALID_SERVICES] if isinstance(raw_dbs, (list, tuple)) else []
+        caps_out["default_block_services"] = clean_dbs or list(VALID_SERVICES)
     raw_ms = caps_out.get("metered_surfaces")
-    if isinstance(raw_ms, list):
+    ms_was_reset = False
+    if isinstance(raw_ms, (list, tuple)):
         clean_ms = [x for x in normalize_services(raw_ms) if x in VALID_SERVICES]
         if clean_ms:
             caps_out["metered_surfaces"] = clean_ms
         else:
             LOG.warning("Resetting invalid caps.metered_surfaces to default %s", list(VALID_SERVICES))
             caps_out["metered_surfaces"] = list(VALID_SERVICES)
+            ms_was_reset = True
     else:
         LOG.warning("Resetting invalid caps.metered_surfaces to default %s", list(VALID_SERVICES))
         caps_out["metered_surfaces"] = list(VALID_SERVICES)
+        ms_was_reset = True
+    if caps_out.get("usage_source") == "logging":
+        raw_env_ms = (environ or {}).get("METERED_SURFACES") if isinstance(environ, dict) or hasattr(environ, "get") else None
+        env_ms_explicit = bool(isinstance(raw_env_ms, str) and [x for x in normalize_services(_split_csv(raw_env_ms)) if x in VALID_SERVICES])
+        if metered_surfaces_explicit is True and not ms_was_reset:
+            is_ms_explicit = True
+        elif metered_surfaces_explicit is False or ms_was_reset:
+            is_ms_explicit = False
+        else:
+            is_ms_explicit = env_ms_explicit or caps_out["metered_surfaces"] != list(VALID_SERVICES)
+        if not is_ms_explicit and "gemini_enterprise" in caps_out["metered_surfaces"]:
+            caps_out["metered_surfaces"] = [s for s in caps_out["metered_surfaces"] if s != "gemini_enterprise"]
     raw_vle = str(caps_out.get("vertex_logging_endpoint") or "").strip().rstrip("/")
     if not valid_vertex_logging_endpoint(raw_vle, environ):
         if raw_vle:
@@ -781,10 +966,108 @@ def finalize(cfg: dict, environ=None) -> dict:
         caps_out.get("deny_capacity_reserve"), DEFAULTS["caps"]["deny_capacity_reserve"], "caps.deny_capacity_reserve")))
     if not RESET_TIME_RE.match(str(caps_out.get("reset_time") or "")):
         caps_out["reset_time"] = "00:00"
+    for ck, lo, hi in (("max_log_entries", 1, 500_000), ("bq_settle_seconds", 0, 86_400),
+                       ("reset_weekday", 0, 6), ("reset_day", 1, 31), ("cycle_days", 1, 366),
+                       ("change_budget_min", 0, 1_000_000), ("surge_guard_min", 0, 1_000_000),
+                       ("token_cap", 0, 10**18), ("request_cap", 0, 10**15)):
+        if ck in caps_out:
+            raw_v = caps_out.get(ck)
+            default_v = DEFAULTS["caps"][ck]
+            caps_out[ck] = default_v if isinstance(raw_v, bool) else max(lo, min(hi, _int_env(raw_v, default_v, "caps." + ck)))
+    for ck, lo, hi in (("change_budget_ratio", 0.0, 1.0), ("surge_guard_ratio", 0.0, 1.0),
+                       ("cost_cap", 0.0, None), ("credit_per_user_month", 0.0, None)):
+        if ck in caps_out:
+            caps_out[ck] = _float_cfg(caps_out.get(ck), DEFAULTS["caps"][ck], "caps." + ck, lo=lo, hi=hi)
+    raw_ccur = str(caps_out.get("currency", "USD") or "USD").strip().upper()
+    if CURRENCY_RE.fullmatch(raw_ccur):
+        caps_out["currency"] = raw_ccur
+    else:
+        LOG.warning("Resetting invalid caps.currency to default 'USD'")
+        caps_out["currency"] = "USD"
+    if "webhook_thresholds" in caps_out:
+        raw_wt = caps_out.get("webhook_thresholds")
+        if isinstance(raw_wt, list):
+            clean_wt = []
+            for item in raw_wt:
+                if isinstance(item, bool):
+                    continue
+                iv = _int_env(item, -1, "caps.webhook_thresholds")
+                if 1 <= iv <= 1000 and iv not in clean_wt:
+                    clean_wt.append(iv)
+            caps_out["webhook_thresholds"] = clean_wt
+        else:
+            LOG.warning("Resetting invalid caps.webhook_thresholds to default")
+            caps_out["webhook_thresholds"] = list(DEFAULTS["caps"]["webhook_thresholds"])
+    raw_ej = caps_out.get("enforcement_job", "")
+    if raw_ej and not (isinstance(raw_ej, str) and ENFORCEMENT_JOB_RE.fullmatch(raw_ej)):
+        LOG.warning("Resetting invalid caps.enforcement_job to empty")
+        caps_out["enforcement_job"] = ""
+    if caps_out.get("chargeback_allocation_mode", "credit_share") not in ("credit_share", "list"):
+        LOG.warning("Resetting invalid caps.chargeback_allocation_mode to default 'credit_share'")
+        caps_out["chargeback_allocation_mode"] = "credit_share"
+
+    hub_out = out.get("hub")
+    if isinstance(hub_out, dict):
+        raw_oid = str(hub_out.get("org_id") or "").strip().removeprefix("organizations/")
+        if raw_oid and not SCOPE_ID_RE.fullmatch(raw_oid):
+            LOG.warning("Resetting invalid hub.org_id to empty")
+            hub_out["org_id"] = ""
+        else:
+            hub_out["org_id"] = raw_oid
+        raw_cid = str(hub_out.get("customer_id") or "").strip()
+        if raw_cid and not re.fullmatch(r"C[A-Za-z0-9]{4,32}", raw_cid):
+            LOG.warning("Resetting invalid hub.customer_id to empty")
+            hub_out["customer_id"] = ""
+        else:
+            hub_out["customer_id"] = raw_cid
+
     models_out = out.get("models")
-    if isinstance(models_out, dict) and models_out.get("violation_action") not in MODEL_VIOLATION_ACTIONS:
-        LOG.warning("Resetting invalid models.violation_action to default 'notify'")
-        models_out["violation_action"] = DEFAULTS["models"]["violation_action"]
+    if isinstance(models_out, dict):
+        if models_out.get("violation_action") not in MODEL_VIOLATION_ACTIONS:
+            LOG.warning("Resetting invalid models.violation_action to default 'notify'")
+            models_out["violation_action"] = DEFAULTS["models"]["violation_action"]
+        if models_out.get("violation_block_scope", "project") not in ("project", "all"):
+            LOG.warning("Resetting invalid models.violation_block_scope to default 'project'")
+            models_out["violation_block_scope"] = "project"
+        for mk, lo, hi in (("violation_block_minutes", 0, 525600), ("max_policy_values", 1, 5000),
+                           ("catalog_ttl_seconds", 0, 86400 * 7)):
+            if mk in models_out:
+                raw_v = models_out.get(mk)
+                default_v = DEFAULTS["models"][mk]
+                models_out[mk] = default_v if isinstance(raw_v, bool) else max(lo, min(hi, _int_env(raw_v, default_v, "models." + mk)))
+        if "policy_scopes" in models_out:
+            raw_ps = models_out.get("policy_scopes")
+            clean_ps = [s for s in raw_ps if s in MODEL_POLICY_SCOPE_TYPES] if isinstance(raw_ps, list) else []
+            models_out["policy_scopes"] = clean_ps or ["projects"]
+        if "allow_org_policy_writes" in models_out:
+            models_out["allow_org_policy_writes"] = _bool_cfg(models_out["allow_org_policy_writes"], True)
+
+    quotas_out = out.get("quotas")
+    if isinstance(quotas_out, dict):
+        for qk, lo, hi in (("headroom_warn_pct", 1, 100), ("max_projects_per_call", 1, 200),
+                           ("max_bulk_projects", 1, 200)):
+            if qk in quotas_out:
+                raw_v = quotas_out.get(qk)
+                default_v = DEFAULTS["quotas"][qk]
+                quotas_out[qk] = default_v if isinstance(raw_v, bool) else max(lo, min(hi, _int_env(raw_v, default_v, "quotas." + qk)))
+
+    wtu_out = out.get("wtu")
+    if isinstance(wtu_out, dict):
+        for wk, lo, hi in (("lookback_hours", 1, 8760), ("alignment_seconds", 60, 86400),
+                           ("limit_lookback_hours", 1, 8760), ("forecast_hours", 1, 720),
+                           ("cache_ttl_seconds", 0, 86400), ("max_projects", 1, 500)):
+            if wk in wtu_out:
+                raw_v = wtu_out.get(wk)
+                default_v = DEFAULTS["wtu"][wk]
+                wtu_out[wk] = default_v if isinstance(raw_v, bool) else max(lo, min(hi, _int_env(raw_v, default_v, "wtu." + wk)))
+
+    readiness_out = out.get("readiness")
+    if isinstance(readiness_out, dict):
+        for rk, lo, hi in (("cache_ttl_seconds", 0, 86400), ("max_projects", 1, 200)):
+            if rk in readiness_out:
+                raw_v = readiness_out.get(rk)
+                default_v = DEFAULTS["readiness"][rk]
+                readiness_out[rk] = default_v if isinstance(raw_v, bool) else max(lo, min(hi, _int_env(raw_v, default_v, "readiness." + rk)))
     return out
 
 
@@ -792,16 +1075,31 @@ def load_config(environ=None, config_path: str | None = None) -> dict:
     env = os.environ if environ is None else environ
     cfg = copy.deepcopy(DEFAULTS)
     root = repo_root()
+    default_yaml = os.path.abspath(os.path.join(root, "config.yaml"))
     files = [config_path] if config_path else [
         os.path.join(root, "config.yaml"),
         os.path.join(root, "config.local.yaml"),
     ]
+    ms_explicit = False
     for path in files:
         if path:
             layer = _load_yaml_file(path)
             if layer:
+                layer_caps = layer.get("caps")
+                if isinstance(layer_caps, dict) and "metered_surfaces" in layer_caps:
+                    if os.path.abspath(path) != default_yaml:
+                        ms_explicit = True
+                    else:
+                        raw_def_ms = layer_caps.get("metered_surfaces")
+                        if isinstance(raw_def_ms, (list, tuple)):
+                            norm_def_ms = [x for x in normalize_services(raw_def_ms) if x in VALID_SERVICES]
+                            if norm_def_ms and norm_def_ms != list(VALID_SERVICES):
+                                ms_explicit = True
                 cfg = deep_merge(cfg, layer)
     cfg = _apply_env(cfg, env)
+    raw_env_ms = env.get("METERED_SURFACES")
+    if isinstance(raw_env_ms, str) and [x for x in normalize_services(_split_csv(raw_env_ms)) if x in VALID_SERVICES]:
+        ms_explicit = True
     if env.get("K_SERVICE") and cfg["auth"].get("allow_local_insecure"):
         raise ValueError("ALLOW_LOCAL_INSECURE is refused on Cloud Run")
-    return finalize(cfg, environ=env)
+    return finalize(cfg, environ=env, metered_surfaces_explicit=ms_explicit)

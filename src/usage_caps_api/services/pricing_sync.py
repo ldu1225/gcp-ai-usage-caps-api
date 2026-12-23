@@ -225,7 +225,7 @@ def sync_pricing(ctx) -> dict:
     failures: list = []
     candidates, _rate, _eff = _scan(ctx, services, "USD", failures)
     models_out = _collapse(candidates)
-    all_failed = bool(services) and len(failures) == len(services)
+    all_failed = (not services) or len(failures) == len(services)
     prev_doc, _ = ctx.store.load("pricing", fresh=True)
     if failures or not models_out:
         # Never let a partial / failed scan wipe good prices: keep previously synced entries that were not refreshed.

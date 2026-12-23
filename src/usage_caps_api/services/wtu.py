@@ -328,16 +328,22 @@ def _main_window(wins: list[dict], floor: float = 0.0) -> dict | None:
     return next((w for w in dated if w["usage"] >= need), None)
 
 
-def _clock(wins: list[dict], limit: float, known: dt.datetime | None, now: dt.datetime) -> dt.datetime | None:
+def _clock(wins: list[dict], limit: float, known: dt.datetime | None, now: dt.datetime,
+           *, known_usage: float = 0.0) -> dt.datetime | None:
     """Start of the pool's current main window (not rolled forward; see `_roll`).
 
     The clock moves only when the main window has expired AND a new window with real usage started after that. A
     window that merely overlaps the main one never takes over, so consecutive cycles never overlap or shift by hours.
     `known` is the persisted main window start: Monitoring stops returning an expired window after about a week.
+    When `limit <= 0` (missing limit series), fall back to `known_usage * CLOCK_MIN_SHARE` (or refuse to replace an
+    existing clock) so a tiny side window cannot hijack the pool clock.
     """
     week = dt.timedelta(seconds=WEEK_SECONDS)
     start = known if known is not None and known <= now else None
     pool_wins = wins
+    adopt_floor = (limit * CLOCK_MIN_LIMIT_SHARE) if limit > 0 else (
+        float(known_usage) * CLOCK_MIN_SHARE if known_usage and known_usage > 0 else None
+    )
     if start is not None:
         same = next((w for w in wins if w["_start"] and abs(w["_start"] - start) <= dt.timedelta(minutes=1)), None)
         if same is not None:
@@ -346,17 +352,21 @@ def _clock(wins: list[dict], limit: float, known: dt.datetime | None, now: dt.da
                 # It was only a side window: the real one showed up after it. Never look further back.
                 pool_wins = [w for w in wins if w["_start"] and w["_start"] > same["_start"]]
                 start = None
-        elif start + week > now and _main_window([w for w in wins if w["_start"] and w["_start"] > start],
-                                                 limit * CLOCK_MIN_LIMIT_SHARE):
+        elif start + week > now and adopt_floor is not None and _main_window(
+                [w for w in wins if w["_start"] and w["_start"] > start], adopt_floor):
             # The running window is gone and real usage is in a later one: the pool was reset early.
             pool_wins = [w for w in wins if w["_start"] and w["_start"] > start]
             start = None
     if start is None:
         first = _main_window(pool_wins)
         start = first["_start"] if first else None
+        if adopt_floor is None and first is not None and first["usage"] > 0:
+            adopt_floor = float(first["usage"]) * CLOCK_MIN_SHARE
     while start is not None and start + week <= now:
+        if adopt_floor is None:
+            break
         nxt = _main_window([w for w in wins if w["_start"] and w["_start"] >= start + week - CLOCK_TOLERANCE],
-                           limit * CLOCK_MIN_LIMIT_SHARE)
+                           adopt_floor)
         if nxt is None:
             break
         start = nxt["_start"]
@@ -389,7 +399,8 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict, k
         usage = sum(w["usage"] for w in active)
         limit = limit_pts[-1][1] if limit_pts else 0.0
         rec = _known_clock(known, edition, location) if scope == "pool" else {}
-        clock = _clock(wins, limit, parse_rfc3339(rec.get("window_start")), now)
+        clock = _clock(wins, limit, parse_rfc3339(rec.get("window_start")), now,
+                       known_usage=float(rec.get("main_usage_wtu") or 0))
         ws = _roll(clock, now) if active and clock else None
         rolled = bool(ws and ws != clock)
         next_reset = ws + dt.timedelta(seconds=WEEK_SECONDS) if ws else None
@@ -412,6 +423,7 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict, k
             "remaining_wtu": int(max(0.0, limit - usage)) if limit else None,
             "utilization_pct": round(usage / limit * 100.0, 2) if limit else None,
             "active_windows": len(active),
+            "clock_base": iso_z(clock) if clock else None,
             "window_start": iso_z(ws or clock) if (ws or clock) else None,
             "next_reset": iso_z(next_reset) if next_reset else None,
             "full_refill_at": iso_z(full_refill) if full_refill else None,
@@ -431,7 +443,7 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict, k
                           "projected_exhaustion_at": None, "projected_usage_pct_at_reset": None, "at_risk": False})
         if scope == "user":
             entry["user"] = user
-            for internal in ("clock_weight_wtu", "clock_source"):
+            for internal in ("clock_weight_wtu", "clock_source", "clock_base"):
                 entry.pop(internal)
         entries.append(entry)
     return entries
@@ -446,6 +458,8 @@ def _from_last_known(project: str, known: dict, now: dt.datetime) -> list[dict]:
     """Rebuild pool clocks from the persisted last-known windows (extrapolated in 7-day steps once expired)."""
     out = []
     for key, rec in sorted((known.get("pools") or {}).items()):
+        if not isinstance(rec, dict) or rec.get("clock_version") != CLOCK_VERSION:
+            continue
         ws = parse_rfc3339(rec.get("window_start"))
         if ws is None:
             continue
@@ -631,7 +645,9 @@ def _select_pool(pools: list[dict], policy: dict, now: dt.datetime | None = None
 
     def stale(p: dict) -> bool:             # not used at all for one whole cycle after its last window
         ws = parse_rfc3339(p.get("clock_base") or p["window_start"])     # the last window it really had
-        return not p.get("active") and ws is not None and now - ws >= 2 * week
+        if ws is None or now - ws < 2 * week:
+            return False
+        return (not p.get("active")) or p.get("clock_source") == "extrapolated"
 
     def weight(p: dict) -> float:
         return float(p.get("clock_weight_wtu") or p.get("usage_wtu") or 0)

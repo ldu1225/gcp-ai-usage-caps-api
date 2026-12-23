@@ -353,7 +353,7 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         ctx = _ctx(app)
         counters = {"test-ai-project": {"by_model": {"gemini-test-pro": {"input_tokens": 1_000_000, "output_tokens": 0, "total_tokens": 1_000_000}}}}
         spend = spend_caps._project_spend_in_currency(ctx, {"currency": "USD"}, counters, "KRW")  # pylint: disable=protected-access
-        self.assertEqual(spend["test-ai-project"], 0.0)
+        self.assertIsNone(spend["test-ai-project"])
         self.assertTrue(any(w.get("code") == "fx_rate_unavailable" for w in ctx.warnings))
 
     def test_def_b21_b34_delete_project_cap_deletes_budget_and_patch_includes_etag(self):
@@ -398,7 +398,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "bad_request")
 
         # Mark pending rollback on trigger exception
-        cfg2 = make_test_config(caps={"spend_caps_enabled": False, "enforcement_job": "projects/p/locations/l/jobs/j"})
+        cfg2 = make_test_config(caps={"spend_caps_enabled": False,
+                                      "enforcement_job": "projects/test-proj-1/locations/us-central1/jobs/enforcer-job"})
         app2, gcp2 = build_test_app(cfg=cfg2)
         gcp2.log_entries.append(make_vertex_entry(user="alice@company.com", prompt=500_000, cand=100_000))
         spend_caps.put_project_cap(_ctx(app2, body={"monthly_usd": 0.01, "apply": False}, project_id="test-ai-project"))
@@ -410,7 +411,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         self.assertEqual(doc.get("active_deny_projects"), [])
 
     def test_rollback_pending_preserves_concurrent_active_deny_projects(self):
-        cfg = make_test_config(caps={"spend_caps_enabled": False, "enforcement_job": "projects/p/locations/l/jobs/j"})
+        cfg = make_test_config(caps={"spend_caps_enabled": False,
+                                     "enforcement_job": "projects/test-proj-1/locations/us-central1/jobs/enforcer-job"})
         app, gcp = build_test_app(cfg=cfg)
         gcp.log_entries.append(make_vertex_entry(user="alice@company.com", prompt=500_000, cand=100_000))
         spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "apply": False}, project_id="test-ai-project"))
@@ -481,7 +483,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
     def test_rollback_pending_does_not_clobber_untouched_none_project_concurrent_state(self):
         cfg = make_test_config(
             workspace={"projects": ["proj-b"]},
-            caps={"spend_caps_enabled": False, "enforcement_job": "projects/p/locations/l/jobs/j"},
+            caps={"spend_caps_enabled": False,
+                  "enforcement_job": "projects/test-proj-1/locations/us-central1/jobs/enforcer-job"},
         )
         app, gcp = build_test_app(cfg=cfg)
         # test-ai-project exceeds its cap (iam_op="create"); proj-b stays well under cap (iam_op="none").

@@ -765,8 +765,8 @@ def delete_group(ctx) -> dict:
 
     holder: dict = {"rule": None, "block": None, "had_susp": False}
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
-        ctx.store.mutate(GROUPS_DOC, drop)
-
+        # Delete group caps/blocks/suspensions and model rules BEFORE removing the group entry so a partial crash
+        # leaves a retryable group instead of orphaned policies that resurrect if the group ID is later recreated.
         def drop_caps(doc):
             gr = dict(doc.get("group_rules") or {})
             holder["rule"] = limits.decode_rule(gr.pop(gid, None))
@@ -788,6 +788,8 @@ def delete_group(ctx) -> dict:
             rdoc["group_rules"] = sec
             return rdoc
         ctx.store.mutate(user_model_rules.RULES_DOC, drop_rules)
+
+        ctx.store.mutate(GROUPS_DOC, drop)
         extra_projects = _record_projects(holder["block"], holder["rule"])
         enforcement = _reconcile(ctx, doc, {p: {gid} for p in members_before}, extra_projects=extra_projects,
                                  affected_people=members_before)

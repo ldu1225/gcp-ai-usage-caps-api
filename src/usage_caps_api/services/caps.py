@@ -35,6 +35,16 @@ POLICY_DOC = "policy"
 USER_CAPS_DOC = "user_caps"
 RUN_V2 = "https://run.googleapis.com/v2"
 _WRITE_LOCK = threading.Lock()
+_UNSET = object()
+MAX_EXTERNAL_CHANGE_PEOPLE = 100
+MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE = 50
+_CYCLE_WEBHOOK_EVENTS = frozenset((
+    "cap.threshold_reached",
+    "cap.exceeded",
+    "group.cap_threshold_reached",
+    "group.cap_exceeded",
+    "usage.unmetered_requests",
+))
 
 
 def utcnow() -> dt.datetime:
@@ -328,7 +338,8 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
         "enforcement_mode": policy.get("enforcement_mode") or "manual",
         "enforcement_backend": policy.get("enforcement_backend") or "iam_deny",
         "default_block_services": list(policy.get("default_block_services") or config.VALID_SERVICES),
-        "webhook_thresholds": list(policy.get("webhook_thresholds") or [80, 100]),
+        "webhook_thresholds": list([80, 100] if policy.get("webhook_thresholds") is None
+                                   else policy.get("webhook_thresholds")),
         "user_warning_thresholds": user_warning_thresholds(ctx, policy),
         "group_resolution": group_resolution(policy),
         "change_budget_min": int(policy.get("change_budget_min") or 10),
@@ -819,6 +830,7 @@ def _invalidate_caps_caches(ctx):
         ctx.app.cache.clear("deny_policy")
         ctx.app.cache.clear("usage")
         ctx.app.cache.clear("usage_facts_atoms")
+        ctx.app.cache.clear("preview")
     try:
         from . import usage_events
         usage_events.TRACKER.drop_snapshot()
@@ -907,15 +919,29 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
     determinate = sum(1 for u in counted if _is_determinate(u))
     gates: list[dict] = []
 
-    # G1: Deny policy readability & ownership at all attachment points
+    # G1: Deny policy readability, ownership, and coverage at all attachment points
+    incomplete_cov = bool(deny_meta.get("incomplete_coverage"))
+    omitted_projs = int(deny_meta.get("omitted_projects") or 0)
     g1_ok = True if backend == "notify_only" else bool(deny_readable)
-    gates.append({
-        "id": "G1_POLICY_READABLE",
-        "status": "pass" if g1_ok else "fail",
-        "detail": ("Notify-only mode: no IAM policy read or written." if backend == "notify_only" else
-                   ("Managed IAM Deny v2 policies read at %d attachment point(s)." % len(deny_meta.get("attachments") or [])
-                    if g1_ok else "Managed IAM Deny v2 policy could not be read or a foreign policy was detected.")),
-    })
+    if backend == "notify_only":
+        g1_status, g1_detail = "pass", "Notify-only mode: no IAM policy read or written."
+    elif not g1_ok:
+        g1_status, g1_detail = "fail", "Managed IAM Deny v2 policy could not be read or a foreign policy was detected."
+    elif incomplete_cov and omitted_projs > 0:
+        g1_status = "warn"
+        g1_detail = (
+            "Managed IAM Deny v2 policies read at %d attachment point(s), but %d managed project(s) are omitted "
+            "(limit %d project-level attachments without org-level IAM Deny)."
+            % (len(deny_meta.get("attachments") or []), omitted_projs, enforcers.MAX_PROJECT_DENY_ATTACHMENTS)
+        )
+    else:
+        g1_status = "pass"
+        g1_detail = "Managed IAM Deny v2 policies read at %d attachment point(s)." % len(deny_meta.get("attachments") or [])
+    g1_entry: dict = {"id": "G1_POLICY_READABLE", "status": g1_status, "detail": g1_detail}
+    if backend != "notify_only" and incomplete_cov:
+        g1_entry["incomplete_coverage"] = True
+        g1_entry["omitted_projects"] = omitted_projs
+    gates.append(g1_entry)
 
     # G2: Determinate population check
     g2_ok = population == 0 or determinate > 0
@@ -1536,8 +1562,8 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
 
 CAPS_STATUS_CACHE_TTL = 60.0
 # Documents the per-user status depends on (status cache key generations).
-_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps", enforcers.LEDGER_DOC, "deny_layout",
-                protection.PROTECTED_DOC)
+_STATUS_DOCS = ("user_caps", "policy", "groups", "project_caps", "cap_requests", enforcers.LEDGER_DOC,
+                "deny_layout", protection.PROTECTED_DOC)
 
 
 def _doc_generation(ctx, name: str):
@@ -2054,6 +2080,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         "plan": plan,
         "last_run": state.get("last_run"),
         "telemetry": usage_svc.usage_meta(usage_res),
+        "incomplete_coverage": deny_meta["incomplete_coverage"],
+        "omitted_projects": deny_meta["omitted_projects"],
     }
     stale_aps = sorted(set(getattr(deny_client, "stale_reads", None) or ()))
     if stale_aps:
@@ -2787,10 +2815,21 @@ def freeze_service_account_rules(ctx, *, hold=(), hold_projects=None, policy: di
                                        "reason": "another block decided until now"})
 
 
+def _raw_workforce_for_target(ctx, email: str) -> str | None:
+    if not identity.is_workforce_key(email):
+        return None
+    raw = str((ctx.path_params or {}).get("email") or "").strip()
+    uri = identity.principal_uri(raw) if raw else None
+    if uri and identity.workforce_has_mixed_case(uri) and identity.cleanup_key(uri) == email:
+        return uri
+    return None
+
+
 @sa_exposure.asks_first()
-def put_user_cap(ctx) -> dict:
+def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET) -> dict:
     """PUT /v1/caps/users/{email}: sets an individual spend cap or allow/block override."""
     email = direct_target(ctx)
+    raw_wif = _raw_workforce_for_target(ctx, email)
     body = ctx.body or {}
     rtype = str(body.get("type") or "limit").strip().lower()
     if rtype not in ("limit", "allow", "block"):
@@ -2834,8 +2873,27 @@ def put_user_cap(ctx) -> dict:
 
     def save(doc):
         rules = dict(doc.get("rules") or {})
-        prev["rule"] = limits.decode_rule(rules.get(email)) if isinstance(rules.get(email), dict) else None
-        rules[email] = limits.encode_rule(rule)
+        cur_raw = rules.get(email)
+        if expected_updated_at is not _UNSET:
+            cur_ua = cur_raw.get("updated_at") if isinstance(cur_raw, dict) else None
+            if cur_ua != expected_updated_at:
+                raise ApiError("conflict", "User cap rule for '%s' was modified concurrently; retry." % email,
+                               status=409)
+        if expected_fingerprint is not _UNSET:
+            cur_fp = hashlib.sha256(
+                json.dumps(cur_raw or {}, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            ).hexdigest()
+            if cur_fp != expected_fingerprint:
+                raise ApiError("conflict", "User cap rule for '%s' was modified concurrently; retry." % email,
+                               status=409)
+        prev["rule"] = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else None
+        encoded = limits.encode_rule(rule)
+        if identity.is_workforce_key(email):
+            prev_raw = cur_raw.get("raw_principal") if isinstance(cur_raw, dict) else None
+            keep_raw = raw_wif or (prev_raw if identity.workforce_has_mixed_case(prev_raw) else None)
+            if keep_raw:
+                encoded = dict(encoded, raw_principal=keep_raw)
+        rules[email] = encoded
         doc["rules"] = rules
         if rtype == "allow":
             _prune_applied_denies_in_doc(doc, people=(email,))
@@ -2959,7 +3017,8 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
                            group_restores: dict | None = None,
                            targets: dict | None = None,
                            service_changes: dict | None = None,
-                           defer_blocks=()) -> dict[str, dict[str, frozenset[str]]]:
+                           defer_blocks=(),
+                           extra_principals: dict | None = None) -> dict[str, dict[str, frozenset[str]]]:
     """Computes desired {attachment_point: {deny_principal_uri: frozenset(services)}} for IAM Deny v2.
 
     Global entries (projects=None) apply to every scope attachment point; project-scoped entries apply only to the
@@ -2975,7 +3034,23 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
     rules = {em: r for em, r in (state.get("rules") or {}).items() if isinstance(r, dict) and not _rule_expired(r, now)}
     blocks = {em: b for em, b in (state.get("blocks") or {}).items() if isinstance(b, dict) and not _rule_expired(b, now)}
     suspensions = state.get("suspensions") or {}
-    logged_principals = (usage_res.principals if usage_res is not None else {}) or {}
+    logged_principals: dict[str, str] = {}
+    for pkey, uri in (deny_state.principals_by_person() if hasattr(deny_state, "principals_by_person") else {}).items():
+        preferred = identity.prefer_workforce_uri(logged_principals.get(pkey), uri, person=pkey)
+        if preferred:
+            logged_principals[pkey] = preferred
+    for bucket_name in ("blocks", "rules", "suspensions", "_user_rules"):
+        for pkey, rec in (state.get(bucket_name) or {}).items():
+            if isinstance(rec, dict) and rec.get("raw_principal") and identity.is_workforce_key(pkey):
+                preferred = identity.prefer_workforce_uri(logged_principals.get(pkey), rec["raw_principal"], person=pkey)
+                if preferred:
+                    logged_principals[pkey] = preferred
+    for src_map in ((usage_res.principals if usage_res is not None else None), extra_principals):
+        for pkey, uri in (src_map or {}).items():
+            if identity.is_workforce_key(pkey):
+                preferred = identity.prefer_workforce_uri(logged_principals.get(pkey), uri, person=pkey)
+                if preferred:
+                    logged_principals[pkey] = preferred
     suspend_projects = suspend_projects or {}
     restore_projects = restore_projects or {}
     group_restores = group_restores or {}
@@ -3149,6 +3224,7 @@ def _trigger_enforcer_job(ctx) -> dict | None:
 def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) -> dict:
     """POST /v1/users/{email}/block {services?: [...], projects?: [...], reason?: str, until?: rfc3339}"""
     email = direct_target(ctx)
+    raw_wif = _raw_workforce_for_target(ctx, email)
     body = ctx.body or {}
     policy = effective_policy(ctx)
     services = _validate_services(body.get("services"), default=policy.get("default_block_services"))
@@ -3179,10 +3255,16 @@ def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) ->
         def save(doc):
             blocks = dict(doc.get("blocks") or {})
             prev_blk = blocks.get(email)
-            blocks[email] = blk
+            new_blk = dict(blk)
+            if identity.is_workforce_key(email):
+                prev_raw = prev_blk.get("raw_principal") if isinstance(prev_blk, dict) else None
+                keep_raw = raw_wif or (prev_raw if identity.workforce_has_mixed_case(prev_raw) else None)
+                if keep_raw:
+                    new_blk["raw_principal"] = keep_raw
+            blocks[email] = new_blk
             doc["blocks"] = blocks
             if isinstance(prev_blk, dict):
-                _prune_narrowed_block_in_doc(doc, email, prev_blk, blk)
+                _prune_narrowed_block_in_doc(doc, email, prev_blk, new_blk)
             return doc
 
         doc = ctx.store.mutate(USER_CAPS_DOC, save)
@@ -3419,9 +3501,11 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     status = "blocked" if (remaining_holder["any"] or group_left) else "active"
     lifted_entries = any(it.get("remove") and it.get("status") in ("applied", "pending")
                          for it in ((enforcement or {}).get("items") or []) if isinstance(it, dict))
-    changed = bool(remaining_holder["had"] or lifted_entries)
+    noop_empty_services = (target_services is not None and len(target_services) == 0)
+    changed = False if noop_empty_services else bool(remaining_holder["had"] or lifted_entries)
+    unblocked_svcs_out = list(target_services) if target_services is not None else list(config.VALID_SERVICES)
     audit.write_audit(ctx, "user.unblocked", target=email,
-                      details={"unblocked_services": target_services or list(config.VALID_SERVICES),
+                      details={"unblocked_services": unblocked_svcs_out,
                                "unblocked_projects": target_projects or "all",
                                "remaining_services": remaining_holder["services"],
                                "remaining_projects": remaining_holder["projects"],
@@ -3429,7 +3513,7 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     if changed:
         # Unblocking someone who is not blocked changes nothing: no duplicate user.unblocked notification (WS3-11).
         webhooks.dispatch_event(ctx, "user.unblocked", {
-            "email": email, "unblocked_services": target_services or list(config.VALID_SERVICES),
+            "email": email, "unblocked_services": unblocked_svcs_out,
             "unblocked_projects": target_projects or "all",
             "remaining_services": remaining_holder["services"], "remaining_projects": remaining_holder["projects"],
             "reason": reason, "trigger": "manual", "actor": ctx.caller.id,
@@ -3824,13 +3908,18 @@ def _prune_applied_denies_in_doc(doc: dict, *, people=(), restore_projects: dict
     by_person = cur.get("by_person")
     if not isinstance(by_person, dict) or not by_person:
         return False
+    if target_services is not None:
+        drop_svcs: set[str] | None = set(target_services)
+        if not drop_svcs:
+            return False
+    else:
+        drop_svcs = None
     changed = False
     new_by_person = copy.deepcopy(by_person)
-    drop_svcs = set(target_services or ())
     for person in (people or ()):
         if person not in new_by_person:
             continue
-        if drop_svcs:
+        if drop_svcs is not None:
             ap_map = new_by_person[person]
             if isinstance(ap_map, dict):
                 for ap in list(ap_map):
@@ -3854,7 +3943,7 @@ def _prune_applied_denies_in_doc(doc: dict, *, people=(), restore_projects: dict
         for ap in list(ap_map):
             pid = enforcers.attachment_project(ap)
             if pid is None or pid in drop_p:
-                if drop_svcs:
+                if drop_svcs is not None:
                     rem = [s for s in (ap_map.get(ap) or ()) if s not in drop_svcs]
                     if rem != list(ap_map.get(ap) or ()):
                         changed = True
@@ -3902,7 +3991,7 @@ def _prune_applied_denies(ctx, *, people=(), restore_projects: dict | None = Non
     if getattr(ctx, "simulation", False):
         return
     try:
-        snap, _ = ctx.store.load(USER_CAPS_DOC)
+        snap, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
     except Exception:  # pylint: disable=broad-except
         return
     if not isinstance(snap, dict) or not snap.get("applied_denies"):
@@ -3957,6 +4046,38 @@ def _update_applied_denies_after_direct(ctx, state_doc: dict, deny_state: enforc
     drop_if_unsettled = (set(affected_people or ()) | set(lifts or ()) | set((restore_projects or {}).keys())
                          | set((group_restores or {}).keys()) | touched_people)
 
+    # Map each person to the group IDs that supplied a block/block-rule in the expanded snapshot so pruning inside
+    # `_mut(doc)` checks live `doc` (preserving concurrently added user blocks/rules) while still honoring active
+    # group blocks/rules without reading `groups.json` inside the mutation callback.
+    group_block_sources: dict[str, set[str]] = {}
+    for p, rec in (state_doc.get("blocks") or {}).items():
+        if isinstance(rec, dict) and not _rule_expired(rec, now):
+            gids = limits.source_groups(rec.get("source"))
+            if gids:
+                group_block_sources.setdefault(p, set()).update(gids)
+    for p, rec in (state_doc.get("rules") or {}).items():
+        if isinstance(rec, dict) and rec.get("type") == "block" and not _rule_expired(rec, now):
+            gids = limits.source_groups(rec.get("source"))
+            if gids:
+                group_block_sources.setdefault(p, set()).update(gids)
+
+    def _has_live_denial(live_doc: dict, person: str) -> bool:
+        if _has_stored_denial_record(_state_from_doc(live_doc), person, now):
+            return True
+        gids = group_block_sources.get(person)
+        if not gids:
+            return False
+        g_blocks = live_doc.get("group_blocks") or {}
+        g_rules = live_doc.get("group_rules") or {}
+        for gid in gids:
+            gb = g_blocks.get(gid)
+            if isinstance(gb, dict) and not _rule_expired(gb, now):
+                return True
+            gr = limits.decode_rule(g_rules.get(gid))
+            if isinstance(gr, dict) and gr.get("type") == "block" and not _rule_expired(gr, now):
+                return True
+        return False
+
     def _mut(doc):
         prev = doc.get("applied_denies")
         same_cfg = isinstance(prev, dict) and prev.get("policy_id") == cur_pid and prev.get("deny_attachment") == cur_att
@@ -3981,13 +4102,13 @@ def _update_applied_denies_after_direct(ctx, state_doc: dict, deny_state: enforc
                 by_person.pop(person, None)
         else:
             for person, want_aps in wanted.items():
-                if person in excluded or not _has_stored_denial_record(state_doc, person, now):
+                if person in excluded or not _has_live_denial(doc, person):
                     continue
                 for ap, want_svcs in want_aps.items():
                     if ap in settled_aps and (person, ap) not in held_pairs and want_svcs:
                         by_person.setdefault(person, {})[ap] = sorted(want_svcs)
         for person in list(by_person):
-            if not _has_stored_denial_record(state_doc, person, now) or not by_person[person]:
+            if not _has_live_denial(doc, person) or not by_person[person]:
                 by_person.pop(person, None)
         if by_person or same_cfg:
             doc["applied_denies"] = {
@@ -4134,6 +4255,17 @@ def _next_applied_denies(doc: dict, ctx, state: dict, per_ap: dict, apply_res: d
     return {"policy_id": cur_pid, "deny_attachment": cur_att, "at": iso(now), "by_person": next_map}
 
 
+def _apply_people_cap(entry: dict, people: list[str], *, limit: int = MAX_EXTERNAL_CHANGE_PEOPLE,
+                      min_total: int = 0, already_truncated: bool = False) -> dict:
+    total = max(len(people), int(min_total or 0))
+    truncated = bool(already_truncated or total > limit)
+    entry["people"] = people[:limit]
+    if truncated:
+        entry["people_count"] = total
+        entry["people_truncated"] = True
+    return entry
+
+
 def _active_external_by_ap(raw: dict | None, now: dt.datetime) -> dict[str, dict]:
     if not isinstance(raw, dict):
         return {}
@@ -4151,9 +4283,10 @@ def _active_external_by_ap(raw: dict | None, now: dt.datetime) -> dict[str, dict
             entry = {
                 "first_seen_at": first_s,
                 "last_seen_at": rec["last_seen_at"],
-                "people": people,
                 "notify_seq": int(rec.get("notify_seq") or 0),
             }
+            _apply_people_cap(entry, people, min_total=int(rec.get("people_count") or 0),
+                              already_truncated=bool(rec.get("people_truncated")))
             if isinstance(rec.get("notified_at"), str) and timeutil.parse_rfc3339(rec.get("notified_at")):
                 entry["notified_at"] = rec["notified_at"]
             out[ap] = entry
@@ -4164,7 +4297,9 @@ def _active_external_by_ap(raw: dict | None, now: dt.datetime) -> dict[str, dict
         people = sorted({str(p) for p in (raw.get("people") or ()) if isinstance(p, str) and p})
         for ap in (raw.get("attachments") or ()):
             if isinstance(ap, str) and ap:
-                out[ap] = {"first_seen_at": first_s, "last_seen_at": raw["last_seen_at"], "people": people}
+                out[ap] = _apply_people_cap({"first_seen_at": first_s, "last_seen_at": raw["last_seen_at"]},
+                                            people, min_total=int(raw.get("people_count") or 0),
+                                            already_truncated=bool(raw.get("people_truncated")))
     return out
 
 
@@ -4177,17 +4312,18 @@ def active_external_deny_changes(doc: dict | None, *, now: dt.datetime | None = 
     if not by_ap:
         return None
     people = sorted({p for rec in by_ap.values() for p in (rec.get("people") or ())})
+    any_trunc = any(bool(rec.get("people_truncated")) for rec in by_ap.values())
+    min_total = max((int(rec.get("people_count") or len(rec.get("people") or ())) for rec in by_ap.values()), default=0)
     atts = sorted(by_ap)
     first_seen = min((rec["first_seen_at"] for rec in by_ap.values()),
                      key=lambda s: timeutil.parse_rfc3339(s) or now)
     last_seen = max((rec["last_seen_at"] for rec in by_ap.values()),
                     key=lambda s: timeutil.parse_rfc3339(s) or now)
-    return {
-        "people": people,
+    return _apply_people_cap({
         "attachments": atts,
         "first_seen_at": first_seen,
         "last_seen_at": last_seen,
-    }
+    }, people, min_total=min_total, already_truncated=any_trunc)
 
 
 def _record_external_deny_changes_in_doc(doc: dict, ctx, det_by_ap: dict[str, set[str]], *,
@@ -4211,7 +4347,10 @@ def _record_external_deny_changes_in_doc(doc: dict, ctx, det_by_ap: dict[str, se
     for ap, people_set in sorted(det_by_ap.items()):
         prev_rec = by_ap.get(ap)
         ap_first = prev_rec["first_seen_at"] if prev_rec else now_s
-        merged_people = sorted(set((prev_rec or {}).get("people") or ()) | set(people_set))
+        prev_people = set((prev_rec or {}).get("people") or ())
+        merged_people = sorted(prev_people | set(people_set))
+        prev_total = int((prev_rec or {}).get("people_count") or len(prev_people))
+        prev_trunc = bool((prev_rec or {}).get("people_truncated"))
         prev_notified_s = (prev_rec or {}).get("notified_at")
         prev_notified_dt = timeutil.parse_rfc3339(prev_notified_s) if prev_notified_s else None
         notify_seq = int((prev_rec or {}).get("notify_seq") or 0)
@@ -4220,19 +4359,22 @@ def _record_external_deny_changes_in_doc(doc: dict, ctx, det_by_ap: dict[str, se
         entry = {
             "first_seen_at": ap_first,
             "last_seen_at": now_s,
-            "people": merged_people,
             "notify_seq": notify_seq,
         }
+        _apply_people_cap(entry, merged_people, min_total=max(prev_total, len(people_set)),
+                          already_truncated=prev_trunc)
         if prev_notified_s:
             entry["notified_at"] = prev_notified_s
         by_ap[ap] = entry
         if should_notify:
+            sorted_det = sorted(people_set)
             dedupe_key = "%s|%s|%d" % (ap, ap_first, notify_seq)
             to_notify.append((ap, dedupe_key, {
                 "attachment": ap,
                 "policy_id": pid,
-                "people": sorted(people_set),
-                "count": len(people_set),
+                "people": sorted_det[:MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE],
+                "count": len(sorted_det),
+                "people_truncated": len(sorted_det) > MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE,
                 "first_seen_at": ap_first,
                 "last_seen_at": now_s,
                 "remediation": (
@@ -4247,12 +4389,11 @@ def _record_external_deny_changes_in_doc(doc: dict, ctx, det_by_ap: dict[str, se
     run_atts = sorted(det_by_ap)
     run_first = min((by_ap[ap]["first_seen_at"] for ap in run_atts),
                     key=lambda s: timeutil.parse_rfc3339(s) or now)
-    run_obj = {
-        "people": run_people,
+    run_obj = _apply_people_cap({
         "attachments": run_atts,
         "first_seen_at": run_first,
         "last_seen_at": now_s,
-    }
+    }, run_people)
     return run_obj, to_notify
 
 
@@ -4478,9 +4619,11 @@ def _restores_of(plan: dict) -> dict:
                          for em, t in (plan.get("targets") or {}).items()})
 
 
-def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start: str, currency: str) -> None:
-    """`cap.threshold_reached` / `cap.exceeded` for limits evaluated check by check: one event per scope, service and
-    threshold, naming what happens at the limit."""
+def _collect_check_threshold_events(email: str, checks, *, thresholds, period_start: str,
+                                    currency: str) -> list[tuple[str, str, dict]]:
+    out: list[tuple[str, str, dict]] = []
+    if not thresholds:
+        return out
     groups_: dict[tuple, list] = {}
     for c in checks:
         if c.ratio is not None and not c.source.startswith("pool:"):
@@ -4488,15 +4631,39 @@ def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start
     for (scope, service), items in groups_.items():
         pct = max(c.ratio for c in items) * 100.0
         usage_view = {"cost_cap": "estimated_cost", "token_cap": "total_tokens", "request_cap": "requests"}
+        project = None if scope == limits.ALL else scope
         for thr in thresholds:
             if pct >= thr:
-                webhooks.notify_threshold_once(
-                    ctx, email=email, period_start=period_start, threshold_pct=thr, utilization_pct=pct,
-                    usage={usage_view[c.dimension]: c.value for c in items},
-                    limit=dict({c.dimension: c.limit for c in items}, currency=currency),
-                    project=None if scope == limits.ALL else scope, service=service,
-                    on_limit=limits.strongest(c.action for c in items if thr < 100 or c.over),
-                    principal_type=identity.principal_type(email))
+                dkey = webhooks.threshold_dedupe_key(email, period_start, thr, project=project, service=service)
+                ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                on_lim = limits.strongest(c.action for c in items if thr < 100 or c.over)
+                payload = {
+                    "email": email,
+                    "period_start": period_start,
+                    "threshold_pct": int(thr),
+                    "utilization_pct": round(pct, 2),
+                    "scope": "project" if project else "total",
+                    "project": project,
+                    "usage": {usage_view[c.dimension]: c.value for c in items},
+                    "limit": dict({c.dimension: c.limit for c in items}, currency=currency),
+                    "principal_type": identity.principal_type(email),
+                }
+                if service:
+                    payload["service"] = service
+                if on_lim:
+                    payload["on_limit"] = on_lim
+                out.append((dkey, ev_name, payload))
+    return out
+
+
+def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start: str, currency: str) -> None:
+    """`cap.threshold_reached` / `cap.exceeded` for limits evaluated check by check: one event per scope, service and
+    threshold, naming what happens at the limit."""
+    events = _collect_check_threshold_events(email, checks, thresholds=thresholds,
+                                             period_start=period_start, currency=currency)
+    if events:
+        webhooks.dispatch_batch_once(ctx, events,
+                                     active_period_starts={period_start} if period_start and period_start != "all" else None)
 
 
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
@@ -4508,400 +4675,461 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
     `restore_only=True` (immediate reconcile after an admin relaxed / removed a cap) applies only the restores of the
     plan; new suspensions / blocks are left to the scheduled cycle."""
     now = utcnow()
-    if not dry_run:
-        prepare_cycle(ctx, now)
-    with _WRITE_LOCK:
-        payload, internal = evaluate_cycle(ctx, now=now, deny_client=deny_client, restore_only=restore_only)
-        policy = internal["policy"]
-        win = internal["window"]
-        plan = payload["plan"]
-        gates = payload["gates"]
-        backend = policy.get("enforcement_backend") or "iam_deny"
-        if backend == "iam_deny" and not dry_run:
-            _arm_notify_only_release(ctx)
-
-        # 1. Threshold webhooks (80%, 100%, ...) — evaluated even in manual mode!
-        thresholds = sorted(int(t) for t in (policy.get("webhook_thresholds") or [80, 100]))
-        if not dry_run:
-            for gid, pool in sorted((internal.get("group_pools") or {}).items()):
-                pct = pool.get("utilization_pct")
-                for thr in thresholds:
-                    if pct is not None and pct >= thr:
-                        webhooks.notify_once(
-                            ctx, "%s|%s|%d" % (gid, win["start_iso"] or "all", thr),
-                            "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                            {"group": gid, "threshold_pct": thr, "utilization_pct": pct, "usage": pool["usage"],
-                             "limit": pool["limit"], "over_projects": pool["over_projects"],
-                             "member_count": pool["member_count"], "period_start": win["start_iso"]})
-            for u in payload["users"]:
-                if u.get("amount_incomplete") and u.get("on_limit"):
-                    webhooks.notify_once(
-                        ctx, "%s|%s" % (u["email"], win["start_iso"] or "all"), "usage.unmetered_requests",
-                        {"email": u["email"], "principal_type": u["principal_type"], "period_start": win["start_iso"],
-                         "unmetered_requests": u["unmetered_requests"], "usage": u["usage"]})
-                if (u.get("rule") or {}).get("type") == "allow":
-                    continue
-                if u.get("_checks") is not None:
-                    notify_check_thresholds(ctx, u["email"], u["_checks"], thresholds=thresholds,
-                                            period_start=win["start_iso"] or "all",
-                                            currency=internal["pricing"].currency)
-                    continue
-                pct = u.get("utilization_pct") if u.get("cap_scope", "total") == "total" else None
-                if pct is not None and u.get("limit", {}).get("applies") != "per_project":
-                    total_pct = None
-                    lim = u.get("limit") or {}
-                    usage_v = u.get("usage") or {}
-                    ratios = []
-                    if lim.get("cost_cap") and usage_v.get("estimated_cost") is not None:
-                        ratios.append(usage_v["estimated_cost"] / lim["cost_cap"] * 100.0)
-                    if lim.get("token_cap"):
-                        ratios.append(usage_v.get("total_tokens", 0) / lim["token_cap"] * 100.0)
-                    if lim.get("request_cap"):
-                        ratios.append(usage_v.get("requests", 0) / lim["request_cap"] * 100.0)
-                    total_pct = max(ratios) if ratios else None
-                    for thr in thresholds:
-                        if total_pct is not None and total_pct >= thr:
-                            webhooks.notify_threshold_once(
-                                ctx, email=u["email"], period_start=win["start_iso"] or "all",
-                                threshold_pct=thr, utilization_pct=total_pct, usage=u["usage"], limit=u["limit"],
-                            )
-                for prow in u.get("projects") or []:
-                    ppct = prow.get("utilization_pct")
-                    if ppct is None or not prow.get("limit"):
-                        continue
-                    for thr in thresholds:
-                        if ppct >= thr:
-                            webhooks.notify_threshold_once(
-                                ctx, email=u["email"], period_start=win["start_iso"] or "all",
-                                threshold_pct=thr, utilization_pct=ppct, usage=prow["usage"], limit=prow["limit"],
-                                project=prow["project"],
-                            )
-
-        # 2. If dry_run, aborted by safety gates, or notify_only: change nothing (except pending break-glass restores).
-        changes = []
-        if backend == "notify_only" and not dry_run and not plan["aborted"]:
-            nres = _notify_only_release(ctx, policy, deny_client=deny_client,
-                                        use_job=bool(use_job_if_configured and deny_client is None
-                                                     and (ctx.config.get("caps") or {}).get("enforcement_job")))
-            if nres is not None:
-                return dict({"object": "enforcement_run", "trigger": trigger, "mode": "apply", "backend": backend,
-                             "enforcement_mode": policy.get("enforcement_mode"), "gates": gates, "plan": plan},
-                            **nres)
-        # Explicit lifts queued by unblock / project unblock / group lifts (iam_deny with an enforcer job). They are
-        # applied even when telemetry is unhealthy (G3) or a gate aborted additions: lifting is never gated.
-        bg_all, bg_proj, bg_groups, bg_extra = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
-                                                else ([], {}, {}, []))
-        delegate = bool(use_job_if_configured and deny_client is None
-                        and (ctx.config.get("caps") or {}).get("enforcement_job"))
-        if (bg_all or bg_proj or bg_groups or bg_extra) and plan["aborted"] and backend == "iam_deny" and not dry_run:
-            if delegate:
-                job_res = _trigger_enforcer_job(ctx)
-                if job_res:
-                    return {
-                        "object": "enforcement_run", "trigger": trigger, "mode": "apply",
-                        "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
-                        "executed": True, "result": "job_started", "job": job_res,
-                        "gates": gates, "plan": plan, "changes": [],
-                    }
-            bg_proj_list = list({p for ps in bg_proj.values() for p in ps} | set(bg_extra))
-            bg_deny = enforcers.extend_state(ctx, internal["deny_state"],
-                                             [enforcers.project_attachment(p) for p in bg_proj_list
-                                              if enforcers.project_attachment(p)], client=deny_client)
-            if bg_deny.readable:
-                per_ap = _desired_by_attachment(ctx, policy, internal["state"], bg_deny, restores=bg_all,
-                                                restore_projects=bg_proj, group_restores=bg_groups)
-                apply_res = enforcers.apply(ctx, bg_deny, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
-                ok_bg = not apply_res["violations"] and all(
-                    it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"])
-                if ok_bg:
-                    _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
-                    _prune_applied_denies(ctx, people=set(bg_all) | set((bg_groups or {}).keys()),
-                                          restore_projects=bg_proj)
-                _invalidate_caps_caches(ctx)
-                return {
-                    "object": "enforcement_run", "trigger": trigger, "mode": "apply",
-                    "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
-                    "executed": bool(apply_res.get("applied")), "result": "breakglass_restored" if ok_bg else "failed",
-                    "gates": gates, "plan": plan, "changes": apply_res.get("items") or [],
-                }
-        if dry_run or plan["aborted"] or backend == "notify_only":
-            result = "dry_run" if dry_run else ("aborted" if plan["aborted"] else "notify_only")
-            return {
-                "object": "enforcement_run",
-                "trigger": trigger,
-                "mode": "dry_run" if dry_run else "apply",
-                "backend": backend,
-                "enforcement_mode": policy.get("enforcement_mode"),
-                "executed": False,
-                "result": result,
-                "gates": gates,
-                "plan": plan,
-                "changes": changes,
-            }
-
-        # 3. Delegate to Cloud Run Enforcer Job when requested (API service -> privileged job SA)
-        if use_job_if_configured and deny_client is None and (ctx.config.get("caps") or {}).get("enforcement_job"):
-            job_res = _trigger_enforcer_job(ctx)
-            if job_res:
-                _invalidate_caps_caches(ctx)
-                if not job_res.get("coalesced"):
-                    audit.write_audit(ctx, "caps.enforce.job_triggered", target=job_res["job"],
-                                      details={"trigger": trigger, "execution": job_res.get("execution")})
-                return {
-                    "object": "enforcement_run",
-                    "trigger": trigger,
-                    "mode": "apply",
-                    "backend": backend,
-                    "enforcement_mode": policy.get("enforcement_mode"),
-                    "executed": True,
-                    "result": "job_started",
-                    "job": job_res,
-                    "gates": gates,
-                    "plan": plan,
-                    "changes": [],
-                }
-
-        # 4. Direct IAM Deny v2 apply
-        deny_state = internal["deny_state"]
-        scoped = {p for ps in (plan.get("suspend_projects") or {}).values() for p in ps}
-        scoped |= {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
-        scoped |= {p for t in (plan.get("targets") or {}).values() for p in t["denied"] if p != limits.ALL}
-        ext_client = deny_client or internal.get("deny_client")
-        deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
-                                                              if enforcers.project_attachment(p)], client=ext_client)
-        if not deny_state.readable:
-            g1_msg = "Scoped IAM Deny v2 policy could not be read or a foreign policy was detected."
+    # Delegate to Cloud Run Enforcer Job immediately BEFORE prepare_cycle/evaluate_cycle/webhooks so the API service
+    # does not burn IAM read quota twice, race on webhooks, or abort on API-SA 429s before starting the Job.
+    if (not dry_run and use_job_if_configured and deny_client is None
+            and (ctx.config.get("caps") or {}).get("enforcement_job")):
+        job_res = _trigger_enforcer_job(ctx)
+        if job_res:
+            policy = effective_policy(ctx)
+            _invalidate_caps_caches(ctx)
+            if not job_res.get("coalesced"):
+                audit.write_audit(ctx, "caps.enforce.job_triggered", target=job_res["job"],
+                                  details={"trigger": trigger, "execution": job_res.get("execution")})
             return {
                 "object": "enforcement_run",
                 "trigger": trigger,
                 "mode": "apply",
-                "backend": backend,
+                "backend": policy.get("enforcement_backend") or "iam_deny",
                 "enforcement_mode": policy.get("enforcement_mode"),
-                "executed": False,
-                "result": "aborted",
-                "gates": [dict(g, status="fail", detail=g1_msg) if g.get("id") == "G1_POLICY_READABLE" else g
-                          for g in gates],
-                "plan": dict(plan, aborted=True, abort_reason="G1_POLICY_READABLE: " + g1_msg),
-                "changes": changes,
+                "executed": True,
+                "result": "job_started",
+                "job": job_res,
+                "gates": [],
+                "plan": {},
+                "changes": [],
             }
-        targets = _after_lifts(plan.get("targets") or {}, bg_all, bg_proj, ctx.all_projects)
-        deferred_blocks = (set(plan.get("deferred") or ()) | set(plan.get("capacity_held") or ())
-                           | set(plan.get("surge_held") or ()))
-        per_ap = _desired_by_attachment(
-            ctx, policy, internal["state"], deny_state,
-            usage_res=internal["usage"],
-            add_suspensions=plan["suspend"],
-            suspend_projects=plan.get("suspend_projects"),
-            add_blocks=plan["block"],
-            restores=list(plan["restore"]) + [e for e in bg_all if e not in set(plan["restore"])],
-            restore_projects=bg_proj,
-            group_restores=bg_groups,
-            targets=targets,
-            service_changes=plan.get("service_changes"),
-            defer_blocks=deferred_blocks,
-        )
-        stale_aps = set(internal.get("stale_deny_reads") or ()) | set(getattr(ext_client, "stale_reads", None) or ())
-        det_layout = internal.get("layout") or _layout_for(ctx, enforcers.attachment_points(ctx))
-        det_by_ap: dict[str, set[str]] = {}
-        if not restore_only:
-            cur_caps_doc, _ = ctx.store.load(USER_CAPS_DOC)
-            det_by_ap = _detect_external_deny_changes(
-                ctx, cur_caps_doc, internal["state"], deny_state, per_ap,
-                stale_aps=stale_aps, layout=det_layout, deferred_blocks=deferred_blocks,
-                plan=plan, bg_all=bg_all, bg_proj=bg_proj, bg_groups=bg_groups,
-                recreated=internal.get("recreated_people") or (), now=now,
-            )
-            if det_by_ap:
-                det_people_n = len({p for ps in det_by_ap.values() for p in ps})
-                det_aps_s = sorted(det_by_ap)
-                ctx.warn(
-                    "enforcement", "deny_policy_changed_outside",
-                    "Managed IAM Deny policy was changed outside this hub: %d previously applied denial(s) missing "
-                    "on %s. One project must belong to one hub (exclude it from one of them) or each hub must use "
-                    "a different DENY_POLICY_ID." % (det_people_n, ", ".join(det_aps_s)),
-                )
-        apply_res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=ext_client, per_attachment=per_ap)
-        stale_aps |= set(getattr(ext_client, "stale_reads", None) or ())
-        ok_apply = not apply_res["violations"] and all(
-            it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"]
-        )
-        if ok_apply and (bg_all or bg_proj or bg_groups or bg_extra):
-            _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
-            for em in bg_all:
-                if em not in set(plan["restore"]):
-                    changes.append({"email": em, "action": "breakglass_restore", "status": "applied"})
-        unresolvable = _report_unresolvable(ctx, apply_res, trigger=trigger)
-        # Service accounts left out at the last moment (protected meanwhile, or the protected list is unreadable) get
-        # no suspension record either: nothing was denied, and the next run plans them again.
-        withheld = {identity.cleanup_key(p) for p in apply_res.get("withheld") or ()}
-        unresolvable_set = set(unresolvable) | withheld
-        action_status = "applied" if ok_apply else "failed"
-        for action, emails in (("suspend", plan["suspend"]), ("block", plan["block"]), ("restore", plan["restore"])):
-            for em in emails:
-                st = ("withheld" if (ok_apply and action != "restore" and em in withheld) else
-                      "principal_not_found" if (ok_apply and action != "restore" and em in unresolvable_set)
-                      else action_status)
-                changes.append({"email": em, "action": action, "status": st})
+    if not dry_run:
+        prepare_cycle(ctx, now)
+    # Never hold `_WRITE_LOCK` for dry_run=True or across network I/O / 429 sleeps; GCS CAS + the enforcer lease
+    # coordinate concurrent mutations without stalling unrelated direct API writes on this container.
+    payload, internal = evaluate_cycle(ctx, now=now, deny_client=deny_client, restore_only=restore_only)
+    policy = internal["policy"]
+    win = internal["window"]
+    plan = payload["plan"]
+    gates = payload["gates"]
+    backend = policy.get("enforcement_backend") or "iam_deny"
+    incomplete_cov = bool(payload.get("incomplete_coverage"))
+    omitted_projs = int(payload.get("omitted_projects") or 0)
+    if backend == "iam_deny" and not dry_run:
+        _arm_notify_only_release(ctx)
 
-        for action, emails in (("extend_services", plan.get("extend")), ("reduce_services", plan.get("narrow"))):
-            changes += [{"email": em, "action": action, "status": action_status} for em in emails or ()
-                        if em not in withheld]
-
-        # 5. Persist suspension records & run summary
-        users_by_email = {u["email"]: u for u in payload["users"]}
-        run_summary = {
-            "at": iso(now),
-            "trigger": trigger,
-            "actor": ctx.caller.id,
-            "mode": "apply",
-            "result": "success" if ok_apply else "failed",
-            "suspended": len(plan["suspend"]) if ok_apply else 0,
-            "blocked": len(plan["block"]) if ok_apply else 0,
-            "restored": len(plan["restore"]) if ok_apply else 0,
-            "review": len(plan["review"]),
-            "extended": len(plan.get("extend") or ()) if ok_apply else 0,
-            "reduced": len(plan.get("narrow") or ()) if ok_apply else 0,
-            "failed": 0 if ok_apply else len(changes),
-            "version": __version__,
-        }
-        if withheld:
-            run_summary["withheld"] = len(withheld)
-        if unresolvable:
-            run_summary["unresolvable"] = len(unresolvable)
-            run_summary["unresolvable_principals"] = unresolvable
-
-        ext_holder: dict = {"summary": None, "notify": []}
-
-        def persist(doc):
-            ext_holder["summary"] = None
-            ext_holder["notify"] = []
-            susps = dict(doc.get("suspensions") or {})
-            if ok_apply:
-                blocks = dict(doc.get("blocks") or {})
-                for em in plan["restore"]:
-                    blk = blocks.get(em)
-                    if isinstance(blk, dict) and _rule_expired(blk, now):
-                        blocks.pop(em, None)
-                doc["blocks"] = blocks
-                for em in plan["suspend"]:
-                    if em in unresolvable_set or em in targets:
-                        continue  # IAM could not resolve the principal: no deny entry -> no suspension record
-                    u = users_by_email.get(em) or {}
-                    new_projects = (plan.get("suspend_projects") or {}).get(em)
-                    prev = susps.get(em) if isinstance(susps.get(em), dict) else None
-                    if new_projects is not None and prev is not None and prev.get("projects") is not None:
-                        new_projects = sorted(set(prev["projects"]) | set(new_projects))
-                    elif new_projects is not None and prev is not None and prev.get("projects") is None:
-                        new_projects = None
-                    susps[em] = {
-                        "email": em,
-                        "since": (prev or {}).get("since") or iso(now),
-                        "until": win["next_reset_iso"],
-                        "trigger": "auto",
-                        "projects": new_projects,
-                        "reasons": list(u.get("over_cap_reasons") or []),
-                        "usage": u.get("usage") or {},
-                        "services": u.get("_suspend_services") or [],
-                    }
-                for em, change in (plan.get("service_changes") or {}).items():
-                    if isinstance(susps.get(em), dict):
-                        have = set((users_by_email.get(em) or {}).get("_suspend_services") or ())
-                        susps[em] = dict(susps[em], services=sorted(have)) if not restore_only else susps[em]
-                for em, target in targets.items():
-                    held = limits.from_public(target["suspended"])
-                    if not held:
-                        susps.pop(em, None)
-                        continue
-                    if em in unresolvable_set:
-                        continue
-                    u = users_by_email.get(em) or {}
-                    prev = susps.get(em) if isinstance(susps.get(em), dict) else None
-                    susps[em] = {
-                        "email": em, "since": (prev or {}).get("since") or iso(now), "until": win["next_reset_iso"],
-                        "trigger": "auto", "projects": limits.scope_projects(held), "holds": limits.to_public(held),
-                        "reasons": list(u.get("over_cap_reasons") or []) or list((prev or {}).get("reasons") or []),
-                        "usage": u.get("usage") or {},
-                    }
-                for em in plan["restore"]:
-                    susps.pop(em, None)
-            doc["suspensions"] = susps
-            doc["applied_denies"] = _next_applied_denies(
-                doc, ctx, internal["state"], per_ap, apply_res,
-                deny_state=deny_state, stale_aps=stale_aps, excluded_people=unresolvable_set,
-                ok_apply=ok_apply, restore_only=restore_only, plan=plan,
-                bg_all=bg_all, bg_proj=bg_proj, bg_groups=bg_groups, now=now,
-            )
-            ext_summary, ext_notify = _record_external_deny_changes_in_doc(
-                doc, ctx, det_by_ap, now=now,
-            )
-            summary_for_doc = dict(run_summary)
-            if ext_summary is not None:
-                summary_for_doc["external_deny_changes"] = ext_summary
-                ext_holder["summary"] = ext_summary
-                ext_holder["notify"] = ext_notify
-            doc["last_run"] = summary_for_doc
-            return doc
-
-        ctx.store.mutate(USER_CAPS_DOC, persist)
-        ext_changes = ext_holder["summary"]
-        if ext_changes is not None:
-            run_summary["external_deny_changes"] = ext_changes
-        _invalidate_caps_caches(ctx)
-        if ok_apply and plan["block"]:
-            post = _lift_blocks_removed_during_run(ctx, policy, plan["block"], deny_client=deny_client)
-            if post is not None:
-                changes.append({"action": "post_apply_lift", "emails": post["lifted"],
-                                "status": "applied" if post.get("applied") else "failed"})
-
-        # 6. Audit & outbound webhooks
-        has_changes = bool(plan["suspend"] or plan["block"] or plan["restore"] or plan.get("extend")
-                           or plan.get("narrow") or bg_all or not ok_apply or ext_changes)
-        if not (skip_noop_audit and not has_changes):
-            audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)
-        notified_aps: list[str] = []
-        for ap, dedupe_key, payload_ev in ext_holder["notify"]:
-            if webhooks.notify_once(ctx, dedupe_key, "enforcement.external_change", payload_ev):
-                notified_aps.append(ap)
-        if notified_aps:
-            _mark_external_notified(ctx, notified_aps, iso(now))
-        if ok_apply:
-            def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
-            for em in plan["suspend"]:
-                if em in unresolvable_set:
+    # 1. Threshold webhooks (80%, 100%, ...) — evaluated even in manual mode! Batched into at most one claim +
+    #    one finalize mutation (and 0 mutations + 0 payload allocations when 0 webhooks subscribe).
+    raw_thresholds = policy.get("webhook_thresholds")
+    thresholds = sorted(int(t) for t in ([80, 100] if raw_thresholds is None else raw_thresholds))
+    if not dry_run and webhooks.has_subscribers(ctx, _CYCLE_WEBHOOK_EVENTS):
+        period_s = win["start_iso"] or "all"
+        pending_events: list[tuple[str, str, dict]] = []
+        for gid, pool in sorted((internal.get("group_pools") or {}).items()):
+            pct = pool.get("utilization_pct")
+            for thr in thresholds:
+                if pct is not None and pct >= thr:
+                    ev_name = "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached"
+                    pending_events.append((
+                        "%s|%s|%s|%d" % (ev_name, gid, period_s, thr),
+                        ev_name,
+                        {"group": gid, "threshold_pct": thr, "utilization_pct": pct, "usage": pool["usage"],
+                         "limit": pool["limit"], "over_projects": pool["over_projects"],
+                         "member_count": pool["member_count"], "period_start": win["start_iso"]},
+                    ))
+        for u in payload["users"]:
+            if u.get("amount_incomplete") and u.get("on_limit"):
+                ev_name = "usage.unmetered_requests"
+                pending_events.append((
+                    "%s|%s|%s" % (ev_name, u["email"], period_s),
+                    ev_name,
+                    {"email": u["email"], "principal_type": u["principal_type"], "period_start": win["start_iso"],
+                     "unmetered_requests": u["unmetered_requests"], "usage": u["usage"]},
+                ))
+            if (u.get("rule") or {}).get("type") == "allow" or not thresholds:
+                continue
+            if u.get("_checks") is not None:
+                pending_events.extend(_collect_check_threshold_events(
+                    u["email"], u["_checks"], thresholds=thresholds,
+                    period_start=period_s, currency=internal["pricing"].currency))
+                continue
+            pct = u.get("utilization_pct") if u.get("cap_scope", "total") == "total" else None
+            if pct is not None and u.get("limit", {}).get("applies") != "per_project":
+                lim = u.get("limit") or {}
+                usage_v = u.get("usage") or {}
+                ratios = []
+                if lim.get("cost_cap") and usage_v.get("estimated_cost") is not None:
+                    ratios.append(usage_v["estimated_cost"] / lim["cost_cap"] * 100.0)
+                if lim.get("token_cap"):
+                    ratios.append(usage_v.get("total_tokens", 0) / lim["token_cap"] * 100.0)
+                if lim.get("request_cap"):
+                    ratios.append(usage_v.get("requests", 0) / lim["request_cap"] * 100.0)
+                total_pct = max(ratios) if ratios else None
+                for thr in thresholds:
+                    if total_pct is not None and total_pct >= thr:
+                        ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                        pending_events.append((
+                            webhooks.threshold_dedupe_key(u["email"], period_s, thr),
+                            ev_name,
+                            {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                             "utilization_pct": round(total_pct, 2), "scope": "total", "project": None,
+                             "usage": u["usage"], "limit": u["limit"]},
+                        ))
+            for prow in u.get("projects") or []:
+                ppct = prow.get("utilization_pct")
+                if ppct is None or not prow.get("limit"):
                     continue
-                denied = limits.from_public((targets.get(em) or {}).get("denied"))
-                webhooks.dispatch_event(ctx, "user.blocked", {
-                    "email": em, "trigger": "auto_cap",
-                    "services": sorted(set().union(*denied.values())) if denied else def_svcs,
-                    "projects": (plan.get("suspend_projects") or {}).get(em) or "all",
-                    "until": win["next_reset_iso"],
-                    "reasons": (users_by_email.get(em) or {}).get("over_cap_reasons") or [],
-                })
-            for em in plan["restore"]:
-                reason = _service_account_release(users_by_email.get(em) or {})
-                if reason:
-                    audit.write_audit(ctx, "service_account.released", target=em, details=reason)
-                webhooks.dispatch_event(ctx, "user.unblocked", dict(
-                    {"email": em, "trigger": "service_account_policy" if reason else "auto_reset"}, **(reason or {})))
+                for thr in thresholds:
+                    if ppct >= thr:
+                        ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                        pending_events.append((
+                            webhooks.threshold_dedupe_key(u["email"], period_s, thr, project=prow["project"]),
+                            ev_name,
+                            {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                             "utilization_pct": round(ppct, 2), "scope": "project", "project": prow["project"],
+                             "usage": prow["usage"], "limit": prow["limit"]},
+                        ))
+        if pending_events:
+            webhooks.dispatch_batch_once(
+                ctx, pending_events,
+                active_period_starts={win["start_iso"]} if win.get("start_iso") else None,
+            )
 
-        out_res = {
+    extra_principals = (
+        internal["metering"].extra.principals
+        if internal.get("metering") is not None and internal["metering"].extra is not None
+        else None
+    )
+
+    # 2. If dry_run, aborted by safety gates, or notify_only: change nothing (except pending break-glass restores).
+    changes = []
+    if backend == "notify_only" and not dry_run and not plan["aborted"]:
+        nres = _notify_only_release(ctx, policy, deny_client=deny_client,
+                                    use_job=bool(use_job_if_configured and deny_client is None
+                                                 and (ctx.config.get("caps") or {}).get("enforcement_job")))
+        if nres is not None:
+            return dict({"object": "enforcement_run", "trigger": trigger, "mode": "apply", "backend": backend,
+                         "enforcement_mode": policy.get("enforcement_mode"), "gates": gates, "plan": plan,
+                         "incomplete_coverage": incomplete_cov, "omitted_projects": omitted_projs},
+                        **nres)
+    # Explicit lifts queued by unblock / project unblock / group lifts (iam_deny with an enforcer job). They are
+    # applied even when telemetry is unhealthy (G3) or a gate aborted additions: lifting is never gated.
+    bg_all, bg_proj, bg_groups, bg_extra = (_pending_breakglass(ctx) if (backend == "iam_deny" and not dry_run)
+                                            else ([], {}, {}, []))
+    if (bg_all or bg_proj or bg_groups or bg_extra) and plan["aborted"] and backend == "iam_deny" and not dry_run:
+        bg_proj_list = list({p for ps in bg_proj.values() for p in ps} | set(bg_extra))
+        bg_deny = enforcers.extend_state(ctx, internal["deny_state"],
+                                         [enforcers.project_attachment(p) for p in bg_proj_list
+                                          if enforcers.project_attachment(p)], client=deny_client)
+        if bg_deny.readable:
+            per_ap = _desired_by_attachment(ctx, policy, internal["state"], bg_deny,
+                                            usage_res=internal["usage"], restores=bg_all,
+                                            restore_projects=bg_proj, group_restores=bg_groups,
+                                            extra_principals=extra_principals)
+            apply_res = enforcers.apply(ctx, bg_deny, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
+            ok_bg = not apply_res["violations"] and all(
+                it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"])
+            if ok_bg:
+                _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
+                _prune_applied_denies(ctx, people=set(bg_all) | set((bg_groups or {}).keys()),
+                                      restore_projects=bg_proj)
+            _invalidate_caps_caches(ctx)
+            return {
+                "object": "enforcement_run", "trigger": trigger, "mode": "apply",
+                "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
+                "executed": bool(apply_res.get("applied")), "result": "breakglass_restored" if ok_bg else "failed",
+                "gates": gates, "plan": plan, "changes": apply_res.get("items") or [],
+                "incomplete_coverage": incomplete_cov, "omitted_projects": omitted_projs,
+            }
+    if dry_run or plan["aborted"] or backend == "notify_only":
+        result = "dry_run" if dry_run else ("aborted" if plan["aborted"] else "notify_only")
+        return {
+            "object": "enforcement_run",
+            "trigger": trigger,
+            "mode": "dry_run" if dry_run else "apply",
+            "backend": backend,
+            "enforcement_mode": policy.get("enforcement_mode"),
+            "executed": False,
+            "result": result,
+            "gates": gates,
+            "plan": plan,
+            "changes": changes,
+            "incomplete_coverage": incomplete_cov,
+            "omitted_projects": omitted_projs,
+        }
+
+    # 3. Direct IAM Deny v2 apply
+    deny_state = internal["deny_state"]
+    scoped = {p for ps in (plan.get("suspend_projects") or {}).values() for p in ps}
+    scoped |= {p for ps in bg_proj.values() for p in ps} | set(bg_extra)
+    scoped |= {p for t in (plan.get("targets") or {}).values() for p in t["denied"] if p != limits.ALL}
+    ext_client = deny_client or internal.get("deny_client")
+    deny_state = enforcers.extend_state(ctx, deny_state, [enforcers.project_attachment(p) for p in scoped
+                                                          if enforcers.project_attachment(p)], client=ext_client)
+    if not deny_state.readable:
+        g1_msg = "Scoped IAM Deny v2 policy could not be read or a foreign policy was detected."
+        return {
             "object": "enforcement_run",
             "trigger": trigger,
             "mode": "apply",
             "backend": backend,
             "enforcement_mode": policy.get("enforcement_mode"),
-            "executed": True,
-            "result": run_summary["result"],
-            "gates": gates,
-            "plan": plan,
+            "executed": False,
+            "result": "aborted",
+            "gates": [dict(g, status="fail", detail=g1_msg) if g.get("id") == "G1_POLICY_READABLE" else g
+                      for g in gates],
+            "plan": dict(plan, aborted=True, abort_reason="G1_POLICY_READABLE: " + g1_msg),
             "changes": changes,
-            "deny_apply": apply_res,
+            "incomplete_coverage": incomplete_cov,
+            "omitted_projects": omitted_projs,
         }
-        if ext_changes is not None:
-            out_res["external_deny_changes"] = ext_changes
-            if ctx.warnings:
-                out_res["warnings"] = list(ctx.warnings)
-        return out_res
+    targets = _after_lifts(plan.get("targets") or {}, bg_all, bg_proj, ctx.all_projects)
+    deferred_blocks = (set(plan.get("deferred") or ()) | set(plan.get("capacity_held") or ())
+                       | set(plan.get("surge_held") or ()))
+    per_ap = _desired_by_attachment(
+        ctx, policy, internal["state"], deny_state,
+        usage_res=internal["usage"],
+        add_suspensions=plan["suspend"],
+        suspend_projects=plan.get("suspend_projects"),
+        add_blocks=plan["block"],
+        restores=list(plan["restore"]) + [e for e in bg_all if e not in set(plan["restore"])],
+        restore_projects=bg_proj,
+        group_restores=bg_groups,
+        targets=targets,
+        service_changes=plan.get("service_changes"),
+        defer_blocks=deferred_blocks,
+        extra_principals=extra_principals,
+    )
+    stale_aps = set(internal.get("stale_deny_reads") or ()) | set(getattr(ext_client, "stale_reads", None) or ())
+    det_layout = internal.get("layout") or _layout_for(ctx, enforcers.attachment_points(ctx))
+    det_by_ap: dict[str, set[str]] = {}
+    if not restore_only:
+        cur_caps_doc, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
+        det_by_ap = _detect_external_deny_changes(
+            ctx, cur_caps_doc, internal["state"], deny_state, per_ap,
+            stale_aps=stale_aps, layout=det_layout, deferred_blocks=deferred_blocks,
+            plan=plan, bg_all=bg_all, bg_proj=bg_proj, bg_groups=bg_groups,
+            recreated=internal.get("recreated_people") or (), now=now,
+        )
+        if det_by_ap:
+            det_people_n = len({p for ps in det_by_ap.values() for p in ps})
+            det_aps_s = sorted(det_by_ap)
+            ctx.warn(
+                "enforcement", "deny_policy_changed_outside",
+                "Managed IAM Deny policy was changed outside this hub: %d previously applied denial(s) missing "
+                "on %s. One project must belong to one hub (exclude it from one of them) or each hub must use "
+                "a different DENY_POLICY_ID." % (det_people_n, ", ".join(det_aps_s)),
+            )
+    apply_res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=ext_client, per_attachment=per_ap)
+    stale_aps |= set(getattr(ext_client, "stale_reads", None) or ())
+    ok_apply = not apply_res["violations"] and all(
+        it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"]
+    )
+    if ok_apply and (bg_all or bg_proj or bg_groups or bg_extra):
+        _clear_breakglass(ctx, bg_all, bg_proj, bg_groups, bg_extra)
+        for em in bg_all:
+            if em not in set(plan["restore"]):
+                changes.append({"email": em, "action": "breakglass_restore", "status": "applied"})
+    unresolvable = _report_unresolvable(ctx, apply_res, trigger=trigger)
+    # Service accounts left out at the last moment (protected meanwhile, or the protected list is unreadable) get
+    # no suspension record either: nothing was denied, and the next run plans them again.
+    withheld = {identity.cleanup_key(p) for p in apply_res.get("withheld") or ()}
+    unresolvable_set = set(unresolvable) | withheld
+    action_status = "applied" if ok_apply else "failed"
+    for action, emails in (("suspend", plan["suspend"]), ("block", plan["block"]), ("restore", plan["restore"])):
+        for em in emails:
+            st = ("withheld" if (ok_apply and action != "restore" and em in withheld) else
+                  "principal_not_found" if (ok_apply and action != "restore" and em in unresolvable_set)
+                  else action_status)
+            changes.append({"email": em, "action": action, "status": st})
+
+    for action, emails in (("extend_services", plan.get("extend")), ("reduce_services", plan.get("narrow"))):
+        changes += [{"email": em, "action": action, "status": action_status} for em in emails or ()
+                    if em not in withheld]
+
+    # 4. Persist suspension records & run summary
+    users_by_email = {u["email"]: u for u in payload["users"]}
+    known_wif_uris: dict[str, str] = {}
+    for p_map in (
+        deny_state.principals_by_person() if hasattr(deny_state, "principals_by_person") else {},
+        internal["usage"].principals if internal.get("usage") is not None else {},
+        extra_principals or {},
+    ):
+        for pkey, uri in p_map.items():
+            if identity.is_workforce_key(pkey) and identity.workforce_has_mixed_case(uri):
+                known_wif_uris.setdefault(pkey, identity.principal_uri(uri) or uri)
+    for ap_map in per_ap.values():
+        for uri in ap_map:
+            pkey = identity.person_key(uri)
+            if pkey and identity.is_workforce_key(pkey) and identity.workforce_has_mixed_case(uri):
+                known_wif_uris.setdefault(pkey, uri)
+
+    def _with_raw_wif(em: str, rec: dict, prev: dict | None) -> dict:
+        if identity.is_workforce_key(em):
+            raw_u = known_wif_uris.get(em) or ((prev or {}).get("raw_principal") if isinstance(prev, dict) else None)
+            if raw_u and identity.workforce_has_mixed_case(raw_u):
+                rec["raw_principal"] = raw_u
+        return rec
+
+    run_summary = {
+        "at": iso(now),
+        "trigger": trigger,
+        "actor": ctx.caller.id,
+        "mode": "apply",
+        "result": "success" if ok_apply else "failed",
+        "suspended": len(plan["suspend"]) if ok_apply else 0,
+        "blocked": len(plan["block"]) if ok_apply else 0,
+        "restored": len(plan["restore"]) if ok_apply else 0,
+        "review": len(plan["review"]),
+        "extended": len(plan.get("extend") or ()) if ok_apply else 0,
+        "reduced": len(plan.get("narrow") or ()) if ok_apply else 0,
+        "failed": 0 if ok_apply else len(changes),
+        "incomplete_coverage": incomplete_cov,
+        "omitted_projects": omitted_projs,
+        "version": __version__,
+    }
+    if withheld:
+        run_summary["withheld"] = len(withheld)
+    if unresolvable:
+        run_summary["unresolvable"] = len(unresolvable)
+        run_summary["unresolvable_principals"] = unresolvable
+
+    ext_holder: dict = {"summary": None, "notify": []}
+
+    def persist(doc):
+        ext_holder["summary"] = None
+        ext_holder["notify"] = []
+        susps = dict(doc.get("suspensions") or {})
+        if ok_apply:
+            blocks = dict(doc.get("blocks") or {})
+            for em in plan["restore"]:
+                blk = blocks.get(em)
+                if isinstance(blk, dict) and _rule_expired(blk, now):
+                    blocks.pop(em, None)
+            doc["blocks"] = blocks
+            for em in plan["suspend"]:
+                if em in unresolvable_set or em in targets:
+                    continue  # IAM could not resolve the principal: no deny entry -> no suspension record
+                u = users_by_email.get(em) or {}
+                new_projects = (plan.get("suspend_projects") or {}).get(em)
+                prev = susps.get(em) if isinstance(susps.get(em), dict) else None
+                if new_projects is not None and prev is not None and prev.get("projects") is not None:
+                    new_projects = sorted(set(prev["projects"]) | set(new_projects))
+                elif new_projects is not None and prev is not None and prev.get("projects") is None:
+                    new_projects = None
+                susps[em] = _with_raw_wif(em, {
+                    "email": em,
+                    "since": (prev or {}).get("since") or iso(now),
+                    "until": win["next_reset_iso"],
+                    "trigger": "auto",
+                    "projects": new_projects,
+                    "reasons": list(u.get("over_cap_reasons") or []),
+                    "usage": u.get("usage") or {},
+                    "services": u.get("_suspend_services") or [],
+                }, prev)
+            for em, change in (plan.get("service_changes") or {}).items():
+                if isinstance(susps.get(em), dict):
+                    have = set((users_by_email.get(em) or {}).get("_suspend_services") or ())
+                    susps[em] = dict(susps[em], services=sorted(have)) if not restore_only else susps[em]
+            for em, target in targets.items():
+                held = limits.from_public(target["suspended"])
+                if not held:
+                    susps.pop(em, None)
+                    continue
+                if em in unresolvable_set:
+                    continue
+                u = users_by_email.get(em) or {}
+                prev = susps.get(em) if isinstance(susps.get(em), dict) else None
+                susps[em] = _with_raw_wif(em, {
+                    "email": em, "since": (prev or {}).get("since") or iso(now), "until": win["next_reset_iso"],
+                    "trigger": "auto", "projects": limits.scope_projects(held), "holds": limits.to_public(held),
+                    "reasons": list(u.get("over_cap_reasons") or []) or list((prev or {}).get("reasons") or []),
+                    "usage": u.get("usage") or {},
+                }, prev)
+            for em in plan["restore"]:
+                susps.pop(em, None)
+        doc["suspensions"] = susps
+        doc["applied_denies"] = _next_applied_denies(
+            doc, ctx, internal["state"], per_ap, apply_res,
+            deny_state=deny_state, stale_aps=stale_aps, excluded_people=unresolvable_set,
+            ok_apply=ok_apply, restore_only=restore_only, plan=plan,
+            bg_all=bg_all, bg_proj=bg_proj, bg_groups=bg_groups, now=now,
+        )
+        ext_summary, ext_notify = _record_external_deny_changes_in_doc(
+            doc, ctx, det_by_ap, now=now,
+        )
+        summary_for_doc = dict(run_summary)
+        if ext_summary is not None:
+            summary_for_doc["external_deny_changes"] = ext_summary
+            ext_holder["summary"] = ext_summary
+            ext_holder["notify"] = ext_notify
+        doc["last_run"] = summary_for_doc
+        return doc
+
+    ctx.store.mutate(USER_CAPS_DOC, persist)
+    ext_changes = ext_holder["summary"]
+    if ext_changes is not None:
+        run_summary["external_deny_changes"] = ext_changes
+    _invalidate_caps_caches(ctx)
+    if ok_apply and plan["block"]:
+        post = _lift_blocks_removed_during_run(ctx, policy, plan["block"], deny_client=deny_client)
+        if post is not None:
+            changes.append({"action": "post_apply_lift", "emails": post["lifted"],
+                            "status": "applied" if post.get("applied") else "failed"})
+
+    # 5. Audit & outbound webhooks
+    has_changes = bool(plan["suspend"] or plan["block"] or plan["restore"] or plan.get("extend")
+                       or plan.get("narrow") or bg_all or not ok_apply or ext_changes)
+    if not (skip_noop_audit and not has_changes):
+        audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)
+    notified_aps: list[str] = []
+    if ext_holder["notify"]:
+        ext_batch = [
+            ("enforcement.external_change|%s" % dedupe_key, "enforcement.external_change", payload_ev)
+            for _ap, dedupe_key, payload_ev in ext_holder["notify"]
+        ]
+        ext_done = webhooks.dispatch_batch_once(ctx, ext_batch)
+        for ap, dedupe_key, _payload_ev in ext_holder["notify"]:
+            if ext_done.get("enforcement.external_change|%s" % dedupe_key):
+                notified_aps.append(ap)
+    if notified_aps:
+        _mark_external_notified(ctx, notified_aps, iso(now))
+    if ok_apply:
+        def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+        for em in plan["suspend"]:
+            if em in unresolvable_set:
+                continue
+            denied = limits.from_public((targets.get(em) or {}).get("denied"))
+            webhooks.dispatch_event(ctx, "user.blocked", {
+                "email": em, "trigger": "auto_cap",
+                "services": sorted(set().union(*denied.values())) if denied else def_svcs,
+                "projects": (plan.get("suspend_projects") or {}).get(em) or "all",
+                "until": win["next_reset_iso"],
+                "reasons": (users_by_email.get(em) or {}).get("over_cap_reasons") or [],
+            })
+        for em in plan["restore"]:
+            reason = _service_account_release(users_by_email.get(em) or {})
+            if reason:
+                audit.write_audit(ctx, "service_account.released", target=em, details=reason)
+            webhooks.dispatch_event(ctx, "user.unblocked", dict(
+                {"email": em, "trigger": "service_account_policy" if reason else "auto_reset"}, **(reason or {})))
+
+    out_res = {
+        "object": "enforcement_run",
+        "trigger": trigger,
+        "mode": "apply",
+        "backend": backend,
+        "enforcement_mode": policy.get("enforcement_mode"),
+        "executed": True,
+        "result": run_summary["result"],
+        "gates": gates,
+        "plan": plan,
+        "changes": changes,
+        "deny_apply": apply_res,
+        "incomplete_coverage": incomplete_cov,
+        "omitted_projects": omitted_projs,
+    }
+    if ext_changes is not None:
+        out_res["external_deny_changes"] = ext_changes
+        if ctx.warnings:
+            out_res["warnings"] = list(ctx.warnings)
+    return out_res
 
 
 def enforce_handler(ctx) -> dict:

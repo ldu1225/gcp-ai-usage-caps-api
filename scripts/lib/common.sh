@@ -211,8 +211,18 @@ init_defaults() {
   CURRENT_SERVICE_ENV=""
   CURRENT_SERVICE_SECRETS=""
   CURRENT_SERVICE_KMS_KEY=""
+  CURRENT_SERVICE_SA=""
   CURRENT_SERVICE_ENV_LOADED=0
   SERVICE_SETTINGS_INHERITED=0
+  PUBLIC_BASE_URL_EXPLICIT=0
+  [[ -n "${PUBLIC_BASE_URL:-}" ]] && PUBLIC_BASE_URL_EXPLICIT=1
+  PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
+  API_SA_ID_EXPLICIT=0
+  [[ -n "${API_SA_ID:-}" ]] && API_SA_ID_EXPLICIT=1
+  API_SA_ID="${API_SA_ID:-ai-usage-caps-api}"
+  ENFORCER_SA_ID_EXPLICIT=0
+  [[ -n "${ENFORCER_SA_ID:-}" ]] && ENFORCER_SA_ID_EXPLICIT=1
+  ENFORCER_SA_ID="${ENFORCER_SA_ID:-ai-usage-caps-enforcer}"
   EXTRA_ENV_PAIRS=()
 }
 
@@ -429,6 +439,7 @@ finalize_args() {
   [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "1" ]] && ENABLE_VERTEX_INFERENCE_LOGGING="true"
   [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "0" ]] && ENABLE_VERTEX_INFERENCE_LOGGING="false"
   case "$CAP_SCOPE" in ""|total|per_project) ;; *) die "--cap-scope / CAP_SCOPE must be total or per_project" ;; esac
+  case "$MODEL_VIOLATION_ACTION" in notify|block_service) ;; *) die "--model-violation-action / MODEL_VIOLATION_ACTION must be notify or block_service" ;; esac
   case "$MODEL_VIOLATION_BLOCK_SCOPE" in ""|project|all) ;; *) die "--model-violation-block-scope must be project or all" ;; esac
   case "$PROVISIONED_THROUGHPUT_COST" in ""|on_demand|zero) ;; *) die "PROVISIONED_THROUGHPUT_COST must be on_demand or zero" ;; esac
   [[ -z "$WORKSPACE_TIMEZONE" || "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] \
@@ -508,8 +519,12 @@ finalize_args() {
   else
     AUDIT_PROJECT=""
   fi
-  API_SA_ID="ai-usage-caps-api"
-  ENFORCER_SA_ID="ai-usage-caps-enforcer"
+  API_SA_ID="${API_SA_ID:-ai-usage-caps-api}"
+  ENFORCER_SA_ID="${ENFORCER_SA_ID:-ai-usage-caps-enforcer}"
+  [[ "$API_SA_ID" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ ]] \
+    || die "API_SA_ID must be 6-30 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit"
+  [[ "$ENFORCER_SA_ID" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ ]] \
+    || die "ENFORCER_SA_ID must be 6-30 lowercase letters, digits or hyphens, starting with a letter and ending with a letter or digit"
   API_SA="${API_SA_ID}@$(sa_domain "$HUB")"
   ENFORCER_SA="${ENFORCER_SA_ID}@$(sa_domain "$HUB")"
   AI_SINK="${SERVICE_NAME}-ai-logs"
@@ -651,6 +666,7 @@ load_current_service_env() {
   CURRENT_SERVICE_ENV=""
   CURRENT_SERVICE_SECRETS=""
   CURRENT_SERVICE_KMS_KEY=""
+  CURRENT_SERVICE_SA=""
   local raw line kind rest
   raw="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" \
       --region="$REGION" --format=json </dev/null 2>/dev/null | python3 -c '
@@ -664,6 +680,9 @@ ann = (tpl.get("metadata") or {}).get("annotations") or {}
 kms = ann.get("run.googleapis.com/encryption-key")
 if isinstance(kms, str) and kms and "\n" not in kms and "\r" not in kms:
     print("KMS:" + kms)
+sa = (tpl.get("spec") or {}).get("serviceAccountName")
+if isinstance(sa, str) and sa and "\n" not in sa and "\r" not in sa:
+    print("SA:" + sa)
 containers = (tpl.get("spec") or {}).get("containers") or []
 for env in (containers[0].get("env") or []) if containers else []:
     if not isinstance(env, dict):
@@ -690,6 +709,7 @@ for env in (containers[0].get("env") or []) if containers else []:
       ENV) CURRENT_SERVICE_ENV="${CURRENT_SERVICE_ENV:+${CURRENT_SERVICE_ENV}$'\n'}${rest}" ;;
       SEC) CURRENT_SERVICE_SECRETS="${CURRENT_SERVICE_SECRETS:+${CURRENT_SERVICE_SECRETS}$'\n'}${rest}" ;;
       KMS) CURRENT_SERVICE_KMS_KEY="$rest" ;;
+      SA) CURRENT_SERVICE_SA="$rest" ;;
     esac
   done <<<"$raw"
   return 0
@@ -826,7 +846,7 @@ warn_logging_usage_source() {
 inherit_service_settings() {
   SERVICE_SETTINGS_INHERITED=1
   EXTRA_ENV_PAIRS=()
-  [[ -n "$CURRENT_SERVICE_ENV" || -n "${CURRENT_SERVICE_KMS_KEY:-}" ]] || return 0
+  [[ -n "$CURRENT_SERVICE_ENV" || -n "${CURRENT_SERVICE_KMS_KEY:-}" || -n "${CURRENT_SERVICE_SA:-}" ]] || return 0
   local v var kept=()
   v="$(current_service_env SCOPE_TYPE)"
   if [[ "$SCOPE_TYPE_EXPLICIT" != "1" && ( "$v" == "folder" || "$v" == "organization" ) ]]; then
@@ -891,6 +911,38 @@ inherit_service_settings() {
     if [[ -n "$v" ]] && v="$(_norm_bool "$v" 2>/dev/null)"; then
       SCAN_ALL_PROJECTS="$v"
       [[ "$v" != "true" ]] && kept+=("SCAN_ALL_PROJECTS=${v}")
+    fi
+  fi
+  if [[ "${PUBLIC_BASE_URL_EXPLICIT:-0}" != "1" && -z "${PUBLIC_BASE_URL:-}" ]]; then
+    v="$(current_service_env PUBLIC_BASE_URL)"
+    if _is_inheritable_env "$v" && [[ "$v" =~ ^https://[^[:space:]]+(,https://[^[:space:]]+)*$ ]]; then
+      PUBLIC_BASE_URL="$v"
+      kept+=("PUBLIC_BASE_URL=${v}")
+    fi
+  fi
+  local _hub_sa_dom _sa_local
+  _hub_sa_dom="$(sa_domain "$HUB")"
+  if [[ "${API_SA_ID_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env RUNTIME_SERVICE_ACCOUNT)"
+    [[ -n "$v" ]] || v="${CURRENT_SERVICE_SA:-}"
+    if [[ "$v" == *"@${_hub_sa_dom}" ]]; then
+      _sa_local="${v%@*}"
+      if [[ "$_sa_local" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ && "$_sa_local" != "$API_SA_ID" ]]; then
+        API_SA_ID="$_sa_local"
+        API_SA="$v"
+        kept+=("API_SA_ID=${API_SA_ID}")
+      fi
+    fi
+  fi
+  if [[ "${ENFORCER_SA_ID_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env ENFORCER_SERVICE_ACCOUNT)"
+    if [[ "$v" == *"@${_hub_sa_dom}" ]]; then
+      _sa_local="${v%@*}"
+      if [[ "$_sa_local" =~ ^[a-z][-a-z0-9]{4,28}[a-z0-9]$ && "$_sa_local" != "$ENFORCER_SA_ID" ]]; then
+        ENFORCER_SA_ID="$_sa_local"
+        ENFORCER_SA="$v"
+        kept+=("ENFORCER_SA_ID=${ENFORCER_SA_ID}")
+      fi
     fi
   fi
   if [[ "${REALTIME_EXPLICIT:-0}" != "1" ]]; then
@@ -994,6 +1046,7 @@ inherit_service_settings() {
   if [[ ${#kept[@]} -gt 0 ]]; then
     log "keeping the settings of the running service ${SERVICE_NAME} (flags on this run win):"
     for v in "${kept[@]}"; do info "  ${v}"; done
+    guide_caps_context
   fi
   return 0
 }
@@ -1007,6 +1060,9 @@ PREFLIGHT_KEYS_RE='^PREFLIGHT_[A-Z_]+$'
 load_preflight_env() {
   local file="$1" key val
   [[ -f "$file" ]] || return 0
+  if [[ "${CAPS_API_PREFLIGHT_OWNER_PID:-}" == "$$" && -n "${CAPS_API_PREFLIGHT_OWNED:-}" && -f "${CAPS_API_PREFLIGHT_OWNED:-}" ]]; then
+    guide_add_cleanup '[[ "${CAPS_API_PREFLIGHT_OWNER_PID:-}" == "$$" ]] && rm -f "${CAPS_API_PREFLIGHT_OWNED:-}"'
+  fi
   while IFS='=' read -r key val; do
     [[ "$key" =~ $PREFLIGHT_KEYS_RE ]] || continue
     val="$(printf '%s' "$val" | tr -cd 'A-Za-z0-9_.:/,@=+-')"
@@ -1022,7 +1078,7 @@ preflight_args() {
   local p_backend="${ENFORCEMENT_BACKEND:-iam_deny}" p_deny_att="${DENY_ATTACHMENT:-projects}"
   local p_usage_source="${USAGE_SOURCE:-auto}"
   local p_kms="${KMS_KEY:-}" p_audit="${AUDIT_PROJECT:-}" p_ds_mode="${DATASET_MODE:-central}"
-  local p_dataset="${DATASET:-}" p_ds_loc="${DATASET_LOCATION:-}"
+  local p_dataset="${DATASET:-}" p_ds_loc="${DATASET_LOCATION:-}" p_realtime="${REALTIME:-1}"
   local d_ov="${DENY_OVERFLOW:-}" d_tkey="${DENY_OVERFLOW_TAG_KEY:-}" qce="${QUOTA_CONTACT_EMAIL:-}"
   # When called before inherit_service_settings (e.g. install.sh --preflight-only or standalone preflight_args),
   # read the running service at most once so preflight evaluates the effective deployment settings without
@@ -1094,6 +1150,14 @@ preflight_args() {
       [[ -z "$d_ov" ]] && d_ov="$(current_service_env DENY_OVERFLOW)"
       [[ -z "$d_tkey" ]] && d_tkey="$(current_service_env DENY_OVERFLOW_TAG_KEY)"
       [[ -z "$qce" ]] && qce="$(current_service_env QUOTA_CONTACT_EMAIL)"
+      if [[ "${REALTIME_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env REALTIME)"
+        if [[ -n "$_pv" ]] && _pv="$(_norm_bool "$_pv" 2>/dev/null)"; then
+          [[ "$_pv" == "false" ]] && p_realtime="0"
+        elif [[ -n "$(current_service_env PROJECT_ID)" && -z "$(current_service_env USAGE_EVENTS_TOPIC)" ]]; then
+          p_realtime="0"
+        fi
+      fi
     fi
   fi
   local -a args=(--project "$HUB" --quota-project "$HUB" --region "$REGION" --dataset "$p_dataset"
@@ -1115,6 +1179,7 @@ preflight_args() {
   # The preflight must judge the SAME install: billingbudgets.googleapis.com and the billing-account grant are only
   # part of it with --spend-caps (otherwise the report claimed "handled automatically" for an API never enabled).
   [[ "${SPEND_CAPS:-false}" == "true" ]] && args+=(--spend-caps)
+  [[ "$p_realtime" == "0" ]] && args+=(--no-realtime)
   [[ "${BILLING_ACCOUNT:-}" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]] && args+=(--billing-account "$BILLING_ACCOUNT")
   [[ "$qce" =~ ^[^[:space:]\|\'\"]+@[^[:space:]\|\'\"]+$ ]] && args+=(--quota-contact-email "$qce")
   args+=(--runtime-sa "$API_SA" --enforcer-sa "$ENFORCER_SA")
@@ -1143,14 +1208,26 @@ run_preflight() {
   fi
   check_local_env preflight
   log "0. Environment readiness preflight (환경 사전 점검) - nothing is created before it passes"
-  env_file="$(mktemp "${TMPDIR:-/tmp}/caps-preflight.XXXXXX")"
+  if guide__on; then
+    env_file="$(mktemp "${INSTALL_GUIDE_STATE}/caps-preflight.XXXXXX")"
+    chmod 600 "$env_file" 2>/dev/null || true
+  else
+    env_file="$(mktemp "${TMPDIR:-/tmp}/caps-preflight.XXXXXX")"
+    chmod 600 "$env_file" 2>/dev/null || true
+    export CAPS_API_PREFLIGHT_OWNED="$env_file"
+    export CAPS_API_PREFLIGHT_OWNER_PID="$$"
+    guide_add_cleanup '[[ "${CAPS_API_PREFLIGHT_OWNER_PID:-}" == "$$" ]] && rm -f "${CAPS_API_PREFLIGHT_OWNED:-}"'
+    if [[ -z "$(trap -p EXIT 2>/dev/null || true)" ]]; then
+      trap '[[ "${CAPS_API_PREFLIGHT_OWNER_PID:-}" == "$$" ]] && rm -f "${CAPS_API_PREFLIGHT_OWNED:-}"' EXIT
+    fi
+  fi
   local -a json_args=()
   if guide__on; then
     # The full report (JSON) feeds the install report: blockers with owner and exact fix, adaptations, warnings.
     json_args=(--json-output "${INSTALL_GUIDE_STATE}/preflight-$$.json")
   fi
   PYTHONPATH="${ROOT_DIR}/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m usage_caps_api.preflight "${args[@]}" \
-    --install-mode --no-strict --env-file "$env_file" ${json_args[@]+"${json_args[@]}"} || rc=$?
+    --client token --install-mode --no-strict --env-file "$env_file" ${json_args[@]+"${json_args[@]}"} || rc=$?
   [[ ${#json_args[@]} -eq 0 || ! -s "${json_args[1]}" ]] || guide__emit pfjson "${json_args[1]}"
   load_preflight_env "$env_file"
   export CAPS_API_PREFLIGHT_ENV="$env_file"
@@ -1820,10 +1897,20 @@ vertex_logging_cost_note() {
 # _csv_has LIST ITEM -> 0 when ITEM is in the comma-separated LIST
 _csv_has() { [[ ",${1}," == *",${2},"* ]]; }
 
+# _write_bearer_header_file TOKEN -> prints path to a 0600 temp file with 'Authorization: Bearer <TOKEN>'.
+# Keeps bearer tokens out of curl's argv (/proc/<pid>/cmdline); uses printf builtin. Caller must rm -f it.
+_write_bearer_header_file() {
+  local tok="$1" f
+  f="$(umask 077 && mktemp "${TMPDIR:-/tmp}/caps-hdr.XXXXXX")"
+  chmod 600 "$f" 2>/dev/null || true
+  printf 'Authorization: Bearer %s\n' "$tok" >"$f"
+  printf '%s' "$f"
+}
+
 # enable_vertex_inference_logging PROJECT: fetch -> skip when ENABLED -> setPublisherModelConfig (409 tolerated).
 # Never aborts the installer: permission, VPC-SC or disabled-API errors only warn (with the copy-paste command).
 enable_vertex_inference_logging() {
-  local project="$1" fetch_url set_url token out code
+  local project="$1" fetch_url set_url token out code hdr
   fetch_url="${VERTEX_LOGGING_ENDPOINT}/projects/${project}:fetchPublisherModelConfig"
   set_url="${VERTEX_LOGGING_ENDPOINT}/projects/${project}:setPublisherModelConfig"
   local manual="curl -sS -X POST -H \"Authorization: Bearer \$(gcloud auth print-access-token)\" -H \"X-Goog-User-Project: ${project}\" -H \"Content-Type: application/json\" \"${set_url}\" -d '${VERTEX_LOGGING_BODY}'"
@@ -1836,7 +1923,7 @@ enable_vertex_inference_logging() {
   token="$(gcloud auth print-access-token 2>/dev/null || true)"
   [[ -n "$token" ]] || { warn "no access token (gcloud auth print-access-token); enable on ${project} manually: ${manual}"; return 0; }
   out="$(mktemp)"
-  code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 30 -H "Authorization: Bearer ${token}" \
+  code="$(hdr="$(_write_bearer_header_file "$token")"; trap 'rm -f "$hdr"' EXIT; curl -sS -o "$out" -w '%{http_code}' --max-time 30 -H "@${hdr}" \
     -H "X-Goog-User-Project: ${project}" "$fetch_url" 2>/dev/null || echo 000)"
   if [[ "$code" == "200" ]] && grep -Eq '"state"[[:space:]]*:[[:space:]]*"ENABLED"' "$out"; then
     rm -f "$out"
@@ -1845,7 +1932,7 @@ enable_vertex_inference_logging() {
   fi
   local try
   for try in 1 2 3 4 5 6; do
-    code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
+    code="$(hdr="$(_write_bearer_header_file "$token")"; trap 'rm -f "$hdr"' EXIT; curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "@${hdr}" \
       -H "X-Goog-User-Project: ${project}" -H "Content-Type: application/json" "$set_url" -d "$VERTEX_LOGGING_BODY" 2>/dev/null || echo 000)"
     # Just enabled by this installer (hub or spoke auto-enabled in step 5): for a minute or two the API answers 403
     # either SERVICE_DISABLED or a plain PERMISSION_DENIED for setPublisherModelConfig even for an Owner (seen live on
@@ -2314,10 +2401,16 @@ _project_number() { gcloud projects describe "$1" --format='value(projectNumber)
 
 # _ensure_service_identity PROJECT_NUMBER SERVICE: creates the Google-managed service agent (idempotent).
 _ensure_service_identity() {
-  local -a hdrs=(-H "Authorization: Bearer $(gcloud auth print-access-token 2>/dev/null)")
+  local tok hdr
+  tok="$(gcloud auth print-access-token 2>/dev/null || true)"
+  local -a hdrs=()
   [[ -n "${HUB:-}" ]] && hdrs+=(-H "X-Goog-User-Project: ${HUB}")
-  curl -sS -o /dev/null --max-time 60 -X POST "${hdrs[@]}" \
-    "https://serviceusage.googleapis.com/v1beta1/projects/$1/services/$2:generateServiceIdentity" >/dev/null 2>&1 || true
+  (
+    hdr="$(_write_bearer_header_file "$tok")"
+    trap 'rm -f "$hdr"' EXIT
+    curl -sS -o /dev/null --max-time 60 -X POST -H "@${hdr}" ${hdrs[@]+"${hdrs[@]}"} \
+      "https://serviceusage.googleapis.com/v1beta1/projects/$1/services/$2:generateServiceIdentity" >/dev/null 2>&1 || true
+  )
 }
 
 # _ensure_kms_key KEY: creates the key ring and key of an "auto" key when missing.
@@ -2339,13 +2432,19 @@ _ensure_kms_key() {
   fi
 }
 
-# _grant_key KEY MEMBER
-_grant_key() {
+# _try_grant_key KEY MEMBER -> returns 0 on success, non-zero on failure (for optional service agents).
+_try_grant_key() {
   local key="$1" member="$2" loc ring kid project
   project="${key#projects/}"; project="${project%%/*}"
   loc="$(kms_location "$key")"; ring="${key#*/keyRings/}"; ring="${ring%%/*}"; kid="${key##*/cryptoKeys/}"
   _retry_iam_grant gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
-    --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet \
+    --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet
+}
+
+# _grant_key KEY MEMBER
+_grant_key() {
+  local key="$1" member="$2"
+  _try_grant_key "$key" "$member" \
     || die "could not grant ${CMEK_ROLE} on ${key} to ${member} (needs roles/cloudkms.admin on the key)"
 }
 
@@ -2356,11 +2455,12 @@ ensure_cmek() {
   cmek_vars
   [[ -z "$KMS_KEY" ]] && return 0
   log "CMEK: Cloud KMS key(s) and service agent grants (${REGION_KMS_KEY})"
-  local num key bq_sa gcs_sa p cmek_apis
+  local num key bq_sa gcs_sa p cmek_apis cmek_opt_apis="" pubsub_cmek_ok=0
   local -a ds_projects=()
   cmek_apis="cloudkms.googleapis.com storage.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com"
   [[ "${USAGE_SOURCE:-auto}" != "logging" ]] && cmek_apis="${cmek_apis} bigquery.googleapis.com"
-  enable_apis "$HUB" "$cmek_apis" "pubsub.googleapis.com"
+  [[ "${REALTIME:-1}" == "1" ]] && cmek_opt_apis="pubsub.googleapis.com"
+  enable_apis "$HUB" "$cmek_apis" "$cmek_opt_apis"
   if [[ "$DRY_RUN" == "1" ]]; then
     if [[ "${USAGE_SOURCE:-auto}" == "logging" ]]; then
       echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run and Cloud Scheduler service agents (BigQuery skipped: usage_source=logging)"
@@ -2385,9 +2485,13 @@ ensure_cmek() {
   fi
   num="${PREFLIGHT_PROJECT_NUMBER:-$(_project_number "$HUB")}"
   [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read the project number of ${HUB}"
-  for svc in secretmanager.googleapis.com artifactregistry.googleapis.com pubsub.googleapis.com run.googleapis.com; do
+  if [[ "${REALTIME:-1}" == "1" && " ${FAILED_OPTIONAL_APIS:-} " != *" ${HUB}:pubsub.googleapis.com "* ]]; then
+    pubsub_cmek_ok=1
+  fi
+  for svc in secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com; do
     _ensure_service_identity "$num" "$svc"
   done
+  [[ "$pubsub_cmek_ok" == "1" ]] && _ensure_service_identity "$num" pubsub.googleapis.com
   # The command prints the email surrounded by blank lines/indentation (it also creates the agent on first use).
   gcs_sa="$(gcloud storage service-agent --project="$HUB" 2>/dev/null \
     | grep -Eo '[a-z0-9.-]+@gs-project-accounts\.iam\.gserviceaccount\.com' | head -n 1 || true)"
@@ -2395,29 +2499,45 @@ ensure_cmek() {
   for member in "serviceAccount:${gcs_sa}" \
                 "serviceAccount:service-${num}@gcp-sa-secretmanager.iam.gserviceaccount.com" \
                 "serviceAccount:service-${num}@gcp-sa-artifactregistry.iam.gserviceaccount.com" \
-                "serviceAccount:service-${num}@gcp-sa-pubsub.iam.gserviceaccount.com" \
                 "serviceAccount:service-${num}@serverless-robot-prod.iam.gserviceaccount.com"; do
     _grant_key "$REGION_KMS_KEY" "$member"
   done
+  if [[ "${REALTIME:-1}" != "1" ]]; then
+    info "Pub/Sub service-agent CMEK grant skipped (--no-realtime)"
+  elif [[ "$pubsub_cmek_ok" != "1" ]]; then
+    warn "pubsub.googleapis.com could not be enabled; Pub/Sub service-agent CMEK grant skipped"
+  else
+    _try_grant_key "$REGION_KMS_KEY" "serviceAccount:service-${num}@gcp-sa-pubsub.iam.gserviceaccount.com" \
+      || warn "could not grant ${CMEK_ROLE} on ${REGION_KMS_KEY} to the Pub/Sub service agent; real-time Pub/Sub CMEK may fail"
+  fi
   # Cloud Scheduler (gcp.restrictNonCmekServices may list cloudscheduler.googleapis.com): a per-location CMEK config
   # makes every job in the hub region CMEK-protected. Without it job creation is refused by the policy.
   if gcloud services enable cloudscheduler.googleapis.com --project="$HUB" --quiet >/dev/null 2>&1; then
-    _ensure_service_identity "$num" cloudscheduler.googleapis.com
-    _grant_key "$REGION_KMS_KEY" "serviceAccount:service-${num}@gcp-sa-cloudscheduler.iam.gserviceaccount.com"
-    local sched_try sched_ok=0
-    # The key grant of a just-created service agent can take a minute: retry.
-    for sched_try in 1 2 3 4 5; do
-      if gcloud scheduler cmek-config update --location="$REGION" --kms-key-name="$REGION_KMS_KEY" --project="$HUB" \
-          --quiet >/dev/null 2>&1; then
-        sched_ok=1
-        break
-      fi
-      sleep $((sched_try * 10))
-    done
-    if [[ "$sched_ok" == "1" ]]; then
-      info "Cloud Scheduler CMEK config (${REGION}) -> ${REGION_KMS_KEY}"
+    local existing_sched_kms="" region_kms_by_num="${REGION_KMS_KEY/#projects\/${HUB}\//projects/${num}/}"
+    existing_sched_kms="$(gcloud scheduler cmek-config describe --location="$REGION" --project="$HUB" \
+      --format='value(kmsKeyName)' </dev/null 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    if [[ -n "$existing_sched_kms" && "$existing_sched_kms" != "$REGION_KMS_KEY" && "$existing_sched_kms" != "$region_kms_by_num" ]]; then
+      warn "Cloud Scheduler in ${REGION} (project ${HUB}) already uses a different CMEK key (${existing_sched_kms}); skipping overwrite with ${REGION_KMS_KEY}. To replace it manually: gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
+    elif [[ -n "$existing_sched_kms" ]]; then
+      info "Cloud Scheduler CMEK config (${REGION}) already uses ${existing_sched_kms}"
     else
-      warn "could not set the Cloud Scheduler CMEK config in ${REGION}; if cloudscheduler.googleapis.com requires CMEK run: gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
+      _ensure_service_identity "$num" cloudscheduler.googleapis.com
+      _grant_key "$REGION_KMS_KEY" "serviceAccount:service-${num}@gcp-sa-cloudscheduler.iam.gserviceaccount.com"
+      local sched_try sched_ok=0
+      # The key grant of a just-created service agent can take a minute: retry.
+      for sched_try in 1 2 3 4 5; do
+        if gcloud scheduler cmek-config update --location="$REGION" --kms-key-name="$REGION_KMS_KEY" --project="$HUB" \
+            --quiet >/dev/null 2>&1; then
+          sched_ok=1
+          break
+        fi
+        sleep $((sched_try * 10))
+      done
+      if [[ "$sched_ok" == "1" ]]; then
+        info "Cloud Scheduler CMEK config (${REGION}) -> ${REGION_KMS_KEY}"
+      else
+        warn "could not set the Cloud Scheduler CMEK config in ${REGION}; if cloudscheduler.googleapis.com requires CMEK run: gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
+      fi
     fi
   else
     warn "cloudscheduler.googleapis.com could not be enabled; Scheduler CMEK config skipped"

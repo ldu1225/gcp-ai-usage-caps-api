@@ -125,9 +125,21 @@ def _grown_accounts(before: Exposure, after: Exposure) -> dict[str, set]:
             if more:
                 out.setdefault(email, set()).update(more)
         old_lims, new_lims = before.blocking_limits(email), after.blocking_limits(email)
-        for key, (new_val, svcs) in new_lims.items():
-            old_entry = old_lims.get(key)
-            if old_entry is None or new_val < old_entry[0] - 1e-9:
+        for (scope, _c_svc, dim, new_metered, svc), (new_val, svcs) in new_lims.items():
+            # A new blocking limit is already dominated (no stricter) if some existing blocking limit on the same
+            # dimension and denied service has:
+            #   - the same scope or global "*" scope (project spend <= total spend),
+            #   - a superset (or equal) of metered services (narrowing metered_services is strictly looser), and
+            #   - a limit <= new_val.
+            covered = False
+            for (o_scope, _o_svc, o_dim, o_metered, o_denied), (old_val, _) in old_lims.items():
+                if (o_dim == dim and o_denied == svc
+                        and (o_scope == scope or o_scope == limits.ALL)
+                        and frozenset(new_metered) <= frozenset(o_metered)
+                        and old_val <= new_val + 1e-9):
+                    covered = True
+                    break
+            if not covered:
                 out.setdefault(email, set()).update(svcs)
     return out
 

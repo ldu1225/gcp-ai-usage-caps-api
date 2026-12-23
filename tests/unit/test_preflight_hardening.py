@@ -520,8 +520,10 @@ class ScriptCase(unittest.TestCase):
         self.tmp = self._tmp.name
         self.ws = tig.copy_tree(self.tmp)
         self.env, self.log, self.start = tig.stub_env(self.tmp)
-        for key in ("GCP_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN", "CAPS_API_PREFLIGHT_ENV"):
+        for key in ("GCP_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN", "CAPS_API_PREFLIGHT_ENV",
+                    "GOOGLE_APPLICATION_CREDENTIALS"):
             self.env.pop(key, None)
+        self.env["GCE_METADATA_HOST"] = "127.0.0.1:1"
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -550,10 +552,23 @@ class TeardownFlagsTest(ScriptCase):
             self.assertIn("제거 완료 요약", res.stdout)
             self.assertNotIn("Unknown option", res.stderr)
 
-    def test_non_interactive_run_without_yes_keeps_working(self):
+    def test_non_interactive_run_without_yes_requires_confirmation_by_default(self):
         res = self.script("teardown.sh", ["--project", HUB])
-        self.assertEqual(res.returncode, 0, res.stderr[-2000:])
-        self.assertIn("확인 없이 진행합니다", res.stdout)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("--yes", res.stderr)
+        self.assertNotIn(" delete ", self.calls())
+        # Legacy opt-out keeps non-interactive automation working when explicitly set.
+        saved = self.env.get("CAPS_API_TEARDOWN_REQUIRE_YES")
+        self.env["CAPS_API_TEARDOWN_REQUIRE_YES"] = "0"
+        try:
+            res2 = self.script("teardown.sh", ["--project", HUB])
+        finally:
+            if saved is None:
+                self.env.pop("CAPS_API_TEARDOWN_REQUIRE_YES", None)
+            else:
+                self.env["CAPS_API_TEARDOWN_REQUIRE_YES"] = saved
+        self.assertEqual(res2.returncode, 0, res2.stderr[-2000:])
+        self.assertIn("확인 없이 진행합니다", res2.stdout)
         self.assertIn("run services delete gcp-ai-usage-caps-api", self.calls())
 
     def test_existing_flags_still_work_with_yes(self):

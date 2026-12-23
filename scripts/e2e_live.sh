@@ -65,9 +65,15 @@ enable_inference_logging() {
   out="$(mktemp "${TMPDIR:-/tmp}/caps-e2e.XXXXXX")"
   for attempt in 1 2 3 4 5 6; do
     token="$(gcloud auth print-access-token 2>/dev/null || true)"
-    code="$(curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "Authorization: Bearer ${token}" \
-      -H "x-goog-user-project: ${pid}" -H "Content-Type: application/json" "$url" \
-      -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' 2>/dev/null || echo 000)"
+    code="$(
+      hdr="$(umask 077 && mktemp "${TMPDIR:-/tmp}/caps-e2e-hdr.XXXXXX")"
+      trap 'rm -f "$hdr"' EXIT
+      chmod 600 "$hdr" 2>/dev/null || true
+      printf 'Authorization: Bearer %s\n' "$token" >"$hdr"
+      curl -sS -o "$out" -w '%{http_code}' --max-time 60 -X POST -H "@${hdr}" \
+        -H "x-goog-user-project: ${pid}" -H "Content-Type: application/json" "$url" \
+        -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' 2>/dev/null || echo 000
+    )"
     case "$code" in
       2??|409) log "Gemini Platform inference request metadata logging ENABLED on ${pid}"; rm -f "$out"; return 0 ;;
     esac
@@ -225,9 +231,14 @@ cmd_cleanup() {
   fi
   if [[ -n "${CAPS_ADMIN_KEY:-}" ]]; then
     log "Removing the test identity from the managed deny policy (if present) via the API"
-    curl -fsS -X POST -H "Authorization: Bearer ${CAPS_ADMIN_KEY}" -H "Content-Type: application/json" \
-      -d '{"reason":"e2e cleanup"}' "$CAPS_API_URL/v1/users/${SA_EMAIL}/unblock" >/dev/null 2>&1 || \
-      warn "API not reachable; remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed"
+    (
+      hdr="$(umask 077 && mktemp "${TMPDIR:-/tmp}/caps-e2e-hdr.XXXXXX")"
+      trap 'rm -f "$hdr"' EXIT
+      chmod 600 "$hdr" 2>/dev/null || true
+      printf 'Authorization: Bearer %s\n' "$CAPS_ADMIN_KEY" >"$hdr"
+      curl -fsS -X POST -H "@${hdr}" -H "Content-Type: application/json" \
+        -d '{"reason":"e2e cleanup"}' "$CAPS_API_URL/v1/users/${SA_EMAIL}/unblock" >/dev/null 2>&1
+    ) || warn "API not reachable; remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed"
   else
     warn "No CAPS_ADMIN_KEY available; skipping API unblock (remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed)"
   fi

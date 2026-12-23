@@ -304,7 +304,13 @@ def external_deny_changes_check(run) -> list[dict]:
     if not rec:
         return []
     atts = rec["attachments"]
-    people = rec["people"]
+    people = list(rec.get("people") or [])
+    total = max(len(people), int(rec.get("people_count") or rec.get("people_total") or 0))
+    max_preview = 50
+    data = dict(rec)
+    data["people"] = people[:max_preview]
+    data["people_total"] = total
+    data["people_truncated"] = bool(rec.get("people_truncated") or len(people) > max_preview or total > len(data["people"]))
     return [check(
         "enforcement.external_deny_changes", "enforcement", "warn",
         "외부에서 관리 IAM Deny 정책이 변경됨",
@@ -313,9 +319,9 @@ def external_deny_changes_check(run) -> list[dict]:
         "(first seen %s, last seen %s). Another hub or process is likely modifying the same policy. "
         "Fix: assign one project to one hub (exclude it from one of them), or configure a different "
         "DENY_POLICY_ID per hub."
-        % (len(people), ", ".join(atts), rec["first_seen_at"], rec["last_seen_at"]),
+        % (total, ", ".join(atts), rec["first_seen_at"], rec["last_seen_at"]),
         impact=["enforcement"],
-        data=rec,
+        data=data,
     )]
 
 

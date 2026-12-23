@@ -53,7 +53,7 @@ RANGE_START_RE = re.compile(r"(?i)from\s+([1-9]\d{4,})\s+to\s+\d")
 WORD_RE = re.compile(r"[a-z0-9.]+")
 _CW_5M_RE = re.compile(r"(?i)\b(?:5\s*m|5\s*min(?:ute)?s?)\b")
 _CW_1H_RE = re.compile(r"(?i)\b(?:1\s*h|1\s*hr|1\s*hour|60\s*m|60\s*min(?:ute)?s?)\b")
-_OVERRIDE_SUFFIX_RE = re.compile(r"^(?:[0-9]|preview\b|exp\b|latest\b)")
+_OVERRIDE_SUFFIX_RE = re.compile(r"^(?:[0-9][0-9.-]*|(?:preview|exp|experimental)(?:-[0-9][0-9.-]*)?|latest)\Z")
 CREDIT_MODEL_PREFIXES = ("gemini",)
 _MODEL_PATH_RE = re.compile(r"^(?:publishers/[^/]+/models/|models/)")
 TRAFFIC_TO_TIER = {"flex": "flex", "priority": "priority", "batch": "batch"}
@@ -193,6 +193,13 @@ FAILED_REQUESTS = "failed_requests"
 _METERED_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
                      "total_tokens", "long_requests", "long_input_tokens", "long_output_tokens",
                      "long_cached_tokens", "long_cache_write_tokens")
+_METERED_EXTRA_KEYS = (
+    tuple("%s_input_tokens" % m for m in ("text", "image", "audio", "video", "document"))
+    + tuple("%s_output_tokens" % m for m in ("text", "image", "audio", "video", "document"))
+    + tuple("cached_%s_input_tokens" % m for m in ("text", "image", "audio", "video", "document"))
+    + ("cache_write_5m_tokens", "cache_write_1h_tokens",
+       "long_cache_write_5m_tokens", "long_cache_write_1h_tokens")
+)
 
 
 def reported_cost_nano(raw) -> int:
@@ -211,7 +218,21 @@ def metered_extra(counts: dict, cost_nano: int, wtu: int) -> dict:
     for k in _METERED_COUNTERS:
         if counts.get(k):
             out["metered_" + k] = int(counts[k])
+    src_extra = counts.get("extra") if isinstance(counts.get("extra"), dict) else {}
+    for k in _METERED_EXTRA_KEYS:
+        val = to_int(src_extra.get(k)) if k in src_extra else to_int(counts.get(k))
+        if val > 0:
+            out["metered_" + k] = val
     return {k: v for k, v in out.items() if v}
+
+
+def _agg_has_metered_cost(agg: dict | None) -> bool:
+    if not isinstance(agg, dict):
+        return False
+    if to_int((agg.get("extra") or {}).get(METERED_COST)) > 0:
+        return True
+    return any(isinstance(t, dict) and to_int((t.get("extra") or {}).get(METERED_COST)) > 0
+               for t in (agg.get("by_traffic") or {}).values())
 
 
 def provider_metering(rec: dict | None) -> dict:
@@ -273,24 +294,60 @@ class Pricing:
 
     @property
     def configured(self) -> bool:
-        if any(pin > 0 or pout > 0 for _, pin, pout in self.models):
+        if self.models:
             return True
         if self.source == "auto" and self.table is not None and self.table.prices:
             return True
         return self.input_per_million > 0 or self.output_per_million > 0
 
+    def can_price_record(self, rec: dict | None, model: str | None = None) -> bool:
+        """True when configured via overrides/catalog/defaults OR `rec` has usable server-reported cost rows."""
+        if self.configured:
+            return True
+        if not isinstance(rec, dict) or self.source != "auto":
+            return False
+        by_model = rec.get("by_model")
+        if isinstance(by_model, dict) and by_model:
+            return any(
+                _agg_has_metered_cost(agg) and self.reported_rate(m) is not None
+                for m, agg in by_model.items()
+                if not (m and mc.is_non_token_model(m))
+            )
+        return _agg_has_metered_cost(rec) and self.reported_rate(model) is not None
+
+    def _override_keys(self, model: str | None) -> tuple[str, ...]:
+        raw = str(model or "").strip().lower()
+        if not raw:
+            return ()
+        stripped = _MODEL_PATH_RE.sub("", raw)
+        keys = [stripped] if stripped != raw else [raw]
+        if stripped != raw:
+            keys.append(raw)
+        if self.table is not None and self.table.aliases:
+            norm = mc.normalize_model_id(stripped)
+            target = self.table.aliases.get(stripped) or (self.table.aliases.get(norm) if norm else None)
+            if target and target not in keys:
+                keys.append(target)
+        return tuple(keys)
+
     def _override(self, model: str | None):
-        key = str(model or "").lower()
+        keys = self._override_keys(model)
+        if not keys:
+            return None
         for prefix, pin, pout in self.models:
-            if _override_matches(key, prefix):
-                return pin, pout
+            for key in keys:
+                if _override_matches(key, prefix):
+                    return pin, pout
         return None
 
     def _override_detail(self, model: str | None) -> dict | None:
-        key = str(model or "").lower()
+        keys = self._override_keys(model)
+        if not keys:
+            return None
         for prefix, items in self.override_details:
-            if _override_matches(key, prefix):
-                return dict(items)
+            for key in keys:
+                if _override_matches(key, prefix):
+                    return dict(items)
         return None
 
     def override_detail_for_prefix(self, prefix: str) -> dict:
@@ -333,10 +390,11 @@ class Pricing:
         return self.input_per_million, self.output_per_million, has_def
 
     def cached_price(self, model: str | None, input_price: float) -> tuple[float, bool]:
-        key = str(model or "").lower()
+        keys = self._override_keys(model)
         for prefix, pcached in self.cached_models:
-            if _override_matches(key, prefix):
-                return pcached, True
+            for key in keys:
+                if _override_matches(key, prefix):
+                    return pcached, True
         if self._override(model) is None:
             hit = self.entry(model) or {}
             if hit.get("cached") is not None:
@@ -549,6 +607,10 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
             buckets[t][k] = max(0, buckets[t][k] - max(0, to_int(ex.get("metered_" + k))))
             if t in bucket_long:
                 bucket_long[t][k] = max(0, bucket_long[t][k] - max(0, to_int(ex.get("metered_long_" + k))))
+        for ek in _METERED_EXTRA_KEYS:
+            mv = max(0, to_int(ex.get("metered_" + ek)))
+            if mv > 0 and ek in ex:
+                ex[ek] = max(0, to_int(ex.get(ek)) - mv)
         cost = nano / 1e9 * rate
         lines.append({"tier": t, "component": "server_reported", "sku_id": None,
                       "sku": "Cost reported by Google in the usage log", "quantity": {"value": covered, "unit": "tokens"},
@@ -676,7 +738,7 @@ def model_cost(model: str | None, agg: dict, pricing: Pricing) -> tuple[float, b
 
 def cost_lines(model: str | None, agg: dict, pricing: Pricing | None) -> list[dict]:
     """Per-SKU cost lines for one model aggregate (same plan as `model_cost`, so the lines add up to it)."""
-    if pricing is None or not pricing.configured or (model and mc.is_non_token_model(model)):
+    if pricing is None or not pricing.can_price_record(agg, model) or (model and mc.is_non_token_model(model)):
         return []
     lines, _, _ = _cost_plan(model, agg, pricing)
     return [dict(ln, unit_price_per_1m=round(ln["unit_price_per_1m"], 6), cost=round(ln["cost"], 9)) for ln in lines]
@@ -691,7 +753,7 @@ def estimate_cost(rec: dict, pricing: Pricing | None) -> tuple[float | None, boo
     - Flex / Priority / Batch traffic uses the matching SKU tier; prompts above the long-context threshold use the
       long-context SKU tier; Provisioned Throughput traffic follows `pricing.provisioned_throughput_cost`.
     """
-    if pricing is None or not pricing.configured:
+    if pricing is None or not pricing.can_price_record(rec):
         return None, False
     parts = list((rec.get("by_model") or {}).items()) or [(None, rec)]
     total = 0.0
@@ -718,16 +780,20 @@ def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
     tokens = to_int(agg.get("total_tokens"))
     if agg.get("surface") == "gemini_enterprise" and tokens <= 0:
         return "license"
-    included = to_int(((agg.get("by_traffic") or {}).get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
-    if tokens > 0 and included >= tokens and bool(pricing and pricing.exclude_included_quota):
-        return "included_quota"
+    inc_bucket = (agg.get("by_traffic") or {}).get(INCLUDED_QUOTA_TRAFFIC) or {}
+    included = to_int(inc_bucket.get("total_tokens"))
+    inc_metered = to_int((inc_bucket.get("extra") or {}).get(METERED_COST))
+    top_metered = to_int((agg.get("extra") or {}).get(METERED_COST))
+    if bool(pricing and pricing.exclude_included_quota):
+        if (tokens > 0 and included >= tokens) or (tokens <= 0 and inc_metered > 0 and inc_metered >= top_metered):
+            return "included_quota"
     if model and mc.is_non_token_model(model):
         return "not_token_priced"
     if pricing is None:
         return "unpriced"
     if pricing._override(model) is not None:  # pylint: disable=protected-access
         return "override"
-    if not pricing.configured:
+    if not pricing.can_price_record(agg, model):
         return "unpriced" if tokens > 0 else "no_tokens"
     billed, extra = tokens, dict(agg.get("extra") or {})
     if pricing.exclude_included_quota:           # the waived part is not priced by either method
@@ -868,7 +934,7 @@ def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
 
     if inc_c["total_tokens"] == 0 and not reported(inc_parts):
         inc_list = 0.0
-    elif bill_all_p is not None and bill_all_p.configured:
+    elif bill_all_p is not None and (bill_all_p.configured or reported(inc_parts)):
         inc_rec = {"by_model": inc_parts} if None not in inc_parts else inc_parts[None]
         inc_list, _ = estimate_cost(inc_rec, bill_all_p)
     else:
@@ -876,7 +942,7 @@ def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
 
     if ov_c["total_tokens"] == 0 and not reported(ov_parts):
         ov_list = 0.0
-    elif bill_all_p is not None and bill_all_p.configured:
+    elif bill_all_p is not None and (bill_all_p.configured or reported(ov_parts)):
         ov_rec = {"by_model": ov_parts} if None not in ov_parts else ov_parts[None]
         ov_list, _ = estimate_cost(ov_rec, bill_all_p)
     else:
@@ -968,7 +1034,7 @@ def source_summary(pricing: Pricing | None) -> dict:
 
 def split_cost(rec: dict, pricing: Pricing | None, prefixes=CREDIT_MODEL_PREFIXES):
     """Splits cost into (credit_eligible_cost, paid_other_cost, known, partial) without double-rounding."""
-    if pricing is None or not pricing.configured:
+    if pricing is None or not pricing.can_price_record(rec):
         has_any = any(not (m and mc.is_non_token_model(m)) for m in (rec.get("by_model") or {}))
         return 0.0, 0.0, (not has_any), has_any
     elig_sum, other_sum = 0.0, 0.0
@@ -1068,35 +1134,44 @@ def build_price_table(ctx, currency: str | None = None) -> PriceTable:
     return table
 
 
+def _fx_factor(ctx, from_currency: str, to_currency: str, table: PriceTable | None = None) -> float | None:
+    """Conversion multiplier `from_currency -> to_currency` using table.fx or synced `pricing` FX rates, or None."""
+    src = (from_currency or "USD").upper()
+    dst = (to_currency or "USD").upper()
+    if src == dst:
+        return 1.0
+
+    def _usd_to(code: str) -> float | None:
+        if code == "USD":
+            return 1.0
+        if table is not None and isinstance(table.fx, dict) and (table.fx.get("to") or "").upper() == code:
+            r = to_float(table.fx.get("rate"))
+            if r is not None and math.isfinite(r) and r > 0:
+                return float(r)
+        store = getattr(ctx, "store", None) if ctx is not None else None
+        if store is not None:
+            try:
+                pdoc, _ = store.load("pricing")
+            except Exception:  # pylint: disable=broad-except
+                pdoc = {}
+            r = to_float((((pdoc.get("fx") or {}).get("rates") or {}).get(code) or {}).get("rate"))
+            if r is not None and math.isfinite(r) and r > 0:
+                return float(r)
+        return None
+
+    r_from = _usd_to(src)
+    r_to = _usd_to(dst)
+    if r_from and r_to:
+        return r_to / r_from
+    return None
+
+
 def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
     p_cfg = ctx.config.get("pricing") or {}
     pol = policy or {}
-    currency = (pol.get("currency") or p_cfg.get("currency") or "USD").upper()
+    cfg_currency = (p_cfg.get("currency") or "USD").upper()
+    currency = (pol.get("currency") or cfg_currency or "USD").upper()
     source = pol.get("pricing_source") or p_cfg.get("source") or "auto"
-    raw_overrides = list(pol.get("model_prices") or []) + list(p_cfg.get("model_overrides") or [])
-    models, cached_models, override_details = [], [], []
-    seen_m, seen_c, seen_d = set(), set(), set()
-    for item in raw_overrides:
-        if not isinstance(item, dict) or not item.get("model"):
-            continue
-        m = str(item["model"]).strip().lower()
-        if m not in seen_m:
-            seen_m.add(m)
-            models.append((m, float(item.get("input") or 0), float(item.get("output") or 0)))
-        if item.get("cached") not in (None, "") and m not in seen_c:
-            seen_c.add(m)
-            cached_models.append((m, float(item["cached"])))
-        if m not in seen_d:
-            extra_fields = tuple(sorted(
-                (d, float(item[d])) for d in DIRECTIONS
-                if d not in ("input", "output", "cached") and to_float(item.get(d)) is not None
-            ))
-            seen_d.add(m)
-            if extra_fields:
-                override_details.append((m, extra_fields))
-    models.sort(key=lambda x: (-len(x[0]), x[0]))
-    cached_models.sort(key=lambda x: (-len(x[0]), x[0]))
-    override_details.sort(key=lambda x: (-len(x[0]), x[0]))
     table = None
     if source == "auto":
         try:
@@ -1105,16 +1180,67 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
                 currency = table.currency
         except GcpError:
             table = None
+
+    cfg_overrides = list(p_cfg.get("model_overrides") or [])
+    raw_def_in = float(p_cfg.get("input_price_per_million") or 0)
+    raw_def_out = float(p_cfg.get("output_price_per_million") or 0)
+    cfg_factor: float | None = 1.0
+    if currency != cfg_currency:
+        cfg_factor = _fx_factor(ctx, cfg_currency, currency, table)
+        if cfg_factor is None:
+            if cfg_overrides or raw_def_in > 0 or raw_def_out > 0:
+                msg = ("FX rate unavailable for %s -> %s; static pricing.model_overrides and default per-million rates "
+                       "in %s were skipped to prevent unscaled cross-currency pricing."
+                       % (cfg_currency, currency, cfg_currency))
+                LOG.warning(msg)
+                if ctx is not None and hasattr(ctx, "warn"):
+                    ctx.warn("pricing", "fx_rate_unavailable", msg)
+            cfg_overrides = []
+
+    models, cached_models, override_details = [], [], []
+    seen_m, seen_c, seen_d = set(), set(), set()
+
+    def _add_override(item, scale: float):
+        if not isinstance(item, dict) or not item.get("model"):
+            return
+        m = str(item["model"]).strip().lower()
+        if m not in seen_m:
+            seen_m.add(m)
+            models.append((m, float(item.get("input") or 0) * scale, float(item.get("output") or 0) * scale))
+        if item.get("cached") not in (None, "") and m not in seen_c:
+            seen_c.add(m)
+            cached_models.append((m, float(item["cached"]) * scale))
+        if m not in seen_d:
+            extra_fields = tuple(sorted(
+                (d, float(item[d]) * scale) for d in DIRECTIONS
+                if d not in ("input", "output", "cached") and to_float(item.get(d)) is not None
+            ))
+            seen_d.add(m)
+            if extra_fields:
+                override_details.append((m, extra_fields))
+
+    # Runtime policy.model_prices are already denominated in `currency`; static p_cfg overrides are in `cfg_currency`.
+    for item in pol.get("model_prices") or []:
+        _add_override(item, 1.0)
+    if cfg_factor is not None:
+        for item in cfg_overrides:
+            _add_override(item, cfg_factor)
+
+    models.sort(key=lambda x: (-len(x[0]), x[0]))
+    cached_models.sort(key=lambda x: (-len(x[0]), x[0]))
+    override_details.sort(key=lambda x: (-len(x[0]), x[0]))
     prov = str(p_cfg.get("provisioned_throughput_cost") or "on_demand").lower()
     caps_cfg = (ctx.config.get("caps") or {}) if ctx is not None else {}
     if "exclude_included_quota" in pol and pol["exclude_included_quota"] is not None:
         exclude_inc = bool(pol["exclude_included_quota"])
     else:
         exclude_inc = bool(caps_cfg.get("exclude_included_quota", False))
+    def_in = raw_def_in * cfg_factor if cfg_factor is not None else 0.0
+    def_out = raw_def_out * cfg_factor if cfg_factor is not None else 0.0
     return Pricing(
         currency=currency,
-        input_per_million=float(p_cfg.get("input_price_per_million") or 0),
-        output_per_million=float(p_cfg.get("output_price_per_million") or 0),
+        input_per_million=def_in,
+        output_per_million=def_out,
         models=tuple(models),
         cached_models=tuple(cached_models),
         override_details=tuple(override_details),

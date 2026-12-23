@@ -114,9 +114,10 @@ def require(ctx, emails, *, what: str, future: bool = False, project: str | None
     names = ", ".join(emails[:3]) + (" and %d more" % (len(emails) - 3) if len(emails) > 3 else "")
     raise ApiError("service_account_confirmation_required",
                    "%s. An application that uses a blocked service account stops working%s.%s Nothing was saved. Repeat "
-                   "the request with \"%s\": true to confirm."
+                   "the request with \"%s\": true in the JSON body (or ?%s=true as a query parameter for DELETE "
+                   "requests) to confirm."
                    % (what, (": " + names) if names else "",
-                      " Service accounts that appear later are affected too." if future else "", FIELD),
+                      " Service accounts that appear later are affected too." if future else "", FIELD, FIELD),
                    details=details)
 
 

@@ -53,21 +53,25 @@ data "google_project" "this" {
 }
 
 locals {
-  api_sa_member      = "serviceAccount:${google_service_account.api_sa.email}"
-  enforcer_sa_member = "serviceAccount:${google_service_account.enforcer_sa.email}"
-  quota_project      = var.quota_project_id != "" ? var.quota_project_id : var.project_id
-  settings_bucket    = var.settings_bucket_name != "" ? var.settings_bucket_name : "${var.project_id}-${var.service_name}-state"
-  bootstrap_secret   = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
-  dataset_location   = var.dataset_location != "" ? var.dataset_location : var.region
-  run_url            = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
-  public_base_urls   = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
-  public_base_url    = length(local.public_base_urls) > 0 ? join(",", local.public_base_urls) : local.run_url
-  primary_base_url   = length(local.public_base_urls) > 0 ? local.public_base_urls[0] : local.run_url
-  enforcer_job_name  = "${var.service_name}-enforcer"
-  enforcer_job_ref   = "projects/${var.project_id}/locations/${var.region}/jobs/${local.enforcer_job_name}"
-  usage_topic_name   = "${var.service_name}-usage-events"
-  usage_sub_id       = "${var.service_name}-usage-events-push"
-  usage_sub_ref      = "projects/${var.project_id}/subscriptions/${local.usage_sub_id}"
+  api_sa_member        = "serviceAccount:${google_service_account.api_sa.email}"
+  enforcer_sa_member   = "serviceAccount:${google_service_account.enforcer_sa.email}"
+  quota_project        = var.quota_project_id != "" ? var.quota_project_id : var.project_id
+  settings_bucket_raw  = lower(replace(replace("${var.project_id}-${var.service_name}-state", ":", "-"), ".", "-"))
+  settings_bucket_auto = length(local.settings_bucket_raw) <= 63 ? local.settings_bucket_raw : "${trim(substr(local.settings_bucket_raw, 0, 54), "-")}-${substr(md5(local.settings_bucket_raw), 0, 8)}"
+  settings_bucket      = var.settings_bucket_name != "" ? var.settings_bucket_name : local.settings_bucket_auto
+  bootstrap_secret     = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
+  dataset_location     = var.dataset_location != "" ? var.dataset_location : var.region
+  dataset_kms_key_eff  = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
+  run_url              = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
+  invoker_iam_enforced = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check
+  public_base_urls     = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
+  public_base_url      = length(local.public_base_urls) > 0 ? join(",", local.invoker_iam_enforced ? distinct(concat(local.public_base_urls, [local.run_url])) : local.public_base_urls) : local.run_url
+  primary_base_url     = local.invoker_iam_enforced ? local.run_url : (length(local.public_base_urls) > 0 ? local.public_base_urls[0] : local.run_url)
+  enforcer_job_name    = "${var.service_name}-enforcer"
+  enforcer_job_ref     = "projects/${var.project_id}/locations/${var.region}/jobs/${local.enforcer_job_name}"
+  usage_topic_name     = "${var.service_name}-usage-events"
+  usage_sub_id         = "${var.service_name}-usage-events-push"
+  usage_sub_ref        = "projects/${var.project_id}/subscriptions/${local.usage_sub_id}"
 
   # Hub-and-spoke topology ---------------------------------------------------------------------------------------
   use_bigquery     = var.usage_source != "logging"
@@ -95,13 +99,11 @@ locals {
     "cloudbilling.googleapis.com",
     "serviceusage.googleapis.com",
     "cloudscheduler.googleapis.com",
-    "pubsub.googleapis.com",
     "orgpolicy.googleapis.com",
     "cloudquotas.googleapis.com",
     "monitoring.googleapis.com",
     "aiplatform.googleapis.com",
-    "cloudidentity.googleapis.com",
-  ], local.use_bigquery ? ["bigquery.googleapis.com"] : [], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [])
+  ], var.realtime_enforcement ? ["pubsub.googleapis.com"] : [], var.enable_cloudidentity_api ? ["cloudidentity.googleapis.com"] : [], local.use_bigquery ? ["bigquery.googleapis.com"] : [], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [])
 
   managed_apis = concat([
     "logging.googleapis.com",
@@ -111,7 +113,7 @@ locals {
     "orgpolicy.googleapis.com",
     "cloudquotas.googleapis.com",
     "monitoring.googleapis.com",
-  ], local.use_bigquery && !local.central ? ["bigquery.googleapis.com"] : [])
+  ], var.enable_vertex_inference_logging ? ["aiplatform.googleapis.com"] : [], local.use_bigquery && !local.central ? ["bigquery.googleapis.com"] : [])
 
   api_roles = concat([
     "roles/browser",
@@ -195,7 +197,8 @@ locals {
   ])
 
   vertex_logging_reader_role_id = "gcpAiCapsVertexLoggingReader"
-  vertex_reader_projects        = var.create_vertex_logging_reader_role ? toset(concat([var.project_id], var.grant_managed_roles ? local.managed_projects : [])) : toset([])
+  vertex_reader_org_active      = var.create_vertex_logging_reader_role && local.scope_grants && var.organization_id != ""
+  vertex_reader_projects        = var.create_vertex_logging_reader_role ? toset(concat([var.project_id], var.grant_managed_roles && !local.vertex_reader_org_active ? local.managed_projects : [])) : toset([])
 
   deny_overflow_active       = var.grant_org_roles && var.organization_id != "" && var.enforcement_backend == "iam_deny" && var.deny_overflow
   deny_overflow_tag_parts    = var.deny_overflow_tag_key != "" ? split("/", var.deny_overflow_tag_key) : []
@@ -208,10 +211,11 @@ locals {
     HOST                           = "0.0.0.0"
     PROJECT_ID                     = var.project_id
     SCAN_PROJECTS                  = join(",", local.managed_projects)
-    SCAN_ALL_PROJECTS              = "false"
+    SCAN_ALL_PROJECTS              = var.scan_all_projects ? "true" : "false"
     QUOTA_PROJECT_ID               = var.quota_project_id
     AUDIT_DATASET_ID               = local.use_bigquery ? local.dataset_id : ""
     AUDIT_PROJECT_ID               = local.audit_project
+    DATASET_MODE                   = local.central ? "central" : "per_project"
     USAGE_SOURCE                   = var.usage_source
     SCOPE_TYPE                     = var.scope_type
     SCOPE_IDS                      = join(",", var.scope_ids)
@@ -242,6 +246,9 @@ locals {
     ENFORCEMENT_JOB                = local.enforcer_job_ref
     USAGE_EVENTS_TOPIC             = var.realtime_enforcement ? local.usage_topic_name : ""
     USAGE_EVENTS_SUBSCRIPTION      = var.realtime_enforcement ? local.usage_sub_ref : ""
+    REALTIME                       = var.realtime_enforcement ? "true" : "false"
+    KMS_KEY                        = var.kms_key
+    BIGQUERY_KMS_KEY               = local.use_bigquery ? local.dataset_kms_key_eff : ""
     SPEND_CAPS_ENABLED             = var.spend_caps_enabled ? "true" : "false"
     CAP_CURRENCY                   = var.cap_currency
     QUOTA_CONTACT_EMAIL            = var.quota_contact_email
@@ -250,6 +257,9 @@ locals {
     VERTEX_USER_HEADER_LABEL       = var.vertex_user_header_label
     METERED_SURFACES               = join(",", var.metered_surfaces)
     MODEL_VIOLATION_BLOCK_SCOPE    = var.model_violation_block_scope
+    MODEL_PUBLISHERS               = join(",", var.model_publishers)
+    LONG_CONTEXT_THRESHOLD_TOKENS  = var.long_context_threshold_tokens != null ? tostring(var.long_context_threshold_tokens) : ""
+    PROVISIONED_THROUGHPUT_COST    = var.provisioned_throughput_cost
     VERTEX_LOGGING_ENDPOINT        = var.vertex_logging_endpoint
     SERVICE_ACCOUNT_SUBJECTS       = var.service_account_subjects ? "true" : "false"
     SERVICE_ACCOUNT_CAPS           = var.service_account_caps
@@ -457,11 +467,18 @@ resource "google_project_iam_member" "api_spend_cap_configurer" {
 resource "google_storage_bucket" "state" {
   name                        = local.settings_bucket
   project                     = var.project_id
-  location                    = local.dataset_location
+  location                    = var.region
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
   force_destroy               = false
   labels                      = { "caps-block-batch-prediction" = "on" }
+
+  dynamic "encryption" {
+    for_each = var.kms_key != "" ? [1] : []
+    content {
+      default_kms_key_name = var.kms_key
+    }
+  }
 
   versioning {
     enabled = true
@@ -519,7 +536,13 @@ resource "google_bigquery_dataset" "audit" {
   location                   = local.dataset_location
   description                = "AI telemetry logs for GCP AI Usage & Spend Caps API"
   delete_contents_on_destroy = false
-  depends_on                 = [google_project_service.apis, google_project_service.managed_apis]
+  dynamic "default_encryption_configuration" {
+    for_each = local.dataset_kms_key_eff != "" ? [1] : []
+    content {
+      kms_key_name = local.dataset_kms_key_eff
+    }
+  }
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 resource "google_logging_project_sink" "ai_logs_bq" {
@@ -596,10 +619,16 @@ resource "terraform_data" "vertex_inference_logging" {
       trap 'rm -f "$out"' EXIT
       code="000"
       for try in 1 2 3 4 5 6; do
-        code="$(curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X POST \
-          -H "Authorization: Bearer $ACCESS_TOKEN" -H "X-Goog-User-Project: $PROJECT" \
-          -H "Content-Type: application/json" "$SET_URL" \
-          -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' || echo 000)"
+        code="$(
+          hdr="$(umask 077 && mktemp)"
+          trap 'rm -f "$hdr"' EXIT
+          chmod 600 "$hdr" 2>/dev/null || true
+          printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" >"$hdr"
+          curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X POST \
+            -H "@$hdr" -H "X-Goog-User-Project: $PROJECT" \
+            -H "Content-Type: application/json" "$SET_URL" \
+            -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' || echo 000
+        )"
         case "$code" in
           2??|409) break ;;
           403)
@@ -654,6 +683,34 @@ resource "google_project_iam_member" "api_vertex_logging_reader" {
   member   = local.api_sa_member
 }
 
+# Organization-level variant when grant_scope_roles=true (matches scripts/deploy.sh ensure_vertex_reader_org_role).
+resource "google_organization_iam_custom_role" "vertex_logging_reader" {
+  count       = local.vertex_reader_org_active ? 1 : 0
+  org_id      = var.organization_id
+  role_id     = local.vertex_logging_reader_role_id
+  title       = "GCP AI Caps Vertex logging reader"
+  description = "Read Gemini Platform inference request logging state (GCP AI Usage Caps API)"
+  permissions = ["aiplatform.endpoints.fetchPublisherModelConfig"]
+  stage       = "GA"
+  depends_on  = [google_project_service.apis]
+}
+
+resource "google_folder_iam_member" "scope_vertex_logging_reader" {
+  for_each   = local.vertex_reader_org_active && var.scope_type == "folder" ? toset(var.scope_ids) : toset([])
+  folder     = "folders/${each.value}"
+  role       = google_organization_iam_custom_role.vertex_logging_reader[0].id
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_organization_iam_member" "scope_vertex_logging_reader" {
+  for_each   = local.vertex_reader_org_active && var.scope_type == "organization" ? toset(var.scope_ids) : toset([])
+  org_id     = each.value
+  role       = google_organization_iam_custom_role.vertex_logging_reader[0].id
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
+}
+
 # 5. Headless Cloud Run v2 API Service
 resource "google_cloud_run_v2_service" "api" {
   name                 = var.service_name
@@ -672,6 +729,7 @@ resource "google_cloud_run_v2_service" "api" {
 
   template {
     service_account = google_service_account.api_sa.email
+    encryption_key  = var.kms_key != "" ? var.kms_key : null
 
     scaling {
       min_instance_count = var.min_instances
@@ -723,6 +781,13 @@ resource "google_cloud_run_v2_service" "api" {
     }
   }
 
+  lifecycle {
+    precondition {
+      condition     = (var.vpc_network == "") == (var.vpc_subnet == "")
+      error_message = "vpc_network and vpc_subnet must both be set or both be empty."
+    }
+  }
+
   depends_on = [
     google_project_service.apis,
     google_project_iam_member.api_roles,
@@ -749,6 +814,12 @@ resource "google_secret_manager_secret" "bootstrap" {
     user_managed {
       replicas {
         location = var.region
+        dynamic "customer_managed_encryption" {
+          for_each = var.kms_key != "" ? [1] : []
+          content {
+            kms_key_name = var.kms_key
+          }
+        }
       }
     }
   }
@@ -806,6 +877,7 @@ resource "google_cloud_run_v2_job" "enforcer" {
     task_count = 1
     template {
       service_account = google_service_account.enforcer_sa.email
+      encryption_key  = var.kms_key != "" ? var.kms_key : null
       max_retries     = 0
       timeout         = "600s"
 
@@ -862,10 +934,11 @@ resource "google_cloud_run_v2_job_iam_member" "api_job_executor" {
 # 7. Real-time Pub/Sub Usage Event Pipeline -> POST /v1/internal/usage-event
 #    ONE topic in the hub; a Pub/Sub sink in EVERY project publishes into it.
 resource "google_pubsub_topic" "usage_events" {
-  count      = var.realtime_enforcement ? 1 : 0
-  name       = local.usage_topic_name
-  project    = var.project_id
-  depends_on = [google_project_service.apis]
+  count        = var.realtime_enforcement ? 1 : 0
+  name         = local.usage_topic_name
+  project      = var.project_id
+  kms_key_name = var.kms_key != "" ? var.kms_key : null
+  depends_on   = [google_project_service.apis]
 }
 
 resource "google_logging_project_sink" "usage_events" {
@@ -963,7 +1036,7 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
   region           = var.region
   description      = "Daily official Cloud Billing Catalog token price & FX sync"
   schedule         = var.pricing_sync_schedule
-  time_zone        = var.workspace_timezone
+  time_zone        = var.pricing_sync_time_zone
   attempt_deadline = "180s"
 
   http_target {
@@ -977,5 +1050,9 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
     }
   }
 
-  depends_on = [google_project_service.apis, google_cloud_run_v2_service.api]
+  depends_on = [
+    google_project_service.apis,
+    google_cloud_run_v2_service.api,
+    google_cloud_run_v2_service_iam_member.runtime_invoker,
+  ]
 }

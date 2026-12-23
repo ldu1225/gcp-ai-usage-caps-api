@@ -895,6 +895,29 @@ class DenyState:
                     for ps in sh.rules.values():
                         ps -= drop
 
+    def principals_by_person(self) -> dict[str, str]:
+        """{lowercase_person_key: exact_case_deny_uri} for workforce principals already present in live deny state."""
+        out: dict[str, str] = {}
+        for st in self._usable():
+            for uri in (st.by_principal or ()):
+                pkey = identity.person_key(uri)
+                if pkey and identity.is_workforce_key(pkey):
+                    preferred = identity.prefer_workforce_uri(out.get(pkey), uri, person=pkey)
+                    if preferred:
+                        out[pkey] = preferred
+        for host in (self.physical or {}).values():
+            if host.error or host.foreign:
+                continue
+            for sh in host.shards.values():
+                for ps in (sh.rules or {}).values():
+                    for uri in ps:
+                        pkey = identity.person_key(uri)
+                        if pkey and identity.is_workforce_key(pkey):
+                            preferred = identity.prefer_workforce_uri(out.get(pkey), uri, person=pkey)
+                            if preferred:
+                                out[pkey] = preferred
+        return out
+
     def max_principals(self) -> int:
         return max((len(st.principals) for st in self._usable()), default=0)
 
@@ -1132,7 +1155,7 @@ def plan(state: DenyState, desired_by_principal: dict[str, frozenset[str]],
 
 
 def check_invariants(cfg: dict, items: list[dict], desired_by_principal: dict[str, frozenset[str]],
-                     attachments: list[str]) -> list[str]:
+                     attachments: list[str], *, check_union_limit: bool = True) -> list[str]:
     out = []
     pid = policy_id(cfg)
     if not (pid.startswith(POLICY_PREFIX) and config.DENY_POLICY_ID_RE.fullmatch(pid)):
@@ -1143,7 +1166,7 @@ def check_invariants(cfg: dict, items: list[dict], desired_by_principal: dict[st
     bad_s = sorted({s for svcs in desired_by_principal.values() for s in svcs if s not in SERVICE_PERMISSIONS})
     if bad_s:
         out.append("Unknown target services: %s." % ", ".join(bad_s))
-    if len(desired_by_principal) > DENY_PRINCIPAL_LIMIT:
+    if check_union_limit and len(desired_by_principal) > DENY_PRINCIPAL_LIMIT:
         out.append("%d principals exceed IAM limit of %d per attachment point."
                    % (len(desired_by_principal), DENY_PRINCIPAL_LIMIT))
     allowed = {a for a in (attachments or ()) if isinstance(a, str)}
@@ -1456,7 +1479,7 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
     for ap_map in (per_attachment or {}).values():
         for p, svcs in normalize_desired_map(ap_map).items():
             union[p] = frozenset(union.get(p, frozenset()) | svcs)
-    violations = check_invariants(cfg, items, union, allowed)
+    violations = check_invariants(cfg, items, union, allowed, check_union_limit=(per_attachment is None))
     if violations:
         refused = [_done(i, "skipped", i["error"] or ("invariant_violation" if i["op"] != "none" else None))
                    for i in items]
@@ -1614,7 +1637,9 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
         st = by_ap.get(ap)
         if r.get("op") == "delete" and r.get("status") == "applied":
             gone_points.append(ap)
-        elif r.get("op") == "none" and st is not None and not st.exists and st.error is None:
+        elif (r.get("op") == "none" and r.get("status") == "skipped" and r.get("error") is None
+              and st is not None and not st.exists and st.error is None
+              and not r.get("want") and not r.get("rebased_live") and int(r.get("count") or 0) == 0):
             gone_points.append(ap)
         if r.get("status") in ("applied", "pending") and r.get("remove"):
             for uri in r["remove"]:
@@ -1697,6 +1722,14 @@ _AGENT_IDENTITY_SET_RE = re.compile(
     r"^principalSet://agents\.global\.org-[0-9]{1,30}\.system\.id\.goog/attribute\.platformContainer/aiplatform"
     r"/projects/[0-9]{1,30}$"
 )
+
+
+def is_service_agent_set(value) -> bool:
+    return isinstance(value, str) and bool(_SERVICE_AGENT_SET_RE.fullmatch(value))
+
+
+def is_agent_identity_set(value) -> bool:
+    return isinstance(value, str) and bool(_AGENT_IDENTITY_SET_RE.fullmatch(value))
 
 
 def is_project_set(value) -> bool:

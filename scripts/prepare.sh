@@ -30,7 +30,10 @@ HELP
 init_defaults
 parse_common_args "$@"
 finalize_args
-inherit_usage_source_if_unset
+# Upgrade / re-run: inherit dataset, audit project, dataset mode, KMS key, managed projects, usage source, and
+# guard SCOPE_TYPE mismatches BEFORE preflight and BEFORE mutating datasets or log sinks (OPS-01).
+load_current_service_env
+inherit_service_settings
 check_local_env install
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
 

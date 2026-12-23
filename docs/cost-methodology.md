@@ -126,6 +126,9 @@ $$
 3. **공식 SKU 목록가** — 위 3절. `cost_basis = official_sku`. 리전 할증과 기간 한정 할인은 반영되지 않습니다.
 4. 그 외 — `pricing.source: manual`일 때만 `input_price_per_million`/`output_price_per_million` 기본 단가(`default_rate`). 기본값 `auto`에서는 SKU가 없는 모델을 **추측 가격으로 채우지 않고** `unpriced` + `cost_partial=true`로 표시합니다.
 
+> [!IMPORTANT]
+> `config.local.yaml`은 로컬 비밀 유출을 막기 위해 `.gcloudignore`·`.dockerignore`·`Dockerfile`에서 제외되어 있어 **로컬 실행에만** 적용됩니다. Cloud Run에 계약 단가(`pricing.model_overrides`)를 반영하려면 파생 이미지(`FROM <base-image>` + `COPY config.local.yaml /app/config.local.yaml`)를 API 서비스와 Enforcer Job 모두에 배포하거나 비공개 복사본의 `config.yaml`을 수정하세요(자세한 절차: [operations-runbook.md](operations-runbook.md)).
+
 2번 적용 범위는 사용자·모델·`usage/facts` 행의 `provider_metering: {requests, total_tokens, wtu, cost_usd}`로 확인합니다(Google이 금액을 기록한 요청 수·토큰·WTU·USD). 계약 단가 override가 있는 모델은 1번이 우선이므로 이 금액을 쓰지 않습니다.
 
 **실패한 호출** — Antigravity 로그의 `metadata.status`가 `OK`가 아니고 소비 쿼터·금액 기록도 없는 행은 요청 수·토큰·비용·캡에 넣지 않고 `failed_requests`로만 보여 줍니다. `status`가 없는 이전 형식의 행은 정상 호출로 셉니다.

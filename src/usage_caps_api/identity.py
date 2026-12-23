@@ -169,6 +169,33 @@ def is_workforce_key(key) -> bool:
     return isinstance(key, str) and key.lower().startswith(WORKFORCE_PREFIX) and WORKFORCE_RE.match(key) is not None
 
 
+def workforce_has_mixed_case(value) -> bool:
+    """True when `value` is a workforce principal URI whose subject contains non-lowercase characters."""
+    found = parse(value)
+    return bool(found is not None and found.kind == WORKFORCE and found.display != found.display.lower())
+
+
+def prefer_workforce_uri(existing: str | None, candidate: str | None, *, person: str | None = None) -> str | None:
+    """Returns the canonical IAM Deny URI for a workforce principal, preserving exact subject case.
+
+    Prefers an existing URI (e.g. already live in IAM Deny) when it carries mixed-case subject letters, and upgrades
+    an all-lowercase URI when a matching mixed-case candidate is available."""
+    if not candidate:
+        return existing
+    cand_uri = principal_uri(candidate)
+    if not cand_uri or not is_workforce_key(cand_uri):
+        return existing
+    if person is not None:
+        cp = parse(cand_uri)
+        if cp is None or cp.key != person:
+            return existing
+    if not existing:
+        return cand_uri
+    if workforce_has_mixed_case(cand_uri) and not workforce_has_mixed_case(existing):
+        return cand_uri
+    return existing
+
+
 def is_service_account(principal) -> bool:
     """True for a service account in any accepted form. A workforce subject that merely ends in
     `.gserviceaccount.com` is a person, not a service account."""

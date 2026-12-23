@@ -68,7 +68,14 @@ DELIVERY_TIMEOUT_SECONDS = 5
 MAX_DISPATCH_WORKERS = 10
 MAX_PINNED_ADDRS = 4
 MAX_NOTIFIED = 5000
+MAX_NOTIFIED_ACTIVE = 50000
 NOTIFIED_PRUNE_BATCH = 1000
+CLAIM_TTL_SECONDS = 60.0
+CLAIMS_FIELD = "notified_claims"
+
+
+class _SkipWebhookWrite(Exception):
+    """Internal sentinel used to abort `store.mutate` without writing when no webhook state changed."""
 
 
 def sign_payload(secret: str, timestamp: str, body: bytes) -> str:
@@ -268,7 +275,16 @@ def open_pinned_https(url: str, *, method: str = "GET", body: bytes | None = Non
     addrs, why = config.resolve_public_ips(parsed.hostname or "")
     if not addrs:
         raise ValueError("webhook URL failed public IP check (%s)" % why)
-    candidates = addrs[:MAX_PINNED_ADDRS]
+    # Interleave IPv6 and IPv4 so a host with >=4 AAAA records still retains IPv4 fallback inside MAX_PINNED_ADDRS.
+    v6 = [a for a in addrs if ":" in a]
+    v4 = [a for a in addrs if ":" not in a]
+    ordered: list[str] = []
+    for idx_a in range(max(len(v6), len(v4))):
+        if idx_a < len(v6):
+            ordered.append(v6[idx_a])
+        if idx_a < len(v4):
+            ordered.append(v4[idx_a])
+    candidates = ordered[:MAX_PINNED_ADDRS]
     total_timeout = max(0.2, float(timeout))
     deadline = time.monotonic() + total_timeout
     conn: _PinnedHTTPSConnection | None = None
@@ -320,12 +336,21 @@ def _default_sender(url: str, body: bytes, headers: dict) -> int:
         return resp.status
 
 
-def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, sender=None) -> list[dict]:
+def _event_identity(event_type: str, dedupe_key: str | None) -> tuple[str, str | None]:
+    if dedupe_key is not None:
+        digest = hashlib.sha256(("%s\x00%s" % (event_type, dedupe_key)).encode("utf-8")).hexdigest()[:32]
+        return "evt_" + digest, digest
+    return "evt_" + secrets.token_hex(8), None
+
+
+def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, sender=None,
+                   dedupe_key: str | None = None) -> list[dict]:
     if not hooks:
         return []
     ts = str(int(time.time()))
+    event_id, idem_key = _event_identity(event_type, dedupe_key)
     envelope = {
-        "id": "evt_" + secrets.token_hex(8),
+        "id": event_id,
         "event": event_type,
         "timestamp": now_iso(),
         "data": payload,
@@ -343,6 +368,8 @@ def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, se
             "X-Webhook-Timestamp": ts,
             "X-Signature-256": sig,
         }
+        if idem_key is not None:
+            headers["Idempotency-Key"] = idem_key
         try:
             status = deliver(hook["url"], raw, headers)
             ok = 200 <= int(status) < 300
@@ -381,76 +408,273 @@ def _notified_sort_key(item: tuple[str, object]) -> tuple[float, str]:
     return (ts, str(k))
 
 
-def _prune_notified(sent: dict) -> None:
-    if len(sent) > MAX_NOTIFIED:
-        drop_count = max(NOTIFIED_PRUNE_BATCH, len(sent) - MAX_NOTIFIED)
-        for k, _ in sorted(sent.items(), key=_notified_sort_key)[:drop_count]:
-            sent.pop(k, None)
+def _extract_period_start(key: str) -> str | None:
+    """Returns the embedded RFC3339 period_start from threshold/pool/unmetered dedupe keys, or None."""
+    base_key = key.split("|wh:", 1)[0]
+    parts = base_key.split("|")
+    for idx in (1, 2):
+        if idx < len(parts):
+            cand = parts[idx]
+            if cand and cand != "all" and "T" in cand and parse_rfc3339(cand) is not None:
+                return cand
+    return None
 
 
-def _dispatch_once(ctx, key: str, event_type: str, payload: dict) -> bool:
-    """Dispatches `event_type` at most once per `(key, webhook)`.
+def _prune_notified(sent: dict, *, active_period_starts=None) -> None:
+    active_set = {str(p) for p in (active_period_starts or ()) if isinstance(p, str) and p}
+    if active_set:
+        active_dts = [parse_rfc3339(p) for p in active_set]
+        min_active_dt = min((d for d in active_dts if d is not None), default=None)
+        if min_active_dt is not None:
+            for k in list(sent):
+                ps = _extract_period_start(str(k))
+                if ps is not None and ps not in active_set:
+                    ps_dt = parse_rfc3339(ps)
+                    if ps_dt is not None and ps_dt < min_active_dt:
+                        sent.pop(k, None)
+    if len(sent) <= MAX_NOTIFIED:
+        return
+    if active_set:
+        # Preserve current-period dedupe keys (up to MAX_NOTIFIED_ACTIVE) so 5,000+ active users never thrash.
+        inactive = [item for item in sent.items() if _extract_period_start(str(item[0])) not in active_set]
+        if inactive:
+            need = max(NOTIFIED_PRUNE_BATCH, len(sent) - MAX_NOTIFIED)
+            for k, _ in sorted(inactive, key=_notified_sort_key)[:need]:
+                sent.pop(k, None)
+        if len(sent) > MAX_NOTIFIED_ACTIVE:
+            drop_count = max(NOTIFIED_PRUNE_BATCH, len(sent) - MAX_NOTIFIED_ACTIVE)
+            for k, _ in sorted(sent.items(), key=_notified_sort_key)[:drop_count]:
+                sent.pop(k, None)
+        return
+    drop_count = max(NOTIFIED_PRUNE_BATCH, len(sent) - MAX_NOTIFIED)
+    for k, _ in sorted(sent.items(), key=_notified_sort_key)[:drop_count]:
+        sent.pop(k, None)
 
-    Reads `notified` fresh to reduce cross-instance duplicate delivery. When multiple webhooks subscribe and only
-    a subset succeeds, records per-webhook delivery keys for the winners while leaving `key` unrecorded so failed
-    webhooks retry without duplicating deliveries to already-notified endpoints. Once all subscribed webhooks have
-    succeeded (or none subscribe), stamps `key` itself and removes temporary per-webhook markers.
-    """
-    if getattr(ctx, "simulation", False) or event_type not in SUPPORTED_EVENTS_SET:
+
+def _prune_claims(claims: dict, now_ts: float) -> dict:
+    return {
+        k: v for k, v in (claims or {}).items()
+        if isinstance(v, dict) and float(v.get("expires_at") or 0.0) > now_ts
+    }
+
+
+def _subscribed_hooks(doc: dict, event_type: str) -> list[dict]:
+    return [
+        w for w in (doc.get("webhooks") or [])
+        if isinstance(w, dict) and w.get("enabled") is not False
+        and event_type in (w.get("events") or ()) and w.get("id")
+    ]
+
+
+def has_subscribers(ctx, event_types) -> bool:
+    """True if at least one enabled webhook subscribes to any of `event_types` (read-only)."""
+    if getattr(ctx, "simulation", False):
+        return False
+    wanted = set(event_types or ()) & SUPPORTED_EVENTS_SET
+    if not wanted:
         return False
     try:
         doc, _ = ctx.store.load(WEBHOOKS_DOC, fresh=True)
     except Exception:  # pylint: disable=broad-except
         return False
+    for w in (doc.get("webhooks") or []):
+        if isinstance(w, dict) and w.get("enabled") is not False and w.get("id"):
+            if wanted & set(w.get("events") or ()):
+                return True
+    return False
+
+
+def dispatch_batch_once(ctx, items: list[tuple[str, str, dict]], *,
+                        active_period_starts=None) -> dict[str, bool]:
+    """Dispatches a batch of `(key, event_type, payload)` events at most once per `(key, webhook)`.
+
+    - Skips `webhooks.json` mutation completely when 0 enabled webhooks subscribe to an event (0 GCS writes).
+    - Atomically claims `(key, webhook_id)` with a short TTL (`CLAIM_TTL_SECONDS`) in a single `store.mutate`
+      BEFORE performing HTTP delivery so concurrent instances do not duplicate deliveries.
+    - Derives a deterministic `id` and `Idempotency-Key` header from `(event_type, key)`.
+    - Releases claims and records succeeded deliveries in a single `store.mutate` afterward (failed hooks release
+      their claim so subsequent retries succeed without duplicating already-delivered webhooks).
+    """
+    if getattr(ctx, "simulation", False) or not items:
+        return {}
+    deduped: list[tuple[str, str, dict]] = []
+    seen_keys: set[str] = set()
+    for key, event_type, payload in items:
+        if not key or key in seen_keys or event_type not in SUPPORTED_EVENTS_SET:
+            continue
+        seen_keys.add(key)
+        deduped.append((key, event_type, payload))
+    if not deduped:
+        return {}
+    try:
+        doc, _ = ctx.store.load(WEBHOOKS_DOC, fresh=True)
+    except Exception:  # pylint: disable=broad-except
+        return {}
     sent_snap = doc.get("notified") if isinstance(doc.get("notified"), dict) else {}
-    if key in sent_snap:
-        return False
-    hooks = [w for w in (doc.get("webhooks") or [])
-             if isinstance(w, dict) and w.get("enabled") is not False and event_type in (w.get("events") or ())
-             and w.get("id")]
-    pending_hooks = [h for h in hooks if _hook_notified_key(key, str(h["id"])) not in sent_snap]
-    if pending_hooks:
-        results = _deliver_hooks(ctx, pending_hooks, event_type, payload)
-        succeeded_ids = [str(r["webhook_id"]) for r in results if r.get("delivered") and r.get("webhook_id")]
-        all_pending_delivered = len(succeeded_ids) == len(pending_hooks)
-        if not succeeded_ids:
-            return False
-    else:
-        succeeded_ids = []
-        all_pending_delivered = True
+    claims_snap = _prune_claims(doc.get(CLAIMS_FIELD) if isinstance(doc.get(CLAIMS_FIELD), dict) else {}, time.time())
+    hooks_cache: dict[str, list[dict]] = {}
+    candidates: list[tuple[str, str, dict]] = []
+    any_actionable = False
+    for key, event_type, payload in deduped:
+        if key in sent_snap:
+            continue
+        hooks = hooks_cache.get(event_type)
+        if hooks is None:
+            hooks = _subscribed_hooks(doc, event_type)
+            hooks_cache[event_type] = hooks
+        if not hooks:
+            # 0 webhooks subscribe to this event: do not mutate `webhooks.json`.
+            continue
+        candidates.append((key, event_type, payload))
+        wids = [str(h["id"]) for h in hooks]
+        if all(_hook_notified_key(key, wid) in sent_snap for wid in wids):
+            any_actionable = True
+        elif any(_hook_notified_key(key, wid) not in sent_snap
+                 and _hook_notified_key(key, wid) not in claims_snap for wid in wids):
+            any_actionable = True
+    if not candidates or not any_actionable:
+        return {}
 
-    all_hook_ids = [str(h["id"]) for h in hooks]
-    ts_now = now_iso()
+    claim_token = secrets.token_hex(8)
+    completed: dict[str, bool] = {}
+    to_deliver: list[tuple[str, str, dict, list[dict], list[str]]] = []
 
-    def mark(cur):
+    def claim_mut(cur):
+        completed.clear()
+        to_deliver.clear()
+        now_ts = time.time()
+        ts_now = now_iso()
         sent = dict(cur.get("notified") or {})
-        if key in sent:
-            return False
-        for wid in succeeded_ids:
-            sent[_hook_notified_key(key, wid)] = ts_now
-        cur_hooks = [
-            str(w["id"]) for w in (cur.get("webhooks") or [])
-            if isinstance(w, dict) and w.get("enabled") is not False
-            and event_type in (w.get("events") or ()) and w.get("id")
-        ]
-        if all_pending_delivered and all(_hook_notified_key(key, wid) in sent for wid in cur_hooks):
-            for wid in set(all_hook_ids) | set(cur_hooks):
-                sent.pop(_hook_notified_key(key, wid), None)
-            sent[key] = ts_now
-            completed = True
-        elif not cur_hooks and not hooks:
-            sent[key] = ts_now
-            completed = True
+        claims = _prune_claims(cur.get(CLAIMS_FIELD) if isinstance(cur.get(CLAIMS_FIELD), dict) else {}, now_ts)
+        cur_hooks_cache: dict[str, list[dict]] = {}
+        dirty = len(claims) != len(cur.get(CLAIMS_FIELD) or {})
+        for key, event_type, payload in candidates:
+            if key in sent:
+                continue
+            cur_hooks = cur_hooks_cache.get(event_type)
+            if cur_hooks is None:
+                cur_hooks = _subscribed_hooks(cur, event_type)
+                cur_hooks_cache[event_type] = cur_hooks
+            if not cur_hooks:
+                continue
+            wids = [str(h["id"]) for h in cur_hooks]
+            claimed_hooks: list[dict] = []
+            for h in cur_hooks:
+                wid = str(h["id"])
+                hk = _hook_notified_key(key, wid)
+                if hk in sent or hk in claims:
+                    continue
+                claims[hk] = {"token": claim_token, "expires_at": now_ts + CLAIM_TTL_SECONDS}
+                claimed_hooks.append(dict(h))
+                dirty = True
+            if claimed_hooks:
+                to_deliver.append((key, event_type, payload, claimed_hooks, wids))
+            elif all(_hook_notified_key(key, wid) in sent for wid in wids):
+                for wid in wids:
+                    sent.pop(_hook_notified_key(key, wid), None)
+                sent[key] = ts_now
+                completed[key] = True
+                dirty = True
+        if not dirty:
+            raise _SkipWebhookWrite()
+        if claims:
+            cur[CLAIMS_FIELD] = claims
         else:
-            completed = False
-        _prune_notified(sent)
+            cur.pop(CLAIMS_FIELD, None)
         cur["notified"] = sent
-        return completed
+        return cur
 
     try:
-        return bool(ctx.store.mutate(WEBHOOKS_DOC, mark))
+        ctx.store.mutate(WEBHOOKS_DOC, claim_mut)
+    except _SkipWebhookWrite:
+        return {}
     except Exception:  # pylint: disable=broad-except
-        return False
+        return {}
+
+    if not to_deliver:
+        return completed
+
+    succeeded_by_key: dict[str, list[str]] = {}
+    try:
+        def _run_entry(entry):
+            key, event_type, payload, claimed_hooks, _wids = entry
+            results = _deliver_hooks(ctx, claimed_hooks, event_type, payload, dedupe_key=key)
+            return key, [str(r["webhook_id"]) for r in results if r.get("delivered") and r.get("webhook_id")]
+
+        if len(to_deliver) == 1:
+            k0, ok0 = _run_entry(to_deliver[0])
+            succeeded_by_key[k0] = ok0
+        else:
+            workers = min(MAX_DISPATCH_WORKERS, len(to_deliver))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-whb") as pool:
+                for k_i, ok_i in pool.map(_run_entry, to_deliver):
+                    succeeded_by_key[k_i] = ok_i
+    finally:
+        fin_completed: dict[str, bool] = {}
+
+        def finalize_mut(cur):
+            fin_completed.clear()
+            now_ts = time.time()
+            ts_now = now_iso()
+            sent = dict(cur.get("notified") or {})
+            claims = _prune_claims(cur.get(CLAIMS_FIELD) if isinstance(cur.get(CLAIMS_FIELD), dict) else {}, now_ts)
+            cur_hooks_cache: dict[str, list[dict]] = {}
+            for key, event_type, _payload, claimed_hooks, all_wids in to_deliver:
+                for h in claimed_hooks:
+                    hk = _hook_notified_key(key, str(h["id"]))
+                    c_rec = claims.get(hk)
+                    if isinstance(c_rec, dict) and c_rec.get("token") == claim_token:
+                        claims.pop(hk, None)
+                if key in sent:
+                    continue
+                for wid in succeeded_by_key.get(key) or ():
+                    sent[_hook_notified_key(key, wid)] = ts_now
+                cur_hooks = cur_hooks_cache.get(event_type)
+                if cur_hooks is None:
+                    cur_hooks = _subscribed_hooks(cur, event_type)
+                    cur_hooks_cache[event_type] = cur_hooks
+                cur_wids = [str(h["id"]) for h in cur_hooks]
+                if cur_wids and all(_hook_notified_key(key, wid) in sent for wid in cur_wids):
+                    for wid in set(all_wids) | set(cur_wids):
+                        sent.pop(_hook_notified_key(key, wid), None)
+                    sent[key] = ts_now
+                    fin_completed[key] = True
+                elif not cur_wids and succeeded_by_key.get(key):
+                    for wid in set(all_wids):
+                        sent.pop(_hook_notified_key(key, wid), None)
+                    sent[key] = ts_now
+                    fin_completed[key] = True
+            _prune_notified(sent, active_period_starts=active_period_starts)
+            if claims:
+                cur[CLAIMS_FIELD] = claims
+            else:
+                cur.pop(CLAIMS_FIELD, None)
+            cur["notified"] = sent
+            return cur
+
+        try:
+            ctx.store.mutate(WEBHOOKS_DOC, finalize_mut)
+            completed.update(fin_completed)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    return completed
+
+
+def _dispatch_once(ctx, key: str, event_type: str, payload: dict, *, active_period_starts=None) -> bool:
+    """Dispatches `event_type` at most once per `(key, webhook)`."""
+    return bool(dispatch_batch_once(ctx, [(key, event_type, payload)],
+                                    active_period_starts=active_period_starts).get(key))
+
+
+def threshold_dedupe_key(email: str, period_start: str, threshold_pct: int, *,
+                         project: str | None = None, service: str | None = None) -> str:
+    dedupe_key = "%s|%s|%d" % (email.lower(), period_start or "all", int(threshold_pct))
+    if project:
+        dedupe_key += "|" + project
+    if service:
+        dedupe_key += "|service:" + service
+    return dedupe_key
 
 
 def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: int,
@@ -459,11 +683,7 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
                           principal_type: str | None = None) -> bool:
     """Emits `cap.threshold_reached` (or `cap.exceeded` at >=100%) at most once per (user, [project,] period,
     threshold). `project` is set for per-project caps (user assigned to several projects)."""
-    dedupe_key = "%s|%s|%d" % (email.lower(), period_start or "all", int(threshold_pct))
-    if project:
-        dedupe_key += "|" + project
-    if service:
-        dedupe_key += "|service:" + service
+    dedupe_key = threshold_dedupe_key(email, period_start, threshold_pct, project=project, service=service)
     extra = {k: v for k, v in (("service", service), ("on_limit", on_limit), ("principal_type", principal_type)) if v}
     event_name = "cap.exceeded" if int(threshold_pct) >= 100 else "cap.threshold_reached"
     return _dispatch_once(ctx, dedupe_key, event_name, {
@@ -476,7 +696,7 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
         "usage": usage,
         "limit": limit,
         **extra,
-    })
+    }, active_period_starts={period_start} if period_start and period_start != "all" else None)
 
 
 def notify_once(ctx, dedupe_key: str, event_type: str, payload: dict) -> bool:
