@@ -395,6 +395,34 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: di
                 _protected_members=protected_members, _dormant=dormant, _unapplied_group_blocks=unapplied)
 
 
+def resolve_effective_rule(ctx, email: str, state: dict | None = None, policy: dict | None = None, *,
+                           now: dt.datetime | None = None) -> tuple[dict | None, dict | None, list[str], list[str], dict]:
+    """Resolves a single identity's effective rule, block, group membership, and shared pools using the same
+    group-expansion semantics as `compute_caps_status` (handles zero-usage group members consistently)."""
+    from . import caps as caps_svc
+    now = now or utcnow()
+    if policy is None:
+        policy = caps_svc.effective_policy(ctx)
+    if not isinstance(state, dict) or not state.get("_groups_expanded"):
+        if not isinstance(state, dict) or not state:
+            doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+            base_state = caps_svc._state_from_doc(doc)  # pylint: disable=protected-access
+        else:
+            base_state = dict(state)
+        state = expand_state(ctx, base_state, now=now, policy=policy)
+    rule = (state.get("rules") or {}).get(email)
+    if isinstance(rule, dict) and _expired(rule, now):
+        rule = None
+    mblock = (state.get("blocks") or {}).get(email)
+    if isinstance(mblock, dict) and _expired(mblock, now):
+        mblock = None
+    mem = list((state.get("_membership") or {}).get(email, []))
+    pools = state.get("_group_pools") or {}
+    members_map = state.get("_group_members") or {}
+    my_pools = [g for g in mem if g in pools and email in (members_map.get(g) or ())]
+    return rule, mblock, mem, my_pools, state
+
+
 # ---------------------------------------------------------------------------
 # Validation helpers
 # ---------------------------------------------------------------------------
@@ -1676,6 +1704,14 @@ def put_group_cap(ctx) -> dict:
     if not isinstance(reconcile, bool):
         raise ApiError("bad_request", "Field 'reconcile' must be a boolean.")
     rule = validate_group_rule(ctx, gid, body)
+    if rule["type"] in ("block", "allow"):
+        caps_svc._require_override_scope(ctx, "Setting a type='%s' group override" % rule["type"])  # pylint: disable=protected-access
+    caller = getattr(ctx, "caller", None)
+    if not getattr(ctx, "read_only_preview", False) and caller is not None and not caller.has_scope("users:write"):
+        stored_chk, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
+        cur_chk = stored_rule(stored_chk, gid)
+        if isinstance(cur_chk, dict) and cur_chk.get("type") in ("block", "allow"):
+            caps_svc._require_override_scope(ctx, "Modifying an existing type='%s' group override" % cur_chk.get("type"))  # pylint: disable=protected-access
     policy = caps_svc.effective_policy(ctx)
     if rule["service_account_action"] == "block" and limits.can_block(rule):
         services = limits.rule_services(rule, policy.get("default_block_services"))
@@ -1690,10 +1726,12 @@ def put_group_cap(ctx) -> dict:
 
         def save(doc):
             sec = dict(doc.get("group_rules") or {})
-            prev["rule"] = limits.decode_rule(sec.get(gid))
+            prev_r = limits.decode_rule(sec.get(gid))
+            if rule["type"] in ("block", "allow") or (isinstance(prev_r, dict) and prev_r.get("type") in ("block", "allow")):
+                caps_svc._require_override_scope(ctx, "Creating or modifying a type='block'/'allow' group override")  # pylint: disable=protected-access
+            prev["rule"] = prev_r
             sec[gid] = limits.encode_rule(rule)
             doc["group_rules"] = sec
-            prev_r = prev.get("rule")
             if rule["type"] == "allow":
                 caps_svc._prune_applied_denies_in_doc(doc, people=members)  # pylint: disable=protected-access
             elif isinstance(prev_r, dict) and prev_r.get("type") == "block":
@@ -1736,6 +1774,9 @@ def delete_group_cap(ctx) -> dict:
 
         def remove(doc):
             sec = dict(doc.get("group_rules") or {})
+            cur_r = limits.decode_rule(sec.get(gid))
+            if isinstance(cur_r, dict) and cur_r.get("type") in ("block", "allow"):
+                caps_svc._require_override_scope(ctx, "Deleting a type='%s' group override" % cur_r.get("type"))  # pylint: disable=protected-access
             holder["rule"] = limits.decode_rule(sec.pop(gid, None))
             doc["group_rules"] = sec
             doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)

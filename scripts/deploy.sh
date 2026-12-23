@@ -220,6 +220,12 @@ if ! probe gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HU
   run gcloud storage buckets create "gs://${STATE_BUCKET}" --project="$HUB" --location="$REGION" \
     --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
   run gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning
+  _state_lc="$(mktemp "${TMPDIR:-/tmp}/caps-state-lifecycle.XXXXXX")"
+  printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"numNewerVersions":50,"isLive":false}}]}' >"$_state_lc"
+  run_quiet gcloud storage buckets update "gs://${STATE_BUCKET}" --lifecycle-file="$_state_lc" \
+    || warn "could not set 50-version noncurrent lifecycle rule on gs://${STATE_BUCKET}"
+  rm -f "$_state_lc"
+  unset _state_lc
   # A new installation also blocks batch prediction for people blocked on Gemini Platform. The label keeps this decision
   # for a later run: one that finishes an interrupted first install, or cannot read the running service. An upgrade of an
   # installation from before 1.9.0 has no label and stays as it is.
@@ -256,6 +262,9 @@ if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
     _sec_attempt=1
     _sec_max="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
     _sec_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
+    _sec_kms_attempt=1
+    _sec_kms_max="${CAPS_KMS_PROPAGATION_ATTEMPTS:-6}"
+    _sec_kms_delay="${CAPS_KMS_PROPAGATION_DELAY:-10}"
     _sec_err="$(mktemp "${TMPDIR:-/tmp}/caps-secret.XXXXXX")"
     while :; do
       _sec_rc=0
@@ -264,6 +273,7 @@ if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
         >/dev/null 2>"$_sec_err" || _sec_rc=$?
       if [[ $_sec_rc -eq 0 ]]; then
         [[ $_sec_attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((_sec_attempt - 1))회 자동 재시도 후 성공 (gcloud secrets create)"
+        [[ $_sec_kms_attempt -eq 1 ]] || guide_auto "CMEK KMS IAM 전파 지연: $((_sec_kms_attempt - 1))회 자동 재시도 후 성공 (gcloud secrets create)"
         break
       fi
       if [[ $_sec_attempt -lt $_sec_max ]] && _is_api_propagation_err "$_sec_err"; then
@@ -272,10 +282,19 @@ if ! probe gcloud secrets describe "$BOOT_SECRET" --project="$HUB"; then
         _sec_attempt=$((_sec_attempt + 1))
         continue
       fi
+      if [[ $_sec_kms_attempt -lt $_sec_kms_max ]] && _is_kms_propagation_err "$_sec_err"; then
+        _sec_wait=$((_sec_kms_attempt * _sec_kms_delay))
+        [[ $_sec_wait -gt 60 ]] && _sec_wait=60
+        warn "transient KMS IAM propagation error on 'gcloud secrets create' (attempt ${_sec_kms_attempt}/${_sec_kms_max}); retrying in ${_sec_wait}s..."
+        sleep "$_sec_wait"
+        _sec_kms_attempt=$((_sec_kms_attempt + 1))
+        continue
+      fi
       [[ -s "$_sec_err" ]] && cat "$_sec_err" >&2
       rm -f "$_sec_err" ${REPL_FILE:+"$REPL_FILE"}
       exit "$_sec_rc"
     done
+    unset _sec_kms_attempt _sec_kms_max _sec_kms_delay _sec_wait
     rm -f "$_sec_err" ${REPL_FILE:+"$REPL_FILE"}
     # Never print the key: terminal scrollback, CI logs and screen shares outlive the install.
     info "Bootstrap Admin API key created and stored in Secret Manager '${BOOT_SECRET}' (not printed)"
@@ -329,8 +348,18 @@ if [[ -z "$IMAGE_DIGEST" && "${DRY_RUN:-0}" != "1" && "$IMAGE" != *"@sha256:"* ]
 elif [[ "$IMAGE" == *"@sha256:"* ]]; then
   IMAGE_DIGEST="${IMAGE##*@}"
 fi
+DEPLOY_IMAGE="$IMAGE"
+if [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$IMAGE" != *"@sha256:"* ]]; then
+  _img_no_tag="$IMAGE"
+  if [[ "${_img_no_tag##*/}" == *:* ]]; then
+    _img_no_tag="${_img_no_tag%:*}"
+  fi
+  DEPLOY_IMAGE="${_img_no_tag}@${IMAGE_DIGEST}"
+  unset _img_no_tag
+fi
 if [[ -n "$IMAGE_DIGEST" ]]; then
   info "image ${IMAGE} (digest ${IMAGE_DIGEST})"
+  [[ "$DEPLOY_IMAGE" != "$IMAGE" ]] && info "deploying by immutable digest ${DEPLOY_IMAGE}"
   if [[ "$REUSED_IMAGE" == "1" ]]; then
     guide_auto "container image ${IMAGE} (digest ${IMAGE_DIGEST}) reused for clean commit ${GIT_CLEAN_SHA} and deployed to the service and the Enforcer Job"
   else
@@ -366,17 +395,42 @@ if [[ -n "${PUBLIC_BASE_URL:-}" ]]; then
   fi
 fi
 
+# Edge access adapted to organization policies (computed before ENV_PAIRS so CLOUD_RUN_INVOKER_IAM is accurate).
+RUN_FLAGS=()
+CLOUD_RUN_INVOKER_IAM_VAL="false"
+if [[ "${PREFLIGHT_NO_INVOKER_IAM_CHECK:-0}" == "1" ]]; then
+  check_gcloud_run_flag --no-invoker-iam-check
+  RUN_FLAGS+=(--no-invoker-iam-check)
+elif [[ "${PREFLIGHT_ALLOW_UNAUTHENTICATED:-1}" == "0" ]]; then
+  RUN_FLAGS+=(--no-allow-unauthenticated)
+  CLOUD_RUN_INVOKER_IAM_VAL="true"
+  info "invoker IAM is required and allUsers is not allowed: callers need Google ID tokens with roles/run.invoker"
+else
+  RUN_FLAGS+=(--allow-unauthenticated)
+fi
+[[ -n "${PREFLIGHT_INGRESS:-}" ]] && RUN_FLAGS+=("--ingress=${PREFLIGHT_INGRESS}")
+[[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && RUN_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
+RUN_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
+
 # Env vars use a custom delimiter (^|^) because SCAN_PROJECTS / SCOPE_IDS contain commas.
+MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
+EFFECTIVE_SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-}"
+if [[ -z "$EFFECTIVE_SCAN_ALL_PROJECTS" ]]; then
+  if [[ "$SCOPE_TYPE" == "projects" && -n "$MANAGED_CSV" ]]; then
+    EFFECTIVE_SCAN_ALL_PROJECTS="false"
+  else
+    EFFECTIVE_SCAN_ALL_PROJECTS="true"
+  fi
+fi
 ENV_PAIRS=(
   "PROJECT_ID=${HUB}" "HUB_REGION=${REGION}" "SERVICE_NAME=${SERVICE_NAME}"
   "AUDIT_DATASET_ID=${DATASET}" "DATASET_MODE=${DATASET_MODE}" "SETTINGS_BUCKET=${STATE_BUCKET}" "PUBLIC_BASE_URL=${EFFECTIVE_PUBLIC_BASE_URL}"
   "RUNTIME_SERVICE_ACCOUNT=${API_SA}" "ENFORCER_SERVICE_ACCOUNT=${ENFORCER_SA}"
   "ENFORCEMENT_BACKEND=${ENFORCEMENT_BACKEND}" "ENFORCEMENT_MODE=${MODE}" "ENFORCEMENT_JOB=${ENFORCER_JOB_REF}"
-  "USAGE_SOURCE=${USAGE_SOURCE}"
+  "USAGE_SOURCE=${USAGE_SOURCE}" "CLOUD_RUN_INVOKER_IAM=${CLOUD_RUN_INVOKER_IAM_VAL}"
   "DENY_ATTACHMENT=${DENY_ATTACHMENT}" "SPEND_CAPS_ENABLED=${SPEND_CAPS}"
-  "MODEL_VIOLATION_ACTION=${MODEL_VIOLATION_ACTION}" "SCAN_ALL_PROJECTS=${SCAN_ALL_PROJECTS:-true}"
+  "MODEL_VIOLATION_ACTION=${MODEL_VIOLATION_ACTION}" "SCAN_ALL_PROJECTS=${EFFECTIVE_SCAN_ALL_PROJECTS}"
 )
-MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 [[ -n "$MANAGED_CSV" ]] && ENV_PAIRS+=("SCAN_PROJECTS=${MANAGED_CSV}")
 [[ "$SCOPE_TYPE" != "projects" ]] && ENV_PAIRS+=("SCOPE_TYPE=${SCOPE_TYPE}" "SCOPE_IDS=${SCOPE_IDS// /}")
 [[ -n "$AUDIT_PROJECT" ]] && ENV_PAIRS+=("AUDIT_PROJECT_ID=${AUDIT_PROJECT}")
@@ -421,23 +475,12 @@ if [[ -n "${CURRENT_SERVICE_SECRETS:-}" ]]; then
   done <<<"$CURRENT_SERVICE_SECRETS"
 fi
 
-# Edge access adapted to organization policies.
-RUN_FLAGS=()
-if [[ "${PREFLIGHT_NO_INVOKER_IAM_CHECK:-0}" == "1" ]]; then
-  check_gcloud_run_flag --no-invoker-iam-check
-  RUN_FLAGS+=(--no-invoker-iam-check)
-elif [[ "${PREFLIGHT_ALLOW_UNAUTHENTICATED:-1}" == "0" ]]; then
-  RUN_FLAGS+=(--no-allow-unauthenticated)
-  info "invoker IAM is required and allUsers is not allowed: callers need Google ID tokens with roles/run.invoker"
-else
-  RUN_FLAGS+=(--allow-unauthenticated)
-fi
-[[ -n "${PREFLIGHT_INGRESS:-}" ]] && RUN_FLAGS+=("--ingress=${PREFLIGHT_INGRESS}")
-[[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && RUN_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
-RUN_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 VPC_FLAGS=()
 SERVICE_VPC_FLAGS=()
 if [[ -n "$VPC_NETWORK" ]]; then
+  if [[ "${PREFLIGHT_VPC_EGRESS_REQUIRED:-0}" == "1" && "${VPC_EGRESS:-}" == "private-ranges-only" ]]; then
+    die "organization policy run.allowedVPCEgress requires --vpc-egress=all-traffic (conflicts with --vpc-egress=private-ranges-only)"
+  fi
   VPC_FLAGS=("--network=${VPC_NETWORK}" "--subnet=${VPC_SUBNET}" "--vpc-egress=${VPC_EGRESS:-all-traffic}")
   SERVICE_VPC_FLAGS=("${VPC_FLAGS[@]}")
 elif [[ "${PREFLIGHT_VPC_EGRESS_REQUIRED:-0}" == "1" ]]; then
@@ -450,7 +493,7 @@ fi
 log "7/9 Cloud Run API service & Enforcer Job"
 _deploy_caps_service() {
   gcloud run deploy "$SERVICE_NAME" \
-    --project="$HUB" --region="$REGION" --image="$IMAGE" \
+    --project="$HUB" --region="$REGION" --image="$DEPLOY_IMAGE" \
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="$SECRETS_SPEC" \
@@ -458,7 +501,7 @@ _deploy_caps_service() {
 }
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   run gcloud run deploy "$SERVICE_NAME" \
-    --project="$HUB" --region="$REGION" --image="$IMAGE" \
+    --project="$HUB" --region="$REGION" --image="$DEPLOY_IMAGE" \
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="$SECRETS_SPEC" \
@@ -468,6 +511,9 @@ else
   _deploy_attempt=1
   _deploy_max="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
   _deploy_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
+  _deploy_kms_attempt=1
+  _deploy_kms_max="${CAPS_KMS_PROPAGATION_ATTEMPTS:-6}"
+  _deploy_kms_delay="${CAPS_KMS_PROPAGATION_DELAY:-10}"
   _deploy_net_retried=0
   while :; do
     _deploy_rc=0
@@ -476,6 +522,7 @@ else
     if [[ $_deploy_rc -eq 0 ]]; then
       [[ -s "$_deploy_err" ]] && cat "$_deploy_err" >&2
       [[ $_deploy_attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((_deploy_attempt - 1))회 자동 재시도 후 성공 (gcloud run deploy)"
+      [[ $_deploy_kms_attempt -eq 1 ]] || guide_auto "CMEK KMS IAM 전파 지연: $((_deploy_kms_attempt - 1))회 자동 재시도 후 성공 (gcloud run deploy)"
       break
     fi
     if grep -qi "Failed to prepare network interface" "$_deploy_err"; then
@@ -494,11 +541,31 @@ else
       _deploy_attempt=$((_deploy_attempt + 1))
       continue
     fi
+    if [[ $_deploy_kms_attempt -lt $_deploy_kms_max ]] && _is_kms_propagation_err "$_deploy_err"; then
+      _deploy_wait=$((_deploy_kms_attempt * _deploy_kms_delay))
+      [[ $_deploy_wait -gt 60 ]] && _deploy_wait=60
+      warn "transient KMS IAM propagation error on 'gcloud run deploy' (attempt ${_deploy_kms_attempt}/${_deploy_kms_max}); retrying in ${_deploy_wait}s..."
+      sleep "$_deploy_wait"
+      _deploy_kms_attempt=$((_deploy_kms_attempt + 1))
+      continue
+    fi
     cat "$_deploy_err" >&2
     rm -f "$_deploy_err"
     exit "$_deploy_rc"
   done
   rm -f "$_deploy_err"
+  unset _deploy_kms_attempt _deploy_kms_max _deploy_kms_delay _deploy_wait
+fi
+# Fail-closed guard: if CLOUD_RUN_INVOKER_IAM=true was set, verify the deployed service does not still carry a stale
+# allUsers binding (which would disable Cloud Run's OIDC signature stripping protection).
+if [[ "${DRY_RUN:-0}" != "1" && "$CLOUD_RUN_INVOKER_IAM_VAL" == "true" ]]; then
+  if gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+       --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
+    warn "stale allUsers binding detected on ${SERVICE_NAME}; downgrading CLOUD_RUN_INVOKER_IAM to false (fail-closed)"
+    CLOUD_RUN_INVOKER_IAM_VAL="false"
+    run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+      --update-env-vars="^|^CLOUD_RUN_INVOKER_IAM=false" --quiet || true
+  fi
 fi
 # --allow-unauthenticated is only a request: when domain restricted sharing refuses the allUsers binding (or the
 # preflight could not read that policy), gcloud prints "Setting IAM policy failed" and the service answers 403 to
@@ -511,9 +578,10 @@ if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticate
     if check_gcloud_run_flag --no-invoker-iam-check "services update" warn; then
       run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
         || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
-  Ask an administrator for an exception to iam.allowedPolicyMemberDomains on ${HUB}, or for run.services.update."
+  This happens when both iam.allowedPolicyMemberDomains (domain restricted sharing) and run.managed.requireInvokerIam are enforced on ${HUB}, or when the caller lacks run.services.update.
+  Ask an administrator for an exception to iam.allowedPolicyMemberDomains or run.managed.requireInvokerIam on ${HUB}, or grant callers roles/run.invoker with --invoker-members and present Google ID tokens."
     else
-      warn "allUsers run.invoker was refused on ${SERVICE_NAME}, and this gcloud does not support --no-invoker-iam-check. Update gcloud and run: gcloud run services update ${SERVICE_NAME} --project=${HUB} --region=${REGION} --no-invoker-iam-check (or request an iam.allowedPolicyMemberDomains exception)."
+      warn "allUsers run.invoker was refused on ${SERVICE_NAME}, and this gcloud does not support --no-invoker-iam-check. Update gcloud and run: gcloud run services update ${SERVICE_NAME} --project=${HUB} --region=${REGION} --no-invoker-iam-check (or request an iam.allowedPolicyMemberDomains / run.managed.requireInvokerIam exception)."
     fi
   fi
 fi
@@ -539,7 +607,7 @@ fi
 [[ -n "${PREFLIGHT_BINAUTHZ:-}" ]] && JOB_FLAGS+=("--binary-authorization=${PREFLIGHT_BINAUTHZ}")
 JOB_FLAGS+=(${CMEK_RUN_FLAGS[@]+"${CMEK_RUN_FLAGS[@]}"})
 run gcloud run jobs "$JOB_VERB" "$ENFORCER_JOB" \
-  --project="$HUB" --region="$REGION" --image="$IMAGE" \
+  --project="$HUB" --region="$REGION" --image="$DEPLOY_IMAGE" \
   --service-account="$ENFORCER_SA" --command="python3" --args="-m,usage_caps_api.enforce_job" \
   ${JOB_VPC_FLAGS[@]+"${JOB_VPC_FLAGS[@]}"} ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
   --set-env-vars="${ENV_VARS}|PYTHONPATH=/app/src" --max-retries=0 --task-timeout=600s --quiet
@@ -549,6 +617,15 @@ for role in roles/run.jobsExecutor roles/run.viewer; do
 done
 _retry_iam_grant gcloud run services add-iam-policy-binding "$SERVICE_NAME" --region="$REGION" --project="$HUB" \
   --member="$API_MEMBER" --role="roles/run.invoker" || warn "could not grant roles/run.invoker on ${SERVICE_NAME} to ${API_MEMBER}"
+if [[ -n "${INVOKER_MEMBERS:-}" ]]; then
+  while IFS= read -r _inv_m; do
+    [[ -n "$_inv_m" ]] || continue
+    _retry_iam_grant gcloud run services add-iam-policy-binding "$SERVICE_NAME" --region="$REGION" --project="$HUB" \
+      --member="$_inv_m" --role="roles/run.invoker" --quiet \
+      || warn "could not grant roles/run.invoker on ${SERVICE_NAME} to ${_inv_m}"
+  done < <(split_csv "$INVOKER_MEMBERS")
+  unset _inv_m
+fi
 
 log "8/9 Cloud Scheduler: safety net (every 5 min) + daily official SKU pricing sync"
 SCHED_JOB="${SERVICE_NAME}-enforce-schedule"
@@ -564,8 +641,8 @@ retry_transient gcloud scheduler jobs "$SCHED_VERB" http "$SCHED_JOB" \
   --http-method=POST --message-body="{}" "${SCHED_HEADERS[@]}" \
   --oauth-service-account-email="$API_SA" \
   || warn "Cloud Scheduler job not ${SCHED_VERB}d (see the error above); enforcement still runs in real time and on demand. Re-run the installer to retry."
-# POST /v1/internal/pricing/sync with a Google OIDC token of the runtime SA (audience = PUBLIC_BASE_URL + path):
-# refreshes Cloud Billing Catalog token prices and FX rates once a day.
+# POST /v1/internal/pricing/sync with a Google OIDC token of the runtime SA (audience = exact root RUN_URL so Cloud
+# Run Invoker IAM accepts it): refreshes Cloud Billing Catalog token prices and FX rates once a day.
 PRICING_JOB="${SERVICE_NAME}-pricing-sync"
 PRICING_URI="${RUN_URL}/v1/internal/pricing/sync"
 PRICING_VERB="create"
@@ -578,7 +655,7 @@ retry_transient gcloud scheduler jobs "$PRICING_VERB" http "$PRICING_JOB" \
   --project="$HUB" --location="$REGION" \
   --schedule="$PRICING_SYNC_SCHEDULE" --time-zone="$PRICING_SYNC_TIME_ZONE" --uri="$PRICING_URI" \
   --http-method=POST --message-body="{}" "${PRICING_HEADERS[@]}" \
-  --oidc-service-account-email="$API_SA" --oidc-token-audience="$PRICING_URI" --attempt-deadline=180s \
+  --oidc-service-account-email="$API_SA" --oidc-token-audience="${RUN_URL}" --attempt-deadline=180s \
   || warn "pricing sync scheduler not ${PRICING_VERB}d; run it on demand: POST ${PRICING_URI} with an admin API key"
 
 log "9/9 Real-time pipeline: ONE hub topic, a Pub/Sub sink in every project"
@@ -614,13 +691,13 @@ elif [[ "$REALTIME" == "1" ]]; then
     run gcloud pubsub subscriptions create "$SUB" --project="$HUB" --topic="$TOPIC" \
       --push-endpoint="${RUN_URL}/v1/internal/usage-event" \
       --push-auth-service-account="$API_SA" \
-      --push-auth-token-audience="${RUN_URL}/v1/internal/usage-event" \
+      --push-auth-token-audience="${RUN_URL}" \
       --ack-deadline=60 --min-retry-delay=10s --max-retry-delay=60s
   else
     # Re-runs repair the push endpoint (e.g. after a service URL change).
     run_quiet gcloud pubsub subscriptions update "$SUB" --project="$HUB" \
       --push-endpoint="${RUN_URL}/v1/internal/usage-event" --push-auth-service-account="$API_SA" \
-      --push-auth-token-audience="${RUN_URL}/v1/internal/usage-event"
+      --push-auth-token-audience="${RUN_URL}"
   fi
 else
   info "skipped (--no-realtime): the 5-minute scheduler enforces caps"

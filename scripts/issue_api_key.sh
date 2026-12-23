@@ -118,6 +118,13 @@ fi
 [[ "$API_URL" == https://* || "$API_URL" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$ ]] \
   || die "API URL must start with https:// (http:// only for a local 127.0.0.1 test server)"
 
+_fetch_id_token() {
+  local aud="${1:-${RUN_URL:-$API_URL}}"
+  aud="$(python3 -c 'import sys,urllib.parse; p=urllib.parse.urlsplit(sys.argv[1]); print(p.scheme+"://"+p.netloc if p.scheme and p.netloc else sys.argv[1].rstrip("/"))' "$aud" 2>/dev/null || printf '%s' "${aud%/}")"
+  gcloud auth print-identity-token --audiences="$aud" 2>/dev/null \
+    || gcloud auth print-identity-token 2>/dev/null || true
+}
+
 # When Cloud Run invoker IAM is active (run.managed.requireInvokerIam + DRS, i.e. neither invoker-iam-disabled nor
 # allUsers run.invoker), pass the Google ID token in X-Serverless-Authorization so Cloud Run verifies it and forwards
 # Authorization: Bearer <bootstrap_key> untouched to the API.
@@ -134,11 +141,7 @@ if [[ "$API_URL" == https://* && -z "$ID_TOKEN" ]]; then
     unset IAM_MEMBERS
   fi
   if [[ "$NEED_ID_TOKEN" == "1" ]]; then
-    ID_AUD="${RUN_URL:-$API_URL}"
-    ID_AUD="${ID_AUD%/}"
-    ID_TOKEN="$(gcloud auth print-identity-token --audiences="$ID_AUD" 2>/dev/null \
-      || gcloud auth print-identity-token 2>/dev/null || true)"
-    unset ID_AUD
+    ID_TOKEN="$(_fetch_id_token)"
   fi
   unset NEED_ID_TOKEN
 fi
@@ -146,13 +149,15 @@ fi
 BOOT_KEY="$(gcloud secrets versions access latest --secret "${SERVICE_NAME}-bootstrap-key" --project "$HUB" 2>/dev/null)" \
   || die "cannot read ${SERVICE_NAME}-bootstrap-key in ${HUB} (need roles/secretmanager.secretAccessor)"
 
-OUT="$(BOOT_KEY="$BOOT_KEY" ID_TOKEN="$ID_TOKEN" API_URL="$API_URL" MODE="$MODE" NAME="$NAME" SCOPES="$SCOPES" \
-  EXPIRES="$EXPIRES" KEY_ID="$KEY_ID" python3 - <<'PY'
-import json, os, sys, urllib.parse, urllib.request
+_call_api_keys() {
+  BOOT_KEY="$BOOT_KEY" ID_TOKEN="$ID_TOKEN" API_URL="$API_URL" MODE="$MODE" NAME="$NAME" SCOPES="$SCOPES" \
+    EXPIRES="$EXPIRES" KEY_ID="$KEY_ID" ERR_FILE="$1" python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.parse, urllib.request
 
 base = os.environ["API_URL"].rstrip("/") + "/v1/admin/api-keys"
 headers = {"Authorization": "Bearer " + os.environ["BOOT_KEY"], "Content-Type": "application/json"}
-if os.environ.get("ID_TOKEN"):
+has_id_token = bool(os.environ.get("ID_TOKEN"))
+if has_id_token:
     headers["X-Serverless-Authorization"] = "Bearer " + os.environ["ID_TOKEN"]
 mode = os.environ["MODE"]
 if mode == "issue":
@@ -170,7 +175,20 @@ try:
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.load(resp)
 except urllib.error.HTTPError as err:
-    sys.exit("API returned HTTP %d: %s" % (err.code, err.read().decode("utf-8", "replace")[:300]))
+    raw = err.read()
+    text = raw.decode("utf-8", "replace")
+    msg = "API returned HTTP %d: %s" % (err.code, text[:300])
+    is_json_obj = False
+    try:
+        is_json_obj = isinstance(json.loads(text), dict)
+    except Exception:
+        is_json_obj = False
+    if err.code in (401, 403) and not has_id_token and not is_json_obj:
+        if os.environ.get("ERR_FILE"):
+            with open(os.environ["ERR_FILE"], "w", encoding="utf-8") as fh:
+                fh.write(msg)
+        sys.exit(75)
+    sys.exit(msg)
 except Exception as err:  # noqa: BLE001
     sys.exit("API call failed: %s" % err)
 if mode == "issue":
@@ -185,8 +203,31 @@ elif mode == "list":
 else:
     print("revoked %s" % os.environ["KEY_ID"])
 PY
-)"
-unset BOOT_KEY ID_TOKEN
+}
+
+_API_ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/caps-issue-err.XXXXXX")"
+_API_RC=0
+OUT="$(_call_api_keys "$_API_ERR_FILE")" || _API_RC=$?
+if [[ $_API_RC -eq 75 ]]; then
+  # Non-JSON 401/403 without an ID token (e.g. Cloud Run invoker IAM edge when caller lacks run.services.getIamPolicy).
+  ID_TOKEN="$(_fetch_id_token)"
+  if [[ -n "$ID_TOKEN" ]]; then
+    _API_RC=0
+    OUT="$(_call_api_keys "$_API_ERR_FILE")" || _API_RC=$?
+  else
+    _orig_err="$(cat "$_API_ERR_FILE" 2>/dev/null || true)"
+    rm -f "$_API_ERR_FILE"
+    unset BOOT_KEY ID_TOKEN
+    die "${_orig_err} (Cloud Run invoker IAM may require a Google ID token via X-Serverless-Authorization; ensure you hold roles/run.invoker and pass CAPS_API_ID_TOKEN or --use-id-token)"
+  fi
+fi
+rm -f "$_API_ERR_FILE"
+unset _API_ERR_FILE
+if [[ $_API_RC -ne 0 ]]; then
+  unset BOOT_KEY ID_TOKEN
+  exit "$_API_RC"
+fi
+unset _API_RC BOOT_KEY ID_TOKEN
 
 if [[ "$MODE" != "issue" ]]; then
   echo "$OUT"

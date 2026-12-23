@@ -62,6 +62,10 @@ locals {
   bootstrap_secret     = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
   dataset_location     = var.dataset_location != "" ? var.dataset_location : var.region
   dataset_kms_key_eff  = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
+  manage_kms_iam       = var.manage_kms_iam && var.kms_key != ""
+  manage_ds_kms_iam    = var.manage_kms_iam && local.use_bigquery && local.dataset_kms_key_eff != ""
+  kms_key_in_hub       = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/")) || (local.use_bigquery && local.dataset_kms_key_eff != "" && startswith(local.dataset_kms_key_eff, "projects/${var.project_id}/"))
+  cmek_bq_projects     = local.manage_ds_kms_iam ? toset(distinct(concat(local.dataset_projects, [var.project_id]))) : toset([])
   run_url              = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
   invoker_iam_enforced = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check
   public_base_urls     = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
@@ -103,7 +107,7 @@ locals {
     "cloudquotas.googleapis.com",
     "monitoring.googleapis.com",
     "aiplatform.googleapis.com",
-  ], var.realtime_enforcement ? ["pubsub.googleapis.com"] : [], var.enable_cloudidentity_api ? ["cloudidentity.googleapis.com"] : [], local.use_bigquery ? ["bigquery.googleapis.com"] : [], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [])
+  ], var.realtime_enforcement ? ["pubsub.googleapis.com"] : [], var.enable_cloudidentity_api ? ["cloudidentity.googleapis.com"] : [], local.use_bigquery ? ["bigquery.googleapis.com"] : [], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [], local.kms_key_in_hub ? ["cloudkms.googleapis.com"] : [])
 
   managed_apis = concat([
     "logging.googleapis.com",
@@ -211,12 +215,13 @@ locals {
     HOST                           = "0.0.0.0"
     PROJECT_ID                     = var.project_id
     SCAN_PROJECTS                  = join(",", local.managed_projects)
-    SCAN_ALL_PROJECTS              = var.scan_all_projects ? "true" : "false"
+    SCAN_ALL_PROJECTS              = (var.scan_all_projects != null ? var.scan_all_projects : !(var.scope_type == "projects" && length(local.managed_projects) > 0)) ? "true" : "false"
     QUOTA_PROJECT_ID               = var.quota_project_id
     AUDIT_DATASET_ID               = local.use_bigquery ? local.dataset_id : ""
     AUDIT_PROJECT_ID               = local.audit_project
     DATASET_MODE                   = local.central ? "central" : "per_project"
     USAGE_SOURCE                   = var.usage_source
+    CLOUD_RUN_INVOKER_IAM          = local.invoker_iam_enforced ? "true" : "false"
     SCOPE_TYPE                     = var.scope_type
     SCOPE_IDS                      = join(",", var.scope_ids)
     BILLING_ACCOUNT_ID             = var.billing_account_id
@@ -289,6 +294,58 @@ resource "google_project_service" "managed_apis" {
   project            = each.value.project
   service            = each.value.service
   disable_on_destroy = false
+}
+
+# 1b. Optional CMEK service identities and CryptoKey Encrypter/Decrypter IAM grants (when manage_kms_iam = true and
+# kms_key is set). Note: Cloud Scheduler per-location CMEK config is configured separately via
+# `gcloud scheduler cmek-config update` when cloudscheduler.googleapis.com requires CMEK.
+resource "google_project_service_identity" "cmek" {
+  for_each = local.manage_kms_iam ? toset([
+    "secretmanager.googleapis.com",
+    "artifactregistry.googleapis.com",
+    "run.googleapis.com",
+    "cloudscheduler.googleapis.com",
+  ]) : toset([])
+  provider   = google-beta
+  project    = var.project_id
+  service    = each.value
+  depends_on = [google_project_service.apis]
+}
+
+data "google_storage_project_service_account" "cmek" {
+  count      = local.manage_kms_iam ? 1 : 0
+  project    = var.project_id
+  depends_on = [google_project_service.apis]
+}
+
+data "google_bigquery_default_service_account" "cmek" {
+  for_each   = local.cmek_bq_projects
+  project    = each.value
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
+}
+
+resource "google_kms_crypto_key_iam_member" "cmek_hub_agents" {
+  for_each = local.manage_kms_iam ? toset(concat(
+    ["gcs", "secretmanager", "artifactregistry", "run", "cloudscheduler"],
+    var.realtime_enforcement ? ["pubsub"] : [],
+  )) : toset([])
+  crypto_key_id = var.kms_key
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member = lookup({
+    gcs              = "serviceAccount:${data.google_storage_project_service_account.cmek[0].email_address}"
+    secretmanager    = "serviceAccount:${google_project_service_identity.cmek["secretmanager.googleapis.com"].email}"
+    artifactregistry = "serviceAccount:${google_project_service_identity.cmek["artifactregistry.googleapis.com"].email}"
+    run              = "serviceAccount:${google_project_service_identity.cmek["run.googleapis.com"].email}"
+    cloudscheduler   = "serviceAccount:${google_project_service_identity.cmek["cloudscheduler.googleapis.com"].email}"
+    pubsub           = var.realtime_enforcement ? "serviceAccount:${google_project_service_identity.pubsub[0].email}" : ""
+  }, each.value)
+}
+
+resource "google_kms_crypto_key_iam_member" "cmek_bq_agents" {
+  for_each      = local.cmek_bq_projects
+  crypto_key_id = local.dataset_kms_key_eff
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${data.google_bigquery_default_service_account.cmek[each.value].email}"
 }
 
 # 2. Dedicated Least-Privilege Service Accounts (API vs Enforcer Job separation)
@@ -498,7 +555,7 @@ resource "google_storage_bucket" "state" {
     }
   }
 
-  depends_on = [google_project_service.apis]
+  depends_on = [google_project_service.apis, google_kms_crypto_key_iam_member.cmek_hub_agents]
 }
 
 resource "google_storage_bucket_iam_member" "api_state_rw" {
@@ -542,7 +599,11 @@ resource "google_bigquery_dataset" "audit" {
       kms_key_name = local.dataset_kms_key_eff
     }
   }
-  depends_on = [google_project_service.apis, google_project_service.managed_apis]
+  depends_on = [
+    google_project_service.apis,
+    google_project_service.managed_apis,
+    google_kms_crypto_key_iam_member.cmek_bq_agents,
+  ]
 }
 
 resource "google_logging_project_sink" "ai_logs_bq" {
@@ -794,6 +855,8 @@ resource "google_cloud_run_v2_service" "api" {
     google_storage_bucket_iam_member.api_state_rw,
     google_secret_manager_secret_iam_member.api_bootstrap,
     google_secret_manager_secret_version.bootstrap,
+    google_kms_crypto_key_iam_member.cmek_hub_agents,
+    google_kms_crypto_key_iam_member.cmek_bq_agents,
   ]
 }
 
@@ -823,7 +886,7 @@ resource "google_secret_manager_secret" "bootstrap" {
       }
     }
   }
-  depends_on = [google_project_service.apis]
+  depends_on = [google_project_service.apis, google_kms_crypto_key_iam_member.cmek_hub_agents]
 }
 
 resource "google_secret_manager_secret_version" "bootstrap" {
@@ -857,6 +920,15 @@ resource "google_cloud_run_v2_service_iam_member" "runtime_invoker" {
   name     = google_cloud_run_v2_service.api.name
   role     = "roles/run.invoker"
   member   = local.api_sa_member
+}
+
+resource "google_cloud_run_v2_service_iam_member" "extra_invokers" {
+  for_each = toset(var.invoker_members)
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.api.name
+  role     = "roles/run.invoker"
+  member   = each.value
 }
 
 # 6. Dedicated Cloud Run v2 Enforcer Job (IAM Deny v2)
@@ -919,6 +991,8 @@ resource "google_cloud_run_v2_job" "enforcer" {
     google_project_service.apis,
     google_project_iam_member.enforcer_roles,
     google_storage_bucket_iam_member.enforcer_state_rw,
+    google_kms_crypto_key_iam_member.cmek_hub_agents,
+    google_kms_crypto_key_iam_member.cmek_bq_agents,
   ]
 }
 
@@ -938,7 +1012,7 @@ resource "google_pubsub_topic" "usage_events" {
   name         = local.usage_topic_name
   project      = var.project_id
   kms_key_name = var.kms_key != "" ? var.kms_key : null
-  depends_on   = [google_project_service.apis]
+  depends_on   = [google_project_service.apis, google_kms_crypto_key_iam_member.cmek_hub_agents]
 }
 
 resource "google_logging_project_sink" "usage_events" {
@@ -993,7 +1067,7 @@ resource "google_pubsub_subscription" "usage_events_push" {
     push_endpoint = "${local.run_url}/v1/internal/usage-event"
     oidc_token {
       service_account_email = google_service_account.api_sa.email
-      audience              = "${local.primary_base_url}/v1/internal/usage-event"
+      audience              = local.primary_base_url
     }
   }
 
@@ -1026,7 +1100,11 @@ resource "google_cloud_scheduler_job" "enforcer_schedule" {
     }
   }
 
-  depends_on = [google_project_service.apis, google_cloud_run_v2_job_iam_member.api_job_executor]
+  depends_on = [
+    google_project_service.apis,
+    google_cloud_run_v2_job_iam_member.api_job_executor,
+    google_kms_crypto_key_iam_member.cmek_hub_agents,
+  ]
 }
 
 resource "google_cloud_scheduler_job" "pricing_sync" {
@@ -1046,7 +1124,7 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
     headers     = { "Content-Type" = "application/json" }
     oidc_token {
       service_account_email = google_service_account.api_sa.email
-      audience              = "${local.primary_base_url}/v1/internal/pricing/sync"
+      audience              = local.primary_base_url
     }
   }
 
@@ -1054,5 +1132,6 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
     google_project_service.apis,
     google_cloud_run_v2_service.api,
     google_cloud_run_v2_service_iam_member.runtime_invoker,
+    google_kms_crypto_key_iam_member.cmek_hub_agents,
   ]
 }

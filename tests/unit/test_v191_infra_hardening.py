@@ -183,11 +183,11 @@ class TestCapsTerraformHardening(unittest.TestCase):
         self.assertIn('split(",", var.public_base_url)', self.main_tf)
 
         push_blk = _extract_hcl_block(self.main_tf, 'resource "google_pubsub_subscription" "usage_events_push"')
-        self.assertIn('audience              = "${local.primary_base_url}/v1/internal/usage-event"', push_blk)
+        self.assertIn("audience              = local.primary_base_url", push_blk)
         self.assertNotIn("${local.public_base_url}/v1/internal/usage-event", push_blk)
 
         sched_blk = _extract_hcl_block(self.main_tf, 'resource "google_cloud_scheduler_job" "pricing_sync"')
-        self.assertIn('audience              = "${local.primary_base_url}/v1/internal/pricing/sync"', sched_blk)
+        self.assertIn("audience              = local.primary_base_url", sched_blk)
         self.assertNotIn("${local.public_base_url}/v1/internal/pricing/sync", sched_blk)
 
         # Env var still preserves the full comma-separated list for dual-URL validation.

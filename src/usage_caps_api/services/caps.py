@@ -2550,18 +2550,23 @@ def rule_view(rule: dict | None, mode: str | None) -> dict | None:
 
 def list_user_caps(ctx) -> dict:
     """GET /v1/caps/users?status=&email=&project=&multi_project=&fresh=&limit=&cursor="""
+    status_f = (ctx.params.get("status") or "").strip().lower()
+    if status_f and status_f not in ("active", "over_cap", "suspended", "blocked"):
+        raise ApiError("bad_request", "Parameter 'status' must be active, over_cap, suspended, or blocked.")
+    project_f = (ctx.params.get("project") or "").strip().lower()
+    if project_f and project_f != "all":
+        if not config.valid_project(project_f):
+            raise ApiError("bad_request", "Invalid project id '%s'." % project_f)
+        if project_f not in ctx.all_projects:
+            raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project_f)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     payload, _ = compute_caps_status(ctx, fresh=fresh)
     rows = [_public_user_cap(r) for r in payload["users"]]
-    status_f = (ctx.params.get("status") or "").strip().lower()
     if status_f:
-        if status_f not in ("active", "over_cap", "suspended", "blocked"):
-            raise ApiError("bad_request", "Parameter 'status' must be active, over_cap, suspended, or blocked.")
         rows = [r for r in rows if r["status"] == status_f]
     email_f = (ctx.params.get("email") or "").strip().lower()
     if email_f:
         rows = [r for r in rows if r["email"] == email_f]
-    project_f = (ctx.params.get("project") or "").strip().lower()
     if project_f and project_f != "all":
         rows = [r for r in rows if any(p["project"] == project_f for p in r.get("projects") or [])]
     if str(ctx.params.get("multi_project") or "").lower() in ("1", "true"):
@@ -2583,20 +2588,31 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
     payload, internal = compute_caps_status(ctx, fresh=fresh)
     for row in payload["users"]:
         if row["email"] == email:
-            return dict(_public_user_cap(row), period=payload["period"])
+            pub = dict(_public_user_cap(row), period=payload["period"])
+            lim_d = pub.get("limit") or {}
+            has_top_cap = any(float(lim_d.get(k) or 0) > 0 for k in ("cost_cap", "token_cap", "request_cap"))
+            has_proj_cap = any(isinstance(p.get("limit"), dict) for p in (pub.get("projects") or []))
+            has_svc_cap = bool(pub.get("service_caps"))
+            has_pool = bool(pub.get("group_pools"))
+            if not (has_top_cap or has_proj_cap or has_svc_cap or has_pool):
+                pub["utilization_pct"] = None
+            return pub
     pol = payload["policy"]
     state = internal.get("state") or {}
     mode = pol.get("enforcement_mode")
+    rule, mblock, mem, my_pools, state = groups_svc.resolve_effective_rule(ctx, email, state, internal["policy"])
     eff = resolve_effective_limits(email, state, internal["policy"])
+    src_meta = policy_source_metadata(email, rule, mblock, eff, internal["policy"], state)
     prot_reason = protection.of_state(state).reason(email)
     cap_scope = eff["scope"]
     pol = dict(pol, cost_cap=eff["cost_cap"], token_cap=eff["token_cap"], request_cap=eff["request_cap"])
-    mem = (state.get("_membership") or {}).get(email, [])
+    currency = pol["currency"]
+    has_cap = any((pol["cost_cap"] > 0, pol["token_cap"] > 0, pol["request_cap"] > 0))
     lim = {
         "cost_cap": pol["cost_cap"] if pol["cost_cap"] > 0 else None,
         "token_cap": pol["token_cap"] if pol["token_cap"] > 0 else None,
         "request_cap": pol["request_cap"] if pol["request_cap"] > 0 else None,
-        "currency": pol["currency"],
+        "currency": currency,
     }
     if cap_scope == "per_project":
         lim["applies"] = "per_project"
@@ -2605,6 +2621,39 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "tokens": pol["token_cap"] if pol["token_cap"] > 0 else None,
         "requests": pol["request_cap"] if pol["request_cap"] > 0 else None,
     })
+    zero_prec = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+                 "total_tokens": 0, "by_model": {}, "last_active": None}
+    project_rows = []
+    for p in sorted((eff.get("project_caps") or {}).keys()):
+        lim_src = eff["project_caps"][p]
+        pc = float(lim_src.get("cost_cap") or 0.0)
+        pt = int(lim_src.get("token_cap") or 0)
+        pr = int(lim_src.get("request_cap") or 0)
+        p_has_cap = any((pc > 0, pt > 0, pr > 0))
+        project_rows.append({
+            "project": p,
+            "status": "active",
+            "over_cap": False,
+            "over_cap_reasons": [],
+            "utilization_pct": 0.0 if p_has_cap else None,
+            "limit": dict(_limit_view(pc, pt, pr, currency), source=lim_src.get("source") or "group_project_cap"),
+            "usage": _usage_view(zero_prec, 0.0, False, currency),
+            "quota_breakdown": pricing_svc.empty_quota_breakdown(
+                exclude_included_quota=bool(pol.get("exclude_included_quota", False)),
+            ),
+            "remaining": _remaining(pc, pt, pr, zero_prec, 0.0),
+            "blocked_services": [],
+            "enforcement_status": "none",
+        })
+    if (rule or {}).get("type") == "allow":
+        util_pct = None
+    elif cap_scope == "total" and has_cap:
+        util_pct = 0.0
+    elif any(pr_["utilization_pct"] is not None for pr_ in project_rows):
+        util_pct = 0.0
+    else:
+        util_pct = None
+    block_src = mblock or (rule if (rule or {}).get("type") == "block" else None)
     return {
         "email": email,
         "uid": identity.uid_for(email),
@@ -2621,30 +2670,30 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "over_cap": False,
         "over_scope": None,
         "cap_scope": cap_scope,
-        "projects": [],
+        "projects": project_rows,
         "multi_project": False,
         "over_cap_reasons": [],
-        "utilization_pct": 0.0,
+        "utilization_pct": util_pct,
         "limit": lim,
         "usage": {
             "requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
             "total_tokens": 0, "estimated_cost": 0.0, "cost_partial": False,
-            "currency": pol["currency"], "last_active": None,
+            "currency": currency, "last_active": None,
         },
         "quota_breakdown": pricing_svc.empty_quota_breakdown(
             exclude_included_quota=bool(pol.get("exclude_included_quota", False)),
         ),
         "remaining": rem,
         "restore_at": None,
-        "rule": None,
-        "rule_source": "policy",
-        "effective_source": "policy",
-        "matched_group_id": None,
-        "matched_group_name": None,
-        "matched_group_priority": None,
-        "compared_to_default": "same",
+        "rule": rule_view(rule, mode),
+        "rule_source": (rule or {}).get("source") or ("user" if rule else "policy"),
+        "effective_source": src_meta["effective_source"],
+        "matched_group_id": src_meta["matched_group_id"],
+        "matched_group_name": src_meta["matched_group_name"],
+        "matched_group_priority": src_meta["matched_group_priority"],
+        "compared_to_default": src_meta["compared_to_default"],
         "groups": list(mem),
-        "group_pools": [],
+        "group_pools": list(my_pools),
         "principal_type": identity.principal_type(email),
         "protected": bool(prot_reason),
         "protected_reason": prot_reason,
@@ -2656,7 +2705,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         "confirmation_pending": False,
         "unapplied_group_blocks": [],
         "dormant_records": list((state.get("_dormant") or {}).get(email) or []),
-        **_action_fields(None, eff, [], [], {}, 0.0, [], mode=mode, rule=None, block_src=None),
+        **_action_fields(None, eff, project_rows, [], {}, 0.0, [], mode=mode, rule=rule, block_src=block_src),
         "period": payload["period"],
     }
 
@@ -2825,15 +2874,37 @@ def _raw_workforce_for_target(ctx, email: str) -> str | None:
     return None
 
 
+def _require_override_scope(ctx, detail: str) -> None:
+    """Creating, modifying, or deleting a type='block'/'allow' override directly mutates IAM Deny and
+    requires `users:write` (or `admin`) in addition to `caps:write`."""
+    if getattr(ctx, "read_only_preview", False):
+        return
+    caller = getattr(ctx, "caller", None)
+    if caller is not None and not caller.has_scope("users:write"):
+        raise ApiError(
+            "insufficient_scope",
+            "%s requires both 'caps:write' and 'users:write' scopes." % detail,
+            status=403,
+        )
+
+
 @sa_exposure.asks_first()
 def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET) -> dict:
     """PUT /v1/caps/users/{email}: sets an individual spend cap or allow/block override."""
-    email = direct_target(ctx)
-    raw_wif = _raw_workforce_for_target(ctx, email)
     body = ctx.body or {}
     rtype = str(body.get("type") or "limit").strip().lower()
     if rtype not in ("limit", "allow", "block"):
         raise ApiError("bad_request", "Field 'type' must be 'limit', 'allow', or 'block'.")
+    if rtype in ("block", "allow"):
+        _require_override_scope(ctx, "Setting a type='%s' user override" % rtype)
+    email = direct_target(ctx)
+    caller = getattr(ctx, "caller", None)
+    if not getattr(ctx, "read_only_preview", False) and caller is not None and not caller.has_scope("users:write"):
+        stored_chk, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
+        cur_chk = limits.decode_rule((stored_chk.get("rules") or {}).get(email))
+        if isinstance(cur_chk, dict) and cur_chk.get("type") in ("block", "allow"):
+            _require_override_scope(ctx, "Modifying an existing type='%s' user override" % cur_chk.get("type"))
+    raw_wif = _raw_workforce_for_target(ctx, email)
     until = body.get("until")
     if until is not None and until != "":
         if timeutil.parse_rfc3339(until) is None:
@@ -2874,6 +2945,9 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
     def save(doc):
         rules = dict(doc.get("rules") or {})
         cur_raw = rules.get(email)
+        cur_decoded = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else None
+        if rtype in ("block", "allow") or (isinstance(cur_decoded, dict) and cur_decoded.get("type") in ("block", "allow")):
+            _require_override_scope(ctx, "Creating or modifying a type='block'/'allow' user override")
         if expected_updated_at is not _UNSET:
             cur_ua = cur_raw.get("updated_at") if isinstance(cur_raw, dict) else None
             if cur_ua != expected_updated_at:
@@ -2886,7 +2960,7 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
             if cur_fp != expected_fingerprint:
                 raise ApiError("conflict", "User cap rule for '%s' was modified concurrently; retry." % email,
                                status=409)
-        prev["rule"] = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else None
+        prev["rule"] = cur_decoded
         encoded = limits.encode_rule(rule)
         if identity.is_workforce_key(email):
             prev_raw = cur_raw.get("raw_principal") if isinstance(cur_raw, dict) else None
@@ -2935,10 +3009,13 @@ def delete_user_cap(ctx) -> dict:
 
     def remove(doc):
         rules = dict(doc.get("rules") or {})
+        cur_raw = rules.get(email)
+        old_r = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else {}
+        if old_r.get("type") in ("block", "allow"):
+            _require_override_scope(ctx, "Deleting a type='%s' user override" % old_r.get("type"))
         holder["existed"] = email in rules
         holder["rule"] = rules.pop(email, None)
         doc["rules"] = rules
-        old_r = limits.decode_rule(holder.get("rule")) if isinstance(holder.get("rule"), dict) else {}
         if old_r.get("type") == "block":
             _prune_applied_denies_in_doc(doc, people=(email,))
         return doc

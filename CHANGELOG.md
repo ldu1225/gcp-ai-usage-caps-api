@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.10.2] - 2026-12-23
+*엔터프라이즈 제약 랜딩존(CMEK · `requireInvokerIam` · DRS) 보안, 포털 M2M SDK 계약, 멀티허브 안전 제거 하드닝 / Enterprise constrained landing-zone security, portal M2M SDK contracts, and multi-hub safe teardown*
+
+**고침 및 보안 강화**
+
+- **Cloud Run 호출자 IAM(`run.managed.requireInvokerIam`) 완전 지원**: `CLOUD_RUN_INVOKER_IAM=true`와 `K_SERVICE`가 모두 설정된 경우에만 Cloud Run 에지가 서명을 제거한 OIDC 토큰(`SIGNATURE_REMOVED_BY_GOOGLE`)을 fail-closed로 수용하며, Cloud Scheduler(`pricing-sync`)와 Pub/Sub 푸시 구독의 OIDC audience를 루트 서비스 URL로 통일했습니다. `scripts/deploy.sh` 및 Terraform에 `--invoker-members` / `var.invoker_members`와 `allUsers` 자동 다운그레이드 보호를 추가했고, `scripts/issue_api_key.sh`가 401/403 시 `X-Serverless-Authorization` ID 토큰으로 자동 재시도합니다.
+- **OIDC·API 키·HTTP 보안 강화**: `OIDC_DEFAULT_SCOPES` 및 `OIDC_SA_SCOPES`로 OIDC 서비스 계정 최소권한을 강제하고, 내부 푸시 전용 `oidc_internal_service_accounts`는 `internal:pubsub` 스코프만 부여합니다. `POST /v1/vertex-logging/enable` 및 `/v1/projects/{project}/vertex-logging/enable`에 `admin` 스코프를 강제하고, `PUT`/`DELETE` 사용자·그룹 규칙에서 `block`/`allow` 쓰기 또는 삭제 시 `users:write`/`admin` 권한을 요구해 `caps:write` 권한 상승을 차단했습니다. Lockout 중 `cheap=True` 15초 폐기 키 지연 허용을 제거하고, 활성 API 키 상한(500개)과 자동 정리를 추가했습니다. `TRUSTED_PROXY_HOPS`, rightmost `X-Forwarded-Proto` HSTS, unknown-`kid` 인증서 갱신, 로그 ANSI/CRLF 무해화, 보안 헤더 포함 JSON 에러 응답, 엄격한 HTTPS/웹훅 검증을 적용했습니다.
+- **포털 M2M API 계약 및 Python SDK(`examples/python/caps_client.py`) 고도화**: 미사용 그룹 멤버의 `/v1/users/{email}/quota-status` 및 무제한 사용자 `utilization_pct=null`, `?project=<P>` 엄격 격리, 미관리 프로젝트 `403` 일관화(`/v1/caps/users`, `/v1/quota-requests`, `/v1/usage/exports/.../download`), ISO-8601 날짜 검증 및 프로젝트 스코프 `X-Usage-Export-Id`, `/v1/billing/users?fresh=true` 전달, `POST /v1/cap-requests`에서 `SERVICE_ACCOUNT_SUBJECTS=false`일 때도 보호 대상 서비스 계정을 `409 protected_principal`로 조기 거부, `POST /v1/caps/policy/preview` `if_policy_revision` 낙관적 잠금 검사를 반영했습니다. Python SDK에 `id_token_provider`(`X-Serverless-Authorization`), `iter_ndjson()`, 상한 보호 `paginate()`, `health()`, `request_id` 보존 및 v1.9~v1.10.2 전체 헬퍼를 추가했습니다.
+- **CMEK · 멀티허브 격리 · 429 백오프 · 안전 제거**: `scripts/deploy.sh` 및 Terraform에서 `--managed-projects`가 명시된 `projects` 스코프일 때 `SCAN_ALL_PROJECTS` 기본값을 `false`로 전환해 타 프로젝트 IAM Deny 429 폭주를 방지하고, `gcp.py` 멱등 `GET` 429/503 지수 백오프를 추가했습니다. 중앙 KMS 사전 권한 허용, KMS 전파 재시도 루프, `@sha256:` 불변 다이제스트 배포, GCS 50버전 라이프사이클, `readiness_orgpolicy`(`is:` 접두사·`logging.googleapis.com` CMEK·`--no-realtime`·`run.allowedVPCEgress`)를 강화했습니다. `scripts/teardown.sh`에 리전 자동 탐색, `--delete-data`/`--delete-iam`/`--delete-all`, IAM 묘비(Tombstone) 방지 SA 삭제 가드 및 동일 조직 타 허브가 바인딩 중인 공유 org `TagKey`·커스텀 역할·org Deny 보호 가드를 추가했습니다.
+
+**회귀 테스트**
+
+- `tests/unit/test_v1102_enterprise_sec.py`, `tests/unit/test_v1102_portal_contracts.py`, `tests/unit/test_v1102_iac_cmek_teardown.py` (61개 신규 보안·포털 계약·CMEK·멀티허브 테어다운 테스트 추가).
+
 ## [1.10.1] - 2026-12-23
 *프로덕션 레드팀 감사 및 라이브 검증 기반 신뢰성·정확성·스케일 하드닝 / Production reliability, billing accuracy, IAM Deny concurrency, and enterprise scale hardening*
 

@@ -193,13 +193,13 @@ class DefA03ConfigYamlAndDefA04OpenApiTests(unittest.TestCase):
 
     def test_openapi_yaml_matches_code_contracts_and_keeps_version_190(self):
         spec = yaml.safe_load((ROOT / "openapi.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(spec["info"]["version"], "1.10.1")
+        self.assertEqual(spec["info"]["version"], "1.10.2")
         health_ver = spec["paths"]["/v1/health"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["version"]["example"]
-        self.assertEqual(health_ver, "1.10.1")
+        self.assertEqual(health_ver, "1.10.2")
 
         for path in ("/v1/projects/{project_id}/vertex-logging/enable", "/v1/vertex-logging/enable"):
             desc = spec["paths"][path]["post"]["description"]
-            self.assertIn("caps:write", desc, path)
+            self.assertNotIn("caps:write", desc, path)
             self.assertIn("admin", desc, path)
 
         def param_names(path, method):

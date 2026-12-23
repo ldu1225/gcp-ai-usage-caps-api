@@ -137,6 +137,7 @@ class SimulationCtx(Ctx):
     path that would start the Enforcer Job or write a deny policy; `rest` refuses whatever is left."""
 
     simulation = True
+    read_only_preview = False
     reuse_usage = True      # one preview reads the logs of one window once (usage.collect_usage)
     confirmation: dict | None = None
 
@@ -192,6 +193,7 @@ def _apply_change(sim: SimulationCtx, change: dict) -> dict | None:
     }[(change["target"], change["method"])]
     sub = SimulationCtx(sim.app, sim.config, sim.caller, params={}, path_params={key: change["id"]},
                         body=change["body"])
+    sub.read_only_preview = True
     handler(sub)
     sim.absorb(sub)
     return sub.confirmation
@@ -581,6 +583,16 @@ def _user_limit_sig(u: dict) -> tuple:
 
 
 def preview(ctx, body: dict) -> dict:
+    expected = body.get("if_policy_revision")
+    if expected is not None:
+        if not isinstance(expected, str):
+            raise ApiError("bad_request",
+                           "Field 'if_policy_revision' must be a string returned by GET /v1/caps/policy.")
+        cur_rev = caps.policy_revision(ctx, fresh=True)
+        if cur_rev != expected:
+            raise ApiError("policy_revision_mismatch",
+                           "The policy changed since it was read (revision %s, expected %s). "
+                           "Read it again and repeat the change." % (cur_rev, expected))
     now = caps.utcnow()
     change = _parse_change(body.get("change"))
     touches_projects = _touches_project_caps(body, change)

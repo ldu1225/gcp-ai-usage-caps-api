@@ -268,9 +268,9 @@ ROUTER.route("POST", "/v1/internal/pricing/sync", scope=(auth.INTERNAL_SCOPE, "a
 ROUTER.route("GET", "/v1/pricing", scope=("usage:read", "models:read"), rate="general")(pricing_sync.get_pricing)
 ROUTER.route("GET", "/v1/projects/{project_id}/vertex-logging", scope=("usage:read", "admin"),
              rate="general")(vertex_logging.get_handler)
-ROUTER.route("POST", "/v1/projects/{project_id}/vertex-logging/enable", scope=("caps:write", "admin"),
+ROUTER.route("POST", "/v1/projects/{project_id}/vertex-logging/enable", scope="admin",
              rate="write")(vertex_logging.enable_handler)
-ROUTER.route("POST", "/v1/vertex-logging/enable", scope=("caps:write", "admin"),
+ROUTER.route("POST", "/v1/vertex-logging/enable", scope="admin",
              rate="enforce")(vertex_logging.bulk_enable_handler)
 
 ROUTER.route("GET", "/v1/admin/api-keys", scope="admin", rate="general")(_admin_list_keys)
@@ -410,8 +410,15 @@ class App:
         app = self
 
         class Handler(BaseHandler):
+            @property
+            def _environ(self):
+                return app.environ
+
             def handle_api(self, method: str, path: str, query: str):
-                rip = self.rate_ip(app.environ)
+                rip = self.rate_ip(
+                    app.environ,
+                    trusted_proxy_hops=(app.config.get("server") or {}).get("trusted_proxy_hops"),
+                )
                 if path in ("/v1/openapi.yaml", "/openapi.yaml", "/v1/openapi.json", "/openapi.json"):
                     if method != "GET":
                         raise ApiError("method_not_allowed", "Method not allowed.", status=405,

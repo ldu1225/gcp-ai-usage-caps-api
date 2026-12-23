@@ -40,6 +40,9 @@ ENFORCEMENT_JOB_RE = re.compile(
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 VALID_SERVICES = ("antigravity", "gemini_platform", "gemini_enterprise")
+VALID_AUTH_SCOPES = ("usage:read", "caps:read", "caps:write", "users:write",
+                     "models:read", "models:write", "quotas:read", "quotas:write", "admin")
+VALID_AUTH_SCOPES_SET = frozenset(VALID_AUTH_SCOPES)
 # `gemini_platform` = Gemini Platform. Legacy surface ids (`vertex_ai`, `agent_platform`)
 # are still accepted on input and in stored documents and are normalized to `gemini_platform`.
 SERVICE_ALIASES = {"vertex_ai": "gemini_platform", "vertex": "gemini_platform", "agent_platform": "gemini_platform"}
@@ -72,6 +75,7 @@ DEFAULTS = {
         "host": "127.0.0.1",
         "port": 8080,
         "cache_ttl_seconds": 120,
+        "trusted_proxy_hops": 1,
     },
     "workspace": {
         "project_id": "your-gcp-project-id",
@@ -108,6 +112,8 @@ DEFAULTS = {
         "oidc_allowed_service_accounts": [],
         "oidc_default_scopes": ["usage:read", "caps:read", "caps:write"],
         "oidc_internal_service_accounts": [],
+        "oidc_sa_scopes": {},
+        "cloud_run_invoker_iam": False,
         "allow_local_insecure": False,
     },
     "caps": {
@@ -398,12 +404,16 @@ def resolve_public_ips(host: str) -> tuple[list[str], str | None]:
 def valid_https_url(url: str, *, check_dns: bool = False) -> bool:
     if not isinstance(url, str) or len(url) > 2048 or CONTROL_RE.search(url):
         return False
+    if "\\" in url or any(ch.isspace() for ch in url):
+        return False
     try:
         parsed = urllib.parse.urlparse(url)
         port = parsed.port
     except ValueError:
         return False
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if parsed.scheme != "https" or not parsed.hostname \
+            or parsed.username is not None or parsed.password is not None \
+            or "@" in parsed.netloc:
         return False
     if port not in ALLOWED_HTTPS_PORTS:
         return False
@@ -454,6 +464,40 @@ def _parse_bool(raw: str) -> bool:
     return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _clean_auth_scopes(raw_items, source: str) -> list[str]:
+    clean: list[str] = []
+    for item in raw_items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if s in VALID_AUTH_SCOPES_SET:
+            if s not in clean:
+                clean.append(s)
+        else:
+            LOG.warning("Ignoring unknown auth scope '%s' in %s", s[:64], source)
+    return clean
+
+
+def _parse_oidc_sa_scopes_env(raw: str) -> dict[str, list[str]]:
+    """Parses `sa1@p.iam.gserviceaccount.com=usage:read+caps:read,sa2@...=caps:read`."""
+    mapping: dict[str, list[str]] = {}
+    for entry in _split_csv(raw):
+        sa_raw, sep, scopes_raw = entry.partition("=")
+        if not sep:
+            LOG.warning("Ignoring malformed OIDC_SA_SCOPES entry (expected sa=scope1+scope2)")
+            continue
+        sa = sa_raw.strip().lower()
+        if not valid_email(sa):
+            LOG.warning("Ignoring invalid service account in OIDC_SA_SCOPES")
+            continue
+        cleaned_raw = scopes_raw.strip()
+        if not cleaned_raw or cleaned_raw.lower() == "none":
+            mapping[sa] = []
+            continue
+        mapping[sa] = _clean_auth_scopes(cleaned_raw.split("+"), "OIDC_SA_SCOPES")
+    return mapping
+
+
 def _load_yaml_file(path: str) -> dict:
     if not os.path.isfile(path):
         return {}
@@ -482,6 +526,10 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         out["server"]["port"] = _int_env(get("PORT"), out["server"]["port"], "PORT")
     if get("CACHE_TTL_SECONDS"):
         out["server"]["cache_ttl_seconds"] = max(0, _int_env(get("CACHE_TTL_SECONDS"), out["server"]["cache_ttl_seconds"], "CACHE_TTL_SECONDS"))
+    if get("TRUSTED_PROXY_HOPS"):
+        out["server"]["trusted_proxy_hops"] = max(
+            1, min(10, _int_env(get("TRUSTED_PROXY_HOPS"), out["server"]["trusted_proxy_hops"], "TRUSTED_PROXY_HOPS"))
+        )
 
     ws = out["workspace"]
     if get("PROJECT_ID"):
@@ -542,6 +590,17 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     if get("OIDC_INTERNAL_SERVICE_ACCOUNTS"):
         auth["oidc_internal_service_accounts"] = [e.lower() for e in _split_csv(get("OIDC_INTERNAL_SERVICE_ACCOUNTS"))
                                                   if valid_email(e)]
+    if env.get("OIDC_DEFAULT_SCOPES") is not None:
+        raw_def_scopes = str(env.get("OIDC_DEFAULT_SCOPES") or "").strip()
+        if not raw_def_scopes or raw_def_scopes.lower() == "none":
+            auth["oidc_default_scopes"] = []
+        else:
+            auth["oidc_default_scopes"] = _clean_auth_scopes(_split_csv(raw_def_scopes), "OIDC_DEFAULT_SCOPES")
+    if env.get("OIDC_SA_SCOPES") is not None:
+        raw_sa_scopes = str(env.get("OIDC_SA_SCOPES") or "").strip()
+        auth["oidc_sa_scopes"] = _parse_oidc_sa_scopes_env(raw_sa_scopes) if raw_sa_scopes else {}
+    if env.get("CLOUD_RUN_INVOKER_IAM") is not None and env.get("CLOUD_RUN_INVOKER_IAM") != "":
+        auth["cloud_run_invoker_iam"] = _parse_bool(env["CLOUD_RUN_INVOKER_IAM"])
     if env.get("ALLOW_LOCAL_INSECURE") is not None and env.get("ALLOW_LOCAL_INSECURE") != "":
         auth["allow_local_insecure"] = _parse_bool(env["ALLOW_LOCAL_INSECURE"])
 
@@ -744,6 +803,11 @@ def finalize(cfg: dict, environ=None, *, metered_surfaces_explicit: bool | None 
         srv.get("cache_ttl_seconds", DEFAULTS["server"]["cache_ttl_seconds"]),
         DEFAULTS["server"]["cache_ttl_seconds"], "server.cache_ttl_seconds")) if not isinstance(
         srv.get("cache_ttl_seconds"), bool) else DEFAULTS["server"]["cache_ttl_seconds"]
+    raw_hops = srv.get("trusted_proxy_hops", DEFAULTS["server"]["trusted_proxy_hops"])
+    srv["trusted_proxy_hops"] = (
+        DEFAULTS["server"]["trusted_proxy_hops"] if isinstance(raw_hops, bool)
+        else max(1, min(10, _int_env(raw_hops, DEFAULTS["server"]["trusted_proxy_hops"], "server.trusted_proxy_hops")))
+    )
 
     pricing_out = out.get("pricing")
     if not isinstance(pricing_out, dict):
@@ -868,6 +932,35 @@ def finalize(cfg: dict, environ=None, *, metered_surfaces_explicit: bool | None 
             if ak in auth_out:
                 raw_sas = auth_out.get(ak)
                 auth_out[ak] = [e.strip().lower() for e in raw_sas if isinstance(e, str) and valid_email(e)] if isinstance(raw_sas, list) else []
+        if "oidc_default_scopes" in auth_out:
+            raw_ds = auth_out.get("oidc_default_scopes")
+            if isinstance(raw_ds, list):
+                auth_out["oidc_default_scopes"] = _clean_auth_scopes(raw_ds, "auth.oidc_default_scopes")
+            else:
+                LOG.warning("Resetting invalid auth.oidc_default_scopes to empty list")
+                auth_out["oidc_default_scopes"] = []
+        if "oidc_sa_scopes" in auth_out:
+            raw_map = auth_out.get("oidc_sa_scopes")
+            clean_map: dict[str, list[str]] = {}
+            if isinstance(raw_map, dict):
+                for raw_sa, raw_sc in raw_map.items():
+                    if not isinstance(raw_sa, str) or not valid_email(raw_sa):
+                        continue
+                    sa_norm = raw_sa.strip().lower()
+                    if isinstance(raw_sc, list):
+                        clean_map[sa_norm] = _clean_auth_scopes(raw_sc, "auth.oidc_sa_scopes")
+                    elif isinstance(raw_sc, str):
+                        sc_s = raw_sc.strip()
+                        if not sc_s or sc_s.lower() == "none":
+                            clean_map[sa_norm] = []
+                        else:
+                            parts = sc_s.split("+") if "+" in sc_s else _split_csv(sc_s)
+                            clean_map[sa_norm] = _clean_auth_scopes(parts, "auth.oidc_sa_scopes")
+            elif raw_map is not None:
+                LOG.warning("Resetting invalid auth.oidc_sa_scopes to empty mapping")
+            auth_out["oidc_sa_scopes"] = clean_map
+        if "cloud_run_invoker_iam" in auth_out:
+            auth_out["cloud_run_invoker_iam"] = _bool_cfg(auth_out["cloud_run_invoker_iam"], False)
         if "allow_local_insecure" in auth_out:
             auth_out["allow_local_insecure"] = _bool_cfg(auth_out["allow_local_insecure"], False)
 

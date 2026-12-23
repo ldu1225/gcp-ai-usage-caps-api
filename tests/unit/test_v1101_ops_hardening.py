@@ -898,7 +898,8 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         main_tf = (ROOT / "terraform/main.tf").read_text(encoding="utf-8")
         vars_tf = (ROOT / "terraform/variables.tf").read_text(encoding="utf-8")
 
-        self.assertRegex(vars_tf, r'variable "scan_all_projects"[^}]*default\s*=\s*true')
+        self.assertRegex(vars_tf, r'variable "scan_all_projects"[^}]*default\s*=\s*null')
+        self.assertIn('!(var.scope_type == "projects" && length(local.managed_projects) > 0)', main_tf)
         self.assertRegex(vars_tf, r'variable "enable_cloudidentity_api"[^}]*default\s*=\s*false')
         self.assertRegex(vars_tf, r'variable "pricing_sync_schedule"[^}]*default\s*=\s*"17 3 \* \* \*"')
         self.assertRegex(vars_tf, r'variable "pricing_sync_time_zone"[^}]*default\s*=\s*"Etc/UTC"')
@@ -990,14 +991,14 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         self.assertIn("terraform fmt -check -recursive terraform", ci_raw)
 
         qs = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
-        self.assertIn("버전 1.10.1", qs)
+        self.assertIn("버전 1.10.2", qs)
         self.assertNotIn("버전 1.9.0", qs)
 
         cm = (ROOT / "docs/cost-methodology.md").read_text(encoding="utf-8")
         self.assertIn("로컬 실행에만", cm)
 
         inst = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
-        self.assertIn("CAPS_API_REF=v1.10.1", inst)
+        self.assertIn("CAPS_API_REF=v1.10.2", inst)
         self.assertNotIn("CAPS_API_REF=v1.7.2", inst)
 
         self.assertFalse((ROOT / "~").exists())

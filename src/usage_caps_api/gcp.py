@@ -18,6 +18,9 @@ QUERY_TIMEOUT_SECONDS = 60
 _PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LOG_LINE_CTRL_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
+_LOG_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
 
 
 # Hosts a request carrying the service account's access token may go to. Every Google Cloud API this service calls is
@@ -73,10 +76,14 @@ def upstream_reason_suffix(err) -> str:
 
 
 def log_safe(message, limit: int = 200) -> str:
-    """Scrubs quoted literals and email addresses from upstream error strings before logging."""
-    text = _QUOTED_RE.sub("\x00", str(message or "").replace("\x00", ""))
+    """Scrubs quoted literals, email addresses, ANSI escapes, and control/newline chars before logging."""
+    raw = _ANSI_CSI_RE.sub("", str(message or "").replace("\x00", ""))
+    text = _QUOTED_RE.sub("\x00", raw)
     text = re.sub(r"['\"][^'\"]*$", "\x00", text)
     text = _EMAIL_RE.sub("<email>", text.replace("\x00", "'?'"))
+    text = _ANSI_CSI_RE.sub("", text)
+    text = _LOG_LINE_CTRL_RE.sub(" ", text)
+    text = _LOG_CTRL_RE.sub("", text)
     return text[:limit]
 
 
@@ -286,7 +293,9 @@ class Gcp:
             hdrs.update(headers)
         resp = None
         retried_without_quota = False
-        for attempt in (1, 2):
+        rate_retries = 0
+        auth_refreshed = False
+        for _attempt in range(5):
             try:
                 resp = self._session().request(method, url, params=params, json=json_body, data=data,
                                                headers=hdrs, timeout=timeout, allow_redirects=False)
@@ -294,7 +303,8 @@ class Gcp:
                 raise GcpError("timeout", message="request timed out")
             except requests.exceptions.RequestException as err:
                 raise GcpError("network", message=type(err).__name__)
-            if resp.status_code == 401 and attempt == 1:
+            if resp.status_code == 401 and not auth_refreshed:
+                auth_refreshed = True
                 creds = self.credentials(quota_project)
                 with self._refresh_lock:
                     try:
@@ -303,6 +313,17 @@ class Gcp:
                     except Exception:  # pylint: disable=broad-except
                         break
                 hdrs.update(self.auth_headers(quota_project))
+                continue
+            if resp.status_code in (429, 503) and method.upper() == "GET" and rate_retries < 3:
+                rate_retries += 1
+                ra = (resp.headers or {}).get("Retry-After")
+                delay = float(2 ** (rate_retries - 1))
+                if ra is not None:
+                    try:
+                        delay = max(0.1, min(8.0, float(ra)))
+                    except (TypeError, ValueError):
+                        pass
+                time.sleep(min(8.0, delay))
                 continue
             if resp.status_code == 403 and quota_project and not retried_without_quota:
                 try:

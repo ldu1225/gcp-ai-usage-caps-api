@@ -28,7 +28,7 @@ import secrets
 
 from .. import config, identity, timeutil
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
-from . import audit, caps as caps_svc, limits, webhooks
+from . import audit, caps as caps_svc, limits, protection, webhooks
 
 LOG = logging.getLogger("usage_caps_api.cap_requests")
 
@@ -223,6 +223,30 @@ def _same_create_idem(existing: dict, caller_id: str, idem: str, now: dt.datetim
     return (now - created_at).total_seconds() < IDEM_TTL_SECONDS
 
 
+def _same_decision_idem(existing: dict, caller_id: str, idem: str) -> bool:
+    """True when `existing` matches `(caller_id, idem)` for an approve/reject/cancel decision."""
+    if existing.get("decision_idempotency_key") != idem:
+        return False
+    owner = existing.get("decision_idempotency_caller") or existing.get("decided_by")
+    return owner == caller_id
+
+
+def _approve_replay_response(ctx, rec: dict) -> dict:
+    """Idempotent replay response for `POST /v1/cap-requests/{id}/approve` matching initial 200 shape."""
+    rule_out = None
+    email = rec.get("email")
+    if email:
+        try:
+            caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+            raw = (caps_doc.get("rules") or {}).get(email)
+            if isinstance(raw, dict):
+                policy = caps_svc.effective_policy(ctx)
+                rule_out = caps_svc.rule_view(limits.decode_rule(raw), policy.get("enforcement_mode"))
+        except Exception:  # pylint: disable=broad-except
+            rule_out = None
+    return dict(_public(rec), rule=rule_out, enforcement=None, idempotent_replay=True)
+
+
 def overlay_expired_restores(ctx, raw_rules: dict, now: dt.datetime) -> dict:
     """Read-only overlay: for any expired temporary `period_end` cap-request rule in `raw_rules` whose `restore_at`
     has already passed (before `prepare_cycle` runs `restore_expired`), returns an updated shallow copy of `raw_rules`
@@ -267,7 +291,11 @@ def overlay_expired_restores(ctx, raw_rules: dict, now: dt.datetime) -> dict:
 def create_request(ctx) -> dict:
     """POST /v1/cap-requests {email, requested: {cost_cap|token_cap|request_cap}, reason, duration?}"""
     body = ctx.body or {}
-    email = identity.person_key(body.get("email") or "")
+    raw_email = body.get("email") or ""
+    # Check protected service accounts BEFORE person_key() so protected SAs always fail fast with
+    # 409 protected_principal even when SERVICE_ACCOUNT_SUBJECTS=false (matching caps.direct_target).
+    protection.refuse_if_protected(ctx, raw_email)
+    email = identity.person_key(raw_email)
     if not email:
         raise ApiError("bad_request", "Field 'email' must be a valid email or workforce principal.")
     requested = _validate_dimensions(body.get("requested"), "requested")
@@ -534,6 +562,7 @@ def _apply_approved_fields(target: dict, *, approved: dict, duration: str, decid
     target["restore_at"] = restore_at
     target["restore_status"] = "pending" if duration == "period_end" else None
     target["decision_idempotency_key"] = idem
+    target["decision_idempotency_caller"] = decided_by if idem is not None else None
     target["decision_fingerprint"] = dfp
     if duration == "period_end":
         target["_previous_rule"] = copy.deepcopy(restore_target_raw)
@@ -704,14 +733,15 @@ def approve_request(ctx) -> dict:
 
     # Phase 0: check idempotency FIRST (0 writes on replay), then scope stale-journal recovery and expired-restore
     # to this request's email only.
+    caller_id = ctx.caller.id
     snap0, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     snap_target = next((r for r in (snap0.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid), None)
-    if snap_target is not None and idem is not None and snap_target.get("decision_idempotency_key") == idem:
+    if snap_target is not None and idem is not None and _same_decision_idem(snap_target, caller_id, idem):
         eff_app0 = approved_override or copy.deepcopy(snap_target.get("requested") or {})
         eff_dur0 = duration_override or snap_target.get("duration") or "period_end"
         dfp0 = _decision_fingerprint("approved", eff_app0, eff_dur0, note)
         if snap_target.get("status") == "approved" and snap_target.get("decision_fingerprint") == dfp0:
-            return dict(_public(snap_target), idempotent_replay=True)
+            return _approve_replay_response(ctx, snap_target)
         raise ApiError("conflict",
                        "Idempotency-Key '%s' was already used for a different decision on '%s'." % (idem, rid),
                        status=409)
@@ -733,7 +763,7 @@ def approve_request(ctx) -> dict:
         eff_app = approved_override or copy.deepcopy(target.get("requested") or {})
         eff_dur = duration_override or target.get("duration") or "period_end"
         dfp = _decision_fingerprint("approved", eff_app, eff_dur, note)
-        if idem is not None and target.get("decision_idempotency_key") == idem:
+        if idem is not None and _same_decision_idem(target, caller_id, idem):
             if target.get("status") == "approved" and target.get("decision_fingerprint") == dfp:
                 claimed.update(replay=True, rec=copy.deepcopy(target))
                 raise _SkipCapReqWrite()
@@ -746,7 +776,7 @@ def approve_request(ctx) -> dict:
         if _claim_active(target, now):
             raise ApiError("cap_request_already_decided",
                            "Cap request '%s' is currently being decided by another request." % rid, status=409)
-        target["_claim"] = {"token": claim_token, "at": now_s, "by": ctx.caller.id}
+        target["_claim"] = {"token": claim_token, "at": now_s, "by": caller_id}
         target.pop("_journal", None)
         doc["requests"] = items
         claimed.update(replay=False, rec=copy.deepcopy(target), approved=eff_app, duration=eff_dur, dfp=dfp)
@@ -757,7 +787,7 @@ def approve_request(ctx) -> dict:
     except _SkipCapReqWrite:
         pass
     if claimed.get("replay"):
-        return dict(_public(claimed["rec"]), idempotent_replay=True)
+        return _approve_replay_response(ctx, claimed["rec"])
 
     rec = claimed["rec"]
     email = rec["email"]
@@ -898,8 +928,8 @@ def approve_request(ctx) -> dict:
                 raise ApiError("conflict", "Approval claim for '%s' was lost; retry." % rid, status=409)
             if (target.get("status") == "approved"
                     and target.get("decision_fingerprint") == dfp
-                    and target.get("decided_by") == ctx.caller.id
-                    and (idem is None or target.get("decision_idempotency_key") == idem)):
+                    and target.get("decided_by") == caller_id
+                    and (idem is None or _same_decision_idem(target, caller_id, idem))):
                 # Already rolled forward (e.g. by recover_stale_journals after a >120s slow reconcile): return
                 # cleanly without reverting `user_caps` or re-emitting audit/webhooks.
                 final_holder.update(rec=copy.deepcopy(target), already_finalized=True)
@@ -975,7 +1005,19 @@ def _decide_terminal(ctx, target_status: str) -> dict:
     idem = _validate_idem(ctx, body)
     now = utcnow()
     now_s = iso_z(now)
+    caller_id = ctx.caller.id
     dfp = _decision_fingerprint(target_status, None, None, note)
+
+    # Phase 0: check idempotency FIRST (0 writes on replay).
+    if idem is not None:
+        snap0, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
+        snap_target = next((r for r in (snap0.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid), None)
+        if snap_target is not None and _same_decision_idem(snap_target, caller_id, idem):
+            if snap_target.get("status") == target_status and snap_target.get("decision_fingerprint") == dfp:
+                return dict(_public(snap_target), idempotent_replay=True)
+            raise ApiError("conflict",
+                           "Idempotency-Key '%s' was already used for a different decision on '%s'." % (idem, rid),
+                           status=409)
 
     # Deterministically recover any stale mid-approve journal on this request before rejecting/cancelling.
     recover_stale_journals(ctx, request_id=rid, now=now)
@@ -988,10 +1030,10 @@ def _decide_terminal(ctx, target_status: str) -> dict:
         target = next((r for r in items if r.get("id") == rid), None)
         if target is None:
             raise ApiError("not_found", "Cap request '%s' not found." % rid)
-        if idem is not None and target.get("decision_idempotency_key") == idem:
+        if idem is not None and _same_decision_idem(target, caller_id, idem):
             if target.get("status") == target_status and target.get("decision_fingerprint") == dfp:
                 outcome.update(replay=True, rec=copy.deepcopy(target))
-                return doc
+                raise _SkipCapReqWrite()
             raise ApiError("conflict",
                            "Idempotency-Key '%s' was already used for a different decision on '%s'." % (idem, rid),
                            status=409)
@@ -1005,15 +1047,19 @@ def _decide_terminal(ctx, target_status: str) -> dict:
         target.pop("_journal", None)
         target["status"] = target_status
         target["decided_at"] = now_s
-        target["decided_by"] = ctx.caller.id
+        target["decided_by"] = caller_id
         target["note"] = note
         target["decision_idempotency_key"] = idem
+        target["decision_idempotency_caller"] = caller_id if idem is not None else None
         target["decision_fingerprint"] = dfp
         doc["requests"] = _trim_requests(items, MAX_REQUESTS)
         outcome.update(replay=False, rec=copy.deepcopy(target))
         return doc
 
-    ctx.store.mutate(CAP_REQUESTS_DOC, decide)
+    try:
+        ctx.store.mutate(CAP_REQUESTS_DOC, decide)
+    except _SkipCapReqWrite:
+        pass
     rec = outcome["rec"]
     if outcome.get("replay"):
         return dict(_public(rec), idempotent_replay=True)

@@ -11,6 +11,7 @@ import decimal
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import sys
@@ -74,6 +75,14 @@ BOOL_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
 BOOL_SPELLINGS = frozenset(("",)) | BOOL_TRUE_VALUES | BOOL_FALSE_VALUES
 _PARAM_SEGMENT_RE = re.compile(r"^\{([a-zA-Z_][a-zA-Z0-9_]*)\}\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LOG_UNSAFE_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+
+
+def sanitize_log_value(value, limit: int = 200, *, replace_ctrl: str = "") -> str:
+    text = _ANSI_CSI_RE.sub("", str(value or ""))
+    text = _LOG_UNSAFE_RE.sub(replace_ctrl, text)
+    return text[:limit]
 
 
 class ApiError(Exception):
@@ -145,9 +154,39 @@ def json_bytes(payload) -> bytes:
     return text.encode("utf-8")
 
 
-def request_is_https(headers) -> bool:
-    proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-    return proto == "https"
+def request_is_https(headers, environ=None) -> bool:
+    if headers is not None:
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            raw = ",".join(str(v) for v in (get_all("X-Forwarded-Proto") or ()) if v)
+        else:
+            raw = headers.get("X-Forwarded-Proto") or ""
+    else:
+        raw = ""
+    parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    if parts:
+        last = parts[-1]
+        if last == "https":
+            return True
+        if last == "http":
+            return False
+    env = os.environ if environ is None else environ
+    return bool(env.get("K_SERVICE"))
+
+
+def _trusted_proxy_hops(env, explicit: int | None = None) -> int:
+    raw = env.get("TRUSTED_PROXY_HOPS") if hasattr(env, "get") else None
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(1, min(10, int(str(raw).strip())))
+        except (TypeError, ValueError):
+            pass
+    if explicit is not None and not isinstance(explicit, bool):
+        try:
+            return max(1, min(10, int(explicit)))
+        except (TypeError, ValueError):
+            pass
+    return 1
 
 
 def security_headers(https: bool, request_id: str | None = None):
@@ -424,7 +463,7 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     @property
     def is_https(self) -> bool:
-        return request_is_https(self.headers)
+        return request_is_https(getattr(self, "headers", None), getattr(self, "_environ", None))
 
     def client_ip(self) -> str:
         try:
@@ -432,19 +471,23 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (AttributeError, IndexError, TypeError):
             return ""
 
-    def rate_ip(self, environ=None) -> str:
-        """Client IP for rate limiting. On Cloud Run, Google Front End appends the true caller IP to the
-        rightmost position of X-Forwarded-For; earlier comma-separated entries are attacker-controlled."""
+    def rate_ip(self, environ=None, *, trusted_proxy_hops: int | None = None) -> str:
+        """Client IP for rate limiting. On Cloud Run, Google Front End (and optionally an upstream
+        External Cloud ALB) appends trusted hops to the right of X-Forwarded-For; `TRUSTED_PROXY_HOPS`
+        (default 1 direct Cloud Run, 2 behind GCLB) selects `parts[-hops]`."""
         env = os.environ if environ is None else environ
         if env.get("K_SERVICE"):
-            get_all = getattr(self.headers, "get_all", None)
-            if callable(get_all):
-                raw = ",".join(str(v) for v in (get_all("X-Forwarded-For") or ()) if v)
-            else:
-                raw = self.headers.get("X-Forwarded-For") or ""
-            parts = [p.strip() for p in raw.split(",") if p.strip()]
-            if parts:
-                return parts[-1]
+            hdrs = getattr(self, "headers", None)
+            if hdrs is not None:
+                get_all = getattr(hdrs, "get_all", None)
+                if callable(get_all):
+                    raw = ",".join(str(v) for v in (get_all("X-Forwarded-For") or ()) if v)
+                else:
+                    raw = hdrs.get("X-Forwarded-For") or ""
+                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                if parts:
+                    hops = _trusted_proxy_hops(env, trusted_proxy_hops)
+                    return parts[-hops] if len(parts) >= hops else parts[0]
         return self.client_ip() or "unknown"
 
     def _dispatch(self, method: str):
@@ -474,13 +517,43 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception:  # pylint: disable=broad-except
-            LOG.exception("unhandled error method=%s path=%s req=%s", method, self._safe_path(), self._request_id)
+            LOG.exception("unhandled error method=%s path=%s req=%s",
+                          self._safe_method(method), self._safe_path(), self._request_id)
             self.send_error_json(ApiError("internal", "An internal server error occurred."))
         finally:
             self._log_access(method)
 
     def handle_api(self, method: str, path: str, query: str):  # pragma: no cover - abstract
         raise ApiError("not_found", "Endpoint not found.")
+
+    def send_error(self, code, message=None, explain=None):
+        status = int(code)
+        try:
+            shortmsg, _longmsg = self.responses[status]
+        except KeyError:
+            shortmsg = "Error"
+        self._request_id = getattr(self, "_request_id", None) or ("req_" + secrets.token_hex(8))
+        self.close_connection = True
+        if getattr(self, "request_version", None) == "HTTP/0.9":
+            self.request_version = self.protocol_version
+        err_code = {
+            400: "bad_request",
+            401: "unauthenticated",
+            403: "forbidden",
+            404: "not_found",
+            405: "method_not_allowed",
+            414: "bad_request",
+            431: "bad_request",
+            501: "method_not_allowed",
+            505: "bad_request",
+        }.get(status, "bad_request" if 400 <= status < 500 else "internal")
+        err_type = ERROR_TYPE.get(status, "invalid_request_error" if 400 <= status < 500 else "api_error")
+        safe_msg = sanitize_log_value(message or shortmsg, limit=160, replace_ctrl=" ")
+        self.log_error("code %d, message %s req=%s", status, safe_msg, self._request_id)
+        payload = {"error": {"type": err_type, "code": err_code, "message": shortmsg}}
+        body = json_bytes(payload) if (status >= 200 and status not in (204, 205, 304)) else None
+        self._sent = False
+        self._write(status, body, "application/json; charset=utf-8", "no-store")
 
     def send_response(self, code, message=None):
         self._status = code
@@ -490,11 +563,20 @@ class BaseHandler(BaseHTTPRequestHandler):
         return
 
     def log_message(self, fmt, *args):
-        LOG.debug("http-server " + fmt, *args)
+        try:
+            rendered = fmt % args if args else str(fmt)
+        except Exception:
+            rendered = str(fmt)
+        LOG.debug("http-server %s", sanitize_log_value(rendered, limit=300, replace_ctrl=" "))
+
+    def _safe_method(self, method=None) -> str:
+        raw = getattr(self, "command", "") if method is None else method
+        return sanitize_log_value(raw or "-", limit=32) or "-"
 
     def _safe_path(self) -> str:
         try:
-            return urllib.parse.urlsplit(self.path).path[:200]
+            raw_path = urllib.parse.urlsplit(getattr(self, "path", "") or "").path
+            return sanitize_log_value(raw_path, limit=200) or "-"
         except Exception:
             return "-"
 
@@ -503,8 +585,8 @@ class BaseHandler(BaseHTTPRequestHandler):
             elapsed = int((time.monotonic() - (self._t0 or time.monotonic())) * 1000)
         except Exception:
             elapsed = 0
-        LOG.info("%s %s status=%s ms=%d req=%s", method, self._safe_path(), getattr(self, "_status", 0),
-                 elapsed, getattr(self, "_request_id", "-"))
+        LOG.info("%s %s status=%s ms=%d req=%s", self._safe_method(method), self._safe_path(),
+                 getattr(self, "_status", 0), elapsed, getattr(self, "_request_id", "-"))
 
     def _write(self, status: int, body: bytes | None, content_type: str, cache_control: str = "no-store",
                extra_headers=()):

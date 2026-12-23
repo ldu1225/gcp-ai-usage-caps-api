@@ -47,20 +47,47 @@ def _level(pct: float | None, blocked: bool, thresholds: list[int]) -> str:
 
 
 def _personal_forecast(snap: dict, now: dt.datetime) -> dict:
-    """Linear projection of the person's tightest personal cap (cost, token, or request) within the current window."""
+    """Linear projection of the person's tightest personal cap (cost, token, or request) within the current window,
+    including per-project and per-service caps when present."""
     period = snap.get("period") or {}
     start = parse_rfc3339(period.get("start"))
     reset = parse_rfc3339(period.get("next_reset"))
     usage = snap.get("usage") or {}
     limit = snap.get("limit") or {}
+    currency = limit.get("currency") or "USD"
     dims = [
-        (float(usage.get("estimated_cost") or 0.0), float(limit.get("cost_cap") or 0.0), limit.get("currency") or "USD"),
+        (float(usage.get("estimated_cost") or 0.0), float(limit.get("cost_cap") or 0.0), currency),
         (float(usage.get("total_tokens") or 0.0), float(limit.get("token_cap") or 0.0), "tokens"),
         (float(usage.get("requests") or 0.0), float(limit.get("request_cap") or 0.0), "requests"),
     ]
     active_dims = [d for d in dims if d[1] > 0]
+    for prow in snap.get("projects") or []:
+        plim = prow.get("limit")
+        if not isinstance(plim, dict):
+            continue
+        puse = prow.get("usage") or {}
+        pcur = plim.get("currency") or currency
+        for u_v, c_v, unit in (
+            (float(puse.get("estimated_cost") or 0.0), float(plim.get("cost_cap") or 0.0), pcur),
+            (float(puse.get("total_tokens") or 0.0), float(plim.get("token_cap") or 0.0), "tokens"),
+            (float(puse.get("requests") or 0.0), float(plim.get("request_cap") or 0.0), "requests"),
+        ):
+            if c_v > 0:
+                active_dims.append((u_v, c_v, unit))
+    for sc in snap.get("service_caps") or []:
+        slim = sc.get("limit")
+        if not isinstance(slim, dict):
+            continue
+        suse = sc.get("usage") or {}
+        for u_v, c_v, unit in (
+            (float(suse.get("cost") or 0.0), float(slim.get("cost_cap") or 0.0), currency),
+            (float(suse.get("tokens") or 0.0), float(slim.get("token_cap") or 0.0), "tokens"),
+            (float(suse.get("requests") or 0.0), float(slim.get("request_cap") or 0.0), "requests"),
+        ):
+            if c_v > 0:
+                active_dims.append((u_v, c_v, unit))
     if active_dims:
-        used, cap, unit = max(active_dims, key=lambda d: (d[0] / d[1], d[2] == (limit.get("currency") or "USD")))
+        used, cap, unit = max(active_dims, key=lambda d: (d[0] / d[1], d[2] == currency))
     else:
         used, cap, unit = dims[0]
     out = {"burn_rate_per_hour": None, "projected_usage_at_reset": None, "projected_pct_at_reset": None,
@@ -100,28 +127,100 @@ def _pool_view(project: str, pool: dict) -> dict:
     return dict({k: pool.get(k) for k in keep}, project_id=project)
 
 
+def _scope_snapshot_to_project(snap: dict, policy: dict, project: str) -> dict:
+    """Scopes a user cap snapshot to a single managed `project` when `?project=<P>` is explicitly requested."""
+    out = dict(snap)
+    proj_row = next((p for p in (snap.get("projects") or []) if p.get("project") == project), None)
+    out["projects"] = [proj_row] if proj_row is not None else []
+    out["service_caps"] = [sc for sc in (snap.get("service_caps") or []) if sc.get("project") in (None, project)]
+
+    global_blocked = list(snap.get("blocked_services") or [])
+    all_bp = snap.get("blocked_projects") or {}
+    scoped_bp = {project: list(all_bp[project])} if project in all_bp else {}
+    out["blocked_projects"] = scoped_bp
+    if not global_blocked:
+        if scoped_bp:
+            out["status"] = (proj_row or {}).get("status") or snap.get("status") or "blocked"
+        elif (snap.get("status") in ("blocked", "suspended")):
+            out["status"] = (proj_row or {}).get("status") or "active"
+            out["block_source"] = None
+            out["restore_at"] = None
+
+    cap_scope = snap.get("cap_scope") or "total"
+    rule_type = (snap.get("rule") or {}).get("type")
+    exempt = rule_type == "allow" or bool(snap.get("protected"))
+    proj_defaults = policy.get("project_defaults") or {}
+    pdef = proj_defaults.get(project) if (not exempt and isinstance(proj_defaults.get(project), dict)) else None
+    has_project_cap = (proj_row is not None and isinstance(proj_row.get("limit"), dict)) or pdef is not None
+
+    if cap_scope == "per_project" or has_project_cap:
+        cur = (snap.get("limit") or {}).get("currency") or policy.get("currency") or "USD"
+        if proj_row is not None and isinstance(proj_row.get("limit"), dict):
+            out["limit"] = dict(proj_row["limit"])
+            out["usage"] = dict(proj_row.get("usage") or {})
+            out["remaining"] = dict(proj_row["remaining"]) if isinstance(proj_row.get("remaining"), dict) else None
+            out["utilization_pct"] = proj_row.get("utilization_pct")
+            out["over_cap_reasons"] = list(proj_row.get("over_cap_reasons") or [])
+        else:
+            if pdef is not None:
+                c_cap = float(pdef.get("cost_cap") or 0.0)
+                t_cap = int(pdef.get("token_cap") or 0)
+                r_cap = int(pdef.get("request_cap") or 0)
+                lim_out = {
+                    "cost_cap": c_cap if c_cap > 0 else None,
+                    "token_cap": t_cap if t_cap > 0 else None,
+                    "request_cap": r_cap if r_cap > 0 else None,
+                    "currency": cur,
+                    "source": "project_default",
+                }
+            else:
+                base_lim = snap.get("limit") or {}
+                c_cap = float(base_lim.get("cost_cap") or 0.0)
+                t_cap = int(base_lim.get("token_cap") or 0)
+                r_cap = int(base_lim.get("request_cap") or 0)
+                lim_out = dict(base_lim, applies="per_project")
+            has_any = any((c_cap > 0, t_cap > 0, r_cap > 0))
+            out["limit"] = lim_out
+            out["usage"] = dict((proj_row or {}).get("usage") or {
+                "requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
+                "total_tokens": 0, "estimated_cost": 0.0, "cost_partial": False,
+                "currency": cur, "last_active": None,
+            })
+            out["remaining"] = {
+                "cost": round(max(0.0, c_cap - float(out["usage"].get("estimated_cost") or 0.0)), 6) if c_cap > 0 else None,
+                "tokens": max(0, t_cap - int(out["usage"].get("total_tokens") or 0)) if t_cap > 0 else None,
+                "requests": max(0, r_cap - int(out["usage"].get("requests") or 0)) if r_cap > 0 else None,
+            }
+            out["utilization_pct"] = 0.0 if (has_any and not exempt) else None
+            out["over_cap_reasons"] = list((proj_row or {}).get("over_cap_reasons") or [])
+    return out
+
+
 def quota_status_handler(ctx) -> dict:
     """GET /v1/users/{email}/quota-status?fresh=&project="""
     email = identity.person_key(ctx.path_params.get("email") or "")
     if not email:
         raise ApiError("bad_request", "Path parameter 'email' must be a valid email or workforce principal.")
+    sel = ctx.selected_project
+    if sel != "all" and sel not in ctx.all_projects:
+        # WS3-02: was silently ignored (200 for a typo); unmanaged projects are 403 everywhere.
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % sel)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     now = utcnow()
     st = wtu_svc.settings(ctx.config)
     snap = caps_svc.get_user_cap_snapshot(ctx, email, fresh=fresh)
     policy = caps_svc.effective_policy(ctx)
-
-    # Projects whose pool this person draws from: where they used AI this period, plus the WTU anchor project.
-    used = [p["project"] for p in (snap.get("projects") or []) if (p.get("usage") or {}).get("requests")]
-    want = []
-    sel = ctx.selected_project
-    if sel != "all" and sel not in ctx.all_projects:
-        # WS3-02: was silently ignored (200 for a typo); unmanaged projects are 403 everywhere.
-        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % sel)
-    for p in ([sel] if sel != "all" else []) + used + [wtu_svc.anchor_project(ctx, policy)]:
-        if p and p in ctx.all_projects and p not in want:
-            want.append(p)
-    want = want[:MAX_POOL_PROJECTS]
+    if sel != "all":
+        snap = _scope_snapshot_to_project(snap, policy, sel)
+        want = [sel]
+    else:
+        # Projects whose pool this person draws from: where they used AI this period, plus the WTU anchor project.
+        used = [p["project"] for p in (snap.get("projects") or []) if (p.get("usage") or {}).get("requests")]
+        want = []
+        for p in used + [wtu_svc.anchor_project(ctx, policy)]:
+            if p and p in ctx.all_projects and p not in want:
+                want.append(p)
+        want = want[:MAX_POOL_PROJECTS]
     pools, personal_wtu, unreadable = [], [], []
     if st["enabled"]:
         res = ctx.run({p: (lambda p=p: wtu_svc.project_status(ctx, p, include_users=True, fresh=fresh)) for p in want})

@@ -800,16 +800,18 @@ def refresh_pending(ctx, limit: int = 50) -> dict:
 
 def list_requests(ctx) -> dict:
     """GET /v1/quota-requests?status=&project=&refresh=true"""
-    recs = list(reversed(_load_requests(ctx)))
     status = (ctx.params.get("status") or "").strip().lower()
+    if status and status not in STATUSES:
+        raise ApiError("bad_request", "Parameter 'status' must be one of: %s." % ", ".join(STATUSES))
     project = (ctx.params.get("project") or "").strip().lower()
-    if project:
+    if project and project != "all":
+        project = _require_managed(ctx, project)
+    recs = list(reversed(_load_requests(ctx)))
+    if project and project != "all":
         recs = [r for r in recs if r.get("project_id") == project]
     if str(ctx.params.get("refresh") or "").lower() in ("1", "true"):
         recs = _refresh_batch(ctx, recs[:50]) + recs[50:]
     if status:
-        if status not in STATUSES:
-            raise ApiError("bad_request", "Parameter 'status' must be one of: %s." % ", ".join(STATUSES))
         recs = [r for r in recs if r.get("status") == status]
     return paginate_list([_public(r) for r in recs], ctx.params, default_limit=100, max_limit=500)
 

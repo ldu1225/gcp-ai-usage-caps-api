@@ -5,6 +5,7 @@ server:
   host: "127.0.0.1"
   port: 8080
   cache_ttl_seconds: 120
+  trusted_proxy_hops: 1           # 1 for direct Cloud Run, 2 behind External Cloud ALB (TRUSTED_PROXY_HOPS)
 
 workspace:
   project_id: "your-gcp-project-id"
@@ -36,10 +37,13 @@ bigquery:
 auth:
   public_base_url: ""
   oidc_allowed_service_accounts: []
-  oidc_default_scopes:
+  oidc_internal_service_accounts: []   # granted ONLY internal:pubsub unless also listed above or in oidc_sa_scopes
+  oidc_default_scopes:                 # override via OIDC_DEFAULT_SCOPES (set "" or "none" for zero defaults)
     - "usage:read"
     - "caps:read"
     - "caps:write"
+  oidc_sa_scopes: {}                   # per-SA scopes via OIDC_SA_SCOPES (sa1=usage:read+caps:read,sa2=caps:read)
+  cloud_run_invoker_iam: false         # set CLOUD_RUN_INVOKER_IAM=true ONLY when Cloud Run enforces Invoker IAM
   allow_local_insecure: false
 
 caps:

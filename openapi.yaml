@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.10.1
+  version: 1.10.2
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.10.1 }
+                  version: { type: string, example: 1.10.2 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -320,6 +320,9 @@ paths:
             enum: [all, antigravity, gemini_platform, gemini_enterprise]
             default: all
           description: "Optional surface filter; strictly scopes user rows, projects[], by_project[], totals, and unattributed[] to the requested surface"
+        - name: fresh
+          in: query
+          schema: { type: boolean, default: false, description: "Bypass cached usage snapshots and collect fresh usage" }
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
@@ -514,22 +517,44 @@ paths:
       summary: Download one daily export (JSONL, one hourly UsageFact per line)
       description: |
         Requires scope `usage:read`. Returns `application/x-ndjson`: one `UsageFact` per line, hourly buckets,
-        grouped by every dimension. Headers: `X-Usage-Export-Id`, `X-Usage-Export-Status` (complete | partial),
-        `X-Usage-Export-Revision` (content hash), `X-Data-Refreshed-At`.
+        grouped by every dimension. Headers: `X-Usage-Export-Id` (`usage-facts-hourly-YYYY-MM-DD` or
+        `usage-facts-hourly-YYYY-MM-DD:<project>` when filtered by `project`), `X-Usage-Export-Status` (complete | partial),
+        `X-Usage-Export-Revision` (content hash), `X-Data-Refreshed-At`, and `X-Usage-Export-Warning` (comma-separated
+        reasons such as `window_unsettled`, `telemetry_unavailable`, `degraded_sources`, `truncated` whenever status is `partial`).
       parameters:
         - name: export_id
           in: path
           required: true
           schema: { type: string, pattern: "^usage-facts-hourly-[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+        - name: project
+          in: query
+          schema: { type: string, description: "Optional managed project filter; reflected in X-Usage-Export-Id" }
         - name: fresh
           in: query
           schema: { type: boolean, default: false }
       responses:
         "200":
           description: JSONL file
+          headers:
+            X-Usage-Export-Id:
+              description: "Export identifier (`usage-facts-hourly-YYYY-MM-DD`, or suffixed with `:<project>` when filtered)"
+              schema: { type: string }
+            X-Usage-Export-Status:
+              description: "Export completeness (`complete` or `partial`)"
+              schema: { type: string, enum: [complete, partial] }
+            X-Usage-Export-Revision:
+              description: "16-character SHA-256 prefix of the response body"
+              schema: { type: string }
+            X-Data-Refreshed-At:
+              description: "RFC 3339 timestamp when the underlying usage facts were computed"
+              schema: { type: string }
+            X-Usage-Export-Warning:
+              description: "Emitted when `X-Usage-Export-Status` is `partial` (comma-separated reasons: `window_unsettled`, `telemetry_unavailable`, `degraded_sources`, `truncated`)"
+              schema: { type: string }
           content:
             application/x-ndjson:
               schema: { type: string, description: "Newline-delimited UsageFact JSON objects (empty for a day without usage)" }
+        "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
         "404": { description: "Unknown export id, a day that has not started, or older than the 400-day export window", $ref: "#/components/responses/Error" }
 
   /v1/caps/policy:
@@ -581,7 +606,8 @@ paths:
         In `auto` mode people in `deferred` and `held` are not in `would_suspend`: later runs can suspend them.
 
         Previews made within 30 seconds of each other share the usage and the deny policies they read. The limit is 60
-        previews per minute and key.
+        previews per minute and key. If `if_policy_revision` is supplied and no longer matches the stored policy,
+        returns `409 policy_revision_mismatch`.
       requestBody:
         content:
           application/json:
@@ -614,7 +640,8 @@ paths:
       description: |
         Requires scope `caps:read`. Read-only. `safe` is true only when every point was read and none is open; a point
         that could not be read is `unknown` and makes the answer unsafe. Points: `batch_permission`,
-        `deleted_account_entries`, `protected_account_records`, `default_caps_on_service_accounts`, `project_caps_with_exempt` and, for
+        `deleted_account_entries`, `protected_account_records`, `default_caps_on_service_accounts`,
+        `project_caps_with_exempt`, `pending_cap_request_restores`, `group_resolution_strictest` and, for
         information only, `rules_that_stop_blocking`.
       responses:
         "200":
@@ -760,6 +787,7 @@ paths:
                   warnings:
                     type: array
                     items: { $ref: "#/components/schemas/Warning" }
+        "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
 
   /v1/caps/users/{email}:
     get:
@@ -783,7 +811,10 @@ paths:
     put:
       tags: [Spend Caps]
       summary: Set individual spend cap or allow/block override for a user
-      description: Requires scope `caps:write`.
+      description: |
+        Requires scope `caps:write`. Creating or modifying a `type: block` or `type: allow` override (whether incoming
+        or replacing an existing `block`/`allow` rule) also requires `users:write` (or `admin`), returning `403
+        insufficient_scope` otherwise.
       parameters:
         - name: email
           in: path
@@ -831,11 +862,14 @@ paths:
         "200":
           description: "Saved individual user cap rule. `rule.on_limit` is the action that applies; `rule.on_limit_source` says whether the rule or enforcement_mode set it"
         "400": { $ref: "#/components/responses/Error" }
+        "403": { description: "insufficient_scope (type=block/allow requires users:write)", $ref: "#/components/responses/Error" }
         "409": { description: "protected_principal, service_account_confirmation_required or enforcer_not_ready", $ref: "#/components/responses/Error" }
     delete:
       tags: [Spend Caps]
       summary: Remove individual spend cap override (revert to global policy)
-      description: Requires scope `caps:write`.
+      description: |
+        Requires scope `caps:write`. Deleting an existing `type: block` or `type: allow` override also requires
+        `users:write` (or `admin`), returning `403 insufficient_scope` otherwise.
       parameters:
         - name: email
           in: path
@@ -845,6 +879,7 @@ paths:
       responses:
         "200":
           description: Rule deleted
+        "403": { description: "insufficient_scope (deleting type=block/allow requires users:write)", $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
 
@@ -968,7 +1003,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/CapRequest" }
         "400": { $ref: "#/components/responses/Error" }
-        "409": { description: "cap_request_open or Idempotency-Key conflict", $ref: "#/components/responses/Error" }
+        "409": { description: "cap_request_open, protected_principal, or Idempotency-Key conflict", $ref: "#/components/responses/Error" }
     get:
       tags: [Spend Caps]
       summary: List cap increase requests
@@ -1445,7 +1480,8 @@ paths:
         - `pool: shared` - one budget for the pooled usage of all effective members; when it is reached every member
           (except user-level `allow`) is suspended in all managed projects (`scope: total`) or only in the over-cap
           projects (`scope: per_project` / `project_caps`). Each member's own cap still applies in addition.
-        - `type: allow` / `type: block` - group-wide override (a user rule still wins).
+        - `type: allow` / `type: block` - group-wide override (a user rule still wins). Setting or replacing a `block`
+          or `allow` rule also requires `users:write` (or `admin`).
       parameters: [{ $ref: "#/components/parameters/GroupId" }, { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }]
       requestBody:
         required: true
@@ -1455,17 +1491,21 @@ paths:
       responses:
         "200": { description: "Saved group cap rule, plus what it does to the group's service accounts (service_accounts, unconfirmed_service_accounts, protected_skipped)" }
         "400": { $ref: "#/components/responses/Error" }
+        "403": { description: "insufficient_scope (type=block/allow requires users:write)", $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
     delete:
       tags: [Groups, Spend Caps]
       summary: Remove the group spend cap (members fall back to their own rule or the global policy)
-      description: Requires `caps:write`. Immediately reconciles IAM Deny in `auto` mode unless `reconcile=false`.
+      description: |
+        Requires `caps:write`. Deleting an existing `type: block` or `type: allow` override also requires `users:write`
+        (or `admin`). Immediately reconciles IAM Deny in `auto` mode unless `reconcile=false`.
       parameters:
         - { $ref: "#/components/parameters/GroupId" }
         - { name: reconcile, in: query, schema: { type: boolean, default: true }, description: "Set false to defer limit reconciliation until the next enforce cycle" }
         - { $ref: "#/components/parameters/ConfirmServiceAccountImpact" }
       responses:
         "200": { description: Deleted }
+        "403": { description: "insufficient_scope (deleting type=block/allow requires users:write)", $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
 
@@ -2376,6 +2416,7 @@ paths:
         - $ref: "#/components/parameters/Cursor"
       responses:
         "200": { description: Quota requests, content: { application/json: { schema: { allOf: [ { $ref: "#/components/schemas/ListEnvelope" }, { type: object, properties: { data: { type: array, items: { $ref: "#/components/schemas/QuotaRequest" } } } } ] } } } }
+        "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
     post:
       tags: [Rate Limits & Quotas]
       summary: Submit a quota increase/decrease directly to Google Cloud (one project or many)
@@ -2679,7 +2720,7 @@ paths:
       tags: [Readiness]
       summary: Enable Gemini Platform inference request metadata logging (project-wide)
       description: |
-        Requires `caps:write` or `admin`. Calls v1beta1 `setPublisherModelConfig` with `inferenceEventLoggingConfig.state=ENABLED`.
+        Requires `admin`. Calls v1beta1 `setPublisherModelConfig` with `inferenceEventLoggingConfig.state=ENABLED`.
         Needs `aiplatform.endpoints.setPublisherModelConfig` on the project. Cloud Logging ingestion charges apply.
       parameters:
         - { name: project_id, in: path, required: true, schema: { type: string } }
@@ -2695,7 +2736,7 @@ paths:
     post:
       tags: [Readiness]
       summary: Enable Gemini Platform inference request metadata logging on many managed projects
-      description: Requires `caps:write` or `admin`. `dryRun` defaults to true.
+      description: Requires `admin`. `dryRun` defaults to true.
       requestBody:
         content:
           application/json:

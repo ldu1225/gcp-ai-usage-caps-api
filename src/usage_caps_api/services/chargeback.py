@@ -244,10 +244,14 @@ def billing_users_report(ctx) -> dict:
 
     # Always collect full workspace usage when allocating a per-user monthly credit so `?project=` never
     # grants a second full credit on each project query.
+    fresh = str(ctx.params.get("fresh") or "").strip().lower() in ("1", "true", "yes")
     usage_params = {} if (project_f != "all" and credit_per_user > 0) else (
         {"project": project_f} if project_f != "all" else {}
     )
-    usage = usage_svc.collect_usage(ctx.child(params=usage_params), start_utc, query_end, surface=surface or None)
+    if fresh:
+        usage_params["fresh"] = "true"
+    usage = usage_svc.collect_usage(ctx.child(params=usage_params), start_utc, query_end,
+                                    surface=surface or None, fresh=fresh)
     complete = bool(complete and usage.ok and not getattr(usage, "degraded", ()) and not getattr(usage, "truncated", False))
 
     facts: list[dict] = []
@@ -335,7 +339,8 @@ def billing_users_report(ctx) -> dict:
     # Rollup users and projects from the exact same integer-cent facts.
     users_acc: dict[str, dict] = {}
     projects_acc: dict[str, dict] = {}
-    grand = {"requests": 0, "total_tokens": 0, "cost_cents": 0, "credit_cents": 0, "chargeable_cents": 0}
+    grand = {"requests": 0, "total_tokens": 0, "cost_cents": 0, "credit_cents": 0, "chargeable_cents": 0,
+             "known_any": False}
     unknown_users: set[str] = set()
 
     for f in facts:
@@ -388,6 +393,7 @@ def billing_users_report(ctx) -> dict:
             grand["cost_cents"] += f["cost_cents"]
             grand["credit_cents"] += f["credit_cents"]
             grand["chargeable_cents"] += f["chargeable_cents"]
+            grand["known_any"] = True
         else:
             unknown_users.add(f["email"])
 
@@ -420,17 +426,19 @@ def billing_users_report(ctx) -> dict:
         })
     user_rows.sort(key=lambda r: (-(r["chargeable"] if r["chargeable"] is not None else -1.0), -r["total_tokens"], r["email"]))
 
-    project_rows = [
-        {
+    project_rows = []
+    for proj, a in projects_acc.items():
+        proj_unk = bool(a["unknown_users"]) and not a["known_any"]
+        project_rows.append({
             "project": proj,
             "active_users": len(a["users"]),
             "requests": a["requests"],
             "total_tokens": a["total_tokens"],
-            "cost": money(a["cost_cents"], cur),
+            "cost": None if proj_unk else money(a["cost_cents"], cur),
             "cost_partial": bool(a["partial_users"] or a["unknown_users"]),
             "unknown_users": len(a["unknown_users"]),
-            "credit_applied": money(a["credit_cents"], cur),
-            "chargeable": money(a["chargeable_cents"], cur),
+            "credit_applied": None if proj_unk else money(a["credit_cents"], cur),
+            "chargeable": None if proj_unk else money(a["chargeable_cents"], cur),
             "by_surface": {
                 sname: {
                     "requests": sval["requests"],
@@ -440,10 +448,9 @@ def billing_users_report(ctx) -> dict:
                 }
                 for sname, sval in sorted(a["by_surface"].items())
             },
-        }
-        for proj, a in projects_acc.items()
-    ]
-    project_rows.sort(key=lambda r: (-(r["chargeable"] or 0), r["project"]))
+        })
+    project_rows.sort(key=lambda r: (-(r["chargeable"] if r["chargeable"] is not None else -1.0),
+                                     -r["total_tokens"], r["project"]))
 
     unattributed = []
     for proj, prec in sorted(usage.unattributed.items()):
@@ -465,16 +472,17 @@ def billing_users_report(ctx) -> dict:
     page["allocation_mode"] = mode
     page["complete"] = complete
     page["by_project"] = project_rows
+    grand_unk = bool(unknown_users) and not grand["known_any"]
     page["totals"] = {
         "users": len(user_rows),
         "projects": len(project_rows),
         "requests": grand["requests"],
         "total_tokens": grand["total_tokens"],
-        "cost": money(grand["cost_cents"], cur),
+        "cost": None if grand_unk else money(grand["cost_cents"], cur),
         "cost_partial": bool(partial_users or unknown_users),
         "unknown_users": len(unknown_users),
-        "credit_applied": money(grand["credit_cents"], cur),
-        "chargeable": money(grand["chargeable_cents"], cur),
+        "credit_applied": None if grand_unk else money(grand["credit_cents"], cur),
+        "chargeable": None if grand_unk else money(grand["chargeable_cents"], cur),
         "quota_breakdown": pricing_svc.merge_quota_breakdowns(
             [r["quota_breakdown"] for r in user_rows],
             exclude_included_quota=bool(pricing.exclude_included_quota),

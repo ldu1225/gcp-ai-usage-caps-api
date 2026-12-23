@@ -894,13 +894,10 @@ class Feature3CapIncreaseRequestsTests(unittest.TestCase):
         self.assertEqual(self.req("GET", "/v1/cap-requests/%s" % cr_b["id"])[1]["status"], "open")
 
     def test_approve_respects_protected_sa_and_sa_confirmation(self):
-        # 1) Protected SA -> 409 protected_principal, request stays open.
-        st, cr_p = self.req("POST", "/v1/cap-requests",
-                            {"email": RUNTIME, "requested": {"cost_cap": 500}, "reason": "runtime"})
-        self.assertEqual(st, 201, cr_p)
-        st, err = self.req("POST", "/v1/cap-requests/%s/approve" % cr_p["id"], {})
+        # 1) Protected SA -> rejected early on POST /v1/cap-requests with 409 protected_principal.
+        st, err = self.req("POST", "/v1/cap-requests",
+                           {"email": RUNTIME, "requested": {"cost_cap": 500}, "reason": "runtime"})
         self.assertEqual((st, err["error"]["code"]), (409, "protected_principal"))
-        self.assertEqual(self.req("GET", "/v1/cap-requests/%s" % cr_p["id"])[1]["status"], "open")
 
         # 2) SA with existing blocking limit rule -> requires confirm_service_account_impact!
         st, _ = self.req("PUT", "/v1/caps/users/%s" % _q(APP),

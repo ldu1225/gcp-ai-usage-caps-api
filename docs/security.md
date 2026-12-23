@@ -70,17 +70,20 @@ flowchart TD
 | 발급자 | `accounts.google.com` 또는 `https://accounts.google.com` |
 | 이메일 | `email_verified == true` 필수 |
 | audience | `PUBLIC_BASE_URL + 요청 경로`, `PUBLIC_BASE_URL`, `PUBLIC_BASE_URL + "/"` 중 하나 — `PUBLIC_BASE_URL` 미설정 시 OIDC 전면 거부 |
-| 허용 주체 | `OIDC_ALLOWED_SERVICE_ACCOUNTS`(`auth.oidc_allowed_service_accounts`) + 자기 런타임 SA(환경변수 `RUNTIME_SERVICE_ACCOUNT`, 없으면 Cloud Run 메타데이터 서버의 기본 SA) |
-| 부여 스코프 | 모든 허용 주체: `auth.oidc_default_scopes`(기본 `usage:read`, `caps:read`, `caps:write`). 런타임 SA: 추가로 `caps:write`, `caps:read`, `usage:read`, `internal:pubsub` 보장 |
-| `internal:pubsub` 부여 대상 | (1) 런타임 SA, (2) 설정 `auth.oidc_internal_service_accounts`에 나열된 SA, (3) 런타임 SA를 알 수 없는 레거시 배포에서만 모든 허용 주체 |
+| 허용 주체 | `OIDC_ALLOWED_SERVICE_ACCOUNTS`(`auth.oidc_allowed_service_accounts`) + `OIDC_INTERNAL_SERVICE_ACCOUNTS`(`auth.oidc_internal_service_accounts`) + 자기 런타임 SA(환경변수 `RUNTIME_SERVICE_ACCOUNT`, 없으면 Cloud Run 메타데이터 서버의 기본 SA) |
+| 부여 스코프 | `OIDC_ALLOWED_SERVICE_ACCOUNTS` 주체: `OIDC_DEFAULT_SCOPES`(`auth.oidc_default_scopes`) 및 SA별 `OIDC_SA_SCOPES` 매핑. `OIDC_INTERNAL_SERVICE_ACCOUNTS` 전용 주체: **`internal:pubsub`만** 부여(`oidc_default_scopes` 미부여). 런타임 SA: `caps:write`, `caps:read`, `usage:read`, `internal:pubsub` 보장 |
+| `internal:pubsub` 부여 대상 | (1) 런타임 SA, (2) 환경변수 `OIDC_INTERNAL_SERVICE_ACCOUNTS` / `config.yaml`의 `auth.oidc_internal_service_accounts`에 명시된 SA만 |
 
 사용처: Pub/Sub 푸시(`/v1/internal/usage-event`, 런타임 SA 서명), Cloud Scheduler 가격 동기화
 (`/v1/internal/pricing/sync`, Terraform — 런타임 SA 서명), 허용된 외부 GCP 워크로드(일반 API만).
 
 > [!NOTE]
 > 외부 SA를 `OIDC_ALLOWED_SERVICE_ACCOUNTS`에 넣어도 `/v1/internal/*`은 호출할 수 없습니다. 별도 푸시/스케줄러 SA가
-> 내부 엔드포인트를 호출해야 한다면 `config.yaml`의 `auth.oidc_internal_service_accounts`에 명시하세요(전용 환경변수는
-> 없음). `deploy.sh`/Terraform은 `RUNTIME_SERVICE_ACCOUNT`를 항상 설정하므로 레거시 동작(3)은 적용되지 않습니다.
+> 내부 엔드포인트를 호출해야 한다면 환경변수 `OIDC_INTERNAL_SERVICE_ACCOUNTS`(또는 `config.yaml`의
+> `auth.oidc_internal_service_accounts`)에 명시하세요. `OIDC_INTERNAL_SERVICE_ACCOUNTS`에만 등록된 SA는
+> `OIDC_ALLOWED_SERVICE_ACCOUNTS`에 넣지 않아도 인증되며 **`internal:pubsub` 스코프만** 부여받습니다(불필요한
+> `caps:write` 노출 차단). 일반 OIDC 호출자의 스코프는 `OIDC_DEFAULT_SCOPES` 및 SA별 `OIDC_SA_SCOPES`로
+> 최소화할 수 있습니다.
 
 `internal:pubsub`을 가진 주체는 푸시 메시지의 **내용**을 정합니다. 토픽에 게시할 수 있는 주체가 넣은 메시지도 Pub/Sub이
 같은 OIDC 토큰으로 전달합니다. 그래서 `/v1/internal/usage-event`는 푸시된 로그 항목만으로 사용자를 정지하지 않습니다
@@ -131,7 +134,12 @@ flowchart TD
 | `admin` | 위 모든 스코프 포함 + `/v1/admin/api-keys`, `/v1/admin/webhooks`, `/v1/admin/readiness`, `POST /v1/projects/{id}/vertex-logging/enable`, `POST /v1/vertex-logging/enable` |
 | `internal:pubsub` (OIDC 전용, 키에 부여 불가) | `POST /v1/internal/usage-event`, `/v1/internal/pricing/sync` (또는 `admin`) — 런타임 SA와 `auth.oidc_internal_service_accounts`만 보유 |
 
-스코프를 넘나드는 두 가지 규칙(코드: `user_model_rules.require_block_authority`, `groups.discover_cloud_identity_groups`):
+스코프를 넘나드는 세 가지 규칙(코드: `caps._require_override_scope`, `user_model_rules.require_block_authority`, `groups.discover_cloud_identity_groups`):
+
+- **직접 차단·예외 오버라이드(`type: block` / `type: allow`)는 `users:write`도 필요합니다.**
+  `PUT/DELETE /v1/caps/users/{email}`과 `PUT/DELETE /v1/caps/groups/{id}`는 지출 한도(`type: limit`)만 다룰 때
+  `caps:write`로 충분하지만, 들어오는 규칙 또는 기존 규칙이 `type: block`이나 `type: allow`이면 즉시 IAM Deny 정책을
+  변경하므로 `users:write`(또는 `admin`)가 추가로 필요하며 없으면 `403 insufficient_scope`를 반환합니다.
 
 - **사용자 정지를 유발하는 설정은 `users:write`도 필요합니다.** 모델 규칙(`PUT /v1/model-rules/default`,
   `/v1/users/{email}/model-rules`, `/v1/groups/{id}/model-rules`)과 사용자 레이트 리밋(`PUT /v1/rate-limits/users/{email}`)에서
@@ -315,9 +323,9 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 > 보내고 방화벽으로 사설 대역·메타데이터 서버(169.254.169.254) 송신을 차단하는 구성을 권장합니다.
 >
 > 환율 보조 소스(`pricing.fx_sources`, 기본 `https://open.er-api.com/v6/latest/USD`; Cloud Billing Catalog에서 환율을
-> 얻지 못할 때만 사용, `services/pricing_sync.py`)는 URL·DNS 검사 뒤 리디렉션 없이 표준 `urllib`로 연결하므로 웹훅과 달리
-> IP 고정이 없습니다(서비스 계정 토큰은 전송되지 않음, 응답은 512 KiB까지만 읽음). 이 소스에서 받은 환율은 타당성 검사를
-> 통과해야 저장됩니다(`pricing_sync.fx_rate_problem`): 1 USD당 0.01~5,000,000 범위, 그리고 30일 안에 저장된 직전 환율의
+> 얻지 못할 때만 사용, `services/pricing_sync.py` `_fetch_pinned_https`)도 웹훅과 동일한 `webhooks.open_pinned_https`
+> 경로를 사용해 URL·DNS 공인 IP 검사 뒤 해석된 IP로 직접 연결(IP 고정, DNS 리바인딩 차단, 리디렉션 금지, 서비스 계정
+> 토큰 미전송, 응답 512 KiB 제한)합니다. 이 소스에서 받은 환율은 타당성 검사를 통과해야 저장됩니다(`pricing_sync.fx_rate_problem`): 1 USD당 0.01~5,000,000 범위, 그리고 30일 안에 저장된 직전 환율의
 > 0.5배~2배 이내. 실패하면 직전 값을 그대로 두고 WARNING 로그와 동기화 응답·감사 항목의 `fx_rejected`에 남깁니다. 직전
 > 값이 없으면 범위 검사만 적용됩니다. Cloud Billing Catalog에서 받은 환율에는 이 검사를 적용하지 않습니다.
 
@@ -368,7 +376,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 |---|---|---|---|
 | API 키 유출 | 포털 설정·로그에서 키 노출 | 스코프 최소화, 만료일, 폐기, `last_used_at`, 감사 로그, 해시 저장 | 키별 용도 분리, 정기 교체, 유출 시 즉시 `DELETE /v1/admin/api-keys/{id}` |
 | 상태 버킷 접근 | 버킷 읽기 권한자가 키 해시·웹훅 시크릿 획득 | 해시만 저장, 버킷 범위 IAM, 균일 접근·공개 차단 | 웹훅 시크릿은 평문 → 버킷 IAM을 두 SA로 제한, 데이터 액세스 감사 로그 활성화 |
-| OIDC 위조/오용 | 다른 audience용 토큰 재사용, 허용되지 않은 SA, 외부 SA의 내부 엔드포인트 호출(가짜 사용 이벤트 주입) | RS256·발급자·`email_verified`·audience·허용 목록 검증. `internal:pubsub`은 런타임 SA와 `auth.oidc_internal_service_accounts`에만 부여 | 허용 SA도 `oidc_default_scopes`(기본 `caps:write` 포함)를 받음 → 신뢰 워크로드만 등록하고, 필요 시 `auth.oidc_default_scopes`를 축소. `RUNTIME_SERVICE_ACCOUNT` 미설정(레거시) 배포는 모든 허용 SA에 `internal:pubsub`이 부여되므로 반드시 설정 |
+| OIDC 위조/오용 | 다른 audience용 토큰 재사용, 허용되지 않은 SA, 외부 SA의 내부 엔드포인트 호출(가짜 사용 이벤트 주입) | RS256·발급자·`email_verified`·audience·허용 목록 검증. `internal:pubsub`은 런타임 SA와 `OIDC_INTERNAL_SERVICE_ACCOUNTS`(`auth.oidc_internal_service_accounts`)에만 부여(기본 스코프 미부여) | 허용 SA 스코프는 `OIDC_DEFAULT_SCOPES`·`OIDC_SA_SCOPES`로 최소 권한 제한 권장; 신뢰 워크로드만 등록 |
 | 위조 사용 이벤트로 사용자 정지 | `internal:pubsub` 주체(또는 토픽 게시 권한자)가 다른 사용자의 금지 모델 호출·과다 호출 로그 항목을 꾸며 푸시 | 정지 전 Cloud Logging `insertId` 재조회, 다시 읽은 항목으로 판정, 확인 불가 시 재전송 요청 후 알림만(§1.2) | 관리 대상 프로젝트에 로그를 쓸 수 있는 주체는 구분 불가. 위조 메시지로 임계치·미확인 위반 **알림**은 발생 가능. `auth.oidc_default_scopes`에 `users:write`를 넣으면 푸시 주체도 재조회 없이 신뢰되므로 넣지 말 것 |
 | 대량 오차단 (가용성) | 텔레메트리·가격 급변으로 다수 사용자 자동 정지 | 안전 게이트 G1–G7(서지 가드, 변경 예산), 기본 `manual` 모드, 드라이런 | Break-glass 절차 숙지 ([operations-runbook.md §4](operations-runbook.md#4-긴급-해제--break-glass)) |
 | 권한 남용 (집행 SA) | 집행 SA 탈취 시 조직 전체 deny 정책 변경 | `iam.denyAdmin`은 집행 SA만, SA 키 없음, Job 실행은 런타임 SA·스케줄러만 | 조직 정책/감사 로그로 SA 사용 모니터링 |
@@ -389,7 +397,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 
 - [ ] 부트스트랩 키를 비상용으로 격리하고 업무용 키는 최소 스코프 + 만료일로 발급
 - [ ] `OIDC_ALLOWED_SERVICE_ACCOUNTS`에는 신뢰 워크로드만 등록, `PUBLIC_BASE_URL`·`RUNTIME_SERVICE_ACCOUNT` 설정 확인,
-      `auth.oidc_internal_service_accounts`는 내부 엔드포인트가 꼭 필요한 SA만
+      `OIDC_INTERNAL_SERVICE_ACCOUNTS`(`auth.oidc_internal_service_accounts`)는 내부 엔드포인트가 꼭 필요한 SA만 등록하고 `OIDC_DEFAULT_SCOPES`/`OIDC_SA_SCOPES`를 최소 권한으로 설정
 - [ ] 상태 버킷·감사 데이터세트 IAM이 런타임/집행 SA(+운영 관리자)로 제한되어 있음
 - [ ] 조직 역할 `iam.denyAdmin`은 집행 SA에만, `iam.denyReviewer`·`orgpolicy.policyAdmin`은 런타임 SA에만 부여
 - [ ] 외부 포털 노출 방식(공개 엣지 / LB / IAP)을 결정하고 readiness `orgpolicy.run.*` 결과와 일치

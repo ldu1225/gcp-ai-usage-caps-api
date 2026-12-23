@@ -137,9 +137,12 @@ def create_webhook(ctx) -> dict:
         ctx.warn("webhooks", "webhook_host_unresolved",
                  "The webhook host does not resolve yet; deliveries fail until it resolves to a public address.")
     raw_name = body.get("name")
-    if raw_name is not None and not isinstance(raw_name, str):
-        raise ApiError("bad_request", "Field 'name' must be a string.")
-    name = (raw_name if raw_name else url)[:120].strip()
+    if raw_name is not None:
+        if not isinstance(raw_name, str):
+            raise ApiError("bad_request", "Field 'name' must be a string.")
+        if config.CONTROL_RE.search(raw_name):
+            raise ApiError("bad_request", "Field 'name' must be a printable string.")
+    name = (raw_name.strip() if raw_name and raw_name.strip() else url)[:120].strip()
     events = body.get("events")
     if events is None:
         events = list(SUPPORTED_EVENTS)
@@ -311,6 +314,8 @@ def open_pinned_https(url: str, *, method: str = "GET", body: bytes | None = Non
         if conn.sock is not None:
             conn.sock.settimeout(max(0.2, deadline - time.monotonic()))
         path = parsed.path or "/"
+        if parsed.params:
+            path += ";" + parsed.params
         if parsed.query:
             path += "?" + parsed.query
         conn.request(method.upper(), path, body=body, headers=dict(headers or {}))

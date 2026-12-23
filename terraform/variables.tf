@@ -62,8 +62,8 @@ variable "enable_cloudidentity_api" {
 
 variable "scan_all_projects" {
   type        = bool
-  default     = true
-  description = "Whether the API scans all configured/accessible projects (defaults to true, matching scripts/deploy.sh)."
+  default     = null
+  description = "Whether the API scans all accessible projects via CRM discovery. Defaults to false when scope_type='projects' and managed_projects is non-empty (preventing cross-BU IAM Deny probing/429s when grant_org_roles=true), otherwise true."
 }
 
 variable "enable_managed_apis" {
@@ -396,6 +396,23 @@ variable "no_invoker_iam_check" {
   description = "Disable the Cloud Run invoker IAM check instead of granting allUsers (domain restricted sharing)."
 }
 
+variable "invoker_members" {
+  type        = list(string)
+  default     = []
+  description = "Additional IAM members granted roles/run.invoker on the Caps API Cloud Run service (e.g. serviceAccount:portal@proj.iam.gserviceaccount.com). Do not pass allUsers or allAuthenticatedUsers here; public edge access is controlled by allow_unauthenticated_edge / no_invoker_iam_check."
+  validation {
+    condition = alltrue([
+      for m in var.invoker_members :
+      m != "allUsers" && m != "allAuthenticatedUsers" && (
+        can(regex("^(user|serviceAccount|group):[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$", m)) ||
+        can(regex("^domain:[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$", m)) ||
+        can(regex("^(principal|principalSet)://[A-Za-z0-9._:/@%+-]+$", m))
+      )
+    ])
+    error_message = "invoker_members entries must be valid IAM members (user:..., serviceAccount:..., group:..., domain:..., principal://..., or principalSet://...) and cannot be allUsers or allAuthenticatedUsers."
+  }
+}
+
 variable "binary_authorization_policy" {
   type        = string
   default     = ""
@@ -436,6 +453,12 @@ variable "dataset_kms_key" {
     condition     = var.dataset_kms_key == "" || can(regex("^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$", var.dataset_kms_key))
     error_message = "dataset_kms_key must be empty or projects/P/locations/L/keyRings/R/cryptoKeys/K."
   }
+}
+
+variable "manage_kms_iam" {
+  type        = bool
+  default     = true
+  description = "When kms_key (or dataset_kms_key) is set, create the Google-managed service identities and grant roles/cloudkms.cryptoKeyEncrypterDecrypter to the GCS, BigQuery, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run, and Cloud Scheduler service agents. Set false when a central KMS administrator pre-grants the key(s)."
 }
 
 variable "model_publishers" {

@@ -41,6 +41,8 @@ MANAGED_MANAGED = ("iam.managed.allowedPolicyMembers",)
 CMEK_SERVICES_HUB = {"storage.googleapis.com", "bigquery.googleapis.com", "secretmanager.googleapis.com",
                      "artifactregistry.googleapis.com", "run.googleapis.com", "logging.googleapis.com",
                      "pubsub.googleapis.com", "cloudscheduler.googleapis.com"}
+# Cloud Logging CMEK requires org/folder-level `gcloud logging settings update`, NOT `--kms-key` / ensure_cmek.
+CMEK_SERVICES_UNMANAGED = frozenset({"logging.googleapis.com"})
 CMEK_SERVICES_DATASET = {"bigquery.googleapis.com"}
 
 # Resource types this product creates or modifies (custom constraints that target them may block install/operation).
@@ -394,12 +396,20 @@ def _cloud_run(run, pid, pol) -> list[dict]:
             run.adapt("vpc_egress_required", True)
             run.set_fact(pid, "vpc_egress_required", True)
             if run.vpc_network and run.vpc_subnet:
-                item = check(cid, "orgpolicy", "warn", *title,
-                             "run.allowedVPCEgress (%s): the installer routes all egress through %s/%s (--vpc-egress="
-                             "all-traffic). The subnet needs Private Google Access, and outbound webhooks need Cloud "
-                             "NAT (see network.* checks)." % (_policy_summary(eg), run.vpc_network, run.vpc_subnet),
-                             impact=["webhooks"], data={"adapt": {"vpc_egress": "all-traffic"}},
-                             docs_url=DOCS["run_egress"])
+                if run.vpc_egress == "private-ranges-only":
+                    item = check(cid, "orgpolicy", "fail", *title,
+                                 "run.allowedVPCEgress (%s) requires all-traffic, which conflicts with the configured "
+                                 "--vpc-egress=private-ranges-only. Re-run with --vpc-egress=all-traffic (or omit "
+                                 "--vpc-egress)." % _policy_summary(eg),
+                                 impact=["deployment"], data={"adapt": {"vpc_egress": "all-traffic"}},
+                                 docs_url=DOCS["run_egress"])
+                else:
+                    item = check(cid, "orgpolicy", "warn", *title,
+                                 "run.allowedVPCEgress (%s): the installer routes all egress through %s/%s (--vpc-egress="
+                                 "all-traffic). The subnet needs Private Google Access, and outbound webhooks need Cloud "
+                                 "NAT (see network.* checks)." % (_policy_summary(eg), run.vpc_network, run.vpc_subnet),
+                                 impact=["webhooks"], data={"adapt": {"vpc_egress": "all-traffic"}},
+                                 docs_url=DOCS["run_egress"])
             else:
                 item = check(cid, "orgpolicy", "fail", *title,
                              "run.allowedVPCEgress (%s): Cloud Run must send all egress through a VPC, but no "
@@ -705,45 +715,133 @@ def vpc_peering_check(run):
 
 # -- 7. CMEK ------------------------------------------------------------------------------------
 
+def _strip_is_prefix(value: str) -> str:
+    """Strips an Org Policy v2 `is:` prefix (case-insensitive) from a service identifier."""
+    v = str(value or "").strip().lower()
+    return v[3:] if v.startswith("is:") else v
+
+
+def _realtime_enabled(run) -> bool:
+    """True when real-time Pub/Sub usage event ingestion is enabled for this run."""
+    if hasattr(run, "realtime"):
+        if not run.realtime:
+            return False
+        if getattr(run, "on_cloud_run", False):
+            hub_cfg = (getattr(run, "cfg", None) or {}).get("hub") or {}
+            caps_cfg = (getattr(run, "cfg", None) or {}).get("caps") or {}
+            env = getattr(run, "env", None) or {}
+            if caps_cfg.get("realtime") is None and env.get("REALTIME") in (None, ""):
+                return bool(hub_cfg.get("usage_events_topic") or caps_cfg.get("usage_events_subscription")
+                            or env.get("USAGE_EVENTS_TOPIC"))
+        return True
+    env = getattr(run, "env", None) or {}
+    if str(env.get("REALTIME") or "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def _eval_cmek_policy(run, pid: str, p: dict, relevant: set[str], cid: str, title: tuple[str, str],
+                      *, target_label: str = "") -> dict:
+    denied = {_strip_is_prefix(v) for v in p.get("denied") or []}
+    need = sorted(relevant if p["all"] == "DENY" else (denied & relevant))
+    if need:
+        existing_adapt = (run.adaptation("cmek_required") if hasattr(run, "adaptation")
+                          else (getattr(run, "adaptations", None) or {}).get("cmek_required")) or []
+        run.adapt("cmek_required", sorted(set(existing_adapt) | set(need)))
+        unmanaged = sorted(s for s in need if s in CMEK_SERVICES_UNMANAGED)
+        managed = sorted(s for s in need if s not in CMEK_SERVICES_UNMANAGED)
+        key = ""
+        if run.kms_key:
+            key = run.kms_key if run.kms_key != "auto" else (
+                "projects/%s/locations/%s/keyRings/ai-usage-caps/cryptoKeys/ai-usage-caps-cmek" % (run.hub, run.region))
+        data = {"services": need}
+        if key:
+            data["kms_key"] = key
+        if target_label:
+            data["project"] = target_label
+        if unmanaged:
+            data["unmanaged_services"] = unmanaged
+            org = getattr(run, "org_hint", "") or ""
+            if not org and hasattr(run, "org_of"):
+                try:
+                    org = run.org_of(run.hub) or ""
+                except Exception:
+                    org = ""
+            org_ref = org or "<ORGANIZATION_ID>"
+            extra = ""
+            if managed and not run.kms_key:
+                extra = " Also pass --kms-key auto (or a KMS key resource name) for %s." % ", ".join(managed)
+            elif managed and run.kms_key:
+                extra = " (--kms-key covers %s, NOT %s.)" % (", ".join(managed), ", ".join(unmanaged))
+            return check(cid, "orgpolicy", "fail", *title,
+                         "CMEK is required for %s%s. Cloud Logging CMEK (%s) cannot be configured by --kms-key; "
+                         "an organization/folder administrator must configure it separately with "
+                         "`gcloud logging settings update --organization=%s --kms-key-name=<KMS_KEY_NAME>` "
+                         "(or `--folder=<FOLDER_ID>`).%s"
+                         % (", ".join(need), (" on " + target_label) if target_label else "",
+                            ", ".join(unmanaged), org_ref, extra),
+                         impact=["deployment"], docs_url=DOCS["cmek"], data=data,
+                         commands=["gcloud logging settings update --organization=%s --kms-key-name=%s"
+                                   % (org_ref, key or "projects/P/locations/L/keyRings/R/cryptoKeys/K")])
+        covers_target = run.is_hub(pid) or not run.central or pid == getattr(run, "audit_project", "")
+        if run.kms_key and covers_target:
+            return check(cid, "orgpolicy", "warn", *title,
+                         "CMEK is required for %s%s; the installer encrypts the BigQuery dataset, GCS buckets, Secret "
+                         "Manager secret, Artifact Registry repository, Pub/Sub topic, Cloud Run service/job and the "
+                         "Cloud Scheduler location config with %s (--kms-key%s) and grants the service agents "
+                         "roles/cloudkms.cryptoKeyEncrypterDecrypter."
+                         % (", ".join(need), (" on " + target_label) if target_label else "",
+                            key, " auto: created if missing" if run.kms_key == "auto" else ""),
+                         impact=["deployment"], docs_url=DOCS["cmek"], data=data)
+        return check(cid, "orgpolicy", "fail", *title,
+                     "Resources of %s%s cannot be created without customer-managed encryption keys (CMEK). Re-run "
+                     "the installer with --kms-key auto (creates a Cloud KMS key in %s and grants the service "
+                     "agents) or --kms-key projects/P/locations/%s/keyRings/R/cryptoKeys/K (needs "
+                     "roles/cloudkms.admin on the key)."
+                     % (", ".join(need), (" on " + target_label) if target_label else "", run.region, run.region),
+                     impact=["deployment"], docs_url=DOCS["cmek"], data=data)
+    if p["set"]:
+        return _with_conditional(check(cid, "orgpolicy", "info", *title,
+                                       "Set, but does not cover services this product creates here."),
+                                 p, "gcp.restrictNonCmekServices", downgrade_pass=False)
+    return _with_conditional(check(cid, "orgpolicy", "pass", *title, "Not enforced."),
+                             p, "gcp.restrictNonCmekServices")
+
+
 def _cmek(run, pid, pol) -> list[dict]:
     p, err = pol("gcp.restrictNonCmekServices")
     title = TITLES["gcp.restrictNonCmekServices"]
     cid = _cid("gcp.restrictNonCmekServices")
     if err is not None:
         return [skipped(cid, "orgpolicy", *title, err, what="constraints/gcp.restrictNonCmekServices")]
+    use_bq = getattr(run, "use_bigquery", True)
+    audit_project = getattr(run, "audit_project", "") or ""
     if run.is_hub(pid):
         relevant = set(CMEK_SERVICES_HUB)
     elif not run.central:
         relevant = set(CMEK_SERVICES_DATASET)
+    elif run.central and audit_project and pid == audit_project:
+        relevant = set(CMEK_SERVICES_DATASET)
     else:
         relevant = set()
-    if not getattr(run, "use_bigquery", True):
+    if not use_bq:
         relevant.discard("bigquery.googleapis.com")
-    need = sorted(relevant if p["all"] == "DENY" else (set(p["denied"]) & relevant))
-    if need:
-        run.adapt("cmek_required", need)
-        if run.kms_key and (run.is_hub(pid) or not run.central):
-            key = run.kms_key if run.kms_key != "auto" else (
-                "projects/%s/locations/%s/keyRings/ai-usage-caps/cryptoKeys/ai-usage-caps-cmek" % (run.hub, run.region))
-            return [check(cid, "orgpolicy", "warn", *title,
-                          "CMEK is required for %s; the installer encrypts the BigQuery dataset, GCS buckets, Secret "
-                          "Manager secret, Artifact Registry repository, Pub/Sub topic, Cloud Run service/job and the "
-                          "Cloud Scheduler location config with %s (--kms-key%s) and grants the service agents "
-                          "roles/cloudkms.cryptoKeyEncrypterDecrypter."
-                          % (", ".join(need), key, " auto: created if missing" if run.kms_key == "auto" else ""),
-                          impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need, "kms_key": key})]
-        return [check(cid, "orgpolicy", "fail", *title,
-                      "Resources of %s cannot be created without customer-managed encryption keys (CMEK). Re-run "
-                      "the installer with --kms-key auto (creates a Cloud KMS key in %s and grants the service "
-                      "agents) or --kms-key projects/P/locations/%s/keyRings/R/cryptoKeys/K (needs "
-                      "roles/cloudkms.admin on the key)." % (", ".join(need), run.region, run.region),
-                      impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need})]
-    if p["set"]:
-        return [_with_conditional(check(cid, "orgpolicy", "info", *title,
-                                        "Set, but does not cover services this product creates here."),
-                                  p, "gcp.restrictNonCmekServices", downgrade_pass=False)]
-    return [_with_conditional(check(cid, "orgpolicy", "pass", *title, "Not enforced."),
-                              p, "gcp.restrictNonCmekServices")]
+    if not _realtime_enabled(run):
+        relevant.discard("pubsub.googleapis.com")
+    out = [_eval_cmek_policy(run, pid, p, relevant, cid, title)]
+    # Central mode where AUDIT_PROJECT != HUB and is outside run.projects: check its BigQuery CMEK policy too.
+    if (run.is_hub(pid) and use_bq and run.central and audit_project and audit_project != run.hub
+            and audit_project not in getattr(run, "projects", [])):
+        ap_pol, _, ap_err = run.effective_policy("projects/%s" % audit_project, "gcp.restrictNonCmekServices")
+        ap_cid = cid + ".audit_project"
+        ap_title = ("중앙 데이터세트 CMEK 강제", "Central dataset CMEK required")
+        if ap_err is not None and not _unsupported(ap_err):
+            out.append(skipped(ap_cid, "orgpolicy", *ap_title, ap_err,
+                               what="constraints/gcp.restrictNonCmekServices on %s" % audit_project))
+        elif ap_pol and ap_pol.get("set"):
+            out.append(_eval_cmek_policy(run, audit_project, ap_pol, set(CMEK_SERVICES_DATASET),
+                                         ap_cid, ap_title, target_label=audit_project))
+    return out
 
 
 # -- 8. restricted services ----------------------------------------------------------------------
@@ -765,11 +863,13 @@ def _service_usage(run, pid, pol) -> list[dict]:
         if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
             out.append(_with_conditional(check(cid, "orgpolicy", "pass", *title, "No service restriction."), p, name))
             continue
-        blocked = set(p["denied"])
+        denied = {_strip_is_prefix(v) for v in p["denied"]}
+        allowed = {_strip_is_prefix(v) for v in p["allowed"]}
+        blocked = set(denied)
         if p["all"] == "DENY":
             blocked |= required | set(other)
-        elif p["allowed"]:
-            blocked |= {a for a in required | set(other) if a not in p["allowed"]}
+        elif allowed:
+            blocked |= {a for a in required | set(other) if a not in allowed}
         req = sorted(blocked & required)
         opt = sorted(blocked & set(other))
         if req:

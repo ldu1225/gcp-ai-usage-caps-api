@@ -791,13 +791,16 @@ def list_exports(ctx) -> dict:
         raw = (ctx.params.get(key) or "").strip()
         if not raw:
             return None
-        ts = timeutil.parse_rfc3339(raw) if "T" in raw else None
-        if ts is not None:
-            return ts.astimezone(UTC).date()
-        try:
-            return dt.date.fromisoformat(raw[:10])
-        except ValueError:
-            raise ApiError("bad_request", "Parameter '%s' must be RFC 3339 or YYYY-MM-DD." % key)
+        if timeutil.DATE_RE.match(raw):
+            try:
+                return dt.date.fromisoformat(raw)
+            except ValueError:
+                raise ApiError("bad_request", "Parameter '%s' must be RFC 3339 or YYYY-MM-DD." % key)
+        if "T" in raw or "t" in raw:
+            ts = timeutil.parse_rfc3339(raw)
+            if ts is not None:
+                return ts.astimezone(UTC).date()
+        raise ApiError("bad_request", "Parameter '%s' must be RFC 3339 or YYYY-MM-DD." % key)
 
     before = day_of("before") or (now.date() + dt.timedelta(days=1))   # exclusive
     after = day_of("after") or (before - dt.timedelta(days=7))
@@ -823,29 +826,33 @@ def download_export(ctx):
         # WS3-02: same window as GET /v1/usage/exports (an export that is never listed is not downloadable either).
         raise ApiError("not_found", "This export period is outside the %d-day export window." % EXPORT_MAX_AGE_DAYS,
                        status=404)
+    project_f = ctx.selected_project
+    if project_f != "all" and project_f not in ctx.all_projects:
+        raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project_f)
     start = dt.datetime.combine(day, dt.time.min, tzinfo=UTC)
+    export_filters = {"project": project_f} if project_f != "all" else None
     res = compute_facts(ctx, start, start + dt.timedelta(days=1), "hour", EXPORT_GROUP_BY,
-                        fresh=_bool(ctx.params.get("fresh"), False), include_billing=True)
+                        filters=export_filters, fresh=_bool(ctx.params.get("fresh"), False), include_billing=True)
     entry = _export_entry(day, now)
     tel = res.get("telemetry") or {}
-    healthy = bool(tel.get("telemetry_ok", True)) and not tel.get("degraded_sources") and not tel.get("truncated")
-    status = entry["status"] if healthy else "partial"
+    reasons = []
+    if entry["status"] == "partial":
+        reasons.append("window_unsettled")
+    if not tel.get("telemetry_ok", True):
+        reasons.append("telemetry_unavailable")
+    if tel.get("degraded_sources"):
+        reasons.append("degraded_sources")
+    if tel.get("truncated"):
+        reasons.append("truncated")
+    status = "partial" if reasons else "complete"
     lines = [json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for r in res["rows"]]
     body = ("\n".join(lines) + "\n") if lines else ""
     revision = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-    headers = [("X-Usage-Export-Id", entry["id"]), ("X-Usage-Export-Status", status),
+    export_id_hdr = "%s:%s" % (entry["id"], project_f) if project_f != "all" else entry["id"]
+    filename = "%s-%s.jsonl" % (entry["id"], project_f) if project_f != "all" else "%s.jsonl" % entry["id"]
+    headers = [("X-Usage-Export-Id", export_id_hdr), ("X-Usage-Export-Status", status),
                ("X-Usage-Export-Revision", revision), ("X-Data-Refreshed-At", res["data_refreshed_at"] or ""),
-               ("Content-Disposition", 'attachment; filename="%s.jsonl"' % entry["id"])]
-    if not healthy:
-        reasons = []
-        if not tel.get("telemetry_ok", True):
-            reasons.append("telemetry_unavailable")
-        if tel.get("degraded_sources"):
-            reasons.append("degraded_sources")
-        if tel.get("truncated"):
-            reasons.append("truncated")
+               ("Content-Disposition", 'attachment; filename="%s"' % filename)]
+    if reasons:
         headers.append(("X-Usage-Export-Warning", ",".join(reasons)))
-        ctx.warn("usage_facts", "export_partial",
-                 "Export %s marked partial because usage telemetry was incomplete (%s)."
-                 % (entry["id"], ", ".join(reasons)))
     return RawResponse(body, "application/x-ndjson; charset=utf-8", headers)

@@ -34,9 +34,33 @@ _is_api_propagation_err() {
   grep -Eqi 'SERVICE_DISABLED|has not been used in project|If you enabled this API recently' "$1" 2>/dev/null
 }
 
+# _is_kms_propagation_err FILE: true when CMEK is active and FILE holds a transient KMS IAM propagation error
+# (PERMISSION_DENIED / FAILED_PRECONDITION / 403 / 412 mentioning KMS/cryptoKey/encrypter/permission).
+_is_kms_propagation_err() {
+  [[ -n "${KMS_KEY:-}" || -n "${REGION_KMS_KEY:-}" || -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] || return 1
+  grep -Eqi 'PERMISSION_DENIED|FAILED_PRECONDITION|status[= ]*403|status[= ]*412|HTTP 403|HTTP 412' "$1" 2>/dev/null || return 1
+  grep -Eqi 'cloudkms|kms|cryptokey|encrypter|decrypter|kmskeyname|encryption[[:space:]_-]?key|cmek|service[[:space:]-]agent.*permission|permission.*service[[:space:]-]agent' "$1" 2>/dev/null
+}
+
+# _is_cmek_resource_cmd CMD...: true when CMD creates/updates a CMEK-encrypted resource (excludes KMS IAM binds).
+_is_cmek_resource_cmd() {
+  case "${1:-}" in
+    bq) return 0 ;;
+    gcloud)
+      case "${2:-} ${3:-}" in
+        "storage buckets"|"secrets create"|"secrets versions"|"artifacts repositories"|"pubsub topics"|"run deploy"|"run services"|"run jobs"|"scheduler cmek-config"|"scheduler jobs")
+          return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
 # _run_retry_exec QUIET CMD...: runs CMD; on transient newly-enabled API propagation errors (SERVICE_DISABLED /
 # "has not been used in project" / "If you enabled this API recently"), retries with linear backoff (10s, 20s, 30s;
-# up to 4 attempts total). Dry-run prints "[dry-run] CMD" untouched.
+# up to 4 attempts total). During CMEK resource creation (GCS/BQ/Secret/AR/PubSub/Run/Scheduler), also retries
+# transient KMS IAM propagation errors with bounded backoff (capped at 60s per step, default up to 6 attempts).
+# Dry-run prints "[dry-run] CMD" untouched.
 _run_retry_exec() {
   local quiet="$1"
   shift
@@ -44,7 +68,7 @@ _run_retry_exec() {
     echo "[dry-run] $*"
     return 0
   fi
-  local can_retry=0
+  local can_retry=0 cmek_retry=0
   if [[ "${1:-}" == "gcloud" && "${2:-} ${3:-}" != "services enable" ]]; then
     can_retry=1
   elif [[ "${1:-}" == "bq" ]]; then
@@ -58,9 +82,12 @@ _run_retry_exec() {
     fi
     return $?
   fi
+  _is_cmek_resource_cmd "$@" && cmek_retry=1
   local max_attempts="${CAPS_API_PROPAGATION_ATTEMPTS:-4}"
   local base_delay="${CAPS_API_PROPAGATION_DELAY:-10}"
-  local attempt=1 rc=0 err delay
+  local kms_max="${CAPS_KMS_PROPAGATION_ATTEMPTS:-6}"
+  local kms_delay="${CAPS_KMS_PROPAGATION_DELAY:-10}"
+  local attempt=1 kms_attempt=1 rc=0 err delay
   err="$(mktemp "${TMPDIR:-/tmp}/caps-api-retry.XXXXXX")"
   while :; do
     rc=0
@@ -74,6 +101,7 @@ _run_retry_exec() {
       [[ -s "$err" ]] && cat "$err" >&2
       rm -f "$err"
       [[ $attempt -eq 1 ]] || guide_auto "신규 API 활성화 전파 지연: $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      [[ $kms_attempt -eq 1 ]] || guide_auto "CMEK KMS IAM 전파 지연: $((kms_attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
       return 0
     fi
     if [[ $attempt -lt $max_attempts ]] && _is_api_propagation_err "$err"; then
@@ -81,6 +109,14 @@ _run_retry_exec() {
       warn "transient API propagation error (SERVICE_DISABLED) on '${1-} ${2-} ${3-}' (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..."
       sleep "$delay"
       attempt=$((attempt + 1))
+      continue
+    fi
+    if [[ "$cmek_retry" == "1" && $kms_attempt -lt $kms_max ]] && _is_kms_propagation_err "$err"; then
+      delay=$((kms_attempt * kms_delay))
+      [[ $delay -gt 60 ]] && delay=60
+      warn "transient KMS IAM propagation error on '${1-} ${2-} ${3-}' (attempt ${kms_attempt}/${kms_max}); retrying in ${delay}s..."
+      sleep "$delay"
+      kms_attempt=$((kms_attempt + 1))
       continue
     fi
     [[ -s "$err" ]] && cat "$err" >&2
@@ -123,6 +159,8 @@ init_defaults() {
   SCOPE_TYPE="projects"
   SCOPE_IDS=""
   REGION="asia-northeast3"
+  REGION_EXPLICIT=0
+  INVOKER_MEMBERS=""
   SERVICE_NAME="gcp-ai-usage-caps-api"
   DATASET="ge_analytics"
   DATASET_LOCATION=""
@@ -249,6 +287,8 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --skip-data-access-logs       Do not modify project Data Access auditConfigs (aliases: --no-data-access-logs)
   --org-id ID                   Organization id (default: detected)
   --grant-org-roles             Grant org-level roles (Deny Admin/Reviewer, Org Policy Admin; folder/org roles)
+  --invoker-members M1,M2       Comma-separated IAM members granted roles/run.invoker on the Caps API service
+                                (e.g. serviceAccount:portal@proj.iam.gserviceaccount.com)
   --deny-attachment projects|scope
   --billing-account ID          Billing account (project spend caps)   --spend-caps   Enable spend caps
   --mode manual|auto            Default cap enforcement mode           --no-realtime  No Pub/Sub pipeline
@@ -294,7 +334,8 @@ parse_common_args() {
       --scope-type) need_value "$@"; SCOPE_TYPE="$2"; SCOPE_TYPE_EXPLICIT=1; shift 2 ;;
       --scope-ids) need_value "$@"; SCOPE_IDS="$2"; shift 2 ;;
       --aggregated-sink) AGGREGATED_SINK=1; shift ;;
-      --region) need_value "$@"; REGION="$2"; shift 2 ;;
+      --region) need_value "$@"; REGION="$2"; REGION_EXPLICIT=1; shift 2 ;;
+      --invoker-members) need_value "$@"; INVOKER_MEMBERS="$2"; shift 2 ;;
       --timezone) need_value "$@"; WORKSPACE_TIMEZONE="$2"; WORKSPACE_TIMEZONE_EXPLICIT=1; shift 2 ;;
       --service-name) need_value "$@"; SERVICE_NAME="$2"; shift 2 ;;
       --dataset) need_value "$@"; DATASET="$2"; DATASET_EXPLICIT=1; shift 2 ;;
@@ -382,6 +423,9 @@ _norm_bool() {
 
 _CAPS_KMS_KEY_RE='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$'
 _CAPS_VERTEX_LOGGING_ENDPOINT_RE='^https://([[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*-)?aiplatform(-[[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*\.p)?\.googleapis\.com(:443)?/v1beta1$'
+_CAPS_IAM_EMAIL_MEMBER_RE='^(user|serviceAccount|group):[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+_CAPS_IAM_DOMAIN_MEMBER_RE='^domain:[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+_CAPS_IAM_PRINCIPAL_MEMBER_RE='^(principal|principalSet)://[A-Za-z0-9._:/@%+-]+$'
 
 # _is_inheritable_env VALUE: values join into ^|^-delimited --set-env-vars; reject delimiter or quotes.
 _is_inheritable_env() { [[ -n "$1" && "$1" != *"|"* && "$1" != *"'"* && "$1" != *'"'* ]]; }
@@ -500,6 +544,25 @@ finalize_args() {
   [[ -z "$DATASET_KMS_KEY" || "$DATASET_KMS_KEY" =~ $_CAPS_KMS_KEY_RE ]] \
     || die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
   [[ -z "$DATASET_KMS_KEY" || -n "$KMS_KEY" ]] || die "--dataset-kms-key needs --kms-key"
+  if [[ -n "${INVOKER_MEMBERS:-}" ]]; then
+    local _im _im_norm="" _im_seen=" "
+    while IFS= read -r _im; do
+      [[ -n "$_im" ]] || continue
+      if [[ "$_im" == "allUsers" || "$_im" == "allAuthenticatedUsers" ]]; then
+        die "--invoker-members cannot contain ${_im} (public edge access is controlled automatically)"
+      fi
+      if [[ ! "$_im" =~ $_CAPS_IAM_EMAIL_MEMBER_RE \
+         && ! "$_im" =~ $_CAPS_IAM_DOMAIN_MEMBER_RE \
+         && ! "$_im" =~ $_CAPS_IAM_PRINCIPAL_MEMBER_RE ]]; then
+        die "invalid IAM member in --invoker-members: '${_im}' (expected user:..., serviceAccount:..., group:..., domain:..., principal://..., or principalSet://...)"
+      fi
+      if [[ "$_im_seen" != *" ${_im} "* ]]; then
+        _im_seen="${_im_seen}${_im} "
+        _im_norm="${_im_norm:+${_im_norm},}${_im}"
+      fi
+    done < <(split_csv "$INVOKER_MEMBERS")
+    INVOKER_MEMBERS="$_im_norm"
+  fi
   HUB="$PROJECT_ID"
   # Pin gcloud's active project for all subprocesses so a stale gcloud config default project cannot interfere with
   # global/organization API calls (Access Context Manager, Org Policy, Vertex AI global endpoint, etc.).
@@ -817,7 +880,7 @@ sys.exit(0 if all(tuple(p.split("|", 1)) in have for p in sys.argv[1:]) else 1)
 # Unrecognized plain env vars on the running service are preserved verbatim in EXTRA_ENV_PAIRS; keys listed here
 # are handled explicitly (e.g. MODEL_VIOLATION_ACTION resets to notify, invalid typed DENY_*/SERVICE_ACCOUNT_CAPS
 # values are dropped, and cleared flags stay cleared).
-_CAPS_MANAGED_ENV_KEYS="PROJECT_ID HUB_REGION SERVICE_NAME AUDIT_DATASET_ID AUDIT_PROJECT_ID DATASET_MODE SETTINGS_BUCKET PUBLIC_BASE_URL RUNTIME_SERVICE_ACCOUNT ENFORCER_SERVICE_ACCOUNT ENFORCEMENT_BACKEND ENFORCEMENT_MODE ENFORCEMENT_JOB DENY_ATTACHMENT SPEND_CAPS_ENABLED MODEL_VIOLATION_ACTION SCAN_ALL_PROJECTS SCAN_PROJECTS SCOPE_TYPE SCOPE_IDS ORG_ID VPC_NETWORK VPC_SUBNET VPC_EGRESS USAGE_EVENTS_TOPIC USAGE_EVENTS_SUBSCRIPTION REALTIME QUOTA_CONTACT_EMAIL BIGQUERY_KMS_KEY KMS_KEY BILLING_ACCOUNT_ID CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT SERVICE_ACCOUNT_SUBJECTS SERVICE_ACCOUNT_CAPS BLOCK_BATCH_PREDICTION OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE USAGE_SOURCE PYTHONPATH BOOTSTRAP_ADMIN_KEY K_SERVICE K_REVISION K_CONFIGURATION PORT"
+_CAPS_MANAGED_ENV_KEYS="PROJECT_ID HUB_REGION SERVICE_NAME AUDIT_DATASET_ID AUDIT_PROJECT_ID DATASET_MODE SETTINGS_BUCKET PUBLIC_BASE_URL RUNTIME_SERVICE_ACCOUNT ENFORCER_SERVICE_ACCOUNT ENFORCEMENT_BACKEND ENFORCEMENT_MODE ENFORCEMENT_JOB DENY_ATTACHMENT SPEND_CAPS_ENABLED MODEL_VIOLATION_ACTION SCAN_ALL_PROJECTS SCAN_PROJECTS SCOPE_TYPE SCOPE_IDS ORG_ID VPC_NETWORK VPC_SUBNET VPC_EGRESS USAGE_EVENTS_TOPIC USAGE_EVENTS_SUBSCRIPTION REALTIME QUOTA_CONTACT_EMAIL BIGQUERY_KMS_KEY KMS_KEY BILLING_ACCOUNT_ID CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT SERVICE_ACCOUNT_SUBJECTS SERVICE_ACCOUNT_CAPS BLOCK_BATCH_PREDICTION OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE USAGE_SOURCE CLOUD_RUN_INVOKER_IAM PYTHONPATH BOOTSTRAP_ADMIN_KEY K_SERVICE K_REVISION K_CONFIGURATION PORT"
 
 # Preserves USAGE_SOURCE from an existing Cloud Run deployment during prepare.sh / install.sh upgrades before bq checks.
 inherit_usage_source_if_unset() {
@@ -2376,6 +2439,9 @@ kms_key_for() {
   fi
 }
 
+# kms_project KEY -> the project segment of a key resource name.
+kms_project() { local p="${1#projects/}"; printf '%s' "${p%%/*}"; }
+
 # kms_location KEY -> the location segment of a key resource name.
 kms_location() { local k="${1#*/locations/}"; printf '%s' "${k%%/*}"; }
 
@@ -2432,20 +2498,88 @@ _ensure_kms_key() {
   fi
 }
 
-# _try_grant_key KEY MEMBER -> returns 0 on success, non-zero on failure (for optional service agents).
-_try_grant_key() {
-  local key="$1" member="$2" loc ring kid project
-  project="${key#projects/}"; project="${project%%/*}"
+# _key_has_binding KEY MEMBER -> returns 0 when MEMBER already holds an unconditional CMEK_ROLE binding on KEY.
+_key_has_binding() {
+  local key="$1" member="$2" loc ring kid project policy=""
+  project="$(kms_project "$key")"
   loc="$(kms_location "$key")"; ring="${key#*/keyRings/}"; ring="${ring%%/*}"; kid="${key##*/cryptoKeys/}"
-  _retry_iam_grant gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
-    --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet
+  policy="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud kms keys get-iam-policy "$kid" --keyring="$ring" \
+    --location="$loc" --project="$project" --format=json </dev/null 2>/dev/null || true)"
+  [[ -n "$policy" ]] || return 1
+  printf '%s' "$policy" | python3 -c '
+import json, sys
+role, member = sys.argv[1], sys.argv[2]
+try:
+    pol = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for b in pol.get("bindings") or []:
+    if b.get("condition"):
+        continue
+    if b.get("role") == role and member in (b.get("members") or []):
+        sys.exit(0)
+sys.exit(1)
+' "$CMEK_ROLE" "$member"
 }
 
-# _grant_key KEY MEMBER
+_LAST_KMS_GRANT_ERR=""
+
+# _try_grant_key KEY MEMBER -> returns 0 on success (or already bound), non-zero on failure.
+_try_grant_key() {
+  local key="$1" member="$2" loc ring kid project err_file attempt=1 rc=0 hub_num="${PREFLIGHT_PROJECT_NUMBER:-}"
+  _LAST_KMS_GRANT_ERR=""
+  project="$(kms_project "$key")"
+  loc="$(kms_location "$key")"; ring="${key#*/keyRings/}"; ring="${ring%%/*}"; kid="${key##*/cryptoKeys/}"
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    run_quiet gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
+      --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet
+    return $?
+  fi
+  if _key_has_binding "$key" "$member"; then
+    info "${member} already holds ${CMEK_ROLE} on ${key}; skipping bind"
+    return 0
+  fi
+  err_file="$(mktemp "${TMPDIR:-/tmp}/caps-kms-iam.XXXXXX")"
+  while [[ $attempt -le 7 ]]; do
+    rc=0
+    : >"$err_file"
+    gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
+      --project="$project" --member="$member" --role="$CMEK_ROLE" --quiet >/dev/null 2>"$err_file" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+      rm -f "$err_file"
+      [[ $attempt -eq 1 ]] || guide_auto "IAM 전파 지연: $((attempt - 1))회 자동 재시도 후 성공 (gcloud kms keys)"
+      return 0
+    fi
+    _LAST_KMS_GRANT_ERR="$(cat "$err_file" 2>/dev/null || true)"
+    if [[ "$project" != "$HUB" && ( -z "$hub_num" || "$project" != "$hub_num" ) ]] \
+        && printf '%s' "$_LAST_KMS_GRANT_ERR" | grep -Eqi 'PERMISSION_DENIED|does not have permission|permission.*denied' \
+        && ! printf '%s' "$_LAST_KMS_GRANT_ERR" | grep -Eqi 'does not exist|not found'; then
+      break
+    fi
+    if [[ $attempt -lt 7 ]]; then
+      sleep $((attempt * 3))
+    fi
+    attempt=$((attempt + 1))
+  done
+  rm -f "$err_file"
+  return 1
+}
+
+# _grant_key KEY MEMBER: skips if already granted; on a separate KMS host project, PERMISSION_DENIED warns clearly
+# instead of aborting so central KMS pre-grants work without granting the installer roles/cloudkms.admin.
 _grant_key() {
-  local key="$1" member="$2"
-  _try_grant_key "$key" "$member" \
-    || die "could not grant ${CMEK_ROLE} on ${key} to ${member} (needs roles/cloudkms.admin on the key)"
+  local key="$1" member="$2" project loc ring kid hub_num="${PREFLIGHT_PROJECT_NUMBER:-}"
+  if _try_grant_key "$key" "$member"; then
+    return 0
+  fi
+  project="$(kms_project "$key")"
+  loc="$(kms_location "$key")"; ring="${key#*/keyRings/}"; ring="${ring%%/*}"; kid="${key##*/cryptoKeys/}"
+  if [[ "$project" != "$HUB" && ( -z "$hub_num" || "$project" != "$hub_num" ) ]] \
+      && printf '%s' "${_LAST_KMS_GRANT_ERR:-}" | grep -Eqi 'PERMISSION_DENIED|does not have permission|permission.*denied'; then
+    warn "permission denied granting ${CMEK_ROLE} on ${key} (separate KMS project ${project}) to ${member}; continuing assuming a central KMS administrator pre-granted this service agent. If CMEK resource creation fails, have the KMS admin run: gcloud kms keys add-iam-policy-binding ${kid} --keyring=${ring} --location=${loc} --project=${project} --member=${member} --role=${CMEK_ROLE}"
+    return 0
+  fi
+  die "could not grant ${CMEK_ROLE} on ${key} to ${member} (needs roles/cloudkms.admin on the key)"
 }
 
 # ensure_cmek: Cloud KMS key(s) + encrypter/decrypter grants for every service agent that encrypts hub resources
@@ -2455,9 +2589,30 @@ ensure_cmek() {
   cmek_vars
   [[ -z "$KMS_KEY" ]] && return 0
   log "CMEK: Cloud KMS key(s) and service agent grants (${REGION_KMS_KEY})"
-  local num key bq_sa gcs_sa p cmek_apis cmek_opt_apis="" pubsub_cmek_ok=0
+  local num="" key bq_sa gcs_sa p cmek_apis cmek_opt_apis="" pubsub_cmek_ok=0
+  local need_hub_kms_api=0 rk_proj="" dk_proj="" hub_num="${PREFLIGHT_PROJECT_NUMBER:-}"
   local -a ds_projects=()
-  cmek_apis="cloudkms.googleapis.com storage.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com"
+  rk_proj="$(kms_project "$REGION_KMS_KEY")"
+  if [[ "${USAGE_SOURCE:-auto}" != "logging" ]]; then
+    dk_proj="$(kms_project "$DATASET_KMS_KEY_EFFECTIVE")"
+  fi
+  if [[ -z "$hub_num" && "${DRY_RUN:-0}" != "1" ]] && { [[ "$rk_proj" =~ ^[0-9]+$ ]] || [[ "$dk_proj" =~ ^[0-9]+$ ]]; }; then
+    hub_num="$(_project_number "$HUB")"
+    [[ "$hub_num" =~ ^[0-9]+$ ]] && PREFLIGHT_PROJECT_NUMBER="$hub_num"
+  fi
+  if [[ "$KMS_KEY" == "auto" || "$rk_proj" == "$HUB" || ( -n "$hub_num" && "$rk_proj" == "$hub_num" ) ]]; then
+    need_hub_kms_api=1
+  elif [[ -n "$dk_proj" ]] && { [[ "$dk_proj" == "$HUB" || ( -n "$hub_num" && "$dk_proj" == "$hub_num" ) ]]; }; then
+    need_hub_kms_api=1
+  fi
+  cmek_apis="storage.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com"
+  if [[ "$need_hub_kms_api" == "1" ]]; then
+    cmek_apis="cloudkms.googleapis.com ${cmek_apis}"
+  else
+    local key_projs="$rk_proj"
+    [[ -n "$dk_proj" && "$dk_proj" != "$rk_proj" ]] && key_projs="${key_projs}, ${dk_proj}"
+    info "CMEK key(s) belong to separate KMS project(s) (${key_projs}); skipping enabling cloudkms.googleapis.com on ${HUB}"
+  fi
   [[ "${USAGE_SOURCE:-auto}" != "logging" ]] && cmek_apis="${cmek_apis} bigquery.googleapis.com"
   [[ "${REALTIME:-1}" == "1" ]] && cmek_opt_apis="pubsub.googleapis.com"
   enable_apis "$HUB" "$cmek_apis" "$cmek_opt_apis"
@@ -2485,6 +2640,7 @@ ensure_cmek() {
   fi
   num="${PREFLIGHT_PROJECT_NUMBER:-$(_project_number "$HUB")}"
   [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read the project number of ${HUB}"
+  PREFLIGHT_PROJECT_NUMBER="${PREFLIGHT_PROJECT_NUMBER:-$num}"
   if [[ "${REALTIME:-1}" == "1" && " ${FAILED_OPTIONAL_APIS:-} " != *" ${HUB}:pubsub.googleapis.com "* ]]; then
     pubsub_cmek_ok=1
   fi
@@ -2549,6 +2705,9 @@ ensure_cmek() {
       ds_projects=(${ALL_ARR[@]+"${ALL_ARR[@]}"})
     fi
     for p in ${ds_projects[@]+"${ds_projects[@]}"}; do
+      if [[ -n "$p" && "$p" != "$HUB" ]]; then
+        enable_apis "$p" "" "bigquery.googleapis.com"
+      fi
       bq_sa="$(bq --headless --project_id="$p" show --encryption_service_account 2>/dev/null | grep -Eo '[a-z0-9.-]+@bigquery-encryption\.iam\.gserviceaccount\.com' | head -n 1 || true)"
       if [[ -z "$bq_sa" ]]; then
         bq_sa="bq-$(_project_number "$p")@bigquery-encryption.iam.gserviceaccount.com"

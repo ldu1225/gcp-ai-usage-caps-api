@@ -1164,8 +1164,8 @@ class ScriptTests(unittest.TestCase):
             self.assertIn("--uri=https://gcp-ai-usage-caps-api-111111111111.asia-northeast3.run.app/v1/internal/pricing/sync",
                           sched[0])
             self.assertIn("--oidc-service-account-email=%s" % RUNTIME, sched[0])
-            self.assertIn("--oidc-token-audience=https://gcp-ai-usage-caps-api-111111111111.asia-northeast3.run.app"
-                          "/v1/internal/pricing/sync", sched[0])
+            self.assertIn("--oidc-token-audience=https://gcp-ai-usage-caps-api-111111111111.asia-northeast3.run.app ",
+                          sched[0] + " ")
             self.assertIn("--http-method=POST", sched[0])
             for pid in (HUB, "spoke-a", "spoke-b"):
                 self.assertIn("gcloud iam roles create gcpAiCapsVertexLoggingReader --project=%s" % pid, out)

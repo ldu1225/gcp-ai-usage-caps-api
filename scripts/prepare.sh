@@ -56,6 +56,7 @@ MANAGED_OPTIONAL="monitoring.googleapis.com"
 
 log "1. Enabling APIs (hub ${HUB} + managed projects)"
 enable_apis "$HUB" "$HUB_PREP_REQUIRED" "$HUB_PREP_OPTIONAL"
+use_hub_quota_project
 for pid in ${PREP_MANAGED_ARR[@]+"${PREP_MANAGED_ARR[@]}"}; do
   enable_apis "$pid" "$MANAGED_REQUIRED" "$MANAGED_OPTIONAL"
 done
