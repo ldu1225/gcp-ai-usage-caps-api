@@ -991,14 +991,14 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         self.assertIn("terraform fmt -check -recursive terraform", ci_raw)
 
         qs = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
-        self.assertIn("버전 1.10.2", qs)
+        self.assertIn("버전 1.10.3", qs)
         self.assertNotIn("버전 1.9.0", qs)
 
         cm = (ROOT / "docs/cost-methodology.md").read_text(encoding="utf-8")
         self.assertIn("로컬 실행에만", cm)
 
         inst = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
-        self.assertIn("CAPS_API_REF=v1.10.2", inst)
+        self.assertIn("CAPS_API_REF=v1.10.3", inst)
         self.assertNotIn("CAPS_API_REF=v1.7.2", inst)
 
         self.assertFalse((ROOT / "~").exists())

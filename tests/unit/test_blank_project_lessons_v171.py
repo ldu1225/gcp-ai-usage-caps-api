@@ -45,8 +45,8 @@ from usage_caps_api.store import GcsBackend, StoreError
 from usage_caps_api.tokengcp import StaticTokenGcp
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-HUB = "ge-user-cap-pilot"
-ORG = "688016765268"
+HUB = "demo-hub-project"
+ORG = "123456789012"
 
 
 # ---------------------------------------------------------------------------
@@ -170,8 +170,8 @@ if args[:3] == ["config", "get-value", "project"]:
     print("stale-default"); sys.exit(0)
 if args[:2] == ["projects", "describe"]:
     if "--format=value(projectNumber)" in args:
-        print("970449462476"); sys.exit(0)
-    print("organization 688016765268"); sys.exit(0)
+        print("111111111111"); sys.exit(0)
+    print("organization 123456789012"); sys.exit(0)
 if args[:3] == ["iam", "service-accounts", "describe"]:
     sys.exit(0)
 if args[:3] == ["run", "services", "describe"] and "--format=value(status.url)" in args:
@@ -204,7 +204,7 @@ if key:
     if seen[key] == 1:
         sys.stderr.write(
             f"ERROR: (gcloud.{key.replace(' ', '.')}) PERMISSION_DENIED: API has not been used in project "
-            "ge-user-cap-pilot before or it is disabled (SERVICE_DISABLED). "
+            "demo-hub-project before or it is disabled (SERVICE_DISABLED). "
             "If you enabled this API recently, wait a few minutes and retry.\n"
         )
         sys.exit(1)
@@ -243,7 +243,7 @@ sys.exit(0)
                 env.pop(k, None)
             res = subprocess.run(
                 ["bash", os.path.join(ws, "scripts", "deploy.sh"), "--project", HUB, "--skip-preflight",
-                 "--image", "asia-northeast3-docker.pkg.dev/ge-user-cap-pilot/ai-usage-caps/gcp-ai-usage-caps-api:1.7.1-test"],
+                 "--image", "asia-northeast3-docker.pkg.dev/demo-hub-project/ai-usage-caps/gcp-ai-usage-caps-api:1.7.1-test"],
                 env=env,
                 cwd=out_dir,
                 capture_output=True,
@@ -311,7 +311,7 @@ class P02OrgRolesRecommendationTests(unittest.TestCase):
 
     def test_probe_only_lacking_org_perms_is_non_blocking_info(self):
         run = self._FakeRun(env={"CAPS_API_PROBE_ORG_ROLES": "1",
-                                 "CAPS_API_DEPLOYER_MEMBER": "user:dulee@gcp.altostrat.com"})
+                                 "CAPS_API_DEPLOYER_MEMBER": "user:deployer@example.com"})
         perms = {"resourcemanager.organizations.getIamPolicy", "resourcemanager.organizations.setIamPolicy"}
         with mock.patch.object(readiness_iam, "test_permissions", return_value=(set(), perms)):
             (item,) = readiness_iam.deployer_org_permission_check(run)
@@ -459,7 +459,7 @@ class P02OrgRolesRecommendationTests(unittest.TestCase):
             ["--project", HUB, "--grant-org-roles", "--preflight-only"],
             check_status="warn",
             check_data={"can_grant_org_roles": False},
-            detail="--grant-org-roles has no effect: ge-user-cap-pilot has no organization.",
+            detail="--grant-org-roles has no effect: demo-hub-project has no organization.",
         )
         self.assertNotIn("--grant-org-roles", m_no_org["resume"]["install"])
         self.assertNotIn("--grant-org-roles", m_no_org["resume"]["preflight"])
@@ -472,15 +472,15 @@ class P02OrgRolesRecommendationTests(unittest.TestCase):
 class P03ApiClassifierTests(unittest.TestCase):
     LIVE_GCLOUD_ERR = (
         "ERROR: (gcloud.run.services.update) PERMISSION_DENIED: Cloud Run Admin API has not been used in "
-        "project ge-user-cap-pilot before or it is disabled. Enable it by visiting "
-        "https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=ge-user-cap-pilot "
+        "project demo-hub-project before or it is disabled. Enable it by visiting "
+        "https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=demo-hub-project "
         "then retry. If you enabled this API recently, wait a few minutes for the action to propagate.\n"
         "- '@type': type.googleapis.com/google.rpc.ErrorInfo\n"
         "  domain: googleapis.com\n"
         "  metadata:\n"
-        "    activationUrl: https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=ge-user-cap-pilot\n"
-        "    consumer: projects/ge-user-cap-pilot\n"
-        "    containerInfo: ge-user-cap-pilot\n"
+        "    activationUrl: https://console.developers.google.com/apis/api/run.googleapis.com/overview?project=demo-hub-project\n"
+        "    consumer: projects/demo-hub-project\n"
+        "    containerInfo: demo-hub-project\n"
         "    service: run.googleapis.com\n"
         "  reason: SERVICE_DISABLED\n"
     )
@@ -504,7 +504,7 @@ class P03ApiClassifierTests(unittest.TestCase):
 
     def test_build_model_scopes_to_failing_command_not_earlier_step_apis(self):
         log_lines = [
-            "==> 6/9 Container image (asia-northeast3-docker.pkg.dev/ge-user-cap-pilot/ai-usage-caps/svc:1.7.1)",
+            "==> 6/9 Container image (asia-northeast3-docker.pkg.dev/demo-hub-project/ai-usage-caps/svc:1.7.1)",
             "    Submitting build to cloudbuild.googleapis.com ...",
             "    Logs are available at [https://console.cloud.google.com/cloud-build/builds/1234]",
             "==> 7/9 Cloud Run API service & Enforcer Job",
@@ -529,7 +529,7 @@ class P03ApiClassifierTests(unittest.TestCase):
         b = m["blockers"][0]
         self.assertEqual(b["id"], "api_not_enabled")
         actions = "\n".join(b["actions"])
-        self.assertIn("gcloud services enable run.googleapis.com --project ge-user-cap-pilot", actions)
+        self.assertIn("gcloud services enable run.googleapis.com --project demo-hub-project", actions)
         self.assertNotIn("type.googleapis.com", actions)
         self.assertNotIn("cloudbuild.googleapis.com", actions)
         self.assertNotIn("console.developers.google.com", actions)
@@ -540,19 +540,19 @@ class P03ApiClassifierTests(unittest.TestCase):
         _failing_log_scope must retain the ERROR: block rather than dropping it and falling back to earlier steps."""
         die_msg = (
             "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.\n"
-            "  Ask an administrator for an exception to iam.allowedPolicyMemberDomains on ge-user-cap-pilot, "
+            "  Ask an administrator for an exception to iam.allowedPolicyMemberDomains on demo-hub-project, "
             "or for run.services.update."
         )
         # Test both plain-text disabled message (no ErrorInfo metadata) and full ErrorInfo payload
         for err_lines in (
             [
                 "ERROR: (gcloud.run.services.update) PERMISSION_DENIED: Cloud Run Admin API (run.googleapis.com) "
-                "has not been used in project ge-user-cap-pilot before or it is disabled.",
+                "has not been used in project demo-hub-project before or it is disabled.",
             ],
             self.LIVE_GCLOUD_ERR.strip().splitlines(),
         ):
             log_lines = [
-                "==> 6/9 Container image (asia-northeast3-docker.pkg.dev/ge-user-cap-pilot/ai-usage-caps/svc:1.7.1)",
+                "==> 6/9 Container image (asia-northeast3-docker.pkg.dev/demo-hub-project/ai-usage-caps/svc:1.7.1)",
                 "    Submitting build to cloudbuild.googleapis.com ...",
                 "==> 7/9 Cloud Run API service & Enforcer Job",
                 "    Deploying container to Cloud Run service ...",
@@ -578,7 +578,7 @@ class P03ApiClassifierTests(unittest.TestCase):
             b = m["blockers"][0]
             self.assertEqual(b["id"], "api_not_enabled")
             actions = "\n".join(b["actions"])
-            self.assertIn("gcloud services enable run.googleapis.com --project ge-user-cap-pilot", actions)
+            self.assertIn("gcloud services enable run.googleapis.com --project demo-hub-project", actions)
             self.assertNotIn("cloudbuild.googleapis.com", actions)
             self.assertNotIn("type.googleapis.com", actions)
 
@@ -589,7 +589,7 @@ class P03ApiClassifierTests(unittest.TestCase):
             "==> 6/9 Container image",
             "    Submitting build to cloudbuild.googleapis.com ...",
             "==> 7/9 Cloud Run API service & Enforcer Job",
-            "    HTTP 403 SERVICE_DISABLED: run.googleapis.com is disabled on project ge-user-cap-pilot",
+            "    HTTP 403 SERVICE_DISABLED: run.googleapis.com is disabled on project demo-hub-project",
             "error: post-deploy step failed",
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -611,7 +611,7 @@ class P03ApiClassifierTests(unittest.TestCase):
         b = m["blockers"][0]
         self.assertEqual(b["id"], "api_not_enabled")
         actions = "\n".join(b["actions"])
-        self.assertIn("gcloud services enable run.googleapis.com --project ge-user-cap-pilot", actions)
+        self.assertIn("gcloud services enable run.googleapis.com --project demo-hub-project", actions)
         self.assertNotIn("cloudbuild.googleapis.com", actions)
 
 
@@ -636,16 +636,16 @@ class P14HubProjectPinningTests(unittest.TestCase):
             )
             script = (
                 'set -euo pipefail; source scripts/lib/common.sh; init_defaults; '
-                'parse_common_args --project ge-user-cap-pilot; finalize_args; '
+                'parse_common_args --project demo-hub-project; finalize_args; '
                 'echo "PINNED=$CLOUDSDK_CORE_PROJECT"; '
                 'DRY_RUN=1 preflight_args'
             )
             res = subprocess.run(["bash", "-c", script], env=env, cwd=ROOT, capture_output=True, text=True, timeout=30)
             self.assertEqual(res.returncode, 0, res.stderr)
             lines = res.stdout.splitlines()
-            self.assertIn("PINNED=ge-user-cap-pilot", lines)
+            self.assertIn("PINNED=demo-hub-project", lines)
             q_idx = lines.index("--quota-project")
-            self.assertEqual(lines[q_idx + 1], "ge-user-cap-pilot")
+            self.assertEqual(lines[q_idx + 1], "demo-hub-project")
 
     def test_preflight_build_config_and_tokengcp_pin_hub_quota_project(self):
         args = preflight.build_parser().parse_args(["--project", HUB])
@@ -827,7 +827,7 @@ with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
 if args[:3] == ["config", "get-value", "account"]:
     print("installer@example.org"); sys.exit(0)
 if args[:2] == ["projects", "describe"]:
-    print("970449462476"); sys.exit(0)
+    print("111111111111"); sys.exit(0)
 if args[:3] == ["iam", "service-accounts", "describe"]:
     sys.exit(0)
 if args[:4] == ["artifacts", "docker", "images", "describe"]:
@@ -973,7 +973,7 @@ class P17ReportPolishAndGcs404Tests(unittest.TestCase):
                 events=[
                     ("ctx", "project", HUB),
                     ("ctx", "region", "asia-northeast3"),
-                    ("ctx", "account", "dulee@gcp.altostrat.com"),
+                    ("ctx", "account", "deployer@example.com"),
                     ("block", "caller_missing_org_roles", "lacks org perms",
                      "project=organizations/" + ORG, "org_id=" + ORG),
                     ("stopped", "blockers"),
@@ -1002,7 +1002,7 @@ class P17ReportPolishAndGcs404Tests(unittest.TestCase):
 
     def test_truncation_avoids_mid_word_chopping_and_preserves_korean_guide(self):
         vpcsc_msg = (
-            "Could not read Access Context Manager perimeters of organization 688016765268 "
+            "Could not read Access Context Manager perimeters of organization 123456789012 "
             "(roles/accesscontextmanager.policyReader on the organization): "
             "accesscontextmanager.googleapis.com is disabled on the project used for the request (enable it first)."
         )

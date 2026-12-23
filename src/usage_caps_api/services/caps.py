@@ -375,13 +375,18 @@ def public_policy_view(ctx, policy: dict, now: dt.datetime | None = None) -> dic
     }
 
 
+def _dict_field(doc, key: str) -> dict:
+    raw = doc.get(key) if isinstance(doc, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
 def _explicit_block_rules(ctx) -> dict:
     """Rules with an explicit `on_limit: block`. They block in manual mode too."""
     doc, _ = ctx.store.load(USER_CAPS_DOC)
     now = utcnow()
     subjects = []
     for section, prefix in (("rules", "user:"), ("group_rules", "group:")):
-        for key, rec in sorted((doc.get(section) or {}).items()):
+        for key, rec in sorted(_dict_field(doc, section).items()):
             rule = limits.decode_rule(rec)
             if (isinstance(rule, dict) and rule.get("type") == "limit" and not _rule_expired(rule, now)
                     and any(e.get("on_limit") == "block" for e in limits.rule_entries(rule))):
@@ -1202,15 +1207,17 @@ def _load_user_caps_state(ctx, *, policy: dict | None = None, now: dt.datetime |
 
 
 def _state_from_doc(doc: dict) -> dict:
-    doc = dict(doc or {})
+    doc = dict(doc) if isinstance(doc, dict) else {}
     for section in ("rules", "blocks", "group_rules", "group_blocks"):
-        doc[section] = {k: _norm_rec(v) for k, v in (doc.get(section) or {}).items()}
+        raw = doc.get(section)
+        doc[section] = {k: _norm_rec(v) for k, v in (raw.items() if isinstance(raw, dict) else ())}
+    raw_susp = doc.get("suspensions")
     return {
         "rules": dict(doc.get("rules") or {}),
         "blocks": dict(doc.get("blocks") or {}),
         "group_rules": dict(doc.get("group_rules") or {}),
         "group_blocks": dict(doc.get("group_blocks") or {}),
-        "suspensions": dict(doc.get("suspensions") or {}),
+        "suspensions": dict(raw_susp) if isinstance(raw_susp, dict) else {},
         "last_run": doc.get("last_run"),
         "usage_events": doc.get("usage_events"),
     }
@@ -2766,8 +2773,8 @@ def hold_legacy_rules(ctx, emails, *, projects=None) -> list[str]:
     if not emails or not identity.service_account_subjects():
         return []
     freeze_service_account_rules(ctx, hold=emails, hold_projects=projects)
-    rules = ctx.store.load(USER_CAPS_DOC)[0].get("rules") or {}
-    return sorted(em for em in emails if (rules.get(em) or {}).get("confirmation_pending"))
+    rules = _dict_field(ctx.store.load(USER_CAPS_DOC)[0], "rules")
+    return sorted(em for em in emails if isinstance(rules.get(em), dict) and rules[em].get("confirmation_pending"))
 
 
 def _pending_sa_freeze(ctx, doc: dict, *, hold=(), hold_projects=None, policy: dict | None = None) -> dict:
@@ -2778,17 +2785,17 @@ def _pending_sa_freeze(ctx, doc: dict, *, hold=(), hold_projects=None, policy: d
     groups = groups_svc.load_groups(ctx)
 
     def decided_elsewhere(d, em: str) -> bool:
-        block, susp = (d.get("blocks") or {}).get(em), (d.get("suspensions") or {}).get(em)
+        block, susp = _dict_field(d, "blocks").get(em), _dict_field(d, "suspensions").get(em)
         if isinstance(block, dict) and not _rule_expired(block, now):
             return True
-        for gid, gblock in (d.get("group_blocks") or {}).items():
+        for gid, gblock in _dict_field(d, "group_blocks").items():
             if (isinstance(gblock, dict) and gblock.get("service_account_action") is None and not _rule_expired(gblock, now)
                     and em in groups_svc.effective_members(groups.get(gid) or {})):
                 return True
         return bool(isinstance(susp, dict) and not _suspension_ended(susp, now) and _only_groups(susp, set(groups)))
 
     def shadowed_block_rule(d, em: str, rule: dict) -> dict | None:
-        block = (d.get("blocks") or {}).get(em)
+        block = _dict_field(d, "blocks").get(em)
         if not isinstance(block, dict) or _rule_expired(block, now):
             return None
         per_project = all(enforcers.attachment_project(ap) for ap in enforcers.attachment_points(ctx))
@@ -2803,7 +2810,7 @@ def _pending_sa_freeze(ctx, doc: dict, *, hold=(), hold_projects=None, policy: d
         return dict(kept, settled=True, confirmation_pending=True, held=rule)
 
     out = {}
-    for em, rec in (doc.get("rules") or {}).items():
+    for em, rec in _dict_field(doc, "rules").items():
         rule = limits.decode_rule(rec)
         if (isinstance(rule, dict) and identity.is_service_account(em) and rule.get("type") == "block"
                 and not rule.get("settled") and not _rule_expired(rule, now)):
@@ -2820,7 +2827,7 @@ def _pending_sa_freeze(ctx, doc: dict, *, hold=(), hold_projects=None, policy: d
                              sorted(set(before or ()) | set(hold_projects)))
             elif rule.get("on_limit") is None and not rule.get("settled"):
                 fixed["settled"] = True
-                susp = (doc.get("suspensions") or {}).get(em)
+                susp = _dict_field(doc, "suspensions").get(em)
                 if decided_elsewhere(doc, em):
                     fixed["confirmation_pending"] = True
                 elif isinstance(susp, dict) and limits.record_holds(susp) is None and not _suspension_ended(susp, now):
@@ -2854,7 +2861,7 @@ def freeze_service_account_rules(ctx, *, hold=(), hold_projects=None, policy: di
         changed.clear()
         changed.update(_pending_sa_freeze(ctx, cur, hold=hold, hold_projects=hold_projects, policy=policy))
         if changed:
-            cur["rules"] = dict(cur.get("rules") or {}, **changed)
+            cur["rules"] = dict(_dict_field(cur, "rules"), **changed)
         return cur
     ctx.store.mutate(USER_CAPS_DOC, save)
     for em, rec in changed.items():

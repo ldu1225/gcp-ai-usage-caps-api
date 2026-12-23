@@ -366,7 +366,7 @@ class SpendCapInstallRoleTests(unittest.TestCase):
             env, _ = tr._stub_env(tmp)
             res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "deploy.sh"), "--project", tr.HUB,
                                   "--managed-projects", "spoke-a", "--spend-caps", "--billing-account",
-                                  "0128D2-60A51B-174CE1", "--dry-run"], capture_output=True, text=True, env=env,
+                                  "012345-6789AB-CDEF01", "--dry-run"], capture_output=True, text=True, env=env,
                                  timeout=120, cwd=ROOT)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             out = res.stdout

@@ -64,9 +64,15 @@ def utcnow() -> dt.datetime:
 # Model
 # ---------------------------------------------------------------------------
 
+def _dict_field(doc, key: str) -> dict:
+    raw = doc.get(key) if isinstance(doc, dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
 def load_groups(ctx) -> dict[str, dict]:
     doc, _ = ctx.store.load(GROUPS_DOC)
-    return {gid: g for gid, g in (doc.get("groups") or {}).items() if isinstance(g, dict) and GROUP_ID_RE.match(gid)}
+    raw = _dict_field(doc, "groups")
+    return {gid: g for gid, g in raw.items() if isinstance(g, dict) and GROUP_ID_RE.match(gid)}
 
 
 def listed_members(group: dict) -> list[str]:
@@ -487,7 +493,7 @@ def _google_group(raw) -> str | None:
 def stored_rule(caps_doc: dict, gid: str) -> dict | None:
     """The group's cap rule as this version means it (limits.decode_rule). Never read `group_rules` directly: a rule
     that 1.8.x cannot express is stored as `type: allow`."""
-    rec = (caps_doc.get("group_rules") or {}).get(gid)
+    rec = _dict_field(caps_doc, "group_rules").get(gid)
     return limits.decode_rule(rec) if isinstance(rec, dict) else None
 
 
@@ -545,7 +551,7 @@ def separate_service_accounts(ctx) -> None:
     both lists is what every reader of this version uses, so running it twice, or in two processes, changes nothing."""
     def pending(doc) -> dict:
         out = {}
-        for gid, g in (doc.get("groups") or {}).items():
+        for gid, g in _dict_field(doc, "groups").items():
             if isinstance(g, dict) and any(identity.is_service_account(m) for m in g.get("members") or []):
                 out[gid] = dict(g, **split_members(listed_members(g)))
         return out
@@ -557,7 +563,7 @@ def separate_service_accounts(ctx) -> None:
     def save(cur):
         moved = pending(cur)
         if moved:
-            cur["groups"] = dict(cur.get("groups") or {}, **moved)
+            cur["groups"] = dict(_dict_field(cur, "groups"), **moved)
         return cur
     ctx.store.mutate(GROUPS_DOC, save)
 
@@ -619,7 +625,7 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
     from . import caps as caps_svc
     mode = caps_svc.effective_policy(ctx).get("enforcement_mode")
     prot = protection.load(ctx)
-    block = (caps_doc.get("group_blocks") or {}).get(gid)
+    block = _dict_field(caps_doc, "group_blocks").get(gid)
     rule = stored_rule(caps_doc, gid)
     return {
         "object": "group",
@@ -644,7 +650,7 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         "unconfirmed_service_accounts": sorted(
             set(service_account_view(ctx, g, rule)["unconfirmed_service_accounts"])
             | set(service_account_view(ctx, g, block, is_block=True)["unconfirmed_service_accounts"])),
-        "model_rule": (rules_doc.get("group_rules") or {}).get(gid),
+        "model_rule": _dict_field(rules_doc, "group_rules").get(gid),
         "created_at": g.get("created_at"),
         "updated_at": g.get("updated_at"),
         "updated_by": g.get("updated_by"),
@@ -696,7 +702,7 @@ def create_group(ctx) -> dict:
     }
 
     def save(doc):
-        groups = dict(doc.get("groups") or {})
+        groups = dict(_dict_field(doc, "groups"))
         if gid in groups:
             raise ApiError("conflict", "Group '%s' already exists." % gid, status=409)
         if len(groups) >= MAX_GROUPS:
@@ -751,7 +757,7 @@ def patch_group(ctx) -> dict:
         raise ApiError("bad_request", "No updatable fields supplied.")
 
     def save(doc):
-        groups = dict(doc.get("groups") or {})
+        groups = dict(_dict_field(doc, "groups"))
         if gid not in groups or not isinstance(groups.get(gid), dict):
             raise ApiError("not_found", "Group '%s' does not exist." % gid)
         g = dict(groups[gid])
@@ -786,7 +792,7 @@ def delete_group(ctx) -> dict:
     members_before = effective_members(before)
 
     def drop(doc):
-        groups = dict(doc.get("groups") or {})
+        groups = dict(_dict_field(doc, "groups"))
         groups.pop(gid, None)
         doc["groups"] = groups
         return doc
@@ -796,13 +802,13 @@ def delete_group(ctx) -> dict:
         # Delete group caps/blocks/suspensions and model rules BEFORE removing the group entry so a partial crash
         # leaves a retryable group instead of orphaned policies that resurrect if the group ID is later recreated.
         def drop_caps(doc):
-            gr = dict(doc.get("group_rules") or {})
+            gr = dict(_dict_field(doc, "group_rules"))
             holder["rule"] = limits.decode_rule(gr.pop(gid, None))
             doc["group_rules"] = gr
-            gb = dict(doc.get("group_blocks") or {})
+            gb = dict(_dict_field(doc, "group_blocks"))
             holder["block"] = gb.pop(gid, None)
             doc["group_blocks"] = gb
-            susps = doc.get("suspensions") or {}
+            susps = _dict_field(doc, "suspensions")
             holder["had_susp"] = any(p in susps for p in members_before)
             doc["suspensions"] = _drop_group_suspensions(susps, members_before, gid)
             if holder["rule"] is not None or holder["block"] is not None or holder["had_susp"]:
@@ -811,7 +817,7 @@ def delete_group(ctx) -> dict:
         doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, drop_caps)
 
         def drop_rules(rdoc):
-            sec = dict(rdoc.get("group_rules") or {})
+            sec = dict(_dict_field(rdoc, "group_rules"))
             holder["model_rule"] = sec.pop(gid, None)
             rdoc["group_rules"] = sec
             return rdoc
@@ -852,7 +858,7 @@ def _edit_list(ctx, field: str, event: str) -> dict:
         raise ApiError("bad_request", "Provide at least one person in 'add' or 'remove'.")
 
     def save(doc):
-        groups = dict(doc.get("groups") or {})
+        groups = dict(_dict_field(doc, "groups"))
         if gid not in groups or not isinstance(groups.get(gid), dict):
             raise ApiError("not_found", "Group '%s' does not exist." % gid)
         g = dict(groups[gid])
@@ -919,7 +925,7 @@ def get_user_groups(ctx) -> dict:
                      "via": "member" if email in listed_members(g) else "google_group",
                      "cap_rule": _rule_out(stored_rule(raw_doc, gid),
                                            caps_svc.effective_policy(ctx).get("enforcement_mode")),
-                     "block": (raw_doc.get("group_blocks") or {}).get(gid)})
+                     "block": _dict_field(raw_doc, "group_blocks").get(gid)})
     excluded_from = sorted(gid for gid, g in groups.items() if email in (g.get("excluded") or []))
     now = utcnow()
     rule = state["rules"].get(email)
@@ -1186,7 +1192,7 @@ def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] 
             synced, err = None, exc.kind
 
     def save(doc):
-        gs = dict(doc.get("groups") or {})
+        gs = dict(_dict_field(doc, "groups"))
         cur = dict(gs.get(gid) or {})
         if not cur:
             return cur
@@ -1625,7 +1631,7 @@ def _group_cap_view(ctx, gid: str, g: dict, payload: dict, raw_doc: dict) -> dic
               "estimated_cost": round(sum(cost_vals), 6) if cost_vals else (0.0 if not rows else None)}
     pool = _pool_rows(payload).get(gid)
     rule = stored_rule(raw_doc, gid)
-    block = (raw_doc.get("group_blocks") or {}).get(gid)
+    block = _dict_field(raw_doc, "group_blocks").get(gid)
     excl_inc = bool((payload.get("policy") or {}).get("exclude_included_quota", False))
     qb = pricing_svc.merge_quota_breakdowns(
         [u["quota_breakdown"] for u in rows if isinstance(u.get("quota_breakdown"), dict)],

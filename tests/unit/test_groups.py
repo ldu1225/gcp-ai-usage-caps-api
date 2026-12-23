@@ -355,3 +355,43 @@ class ServiceAccountSubjectTests(_GroupBase):
         from usage_caps_api import identity
         identity.configure()
         self.assertIsNone(identity.person_key(self.SA))
+
+
+class MalformedStateDocResilienceTests(_GroupBase):
+    def test_valid_groups_with_corrupted_user_caps_sections_do_not_500(self):
+        st, _ = self.req("POST", "/v1/groups", {"id": "eng", "name": "Engineering", "members": ["alice@example.com"]})
+        self.assertEqual(st, 201)
+        _, gen = self.app.store.backend.load("user_caps")
+        self.app.store.backend.save(
+            "user_caps",
+            {"rules": ["bad"], "blocks": "bad", "group_rules": 123, "group_blocks": "bad", "suspensions": ["bad"]},
+            gen,
+        )
+        for path in (
+            "/v1/groups",
+            "/v1/groups/eng",
+            "/v1/users/alice@example.com/groups",
+            "/v1/users/alice@example.com/quota-status",
+            "/v1/caps/policy",
+            "/v1/caps/groups",
+            "/v1/caps/groups/eng",
+            "/v1/caps/users",
+        ):
+            st, body = self.req("GET", path)
+            self.assertEqual(st, 200, "%s -> %s %s" % (path, st, body))
+
+    def test_corrupted_groups_doc_reads_safely_and_self_heals_on_write(self):
+        from usage_caps_api.services import groups as groups_svc
+        _, gen = self.app.store.backend.load("groups")
+        self.app.store.backend.save("groups", {"groups": [{"id": "corrupted-list"}]}, gen)
+        st_g, body_g = self.req("GET", "/v1/groups")
+        self.assertEqual(st_g, 200, body_g)
+        self.assertEqual(body_g.get("data"), [])
+        # separate_service_accounts must also tolerate non-dict groups without raising
+        from usage_caps_api.services import base as svc_base
+        ctx = svc_base.Ctx(self.app, self.app.config, None)
+        groups_svc.separate_service_accounts(ctx)
+        # Writing a new group self-heals the corrupted list back into a dict
+        st_c, body_c = self.req("POST", "/v1/groups", {"id": "healed", "name": "Healed", "members": ["alice@example.com"]})
+        self.assertEqual(st_c, 201, body_c)
+        self.assertEqual(body_c.get("id"), "healed")

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.10.3] - 2026-12-23
+*사전 Go-Live 사각지대 감사 후속: 상태 문서 손상 내성 및 리포지토리 위생 가드 강화 / Pre-Go-Live blind-spot audit follow-up: malformed state document resilience and repository hygiene guard*
+
+**고침 및 강화**
+
+- **상태 문서 손상 방어 (`groups.py`, `caps.py`, `readiness.py`)**: GCS `groups.json`의 `groups` 필드나 `user_caps.json`의 섹션(`rules`/`blocks`/`group_rules`/`group_blocks`/`suspensions`)이 수동 편집·부분 손상 등으로 딕셔너리가 아닌 타입일 때 읽기(`/v1/groups`, `/v1/users/{email}/quota-status`, `/v1/caps/policy`, `/v1/caps/groups`, `/v1/caps/users`, `/v1/admin/readiness`) 및 쓰기(`POST /v1/groups` 자가 복구) 경로가 HTTP 500 대신 안전하게 동작하도록 방어 가드를 추가했습니다.
+- **리포지토리 환경·이메일 위생 가드 (`test_no_hardcoded_environment.py`)**: 테스트 픽스처의 데모 도메인 이메일 및 과거 파일럿 식별자를 중립 플레이스홀더(`deployer@example.com`, `demo-hub-project`, `123456789012`, `012345-6789AB-CDEF01`)로 교체하고, 비공개 데모 도메인·사내 이메일·파일럿 프로젝트명이 공개 저장소에 커밋되는 것을 자동 차단하는 회귀 가드를 추가했습니다.
+
+**회귀 테스트**
+
+- `tests/unit/test_groups.py` (`MalformedStateDocResilienceTests`), `tests/unit/test_no_hardcoded_environment.py` (`test_no_private_demo_emails`).
+
 ## [1.10.2] - 2026-12-23
 *엔터프라이즈 제약 랜딩존(CMEK · `requireInvokerIam` · DRS) 보안, 포털 M2M SDK 계약, 멀티허브 안전 제거 하드닝 / Enterprise constrained landing-zone security, portal M2M SDK contracts, and multi-hub safe teardown*
 

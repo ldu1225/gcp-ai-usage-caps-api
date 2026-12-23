@@ -263,7 +263,8 @@ def service_account_checks(run) -> list[dict]:
                          % ("has not run yet" if job["reason"] == "job_never_ran" else "ran last in an older version"),
                          data=job))
     if identity.service_account_subjects():
-        rules = (run.ctx.store.load(caps_svc.USER_CAPS_DOC)[0].get("rules") or {})
+        raw_rules = run.ctx.store.load(caps_svc.USER_CAPS_DOC)[0].get("rules")
+        rules = raw_rules if isinstance(raw_rules, dict) else {}
         waiting = sorted(em for em, rec in rules.items() if isinstance(rec, dict) and rec.get("confirmation_pending"))
         if waiting:
             out.append(check("enforcement.unconfirmed_service_account_rules", "enforcement", "warn",

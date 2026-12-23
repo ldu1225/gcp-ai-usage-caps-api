@@ -25,7 +25,7 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
-# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.10.2
+# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.10.3
 REPO_REF="${CAPS_API_REF:-main}"
 
 show_help() {
