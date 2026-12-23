@@ -34,7 +34,7 @@ DENY_MANAGED_ID_RE = re.compile(r"^gcp-ai-caps-[a-z0-9](?:[a-z0-9-]{0,49}[a-z0-9
 DENY_OVERFLOW_TAG_KEY_RE = re.compile(r"^[0-9]{1,30}/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?\Z")
 ENFORCEMENT_JOB_RE = re.compile(
     r"^(projects/[a-z][a-z0-9-]{4,28}[a-z0-9]/locations/[a-z][a-z0-9-]{1,30}/jobs/"
-    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?\Z"
 )
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -59,6 +59,8 @@ def normalize_services(values) -> list:
 ENFORCEMENT_MODES = ("manual", "auto")
 ENFORCEMENT_BACKENDS = ("iam_deny", "notify_only")
 DENY_ATTACHMENTS = ("projects", "scope", "auto")
+GROUP_RESOLUTIONS = ("priority", "strictest")
+USAGE_SOURCES = ("auto", "bigquery", "logging")
 MODEL_VIOLATION_ACTIONS = ("block_service", "notify")
 MODEL_POLICY_SCOPE_TYPES = ("projects", "folders", "organizations")
 MANDATORY_EXCLUDED_SKU_PATTERNS = ("code assist", "duet ai")
@@ -116,6 +118,7 @@ DEFAULTS = {
         "exclude_included_quota": False,
         "vertex_logging_endpoint": "https://aiplatform.googleapis.com/v1beta1",
         "cap_scope": "total",
+        "group_resolution": "priority",
         # Default caps on service accounts: explicit_only = alert only, inherit = same as for people.
         "service_account_caps": "explicit_only",
         # Also deny creating batch prediction jobs to whoever is blocked on Gemini Platform. New installs: on.
@@ -584,6 +587,10 @@ def _apply_env(cfg: dict, env: dict) -> dict:
         ]
     if get("CAP_SCOPE") in ("total", "per_project"):
         caps["cap_scope"] = get("CAP_SCOPE")
+    if get("GROUP_RESOLUTION") in GROUP_RESOLUTIONS:
+        caps["group_resolution"] = get("GROUP_RESOLUTION")
+    elif get("GROUP_RESOLUTION"):
+        LOG.warning("Ignoring invalid GROUP_RESOLUTION (expected priority or strictest)")
     if get("SERVICE_ACCOUNT_CAPS") in ("explicit_only", "inherit"):
         caps["service_account_caps"] = get("SERVICE_ACCOUNT_CAPS")
     elif get("SERVICE_ACCOUNT_CAPS"):
@@ -599,7 +606,7 @@ def _apply_env(cfg: dict, env: dict) -> dict:
             LOG.warning("Ignoring VERTEX_LOGGING_ENDPOINT: expected https://[REGION-]aiplatform.googleapis.com/v1beta1 "
                         "(another host must also be listed in GCP_API_EXTRA_HOSTS); using the default endpoint")
     if get("METERED_SURFACES"):
-        ms = [x for x in _split_csv(get("METERED_SURFACES")) if x in VALID_SERVICES]
+        ms = [x for x in normalize_services(_split_csv(get("METERED_SURFACES"))) if x in VALID_SERVICES]
         if ms:
             caps["metered_surfaces"] = ms
     if get("CAP_CURRENCY") and CURRENCY_RE.match(get("CAP_CURRENCY").upper()):
@@ -615,6 +622,8 @@ def _apply_env(cfg: dict, env: dict) -> dict:
                           ("SETTINGS_BUCKET", "state_bucket")):
         if get(env_name):
             hub[key] = get(env_name)
+    if get("BIGQUERY_KMS_KEY"):
+        hub["kms_key"] = get("BIGQUERY_KMS_KEY")
     if get("SERVICE_ACCOUNT_SUBJECTS"):
         hub["service_account_subjects"] = _parse_bool(get("SERVICE_ACCOUNT_SUBJECTS"))
     org_id = (get("ORG_ID") or "").removeprefix("organizations/")
@@ -667,22 +676,84 @@ def _apply_env(cfg: dict, env: dict) -> dict:
     return out
 
 
-def finalize(cfg: dict) -> dict:
+def finalize(cfg: dict, environ=None) -> dict:
     out = copy.deepcopy(cfg)
+    srv = out.setdefault("server", copy.deepcopy(DEFAULTS["server"]))
+    raw_port = srv.get("port", DEFAULTS["server"]["port"])
+    port_ok = False
+    if not isinstance(raw_port, bool):
+        try:
+            port_val = int(raw_port)
+            if str(raw_port).strip() == str(port_val) or isinstance(raw_port, int):
+                if 1 <= port_val <= 65535:
+                    srv["port"] = port_val
+                    port_ok = True
+        except (TypeError, ValueError):
+            pass
+    if not port_ok:
+        LOG.warning("Resetting invalid server.port to default %d (expected 1..65535)", DEFAULTS["server"]["port"])
+        srv["port"] = DEFAULTS["server"]["port"]
+
     excluded = [str(p).strip().lower() for p in (out.get("pricing") or {}).get("excluded_sku_patterns") or [] if p]
     for mandatory in MANDATORY_EXCLUDED_SKU_PATTERNS:
         if mandatory not in excluded:
             excluded.append(mandatory)
     out["pricing"]["excluded_sku_patterns"] = excluded
-    if not valid_timezone(out["workspace"].get("timezone")):
-        out["workspace"]["timezone"] = "UTC"
-    if out["caps"].get("period") not in PERIODS + ("wtu_cycle",):
-        out["caps"]["period"] = "monthly"
-    if out["caps"].get("window") not in WINDOWS:
-        out["caps"]["window"] = "calendar"
-    if out["caps"].get("deny_attachment") not in DENY_ATTACHMENTS:
-        out["caps"]["deny_attachment"] = "projects"
+    ws_out = out["workspace"]
+    if not valid_timezone(ws_out.get("timezone")):
+        ws_out["timezone"] = "UTC"
+    raw_st = ws_out.get("scope_type", "projects")
+    norm_st = {"folders": "folder", "organizations": "organization"}.get(raw_st, raw_st) if isinstance(raw_st, str) else raw_st
+    if norm_st in ("projects", "folder", "organization"):
+        ws_out["scope_type"] = norm_st
+    else:
+        LOG.warning("Resetting invalid workspace.scope_type to default 'projects'")
+        ws_out["scope_type"] = "projects"
+
     caps_out = out["caps"]
+    if caps_out.get("usage_source") not in USAGE_SOURCES:
+        LOG.warning("Resetting invalid caps.usage_source to default 'auto'")
+        caps_out["usage_source"] = DEFAULTS["caps"]["usage_source"]
+    if caps_out.get("group_resolution") not in GROUP_RESOLUTIONS:
+        LOG.warning("Resetting invalid caps.group_resolution to default 'priority'")
+        caps_out["group_resolution"] = DEFAULTS["caps"]["group_resolution"]
+    if caps_out.get("period") not in PERIODS + ("wtu_cycle",):
+        caps_out["period"] = "monthly"
+    if caps_out.get("window") not in WINDOWS:
+        caps_out["window"] = "calendar"
+    if caps_out.get("enforcement_mode") not in ENFORCEMENT_MODES:
+        LOG.warning("Resetting invalid caps.enforcement_mode to default 'manual'")
+        caps_out["enforcement_mode"] = DEFAULTS["caps"]["enforcement_mode"]
+    if caps_out.get("enforcement_backend") not in ENFORCEMENT_BACKENDS:
+        LOG.warning("Resetting invalid caps.enforcement_backend to default 'iam_deny'")
+        caps_out["enforcement_backend"] = DEFAULTS["caps"]["enforcement_backend"]
+    if caps_out.get("deny_attachment") not in DENY_ATTACHMENTS:
+        caps_out["deny_attachment"] = "projects"
+    raw_ms = caps_out.get("metered_surfaces")
+    if isinstance(raw_ms, list):
+        clean_ms = [x for x in normalize_services(raw_ms) if x in VALID_SERVICES]
+        if clean_ms:
+            caps_out["metered_surfaces"] = clean_ms
+        else:
+            LOG.warning("Resetting invalid caps.metered_surfaces to default %s", list(VALID_SERVICES))
+            caps_out["metered_surfaces"] = list(VALID_SERVICES)
+    else:
+        LOG.warning("Resetting invalid caps.metered_surfaces to default %s", list(VALID_SERVICES))
+        caps_out["metered_surfaces"] = list(VALID_SERVICES)
+    raw_vle = str(caps_out.get("vertex_logging_endpoint") or "").strip().rstrip("/")
+    if not valid_vertex_logging_endpoint(raw_vle, environ):
+        if raw_vle:
+            LOG.warning("Resetting invalid caps.vertex_logging_endpoint to default")
+        caps_out["vertex_logging_endpoint"] = DEFAULTS["caps"]["vertex_logging_endpoint"]
+    else:
+        caps_out["vertex_logging_endpoint"] = raw_vle
+    raw_aln = caps_out.get("audit_log_name")
+    if not (isinstance(raw_aln, str) and raw_aln.strip() and LOG_NAME_RE.fullmatch(raw_aln.strip())):
+        if raw_aln not in (None, ""):
+            LOG.warning("Resetting invalid caps.audit_log_name to default")
+        caps_out["audit_log_name"] = DEFAULTS["caps"]["audit_log_name"]
+    else:
+        caps_out["audit_log_name"] = raw_aln.strip()
     raw_pid = caps_out.get("deny_policy_id")
     if not (isinstance(raw_pid, str) and DENY_POLICY_ID_RE.fullmatch(raw_pid)):
         if raw_pid not in (None, ""):
@@ -702,10 +773,18 @@ def finalize(cfg: dict) -> dict:
         caps_out.get("deny_shard_bytes"), DEFAULTS["caps"]["deny_shard_bytes"], "caps.deny_shard_bytes")))
     caps_out["deny_resource_bytes"] = max(50000, min(350000, _int_env(
         caps_out.get("deny_resource_bytes"), DEFAULTS["caps"]["deny_resource_bytes"], "caps.deny_resource_bytes")))
+    if caps_out["deny_shard_bytes"] > caps_out["deny_resource_bytes"]:
+        LOG.warning("Clamping caps.deny_shard_bytes (%d) to caps.deny_resource_bytes (%d)",
+                    caps_out["deny_shard_bytes"], caps_out["deny_resource_bytes"])
+        caps_out["deny_shard_bytes"] = caps_out["deny_resource_bytes"]
     caps_out["deny_capacity_reserve"] = max(0, min(2500, _int_env(
         caps_out.get("deny_capacity_reserve"), DEFAULTS["caps"]["deny_capacity_reserve"], "caps.deny_capacity_reserve")))
-    if not RESET_TIME_RE.match(str(out["caps"].get("reset_time") or "")):
-        out["caps"]["reset_time"] = "00:00"
+    if not RESET_TIME_RE.match(str(caps_out.get("reset_time") or "")):
+        caps_out["reset_time"] = "00:00"
+    models_out = out.get("models")
+    if isinstance(models_out, dict) and models_out.get("violation_action") not in MODEL_VIOLATION_ACTIONS:
+        LOG.warning("Resetting invalid models.violation_action to default 'notify'")
+        models_out["violation_action"] = DEFAULTS["models"]["violation_action"]
     return out
 
 
@@ -725,4 +804,4 @@ def load_config(environ=None, config_path: str | None = None) -> dict:
     cfg = _apply_env(cfg, env)
     if env.get("K_SERVICE") and cfg["auth"].get("allow_local_insecure"):
         raise ValueError("ALLOW_LOCAL_INSECURE is refused on Cloud Run")
-    return finalize(cfg)
+    return finalize(cfg, environ=env)

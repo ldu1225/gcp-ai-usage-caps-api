@@ -39,7 +39,7 @@ def _level(pct: float | None, blocked: bool, thresholds: list[int]) -> str:
         return "unknown"
     if pct >= 100:
         return "exhausted"
-    if thresholds and pct >= thresholds[-1]:
+    if len(thresholds) >= 2 and pct >= thresholds[-1]:
         return "critical"
     if thresholds and pct >= thresholds[0]:
         return "warning"
@@ -47,34 +47,42 @@ def _level(pct: float | None, blocked: bool, thresholds: list[int]) -> str:
 
 
 def _personal_forecast(snap: dict, now: dt.datetime) -> dict:
-    """Linear projection of the person's spend within the current settlement window."""
+    """Linear projection of the person's tightest personal cap (cost, token, or request) within the current window."""
     period = snap.get("period") or {}
     start = parse_rfc3339(period.get("start"))
     reset = parse_rfc3339(period.get("next_reset"))
     usage = snap.get("usage") or {}
     limit = snap.get("limit") or {}
-    cost = float(usage.get("estimated_cost") or 0.0)
-    cost_cap = float(limit.get("cost_cap") or 0.0)
+    dims = [
+        (float(usage.get("estimated_cost") or 0.0), float(limit.get("cost_cap") or 0.0), limit.get("currency") or "USD"),
+        (float(usage.get("total_tokens") or 0.0), float(limit.get("token_cap") or 0.0), "tokens"),
+        (float(usage.get("requests") or 0.0), float(limit.get("request_cap") or 0.0), "requests"),
+    ]
+    active_dims = [d for d in dims if d[1] > 0]
+    if active_dims:
+        used, cap, unit = max(active_dims, key=lambda d: (d[0] / d[1], d[2] == (limit.get("currency") or "USD")))
+    else:
+        used, cap, unit = dims[0]
     out = {"burn_rate_per_hour": None, "projected_usage_at_reset": None, "projected_pct_at_reset": None,
-           "projected_exhaustion_at": None, "at_risk": False, "unit": limit.get("currency") or "USD"}
+           "projected_exhaustion_at": None, "at_risk": False, "unit": unit}
     if start is None or now <= start:
         return out
     elapsed_h = max((now - start).total_seconds() / 3600.0, 1e-6)
     if elapsed_h < 0.25:
         return out
-    rate = cost / elapsed_h
+    rate = used / elapsed_h
     out["burn_rate_per_hour"] = round(rate, 4)
     if reset is not None and reset > now:
-        proj = cost + rate * (reset - now).total_seconds() / 3600.0
+        proj = used + rate * (reset - now).total_seconds() / 3600.0
         out["projected_usage_at_reset"] = round(proj, 4)
-        if cost_cap > 0:
-            out["projected_pct_at_reset"] = round(proj / cost_cap * 100.0, 2)
-    if cost_cap > 0:
-        if cost >= cost_cap:
+        if cap > 0:
+            out["projected_pct_at_reset"] = round(proj / cap * 100.0, 2)
+    if cap > 0:
+        if used >= cap:
             out["projected_exhaustion_at"] = iso_z(now)
             out["at_risk"] = True
-        elif rate > 0 and (cost_cap - cost) / rate <= wtu_svc.FORECAST_HORIZON_HOURS:
-            exhaust = now + dt.timedelta(hours=(cost_cap - cost) / rate)
+        elif rate > 0 and (cap - used) / rate <= wtu_svc.FORECAST_HORIZON_HOURS:
+            exhaust = now + dt.timedelta(hours=(cap - used) / rate)
             out["projected_exhaustion_at"] = iso_z(exhaust)
             out["at_risk"] = bool(reset is None or exhaust < reset)
     return out
@@ -116,7 +124,7 @@ def quota_status_handler(ctx) -> dict:
     want = want[:MAX_POOL_PROJECTS]
     pools, personal_wtu, unreadable = [], [], []
     if st["enabled"]:
-        res = ctx.run({p: (lambda p=p: wtu_svc.project_status(ctx, p, include_users=True)) for p in want})
+        res = ctx.run({p: (lambda p=p: wtu_svc.project_status(ctx, p, include_users=True, fresh=fresh)) for p in want})
         for p in want:
             ok, status = res.get(p, (False, None))
             if not ok or not isinstance(status, dict):
@@ -132,8 +140,9 @@ def quota_status_handler(ctx) -> dict:
 
     status = snap.get("status") or "active"
     blocked = status in ("blocked", "suspended")
+    thresholds = caps_svc.user_warning_thresholds(ctx, policy)
     personal_pct = snap.get("utilization_pct")
-    personal_level = _level(personal_pct, blocked, st["user_warning_thresholds"])
+    personal_level = _level(personal_pct, blocked, thresholds)
     forecast = _personal_forecast(snap, now)
 
     candidates = []
@@ -152,15 +161,21 @@ def quota_status_handler(ctx) -> dict:
                                pl.get("projected_exhaustion_at")))
     limiting = None
     if blocked:
-        limiting = {"factor": "manual_block" if snap.get("block_source") in ("manual", "rule") or
-                    str(snap.get("block_source") or "").startswith("group:") else "personal_cap",
+        bs = str(snap.get("block_source") or "")
+        if bs == "model_policy" or bs.startswith("model_policy:"):
+            factor = "model_policy"
+        elif bs in ("manual", "rule") or bs.startswith("group:"):
+            factor = "manual_block"
+        else:
+            factor = "personal_cap"
+        limiting = {"factor": factor,
                     "utilization_pct": personal_pct, "resets_at": snap.get("restore_at"),
                     "projected_exhaustion_at": None}
     elif candidates:
         f, pct, reset, exhaust = max(candidates, key=lambda c: (c[1], c[0] == "personal_cap"))
         limiting = {"factor": f, "utilization_pct": pct, "resets_at": reset, "projected_exhaustion_at": exhaust}
     headline_pct = limiting["utilization_pct"] if limiting else personal_pct
-    level = _level(headline_pct, blocked, st["user_warning_thresholds"])
+    level = _level(headline_pct, blocked, thresholds)
     if not blocked and any(c[3] and c[2] and c[3] < c[2] for c in candidates) and level == "ok":
         level = "warning"   # forecast says a limit runs out before it resets
 
@@ -208,7 +223,7 @@ def quota_status_handler(ctx) -> dict:
             "remaining": snap.get("remaining"),
             "period": snap.get("period"),
             "period_type": policy.get("period") or "monthly",
-            "rule_source": snap.get("effective_source") or snap.get("rule_source"),
+            "rule_source": snap.get("rule_source") or snap.get("effective_source"),
             "groups": snap.get("groups") or [],
             "forecast": forecast,
         },
@@ -220,7 +235,7 @@ def quota_status_handler(ctx) -> dict:
             "unreadable_projects": unreadable,
         },
         "block": block,
-        "warning_thresholds": st["user_warning_thresholds"],
+        "warning_thresholds": thresholds,
         "messages": messages,
         "tips": list(TIPS) if level in ("warning", "critical", "exhausted") else [],
         "contact": _contact(ctx),

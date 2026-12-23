@@ -31,7 +31,7 @@ from ..httpkit import ApiError, RawResponse, paginate_list
 from ..schema import expr, quote_ident
 from . import pricing as pricing_svc
 from . import usage
-from .base import AGY_SINK, GE_ACTIVITY, GE_MESSAGE, human_sql, iso, to_int
+from .base import AGY_SINK, GE_ACTIVITY, GE_MESSAGE, iso, to_int
 
 LOG = logging.getLogger("usage_caps_api.usage_facts")
 
@@ -169,27 +169,29 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
     }
     prompt_sql = "IFNULL(%s, 0) + IFNULL(%s, 0)" % (f["prompt"] or "0", f["tool_prompt"] or "0")
     included_sql = usage.included_quota_sql(s, "t", usage.agy_included_quota_values(ctx))
+    row_out = "GREATEST(COALESCE(total, 0) - prompt, cand + thoughts, 0)"
     sql = (
         "WITH %s,\nu AS (SELECT %s AS ts, %s AS email, %s AS principal, %s AS model, IFNULL(%s, 0) AS total, "
         "%s AS prompt, IFNULL(%s, 0) AS cand, IFNULL(%s, 0) AS cached, IFNULL(%s, 0) AS thoughts, %s AS project, "
         "%s AS client, %s AS client_version, LOWER(%s) AS location, %s AS experience, %s AS trajectory, "
-        "%s AS included FROM s t WHERE %s IS NOT NULL)\n"
+        "%s AS included, %s AS cost_nano, %s AS wtu, %s AS failed FROM s t WHERE %s IS NOT NULL)\n"
         "SELECT TIMESTAMP_TRUNC(ts, HOUR) AS hour, email, model, project, client, client_version, location, experience, "
-        "included, COUNT(*) AS requests, SUM(total) AS tokens, SUM(prompt) AS prompt_tokens, "
-        "SUM(cand) AS candidate_tokens, "
-        "SUM(cached) AS cached_tokens, SUM(thoughts) AS thoughts_tokens, "
-        "COUNTIF(prompt > @long_ctx AND NOT included) AS long_requests, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, prompt, 0)) AS long_input_tokens, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, GREATEST(total - prompt, cand + thoughts, 0), 0)) "
-        "AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, cached, 0)) AS long_cached_tokens, ANY_VALUE(principal) AS principal, "
+        "included, failed, cost_nano > 0 AS metered, SUM(cost_nano) AS cost_nano, SUM(wtu) AS wtu, "
+        "COUNT(*) AS requests, SUM(prompt + %s) AS tokens, SUM(prompt) AS prompt_tokens, "
+        "SUM(cand) AS candidate_tokens, SUM(cached) AS cached_tokens, SUM(thoughts) AS thoughts_tokens, "
+        "SUM(%s) AS output_tokens, "
+        "COUNTIF(prompt > @long_ctx) AS long_requests, "
+        "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
+        "SUM(IF(prompt > @long_ctx, %s, 0)) AS long_output_tokens, "
+        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, ANY_VALUE(principal) AS principal, "
         "ARRAY_AGG(DISTINCT trajectory IGNORE NULLS LIMIT 5000) AS sessions, MAX(ts) AS last_ts\n"
-        "FROM u GROUP BY hour, email, model, project, client, client_version, location, experience, included"
+        "FROM u GROUP BY hour, email, model, project, client, client_version, location, experience, included, "
+        "failed, metered"
         % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["user"], f["principal"] or null, f["model"] or null,
            f["total"] or "0", prompt_sql, f["candidates"] or "0", f["cached"] or "0", f["thoughts"] or "0",
            "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null, f["client"] or null,
            cols["client_version"] or null, cols["location"] or null, cols["experience"] or null,
-           cols["trajectory"] or null, included_sql, f["user"])
+           cols["trajectory"] or null, included_sql, *usage.agy_outcome_sql(f), f["user"], row_out, row_out, row_out)
     )
     rows = ctx.query(sql, dict(usage._window_params(start, end), long_ctx=usage._long_threshold(ctx)), "usage")  # pylint: disable=protected-access
     out = []
@@ -198,11 +200,7 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
         if person is None:
             continue
         pub, model = usage.clean_model(r.get("model"))
-        counts = usage.token_counts(prompt=to_int(r.get("prompt_tokens")), cand=to_int(r.get("candidate_tokens")),
-                                    cached=to_int(r.get("cached_tokens")), total=to_int(r.get("tokens")),
-                                    thoughts=to_int(r.get("thoughts_tokens")), requests=to_int(r.get("requests")),
-                                    long={k: to_int(r.get(k)) for k in usage.LONG_COUNTERS},
-                                    traffic=usage.INCLUDED_QUOTA_TRAFFIC if r.get("included") is True else usage.OVERAGE_TRAFFIC)
+        counts = usage.agy_row_counts(r, included=r.get("included") is True)
         a = _atom(r.get("hour") or r.get("last_ts"), "antigravity", person, "log_identity", counts,
                   project=r.get("project") or src.project, model=model or "unspecified", publisher=pub,
                   location=r.get("location"), client=r.get("client"), client_version=r.get("client_version"),
@@ -212,21 +210,25 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
     return out
 
 
-def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
+def _agy_logging(ctx, ranges: dict, *, ok_out: set | None = None) -> tuple[list[dict], bool]:
     log_id = usage._agy_log_id(ctx)  # pylint: disable=protected-access
     long_ctx = usage._long_threshold(ctx)  # pylint: disable=protected-access
     included_values = usage.agy_included_quota_values(ctx)
     res = ctx.run({p: (lambda pr=p: usage._logging_project(ctx, pr, log_id, ranges[pr][0], ranges[pr][1]))  # pylint: disable=protected-access
                    for p in ranges})
     out, truncated = [], False
+    hub_err = None
     for p in ranges:
         ok, val = res.get(p, (False, None))
         if not ok:
+            ctx.warn_error("api:logging.entries:%s" % p, val, "Antigravity Cloud Logging usage facts")
             if p == ctx.project and isinstance(val, GcpError):
-                raise val
+                hub_err = val
             continue
         entries, trunc = val
         truncated = truncated or trunc
+        if ok_out is not None:
+            ok_out.add(p)
         for e in entries:
             item = usage.parse_agy_entry(e, long_ctx, included_values)
             if not item or item["person"] is None:
@@ -242,6 +244,8 @@ def _agy_logging(ctx, ranges: dict) -> tuple[list[dict], bool]:
                       sessions=[traj] if traj else ())
             if a:
                 out.append(a)
+    if hub_err is not None and ok_out is None:
+        raise hub_err
     return out, truncated
 
 
@@ -254,50 +258,52 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
         parts = usage._sources_of(src)  # pylint: disable=protected-access
         res = ctx.run({s.label: (lambda one=s: _agy_bq_one(ctx, one, start, end)) for s in parts})
         atoms, any_ok = [], False
+        ok_projects: set[str] = set()
         for s in parts:
             ok, val = res.get(s.label, (False, None))
             if ok:
                 any_ok = True
+                ok_projects.add(s.project)
                 atoms.extend(val)
                 ctx.add_source(s.label)
             else:
                 ctx.warn_error(s.label, val, "Antigravity BigQuery usage facts")
         if any_ok:
+            tail_trunc = False
             if mode == "auto" and not skip_log:
-                last: dict[str, dt.datetime] = {}
-                for a in atoms:
-                    if a["project"] and (a["project"] not in last or a["ts"] > last[a["project"]]):
-                        last[a["project"]] = a["ts"]
                 # Cloud Logging for (a) managed projects without a per-project sink table yet (always, full window) and
-                # (b) when fresh, the newest hour of covered projects (hour-floored atoms: drop the BigQuery copy).
-                covered = set(ctx.projects) if ctx.central_audit_project else {s.project for s in parts}
+                # (b) when fresh, the unsettled tail of covered projects (hour-floored atoms: replace only projects
+                # whose Cloud Logging read succeeded; idle covered projects start at the settled cutoff, not `start`).
+                covered = set(ctx.projects) if ctx.central_audit_project else ok_projects
+                cutoff = usage.bq_settle_cutoff(ctx, start, end)
+                settled = cutoff.replace(minute=0, second=0, microsecond=0)
                 tail = {}
                 for p in ctx.projects:
                     if p not in covered:
                         tail[p] = (start, end)
                         continue
-                    if not fresh:
+                    if not fresh or cutoff >= end:
                         continue
-                    lo = max(start, last[p]) if p in last else start
-                    # The BigQuery sink flushes out of order: never trust BigQuery after the settled horizon either
-                    # (same rule as usage.bq_settle_cutoff); atoms are hour-floored, so cut at the horizon's hour.
-                    settled = usage.bq_settle_cutoff(ctx, start, end).replace(minute=0, second=0, microsecond=0)
-                    lo = max(start, min(lo, settled))
+                    lo = max(start, settled)
                     if lo < end:
                         tail[p] = (lo, end)
                 if tail:
+                    tail_ok: set[str] = set()
                     try:
-                        extra, _ = _agy_logging(ctx, tail)
-                        atoms = [a for a in atoms if not (a["project"] in tail and a["ts"] >= tail[a["project"]][0])]
-                        atoms.extend(extra)
-                        ctx.add_source("api:logging.entries")
+                        extra, tail_trunc = _agy_logging(ctx, tail, ok_out=tail_ok)
+                        if tail_ok:
+                            atoms = [a for a in atoms
+                                     if not (a["project"] in tail_ok and a["ts"] >= tail[a["project"]][0])]
+                            atoms.extend(a for a in extra if a["project"] in tail_ok)
+                            ctx.add_source("api:logging.entries")
                     except GcpError as err:
-                        if any(p not in covered for p in tail):
-                            ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage facts")
-            return atoms, False, "logs"
+                        ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage facts")
+            return atoms, tail_trunc, "logs"
         if mode == "bigquery":
             return [], False, "unavailable"
     if mode == "logging" or (mode == "auto" and not skip_log):
+        if mode == "logging":
+            usage.warn_logging_scale(ctx)
         try:
             atoms, truncated = _agy_logging(ctx, {p: (start, end) for p in ctx.projects})
             ctx.add_source("api:logging.entries")
@@ -313,6 +319,8 @@ def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], b
     if not inf_rows:
         if audit_rows:
             for r in audit_rows:
+                if r.get("failed"):
+                    continue
                 person = identity.person_key(r.get("email"))
                 if not person:
                     continue
@@ -329,7 +337,9 @@ def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], b
     agy_rows = [r for r in inf_rows if r.get("agy_origin")]
     own_rows = [r for r in inf_rows if not r.get("agy_origin")]
     for person, kind, row, counts in usage.attribute_vertex(own_rows, audit_rows or [], directory):
-        a = _atom(row.get("minute") or row.get("ts"), "gemini_platform", person, kind, counts,
+        # Bucket by log completion timestamp (same axis BQ and Cloud Logging filter on) so requests that start just
+        # before a UTC boundary and finish after it are never dropped or double-counted across adjacent windows.
+        a = _atom(row.get("log_ts") or row.get("minute") or row.get("ts"), "gemini_platform", person, kind, counts,
                   project=row.get("project") or ctx.project, model=row["model"], publisher=row.get("publisher"),
                   location=row.get("location"), app=row.get("app"), traffic=row.get("traffic"))
         if a:
@@ -337,9 +347,10 @@ def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], b
     # The Gemini Platform copy of an Antigravity request (DEF-01): never audit-correlated to a person; tagged so
     # collect_atoms drops it whenever the Antigravity log (which counts it once, with the person) was read.
     for row in agy_rows:
-        a = _atom(row.get("minute") or row.get("ts"), "gemini_platform", None, "unattributed", row["counts"],
-                  project=row.get("project") or ctx.project, model=row["model"], publisher=row.get("publisher"),
-                  location=row.get("location"), app=row.get("app"), traffic=row.get("traffic"))
+        a = _atom(row.get("log_ts") or row.get("minute") or row.get("ts"), "gemini_platform", None, "unattributed",
+                  row["counts"], project=row.get("project") or ctx.project, model=row["model"],
+                  publisher=row.get("publisher"), location=row.get("location"), app=row.get("app"),
+                  traffic=row.get("traffic"))
         if a:
             a["agy_origin"] = True
             atoms.append(a)
@@ -378,7 +389,7 @@ def _ge_bq_one(ctx, src, is_activity: bool, start, end) -> list[dict]:
         "app, location, COUNT(*) AS requests FROM g WHERE email IS NOT NULL AND %s "
         "GROUP BY hour, email, model, project, agent, app, location"
         % (src.cte("ge_src", start="w_start", end="w_end"), "t.%s" % quote_ident(src.time_column()), user_col,
-           model_col or null, proj_sql, agent_sql, agent_name, app_sql, location, human_sql("email"))
+           model_col or null, proj_sql, agent_sql, agent_name, app_sql, location, usage.subject_sql("email"))
     )
     out = []
     for r in ctx.query(sql, usage._window_params(start, end), "usage"):  # pylint: disable=protected-access
@@ -399,23 +410,40 @@ def gemini_enterprise_atoms(ctx, start, end) -> tuple[list[dict], str]:
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     if mode == "logging":
         return [], "unavailable"
-    chosen, seen = [], set()
-    for one in usage._sources_of(ctx.audit_source(GE_ACTIVITY, optional=True)):  # pylint: disable=protected-access
-        chosen.append((one, True))
-        seen.add(one.project)
-    for one in usage._sources_of(ctx.audit_source(GE_MESSAGE, optional=True)):  # pylint: disable=protected-access
-        if one.project not in seen:
-            chosen.append((one, False))
-            seen.add(one.project)
+    act_sources = usage._sources_of(ctx.audit_source(GE_ACTIVITY, optional=True))  # pylint: disable=protected-access
+    msg_sources = usage._sources_of(ctx.audit_source(GE_MESSAGE, optional=True))  # pylint: disable=protected-access
+    is_central = bool(getattr(ctx, "central_audit_project", None))
+    seen_src = {one.project for one in act_sources} if not is_central else set()
+    chosen = [(one, True) for one in act_sources] + [
+        (one, False) for one in msg_sources if one.project not in seen_src]
     if not chosen:
         return [], "unavailable"
     res = ctx.run({one.label: (lambda s=one, a=act: _ge_bq_one(ctx, s, a, start, end)) for one, act in chosen})
     atoms, any_ok = [], False
-    for one, _ in chosen:
+    act_projects: set[str] = set()
+    for one, is_act in chosen:
+        if not is_act:
+            continue
         ok, val = res.get(one.label, (False, None))
         if ok:
             any_ok = True
+            for a in val:
+                if is_central and a.get("project"):
+                    act_projects.add(a["project"])
             atoms.extend(val)
+            ctx.add_source(one.label)
+        else:
+            ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
+    for one, is_act in chosen:
+        if is_act:
+            continue
+        ok, val = res.get(one.label, (False, None))
+        if ok:
+            any_ok = True
+            if act_projects:
+                atoms.extend(a for a in val if (a.get("project") or one.project) not in act_projects)
+            else:
+                atoms.extend(val)
             ctx.add_source(one.label)
         else:
             ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
@@ -513,8 +541,8 @@ def _revision(payload: dict) -> str:
 
 
 def fact_id(granularity: str, bucket: dt.datetime, dims: dict) -> str:
-    key = "v1|%s|%s|%s" % (granularity, iso(bucket), "|".join("%s=%s" % (d, dims[d] if dims[d] is not None else "")
-                                                             for d in sorted(dims)))
+    key = json.dumps(["v2", granularity, iso(bucket), [[d, dims[d]] for d in sorted(dims)]],
+                     separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
 
 
@@ -547,6 +575,8 @@ def format_fact(f: dict, granularity: str, pricing, *, computed_at: str, include
     ex = f["extra"]
     row["cache_write_5m_tokens"] = int(ex.get("cache_write_5m_tokens") or 0)
     row["cache_write_1h_tokens"] = int(ex.get("cache_write_1h_tokens") or 0)
+    row["failed_requests"] = int(ex.get(pricing_svc.FAILED_REQUESTS) or 0)
+    row["provider_metering"] = pricing_svc.provider_metering({"extra": ex})
     by_mod = {}
     for m in usage.MODALITIES:
         i, o = int(ex.get("%s_input_tokens" % m) or 0), int(ex.get("%s_output_tokens" % m) or 0)
@@ -623,6 +653,8 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
         ran.append(True)
         sub = ctx.child()
         got = collect_atoms(sub, start, end, surfaces=surfaces, fresh=fresh)
+        got["degraded"] = sorted(sub.degraded)
+        got["ok"] = any(v != "unavailable" for v in (got.get("token_sources") or {}).values())
         return got, set(sub.sources), list(sub.warnings), iso(dt.datetime.now(UTC))
 
     ckey = ("usage_facts_atoms", ctx.version, tuple(ctx.projects), iso(start), iso(end),
@@ -630,15 +662,18 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
     cache = getattr(ctx.app, "cache", None)
     ttl = usage._usage_cache_ttl(ctx)  # pylint: disable=protected-access
     if cache is not None and ttl > 0 and not fresh:
-        (got, sources, warnings, computed_at), _ = cache.get_or_compute(ckey, ttl, compute)
+        (got, sources, warnings, computed_at), _ = cache.get_or_compute(
+            ckey, ttl, compute, cacheable=lambda item: bool(item[0].get("ok")))
     else:
         got, sources, warnings, computed_at = compute()
-        if cache is not None and ttl > 0:
+        if cache is not None and ttl > 0 and got.get("ok"):
             cache.set(ckey, (got, sources, warnings, computed_at), ttl)
     for s in sources:
         ctx.add_source(s)
     for w in warnings:
         ctx.warn(w["source"], w["code"], w["message"])
+    if hasattr(ctx, "degraded"):
+        ctx.degraded |= set(got.get("degraded") or ())
 
     atoms = [a for a in got["atoms"] if start <= a["ts"] < end]
     if filters.get("email"):
@@ -677,6 +712,8 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
                         exclude_included_quota=bool(pricing.exclude_included_quota),
                     )},
         "telemetry": {"attribution": attribution, "token_sources": got["token_sources"],
+                      "telemetry_ok": bool(got.get("ok", True)),
+                      "degraded_sources": list(got.get("degraded") or ()),
                       "truncated": bool(got["truncated"]), "cache_hit": not ran,
                       "excluded_duplicate_requests": {
                           "antigravity_origin": int(got.get("excluded_agy_origin_requests") or 0)}},
@@ -748,7 +785,9 @@ def list_exports(ctx) -> dict:
         raise ApiError("bad_request", "Parameter 'before' must be after 'after'.")
     if (before - after).days > 400:
         raise ApiError("bad_request", "The export listing window is limited to 400 days.")
-    days = [after + dt.timedelta(days=i) for i in range((before - after).days) if after + dt.timedelta(days=i) <= now.date()]
+    oldest = now.date() - dt.timedelta(days=EXPORT_MAX_AGE_DAYS)
+    days = [after + dt.timedelta(days=i) for i in range((before - after).days)
+            if oldest <= after + dt.timedelta(days=i) <= now.date()]
     page = paginate_list([_export_entry(d, now) for d in days], ctx.params, default_limit=100, max_limit=400)
     page["range"] = {"after": after.isoformat(), "before": before.isoformat(), "timezone": "UTC"}
     return page
@@ -768,10 +807,25 @@ def download_export(ctx):
     res = compute_facts(ctx, start, start + dt.timedelta(days=1), "hour", EXPORT_GROUP_BY,
                         fresh=_bool(ctx.params.get("fresh"), False), include_billing=True)
     entry = _export_entry(day, now)
+    tel = res.get("telemetry") or {}
+    healthy = bool(tel.get("telemetry_ok", True)) and not tel.get("degraded_sources") and not tel.get("truncated")
+    status = entry["status"] if healthy else "partial"
     lines = [json.dumps(r, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for r in res["rows"]]
     body = ("\n".join(lines) + "\n") if lines else ""
     revision = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-    headers = [("X-Usage-Export-Id", entry["id"]), ("X-Usage-Export-Status", entry["status"]),
+    headers = [("X-Usage-Export-Id", entry["id"]), ("X-Usage-Export-Status", status),
                ("X-Usage-Export-Revision", revision), ("X-Data-Refreshed-At", res["data_refreshed_at"] or ""),
                ("Content-Disposition", 'attachment; filename="%s.jsonl"' % entry["id"])]
+    if not healthy:
+        reasons = []
+        if not tel.get("telemetry_ok", True):
+            reasons.append("telemetry_unavailable")
+        if tel.get("degraded_sources"):
+            reasons.append("degraded_sources")
+        if tel.get("truncated"):
+            reasons.append("truncated")
+        headers.append(("X-Usage-Export-Warning", ",".join(reasons)))
+        ctx.warn("usage_facts", "export_partial",
+                 "Export %s marked partial because usage telemetry was incomplete (%s)."
+                 % (entry["id"], ", ".join(reasons)))
     return RawResponse(body, "application/x-ndjson; charset=utf-8", headers)

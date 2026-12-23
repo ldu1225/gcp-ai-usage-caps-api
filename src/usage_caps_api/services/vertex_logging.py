@@ -18,7 +18,7 @@ import urllib.parse
 
 from .. import config
 from ..gcp import GcpError
-from ..httpkit import ApiError, now_iso
+from ..httpkit import ApiError, now_iso, parse_bool_param
 from . import audit
 
 LOG = logging.getLogger("usage_caps_api.vertex_logging")
@@ -28,7 +28,8 @@ V1BETA1 = "https://aiplatform.googleapis.com/v1beta1"
 
 def _endpoint(ctx) -> str:
     raw = str(((ctx.config.get("caps") or {}).get("vertex_logging_endpoint")) or V1BETA1).rstrip("/")
-    return raw if config.valid_vertex_logging_endpoint(raw) else V1BETA1
+    env = getattr(getattr(ctx, "app", None), "environ", None)
+    return raw if config.valid_vertex_logging_endpoint(raw, env) else V1BETA1
 
 
 def _state_of(payload) -> str | None:
@@ -107,7 +108,7 @@ def get_handler(ctx) -> dict:
     project = (ctx.path_params.get("project_id") or "").strip().lower()
     if project not in ctx.all_projects:
         raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project)
-    fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
+    fresh = parse_bool_param(ctx.params, "fresh")
     return dict({"object": "vertex_inference_logging"}, **status(ctx, project, fresh=fresh))
 
 

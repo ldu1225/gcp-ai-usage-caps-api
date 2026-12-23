@@ -237,7 +237,7 @@ scripts/install.sh --project HUB_PROJECT --managed-projects PROJECT_B \
 | `--service-name NAME` | Cloud Run 서비스 이름 (기본 `gcp-ai-usage-caps-api`) |
 | `--dataset NAME` | 감사 데이터세트 ID (기본 `ge_analytics`) |
 | `--dataset-location LOC` | BigQuery 위치 (기본 `--region`) |
-| `--timezone TZ` | 사용량 날짜 경계 IANA 시간대(기본 UTC, 예: `Asia/Seoul`). 다시 실행할 때 생략하면 현재 값 유지 |
+| `--timezone TZ` | 사용량 날짜 경계 IANA 시간대(기본: `--region` 기반 자동 추론, 미매핑 시 `UTC`, 예: `asia-northeast3` → `Asia/Seoul`). 다시 실행할 때 생략하면 현재 값 유지 |
 | `--central-dataset` | (기본) 허브에 데이터세트 1개 |
 | `--audit-project P` | 중앙 데이터세트 프로젝트 |
 | `--per-project-datasets` | 레거시: 프로젝트마다 데이터세트 |
@@ -295,15 +295,16 @@ scripts/deploy.sh  --project hub-prj --managed-projects team-a,team-b --grant-or
 ```
 
 - 두 스크립트 모두 멱등입니다(describe → create|update). 같은 인자로 다시 실행해도 안전합니다.
-- 부트스트랩 관리자 키(`gcpai_<12 hex>_<secret>`)는 시크릿이 처음 만들어질 때 **한 번만** 출력됩니다.
+- 부트스트랩 관리자 키(`gcpai_<12 hex>_<secret>`)는 시크릿이 처음 만들어질 때 Secret Manager에만 저장되며 터미널에는 출력되지 않습니다. 배포 완료 후 출력되는 `gcloud secrets versions access latest --secret=<service>-bootstrap-key --project=<hub>` 명령으로 조회하세요.
 - 배포 결과: `API URL https://<service>-<허브 번호>.<region>.run.app`, `/v1/openapi.yaml`, `GET /v1/admin/readiness`.
 
 > [!IMPORTANT]
 > `deploy.sh`는 Cloud Run 서비스·Enforcer Job의 환경변수 `SCAN_PROJECTS`를 **이번 실행의 `--managed-projects`
 > 목록(+ 스코프 탐색 결과)으로 교체**합니다. 더 짧은 목록으로 재실행하면 빠진 프로젝트는 **조용히 관리 대상에서
 > 제외**됩니다(사용량 집계·집행·모델/쿼터 API 대상에서 빠짐. 이미 만든 싱크와 IAM 바인딩은 남음). 재실행할 때는
-> 항상 **전체 목록**을 전달하세요. 또한 `deploy.sh`는 `ENFORCEMENT_BACKEND=iam_deny`로 배포합니다. 조직이 없거나
-> Deny Admin을 받을 수 없으면 배포 후 `PUT /v1/caps/policy {"enforcement_backend":"notify_only"}`로 전환하세요.
+> 항상 **전체 목록**을 전달하세요. 또한 `deploy.sh`는 `--enforcement-backend`를 지정하지 않으면 기본 `iam_deny`로 배포하되,
+> 조직이 없는 단독 프로젝트에서는 `notify_only`로 자동 전환됩니다. 조직이 있지만 Deny Admin을 받을 수 없으면
+> `--enforcement-backend notify_only`를 지정하거나 배포 후 `PUT /v1/caps/policy {"enforcement_backend":"notify_only"}`로 전환하세요.
 
 ## 8. 설치 경로 C — Terraform
 

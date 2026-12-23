@@ -14,7 +14,6 @@ import re
 import logging
 import statistics
 import urllib.parse
-import urllib.request
 
 from .. import config
 from ..gcp import GcpError
@@ -89,8 +88,9 @@ def _service_skus(ctx, service_id: str, currency: str = "USD"):
             break
 
 
-def catalog_entries(skus, service: str | None = None, excluded=()):
+def catalog_entries(skus, service: str | None = None, excluded=(), *, currency: str = "USD"):
     """Yields (key, direction, tier, threshold, rank, price_per_token, fx_rate, effective_time, sku_name)."""
+    is_usd = str(currency or "USD").upper() == "USD"
     for sku in skus or []:
         info = ((sku.get("pricingInfo") or [None])[0]) or {}
         pexpr = info.get("pricingExpression") or {}
@@ -107,10 +107,14 @@ def catalog_entries(skus, service: str | None = None, excluded=()):
             yield None, None, None, None, None, None, rate, eff, None
             continue
         price = pricing.first_positive_money(tiers) / float(pexpr.get("baseUnitConversionFactor") or 1)
-        usd_per_token = price / float(rate if rate and rate > 0 else 1.0)
-        if usd_per_token <= 0 or usd_per_token > pricing.MAX_USD_PER_SINGLE_TOKEN:
+        if price <= 0:
             yield None, None, None, None, None, None, rate, eff, None
             continue
+        if is_usd or (rate and rate > 0):
+            usd_per_token = price / float(rate if (rate and rate > 0) else 1.0)
+            if usd_per_token <= 0 or usd_per_token > pricing.MAX_USD_PER_SINGLE_TOKEN:
+                yield None, None, None, None, None, None, rate, eff, None
+                continue
         key, direction, prod, tier, threshold = hit
         # Prefer GA SKUs over older preview SKUs of the same model key (e.g. "2.5 Flash GA Text Input" $0.30 vs the
         # retired preview "2.5 Flash Text Input" $0.15), then global over regional.
@@ -118,16 +122,15 @@ def catalog_entries(skus, service: str | None = None, excluded=()):
         yield key, direction, tier, threshold, rank, price, rate, eff, sku.get("name") or sku.get("skuId")
 
 
-def _collapse(candidates: dict, scale: float = 1e6, fx_rate: float = 1.0) -> dict:
+def _collapse(candidates: dict, scale: float = 1e6, fx_rate: float | None = 1.0) -> dict:
     """{(key, tier, direction): [(rank, price, threshold, sku)]} -> {key: {input,..., tiers: {...}, skus: {...}}}."""
     out: dict = {}
-    fx = float(fx_rate) if fx_rate and fx_rate > 0 else 1.0
-    max_per_m = MAX_TOKEN_USD_PER_MILLION * (scale / 1e6) * fx
+    max_per_m = (MAX_TOKEN_USD_PER_MILLION * (scale / 1e6) * float(fx_rate)) if (fx_rate and fx_rate > 0) else None
     for (key, tier, direction), items in candidates.items():
         best = min(r for r, _, _, _ in items)
         chosen = [it for it in items if it[0] == best]
         per_m = round(statistics.median(sorted(p for _, p, _, _ in chosen)) * scale, 6)
-        if not 0 < per_m <= max_per_m:
+        if per_m <= 0 or (max_per_m is not None and per_m > max_per_m):
             continue
         entry = out.setdefault(key, {"source": "cloud_billing_catalog"})
         sku = next((s for _, _, _, s in chosen if s), None)
@@ -153,7 +156,7 @@ def _scan(ctx, services, currency: str, failures: list | None = None):
     for svc in services:
         try:
             for key, direction, tier, threshold, rank, price, rate, eff, sku in catalog_entries(
-                    _service_skus(ctx, svc["id"], currency), svc["name"], excluded):
+                    _service_skus(ctx, svc["id"], currency), svc["name"], excluded, currency=currency):
                 if usd_rate is None and rate and rate > 0:
                     usd_rate, effective = rate, eff
                 if key and price and price > 0:
@@ -169,7 +172,9 @@ def live_catalog_prices(ctx, currency: str = "USD"):
     learn_families(ctx)
     services = select_model_services(list_catalog_services(ctx), ctx.config)
     candidates, usd_rate, effective = _scan(ctx, services, currency)
-    fx_rate = usd_rate if (str(currency or "USD").upper() != "USD" and usd_rate and usd_rate > 0) else 1.0
+    is_usd = str(currency or "USD").upper() == "USD"
+    # Never default missing non-USD FX rate to 1.0 (which would drop SKUs > 500 KRW/JPY).
+    fx_rate = 1.0 if is_usd else (usd_rate if (usd_rate and usd_rate > 0) else None)
     return _collapse(candidates, fx_rate=fx_rate), usd_rate, effective
 
 
@@ -199,6 +204,14 @@ def fx_rate_problem(rate, previous: dict | None, now=None) -> str | None:
     return None
 
 
+def _fetch_pinned_https(url: str, *, timeout: int = 10, max_bytes: int = 512 * 1024) -> bytes:
+    """DNS-pinned HTTPS GET with redirects disabled (eliminates DNS-rebinding TOCTOU)."""
+    from . import webhooks as _wh
+    headers = {"User-Agent": "GcpAiUsageCapsApi/1.2"}
+    with _wh.open_pinned_https(url, headers=headers, timeout=timeout) as resp:
+        return resp.read(max_bytes)
+
+
 def sync_pricing(ctx) -> dict:
     """POST /v1/internal/pricing/sync: refreshes official Cloud Billing Catalog SKU prices & FX in `pricing`."""
     from . import caps as caps_svc
@@ -212,10 +225,11 @@ def sync_pricing(ctx) -> dict:
     failures: list = []
     candidates, _rate, _eff = _scan(ctx, services, "USD", failures)
     models_out = _collapse(candidates)
+    all_failed = bool(services) and len(failures) == len(services)
+    prev_doc, _ = ctx.store.load("pricing", fresh=True)
     if failures or not models_out:
         # Never let a partial / failed scan wipe good prices: keep previously synced entries that were not refreshed.
-        prev, _ = ctx.store.load("pricing", fresh=True)
-        for key, entry in (prev.get("models") or {}).items():
+        for key, entry in (prev_doc.get("models") or {}).items():
             models_out.setdefault(key, entry)
 
     # Fetch FX for configured, active-policy, and project-cap non-USD currencies
@@ -228,13 +242,14 @@ def sync_pricing(ctx) -> dict:
         if c and c != "USD" and c not in currencies:
             currencies.append(c)
     rates: dict = {}
-    prev_fx, _ = ctx.store.load("pricing", fresh=True)
-    prev_rates = ((prev_fx.get("fx") or {}).get("rates") or {}) if isinstance(prev_fx.get("fx"), dict) else {}
+    prev_fx_block = prev_doc.get("fx") if isinstance(prev_doc.get("fx"), dict) else {}
+    prev_rates = (prev_fx_block.get("rates") or {}) if isinstance(prev_fx_block.get("rates"), dict) else {}
     fx_rejected: list = []
+    fx_refreshed = False
     for cur in currencies:
-        if services:
+        for svc in services:
             try:
-                data = ctx.rest("GET", "%s/services/%s/skus" % (pricing.CATALOG_V1, services[0]["id"]),
+                data = ctx.rest("GET", "%s/services/%s/skus" % (pricing.CATALOG_V1, svc["id"]),
                                 params={"currencyCode": cur, "pageSize": 5}, timeout=30)
                 for sku in (data or {}).get("skus") or []:
                     info = ((sku.get("pricingInfo") or [None])[0]) or {}
@@ -242,18 +257,17 @@ def sync_pricing(ctx) -> dict:
                     if r and r > 0:
                         rates[cur] = {"rate": round(r, 6), "source": "cloud_billing_catalog",
                                       "as_of": info.get("effectiveTime") or now}
+                        fx_refreshed = True
                         break
             except GcpError:
-                pass
+                continue
+            if cur in rates:
+                break
         if cur not in rates:
-            from . import webhooks as _wh
             for url in (ctx.config.get("pricing") or {}).get("fx_sources") or []:
-                if not config.valid_https_url(url, check_dns=True):
-                    continue
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "GcpAiUsageCapsApi/1.2"})
-                    with _wh._NO_REDIRECT_OPENER.open(req, timeout=10) as resp:  # pylint: disable=protected-access
-                        payload = json.loads(resp.read(512 * 1024).decode("utf-8"))
+                    raw_bytes = _fetch_pinned_https(url, timeout=10, max_bytes=512 * 1024)
+                    payload = json.loads(raw_bytes.decode("utf-8"))
                     r = to_float((payload.get("rates") or {}).get(cur))
                     if r and r > 0:
                         problem = fx_rate_problem(r, prev_rates.get(cur), now)
@@ -265,19 +279,26 @@ def sync_pricing(ctx) -> dict:
                             fx_rejected.append({"currency": cur, "source_host": host, "reason": problem})
                             continue
                         rates[cur] = {"rate": round(r, 6), "source": url, "as_of": now}
+                        fx_refreshed = True
                         break
                 except Exception:
                     continue
-            if cur not in rates and any(f["currency"] == cur for f in fx_rejected) and \
-                    isinstance(prev_rates.get(cur), dict):
+            # Preserve prior FX rate on rejection OR transient outage (never wipe a known FX rate).
+            if cur not in rates and isinstance(prev_rates.get(cur), dict):
                 rates[cur] = dict(prev_rates[cur])       # previous value, with its own source and as_of
 
+    effective_synced_at = prev_doc.get("synced_at") if all_failed else now
+
     def save(doc):
-        doc["synced_at"] = now
-        doc["synced_by"] = ctx.caller.id
-        doc["catalog_services"] = services
+        if not all_failed:
+            doc["synced_at"] = now
+            doc["synced_by"] = ctx.caller.id
+            doc["catalog_services"] = services
+        elif "synced_at" not in doc and prev_doc.get("synced_at"):
+            doc["synced_at"] = prev_doc.get("synced_at")
         doc["models"] = models_out
-        doc["fx"] = {"base": "USD", "rates": rates, "updated_at": now}
+        doc["fx"] = {"base": "USD", "rates": rates,
+                     "updated_at": now if fx_refreshed else (prev_fx_block.get("updated_at") or now)}
         doc["method"] = "official_cloud_billing_catalog_skus"
         return doc
 
@@ -285,7 +306,7 @@ def sync_pricing(ctx) -> dict:
     if getattr(ctx.app, "cache", None) is not None:
         ctx.app.cache.clear("token_prices")
     out = {
-        "synced_at": now,
+        "synced_at": effective_synced_at,
         "services_scanned": len(services),
         "services_failed": len(failures),
         "models_synced": len(models_out),
@@ -378,7 +399,10 @@ def get_pricing(ctx) -> dict:
     by_key = _catalog_model_ids_by_key(ctx)
     rows = []
     table = pr.table
+    override_keys = {p for p, _, _ in pr.models} | {mc.normalize_model_id(p) for p, _, _ in pr.models}
     for key, entry in sorted(((table.prices if table else {}) or {}).items()):
+        if entry.get("source") == "override" or key in override_keys:
+            continue
         mids = by_key.get(key) or []
         if not _matches_model_query(want, want_norm, key, mids):
             continue
@@ -394,10 +418,15 @@ def get_pricing(ctx) -> dict:
         if not _matches_model_query(want, want_norm, prefix, mids):
             continue
         pcached = next((c for p, c in pr.cached_models if p == prefix), None)
-        rows.append(_pricing_row(
+        det = pr.override_detail_for_prefix(prefix)
+        row = _pricing_row(
             prefix, source="override", model_ids=mids,
-            pin=pin, pout=pout, pcached=pcached, pcache_write=None,
+            pin=pin, pout=pout, pcached=pcached, pcache_write=det.get("cache_write"),
             tiers={}, skus={},
-        ))
+        )
+        for d in pricing.MODALITY_DIRECTIONS + ("cache_write_5m", "cache_write_1h"):
+            if d in det:
+                row[d] = det[d]
+        rows.append(row)
     return {"object": "pricing_table", "currency": pr.currency, "unit": "per_1m_tokens",
             "pricing_source": pricing.source_summary(pr), "fx": table.fx if table else None, "data": rows}

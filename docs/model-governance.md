@@ -105,9 +105,9 @@ curl -s -X DELETE "$BASE/v1/model-access/projects/team-a-prod" -H "Authorization
 
 모드: `allow_list` · `deny_list` · `unrestricted`(allowAll) · `deny_all`(denyAll, `force` 필요) · `inherit`(정책 삭제).
 
-안전장치: `dryRun` · 영향 미리보기 · **잠금 방지**(빈 allow_list/deny_all은 `force:true` 필요) · `If-Match` etag 동시성 · 값 500개 한도 검사 · 상위(폴더/조직) 정책이 막고 있으면 409로 위치 안내 · 모든 변경은 `operation` 반환 + 감사 로그 + `model.access_changed` 웹훅.
+안전장치: `dryRun` · 영향 미리보기(Vertex AI `gemini_platform` 사용량만 집계, 폴더·조직 계층을 조회할 수 없을 때는 전체 관리 프로젝트 기준으로 추정 표시) · **잠금 방지**(빈 allow_list/deny_all은 `force:true` 필요) · `If-Match` etag 동시성 · 값 500개 한도 검사 · CEL `condition`이 있는 규칙은 무조건 규칙과 분리해 표시 · 상위(폴더/조직) 정책이 막고 있으면 409로 위치 안내 · 모든 변경은 `operation` 반환 + 감사 로그 + `model.access_changed` 웹훅.
 
-**패턴 재확장(Reconcile)**: Org Policy는 와일드카드를 지원하지 않으므로 고객 의도(예: `google/*`, `<family>-*`)를 저장해 두고, 새 모델이 실시간 카탈로그(Model Garden 또는 로그 관측)에 나타나면 **매시간 자동 재확장**합니다(`POST /v1/model-access/reconcile`, 응답의 `drift`). Model Garden에서 제외(`delisted_at`)된 모델과 publisher를 모르는 모델은 패턴 확장에서 빠집니다.
+**패턴 재확장(Reconcile)**: Org Policy는 와일드카드를 지원하지 않으므로 고객 의도(예: `google/*`, `<family>-*`)를 저장해 두고, 새 모델이 실시간 카탈로그(Model Garden 또는 로그 관측)에 나타나면 **매시간 자동 재확장**합니다(`POST /v1/model-access/reconcile`, 응답의 `drift`). 재확장은 `models.allow_org_policy_writes`, `models.policy_scopes`, 현재 관리 대상 스코프를 검사해 허용되지 않았거나 제거된 스코프를 건너뛰며(`skipped`), 와일드카드 `allow_list`가 0개 모델로 확장될 때는 기존 정책을 유지하고 오류(`lockout_prevented`)를 기록합니다. Model Garden에서 제외(`delisted_at`)된 모델과 publisher를 모르는 모델은 패턴 확장에서 빠집니다.
 
 > **집행 범위와 전파 시간 (2026-11 실환경 관측)**
 > 이 API는 Org Policy를 즉시 기록하지만, 실제 거부는 Google 쪽에서 엔드포인트별로 반영됩니다.
@@ -163,7 +163,9 @@ curl -s -X POST "$BASE/v1/model-rules/evaluate" -H "Authorization: Bearer $KEY" 
 | `model_not_allowed` / `model_denied` | 실시간(Antigravity, 헤더 라벨이 있는 Gemini Platform) + 5분(모든 서비스) | 60분 (또는 `block_minutes`) |
 | `limit_exceeded` rpm / tpm | 실시간 | 15분 (또는 `block_minutes`) |
 | `limit_exceeded` daily_* | 5분 | 다음 날 0시 (워크스페이스 TZ) |
-| `limit_exceeded` monthly_* | 5분 | 캡 기간 리셋 시각 |
+| `limit_exceeded` monthly_* | 5분 | 해당 월(정책 `reset_timezone` 기준 달력 월) 리셋 시각 |
+
+`surfaces` 필터는 허용/차단 목록뿐 아니라 `limits`(`rpm`, `tpm`, `daily_*`, `monthly_*`)에도 동일하게 적용됩니다. `on_violation: block_service` 규칙을 새로 만들거나 기존 `block_service` 규칙을 더 엄격하게 넓히는 변경(거부 모델 추가, 허용 모델 제거, 한도 추가/하향, 대상 서비스/차단 시간 확대 등)은 해당 엔드포인트 scope 외에 `users:write`가 함께 필요합니다.
 
 **멀티 프로젝트**: 위반 차단은 기본적으로 **위반 요청이 실행된 프로젝트에서만** 적용됩니다(`models.violation_block_scope: project`, 환경변수 `MODEL_VIOLATION_BLOCK_SCOPE`). `all`이면 모든 관리 프로젝트에서 차단합니다. 기본 동작은 **알림 전용**(`user.model_violation`)이며, `MODEL_VIOLATION_ACTION=block_service`로 켠 경우에만 차단 + 알림(`user.model_violation` + `user.blocked{projects}`)입니다.
 
@@ -231,14 +233,14 @@ stateDiagram-v2
     [*] --> applied: decrease 적용
     pending --> approved: granted >= requested
     pending --> partially_approved: previous < granted < requested
-    pending --> denied: Google 거절 (stateDetail)
+    pending --> denied: Google 거절 (reconciling=false, granted <= previous)
     pending --> cancelled: POST .../cancel
     partially_approved --> approved
     approved --> [*]
     denied --> [*]
 ```
 
-상태 변경 시 `quota_request.updated` 웹훅, 헤드룸이 `quotas.headroom_warn_pct`(기본 80%) 이상이면 `rate_limit.threshold_reached` 웹훅(한도별 1일 1회).
+상태 변경 시 `quota_request.updated` 웹훅, 사용률(`utilization_pct`, 피크가 한도를 넘으면 100% 초과 가능하며 `headroom_pct`는 최소 0%)이 `quotas.headroom_warn_pct`(기본 80%) 이상이면 `rate_limit.threshold_reached` 웹훅(한도별 1일 1회).
 
 ## 6. Scope
 

@@ -10,7 +10,7 @@ wildcards (`google/*`, `anthropic/*`), family patterns (`<family>-*`) or IDs tak
     used = c.list_models(used="true")                     # models actually observed in logs
     model_id = used[0]["id"]                              # always take IDs from the catalog
     c.set_model_access("projects", "team-a-prod", mode="allow_list", models=["google/*"], dry_run=True)
-    c.set_default_model_rule(mode="allow_list", models=["google/*"])          # block-first by default
+    c.set_default_model_rule(mode="allow_list", models=["google/*"])          # notify by default
     c.request_quota(project_id="team-a-prod", quota_id="GenerateContentRequestsPerMinutePerProjectPerBaseModel",
                     model=model_id, location="us-central1", requested_value=5000,
                     justification="Company-wide coding assistant rollout", contact_email="cloud@company.com")
@@ -20,12 +20,14 @@ wildcards (`google/*`, `anthropic/*`), family patterns (`<family>-*`) or IDs tak
     c.block_user("alice@company.com", services=["gemini_platform"], projects=["team-b-prod"])   # project-scoped
     c.enable_vertex_logging("team-a-prod", dry_run=True)  # Vertex AI token source (inference_request log)
 
-Errors raise CapsApiError(status, type, code, message) mirroring the common AI admin API error envelope.
+Errors raise CapsApiError(status, type, code, message, details=None) mirroring the common AI admin API error envelope.
 429 responses are retried with the `Retry-After` header (bounded).
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import email.utils
 import json
 import time
 import urllib.error
@@ -35,17 +37,32 @@ import uuid
 
 
 class CapsApiError(Exception):
-    def __init__(self, status: int, err_type: str, code: str, message: str):
+    def __init__(self, status: int, err_type: str, code: str, message: str, details: dict | None = None):
         super().__init__("%s %s: %s" % (status, code, message))
-        self.status, self.type, self.code, self.message = status, err_type, code, message
+        self.status, self.type, self.code, self.message, self.details = status, err_type, code, message, details
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses 3xx redirects so the Bearer API key is never forwarded to an unexpected host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise CapsApiError(code, "api_error", "redirect_blocked",
+                           "HTTP redirect blocked (HTTP %s); verify base_url." % code)
 
 
 class CapsClient:
-    def __init__(self, base_url: str, api_key: str, *, timeout: int = 60, max_retries: int = 3):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_url: str, api_key: str, *, timeout: int = 60, max_retries: int = 3,
+                 allow_insecure_http: bool = False):
+        parsed = urllib.parse.urlsplit(str(base_url or "").strip())
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError("base_url must be a valid https:// URL")
+        if parsed.scheme != "https" and not allow_insecure_http:
+            raise ValueError("base_url must use https:// (pass allow_insecure_http=True only for local loopback tests)")
+        self.base_url = str(base_url).strip().rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.max_retries = max_retries
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     # -- transport ------------------------------------------------------------
     def request(self, method: str, path: str, *, params: dict | None = None, body: dict | None = None,
@@ -63,7 +80,7 @@ class CapsClient:
         for attempt in range(self.max_retries + 1):
             req = urllib.request.Request(self.base_url + path + query, data=data, headers=hdrs, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8")
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as err:
@@ -76,7 +93,7 @@ class CapsClient:
                 except ValueError:
                     e = {}
                 raise CapsApiError(err.code, e.get("type", "api_error"), e.get("code", "http_%d" % err.code),
-                                   e.get("message", raw[:300]))
+                                   e.get("message", raw[:300]), details=e.get("details"))
         raise CapsApiError(429, "rate_limit_error", "rate_limited", "retries exhausted")
 
     def paginate(self, path: str, **params):
@@ -91,11 +108,19 @@ class CapsClient:
     @staticmethod
     def _retry_delay(retry_after, attempt: int) -> float:
         """Seconds to wait before a retry. `Retry-After` may be absent, fractional or an HTTP date (RFC 9110)."""
-        try:
-            delay = float(retry_after)
-        except (TypeError, ValueError):
-            delay = float(2 ** attempt)
-        if delay != delay or delay < 0:  # NaN / negative
+        delay = None
+        if retry_after is not None:
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                try:
+                    when = email.utils.parsedate_to_datetime(str(retry_after).strip())
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=dt.timezone.utc)
+                    delay = (when - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    delay = None
+        if delay is None or delay != delay or delay < 0:  # absent / unparseable / NaN / past / negative
             delay = float(2 ** attempt)
         return min(30.0, delay)
 

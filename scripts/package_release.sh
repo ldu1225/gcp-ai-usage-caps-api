@@ -17,7 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${ROOT}/dist"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out) [[ $# -ge 2 ]] || { echo "error: --out needs a directory" >&2; exit 2; }; OUT="$2"; shift 2 ;;
+    --out) [[ $# -ge 2 && -n "${2:-}" ]] || { echo "error: --out needs a directory" >&2; exit 2; }; OUT="$2"; shift 2 ;;
     -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -34,6 +34,7 @@ VERSION="$(sed -n 's/^__version__ = "\([0-9A-Za-z.+-]*\)"$/\1/p' "${ROOT}/src/us
 [[ -n "$VERSION" ]] || { echo "error: cannot read the version from src/usage_caps_api/__init__.py" >&2; exit 1; }
 NAME="gcp-ai-usage-caps-api-${VERSION}"
 mkdir -p "$OUT"
+OUT="$(CDPATH="" cd "$OUT" && pwd)"
 git -C "$ROOT" archive --format=tar.gz --prefix="${NAME}/" -o "${OUT}/${NAME}.tar.gz" HEAD
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$OUT" && sha256sum "${NAME}.tar.gz" >SHA256SUMS)

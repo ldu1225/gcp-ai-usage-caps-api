@@ -146,15 +146,16 @@ scripts/preflight.sh --project hub-prj --categories orgpolicy,vpcsc,iam
 | `--lang ko\|en` | 텍스트/Markdown 언어 (기본 `ko`) |
 | `--strict` / `--no-strict` | 경고 시 종료 코드 1 여부 (기본값은 `readiness.strict`, 기본 `true`) |
 | `--install-mode` | 자동 조치 가능한(`auto_fixable`) 실패는 차단으로 세지 않음 |
-| `--client auto\|adc\|token` | 자격 증명 방식: `adc`(google-auth ADC), `token`(정적 토큰), `auto`(ADC 시도 후 토큰) |
+| `--client auto\|adc\|token` | 자격 증명 방식: `token`(정적 토큰/gcloud), `adc`(google-auth ADC), `auto`(gcloud/정적 토큰 시도 후 ADC 폴백) |
 | `--output FILE` | 보고서를 파일로 저장 |
 | `--env-file FILE` | `PREFLIGHT_*` 셸 변수도 파일로 저장 (권한 0600) |
 | `--no-script` | 텍스트 출력에서 조치 스크립트 생략 |
 | `--verbose` | `pass` 항목의 상세도 출력 |
 
-**자격 증명**: google-auth/requests가 설치되어 있고 ADC가 동작하면 ADC, 아니면 `StaticTokenGcp`
+**자격 증명**: 기본 `--client auto`는 설치 스크립트와 같은 주체를 점검하도록 먼저 `StaticTokenGcp`
 (`src/usage_caps_api/tokengcp.py`)가 `GCP_ACCESS_TOKEN` → `CLOUDSDK_AUTH_ACCESS_TOKEN` →
 `gcloud auth print-access-token` 순으로 토큰을 얻습니다(약 45분마다 또는 401 시 재발급, 토큰은 로그에 남기지 않음).
+토큰을 얻을 수 없고 google-auth/requests가 설치되어 있을 때만 ADC로 폴백합니다(`--client adc`로 강제 가능).
 
 #### 출력 형식
 

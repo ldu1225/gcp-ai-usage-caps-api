@@ -136,16 +136,33 @@ def _upstream(err: GcpError, scope: str) -> ApiError:
 
 
 def parse_policy(policy: dict | None) -> dict:
-    """Normalizes an Org Policy v2 resource into {mode, allowed_values, denied_values, inherit_from_parent, etag}."""
+    """Normalizes an Org Policy v2 resource into {mode, allowed_values, denied_values, inherit_from_parent, etag, ...}.
+
+    Rules carrying a CEL `condition` are kept separate in `conditional_rules` so they are neither treated as
+    unconditional allow/deny rules nor silently dropped.
+    """
     if not policy:
         return {"mode": "inherit", "allowed_values": [], "denied_values": [], "inherit_from_parent": True,
-                "etag": None, "update_time": None, "exists": False}
+                "etag": None, "update_time": None, "exists": False,
+                "conditional_rules": [], "has_conditional_rules": False}
     spec = policy.get("spec") if isinstance(policy.get("spec"), dict) else {}
     rules = spec.get("rules") if isinstance(spec.get("rules"), list) else []
     allowed, denied = [], []
+    conditional_rules = []
     allow_all = deny_all = False
     for rule in rules:
         if not isinstance(rule, dict):
+            continue
+        cond = rule.get("condition")
+        if cond:
+            vals = rule.get("values") if isinstance(rule.get("values"), dict) else {}
+            conditional_rules.append({
+                "condition": dict(cond) if isinstance(cond, dict) else cond,
+                "allow_all": bool(rule.get("allowAll")),
+                "deny_all": bool(rule.get("denyAll")),
+                "allowed_values": [str(v) for v in vals.get("allowedValues") or []],
+                "denied_values": [str(v) for v in vals.get("deniedValues") or []],
+            })
             continue
         if rule.get("allowAll"):
             allow_all = True
@@ -166,6 +183,8 @@ def parse_policy(policy: dict | None) -> dict:
         mode = "deny_list"
     elif allow_all:
         mode = "unrestricted"
+    elif conditional_rules:
+        mode = "conditional"
     else:
         mode = "inherit" if not rules else "unrestricted"
     return {
@@ -176,6 +195,8 @@ def parse_policy(policy: dict | None) -> dict:
         "etag": spec.get("etag") or policy.get("etag"),
         "update_time": spec.get("updateTime"),
         "exists": True,
+        "conditional_rules": conditional_rules,
+        "has_conditional_rules": bool(conditional_rules),
     }
 
 
@@ -198,8 +219,10 @@ def value_matches(value: str, publisher: str, model_id: str, action: str) -> boo
 
 
 def decide(parsed_effective: dict, publisher: str, model_id: str, action: str = "predict") -> tuple[str, str]:
-    """Evaluates an effective policy for one model action -> (allowed|denied, reason)."""
+    """Evaluates an effective policy for one model action -> (allowed|denied|unknown, reason)."""
     mode = parsed_effective.get("mode")
+    if mode == "conditional":
+        return "unknown", "conditional rules require tag evaluation"
     if mode in ("inherit", "unrestricted") and not parsed_effective.get("denied_values"):
         return "allowed", "no restriction"
     if mode == "deny_all":
@@ -397,9 +420,16 @@ def policy_view(ctx, scope: str, *, parsed: dict | None = None, effective: dict 
         view.update(mode=parsed["mode"], models=models, allowed_values=parsed["allowed_values"],
                     denied_values=parsed["denied_values"], inherit_from_parent=parsed["inherit_from_parent"],
                     etag=parsed["etag"], update_time=parsed["update_time"], policy_exists=parsed["exists"])
+        if parsed.get("has_conditional_rules"):
+            view["has_conditional_rules"] = True
+            view["conditional_rules"] = list(parsed.get("conditional_rules") or [])
     if effective is not None:
-        view["effective"] = {"mode": effective["mode"], "allowed_values": effective["allowed_values"],
-                             "denied_values": effective["denied_values"]}
+        eff_view = {"mode": effective["mode"], "allowed_values": effective["allowed_values"],
+                    "denied_values": effective["denied_values"]}
+        if effective.get("has_conditional_rules"):
+            eff_view["has_conditional_rules"] = True
+            eff_view["conditional_rules"] = list(effective.get("conditional_rules") or [])
+        view["effective"] = eff_view
     if intent is not None:
         view["intent"] = {k: intent.get(k) for k in ("mode", "models", "actions", "inherit_from_parent", "updated_at",
                                                      "updated_by", "reason")}
@@ -418,20 +448,64 @@ def policy_view(ctx, scope: str, *, parsed: dict | None = None, effective: dict 
 # Impact preview
 # ---------------------------------------------------------------------------
 
-def impact_preview(ctx, scope: str, parsed_new: dict, catalog: dict, days: int = DEFAULT_PREVIEW_DAYS) -> dict:
-    """Which users/models in the scope's projects used now-denied models during the last N days."""
-    from . import usage as usage_svc
+def _scope_preview_projects(ctx, scope: str) -> tuple[set[str], bool, str | None]:
+    """Returns (project_ids, approximate, note) for impact preview of a scope."""
     stype, sid = _split_scope(scope)
-    projects = [sid] if stype == "projects" else list(ctx.all_projects)
+    if stype == "projects":
+        return {sid}, False, None
+    all_managed = set(ctx.all_projects)
+    from . import scope as scope_svc
+    singular = stype[:-1]  # "folder" | "organization"
+    if scope_svc.is_live(ctx):
+        try:
+            limit = scope_svc.max_projects(ctx)
+            ckey = ("scope_discovery", singular, (sid,), limit)
+            walked, _ = ctx.app.cache.get_or_compute(
+                ckey, scope_svc.DISCOVERY_TTL,
+                lambda: scope_svc._walk_scope(ctx, (singular, (sid,), limit)),  # pylint: disable=protected-access
+            )
+            if isinstance(walked, dict) and not walked.get("errors"):
+                descendants = {item.get("id") for item in (walked.get("projects") or []) if item.get("id")}
+                matched = descendants & all_managed
+                if walked.get("truncated"):
+                    return matched, True, (
+                        "Scope hierarchy listing for %s was truncated; preview may omit some descendant projects."
+                        % scope
+                    )
+                return matched, False, None
+        except Exception as err:  # pylint: disable=broad-except
+            LOG.debug("impact preview scope walk skipped for %s: %s", scope, type(err).__name__)
+    note = ("Folder/organization hierarchy for %s was not resolved; preview covers all %d managed workspace projects."
+            % (scope, len(all_managed)))
+    return all_managed, True, note
+
+
+def impact_preview(ctx, scope: str, parsed_new: dict, catalog: dict, days: int = DEFAULT_PREVIEW_DAYS) -> dict:
+    """Which users/models in the scope's projects used now-denied Vertex AI models during the last N days.
+
+    `constraints/vertexai.allowedModels` only affects Vertex AI (`gemini_platform`), so non-Vertex surfaces
+    (such as Antigravity and Gemini Enterprise) are excluded.
+    """
+    from . import usage as usage_svc
+    projects, scope_approx, scope_note = _scope_preview_projects(ctx, scope)
     end = dt.datetime.now(dt.timezone.utc)
     start = end - dt.timedelta(days=days)
-    res = usage_svc.collect_usage(ctx.child(params={}), start, end)
+    res = usage_svc.collect_usage(ctx.child(params={}), start, end, surfaces=("gemini_platform",))
     newly_denied: dict[str, dict] = {}
     for email, rec in res.users.items():
         for proj, prec in (rec.get("by_project") or {}).items():
             if proj not in projects:
                 continue
-            for model, mrec in (prec.get("by_model") or {}).items():
+            by_surf = prec.get("by_surface")
+            if isinstance(by_surf, dict):
+                gp = by_surf.get("gemini_platform") or {}
+                model_items = (gp.get("by_model") or {}).items()
+            else:
+                model_items = [
+                    (k, v) for k, v in (prec.get("by_model") or {}).items()
+                    if (v.get("surface") or "gemini_platform") == "gemini_platform"
+                ]
+            for model, mrec in model_items:
                 pub = mrec.get("publisher") or (catalog.get(model) or {}).get("publisher") or \
                     reg.guess_publisher(model, catalog) or ""
                 decision, _ = decide(parsed_new, pub, model, "predict")
@@ -448,10 +522,15 @@ def impact_preview(ctx, scope: str, parsed_new: dict, catalog: dict, days: int =
     models.sort(key=lambda r: (-r["affected_users"], -r["requests"]))
     allowed_catalog = [e["id"] for e in catalog.values() if not e.get("hidden")
                        and decide(parsed_new, e["publisher"], e["id"])[0] == "allowed"]
-    return {"window_days": days, "telemetry_ok": res.ok, "denied_models_in_use": models,
-            "affected_users": len({u for m in newly_denied.values() for u in m["users"]}),
-            "catalog_models_allowed": len(allowed_catalog), "catalog_models_total":
-                sum(1 for e in catalog.values() if not e.get("hidden"))}
+    out = {"window_days": days, "surface": "gemini_platform", "telemetry_ok": res.ok,
+           "denied_models_in_use": models,
+           "affected_users": len({u for m in newly_denied.values() for u in m["users"]}),
+           "catalog_models_allowed": len(allowed_catalog), "catalog_models_total":
+               sum(1 for e in catalog.values() if not e.get("hidden"))}
+    if scope_approx:
+        out["scope_approximate"] = True
+        out["scope_note"] = scope_note
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +561,7 @@ def apply_policy(ctx, scope: str, req: dict, *, dry_run: bool, if_match: str | N
         "allowed_values": values if req["mode"] == "allow_list" else [],
         "denied_values": values if req["mode"] == "deny_list" else [],
         "inherit_from_parent": req["inherit_from_parent"], "etag": None, "update_time": None, "exists": True,
+        "conditional_rules": [], "has_conditional_rules": False,
     }
     result = {
         "object": "model_access_change",
@@ -498,7 +578,8 @@ def apply_policy(ctx, scope: str, req: dict, *, dry_run: bool, if_match: str | N
             result["impact"] = {"error": type(err).__name__}
     same = (current["mode"] == new_parsed["mode"] and set(current["allowed_values"]) == set(new_parsed["allowed_values"])
             and set(current["denied_values"]) == set(new_parsed["denied_values"])
-            and current["inherit_from_parent"] == new_parsed["inherit_from_parent"]) or \
+            and current["inherit_from_parent"] == new_parsed["inherit_from_parent"]
+            and not current.get("has_conditional_rules")) or \
            (req["mode"] == "inherit" and not current["exists"])
     if dry_run:
         result["status"] = "dry_run" if not same else "unchanged"
@@ -831,26 +912,50 @@ def reconcile(ctx, *, dry_run: bool = False) -> dict:
     for start in range(0, len(pending), RECONCILE_BATCH):
         chunk = pending[start:start + RECONCILE_BATCH]
         tasks = {}
+        skipped: dict[str, dict] = {}
         for scope, intent in chunk:
+            if "/" not in scope:
+                skipped[scope] = {"scope": scope, "status": "skipped", "error": "bad_request",
+                                  "message": "Invalid stored scope."}
+                continue
+            try:
+                checked_scope = scope_ref(ctx, *_split_scope(scope), for_write=True)
+            except ApiError as err:
+                LOG.warning("model_access reconcile skipped scope=%s code=%s", log_safe(scope, 120), err.code)
+                ctx.warn("model_access", "reconcile_scope_skipped",
+                         "Skipped model policy reconcile for %s: %s" % (scope, err.message[:200]))
+                skipped[scope] = {"scope": scope, "status": "skipped", "error": err.code,
+                                  "message": err.message[:200]}
+                continue
             req = {
                 "mode": intent["mode"], "models": intent.get("models") or [],
                 "actions": intent.get("actions") or ["predict"],
                 "inherit_from_parent": bool(intent.get("inherit_from_parent")),
-                "force": True, "reason": "reconcile",
+                "force": False, "reason": "reconcile",
             }
-            tasks[scope] = (lambda s=scope, r=req: apply_policy(ctx, s, r, dry_run=dry_run, catalog=catalog, preview=False))
+            tasks[scope] = (lambda s=checked_scope, r=req: apply_policy(
+                ctx, s, r, dry_run=dry_run, catalog=catalog, preview=False))
         outcomes = ctx.run(tasks) if tasks else {}
         for scope, _ in chunk:
+            if scope in skipped:
+                results.append(skipped[scope])
+                continue
             ok, val = outcomes.get(scope, (False, None))
             if ok:
                 results.append({"scope": scope, "status": val["status"], "operation": val.get("operation")})
             elif isinstance(val, ApiError):
+                if val.code == "lockout_prevented":
+                    LOG.warning("model_access reconcile kept existing policy scope=%s reason=lockout_prevented",
+                                log_safe(scope, 120))
+                    ctx.warn("model_access", "reconcile_lockout_prevented",
+                             "Kept existing policy on %s: %s" % (scope, val.message[:200]))
                 results.append({"scope": scope, "status": "failed", "error": val.code, "message": val.message[:200]})
             else:
                 results.append({"scope": scope, "status": "failed", "error": getattr(val, "kind", "error"),
-                                "message": str(val)[:200]})
+                                "message": "Upstream call failed."})
     return {"object": "model_access_reconcile", "dry_run": dry_run, "results": results,
-            "applied": sum(1 for r in results if r["status"] == "applied")}
+            "applied": sum(1 for r in results if r["status"] == "applied"),
+            "skipped": sum(1 for r in results if r["status"] == "skipped")}
 
 
 def reconcile_handler(ctx) -> dict:

@@ -42,7 +42,12 @@ TRIGGERS = ("scheduler", "usage", "admin")
 LEASE_DOC = "enforcer_lease"
 LEASE_TTL_SECONDS = 660        # > Cloud Run Job task timeout (600 s): a crashed holder's lease expires on its own
 MAX_CYCLES = 4                 # holder runs at most this many coalesced cycles per execution
+CRITICAL_GOVERNANCE_STEPS = ("model_rules", "project_caps")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+class _SkipLeaseWrite(Exception):
+    """Internal sentinel used to abort `store.mutate` without writing when no lease update is needed."""
 
 
 def scrub(text: str, limit: int = 300) -> str:
@@ -123,24 +128,80 @@ def acquire_lease(store, holder: str, *, now: float | None = None) -> bool:
 
 def request_rerun_if_held(store, *, now: float | None = None) -> str | None:
     """If an execution holds an active (unexpired) lease, atomically asks it to run one more cycle and returns the
-    holder id; otherwise returns None without modifying the lease (WS1-18)."""
+    holder id; otherwise returns None without modifying the lease or performing a storage write (WS1-18)."""
     now = time.time() if now is None else now
+    try:
+        snap, _ = store.load(LEASE_DOC, fresh=True)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    cur0 = snap.get("holder")
+    exp0 = snap.get("expires_at") if isinstance(snap.get("expires_at"), (int, float)) else 0
+    if not (cur0 and exp0 > now):
+        return None
+    if snap.get("rerun"):
+        return str(cur0)
+
     active: dict = {"holder": None}
 
     def _mut(doc):
+        active["holder"] = None
         cur = doc.get("holder")
         exp = doc.get("expires_at") if isinstance(doc.get("expires_at"), (int, float)) else 0
-        if cur and exp > now:
-            doc["rerun"] = True
-            doc["rerun_requested_at"] = now
-            active["holder"] = str(cur)
+        if not (cur and exp > now):
+            raise _SkipLeaseWrite()
+        active["holder"] = str(cur)
+        if doc.get("rerun"):
+            raise _SkipLeaseWrite()
+        doc["rerun"] = True
+        doc["rerun_requested_at"] = now
         return doc
 
     try:
         store.mutate(LEASE_DOC, _mut)
+    except _SkipLeaseWrite:
+        return active["holder"]
     except Exception:  # pylint: disable=broad-except
         return None
     return active["holder"]
+
+
+def _consume_rerun(store, holder: str, *, now: float | None = None) -> bool:
+    """If `rerun` is currently set while `holder` owns the lease, atomically clears it and renews TTL.
+    Leaves the lease held when no rerun is pending (and skips storage writes when idle)."""
+    snap, _ = store.load(LEASE_DOC, fresh=True)
+    if snap.get("holder") not in (holder, None, "") or not snap.get("rerun"):
+        return False
+    now = time.time() if now is None else now
+    again = {"v": False}
+
+    def _mut(doc):
+        if doc.get("holder") not in (holder, None, "") or not doc.get("rerun"):
+            again["v"] = False
+            raise _SkipLeaseWrite()
+        doc.update(holder=holder, expires_at=now + LEASE_TTL_SECONDS, rerun=False)
+        again["v"] = True
+        return doc
+
+    try:
+        store.mutate(LEASE_DOC, _mut)
+    except _SkipLeaseWrite:
+        return False
+    return again["v"]
+
+
+def _governance_enforcement_failed(gov: dict | None) -> bool:
+    if not isinstance(gov, dict):
+        return False
+    for name in CRITICAL_GOVERNANCE_STEPS:
+        step = gov.get(name)
+        if not isinstance(step, dict):
+            continue
+        if step.get("ok") is False or step.get("result") == "failed":
+            return True
+        failed = step.get("failed")
+        if isinstance(failed, (int, float)) and not isinstance(failed, bool) and failed > 0:
+            return True
+    return False
 
 
 def release_or_rerun(store, holder: str, *, now: float | None = None) -> bool:
@@ -220,7 +281,7 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
             exit_code = EXIT_OK
         else:
             from .services import governance_cycle
-            merged, cycles, released = None, 0, not use_lease
+            merged, cycles, released, gov = None, 0, not use_lease, {}
             try:
                 while True:
                     cycles += 1
@@ -230,7 +291,13 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
                                              use_job_if_configured=False, skip_noop_audit=(cycles > 1))
                     merged = _merge_summary(merged, summarize(out))
                     if released or cycles >= MAX_CYCLES:
+                        gov = governance_cycle.run(ctx, dry_run=args.dry_run, trigger=args.trigger)
                         break
+                    if _consume_rerun(app.store, holder):
+                        continue
+                    # Run governance enforcement inside the lease so a concurrent execution cannot race on IAM Deny
+                    # or user_caps; then atomically release or loop if a trigger arrived during governance_cycle.
+                    gov = governance_cycle.run(ctx, dry_run=args.dry_run, trigger=args.trigger)
                     if not release_or_rerun(app.store, holder):
                         released = True
                         break
@@ -241,8 +308,10 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
                     release_lease(app.store, holder)
             summary.update(merged or {})
             summary["cycles"] = cycles
-            summary["governance"] = governance_cycle.run(ctx, dry_run=args.dry_run, trigger=args.trigger)
-            exit_code = EXIT_FAILED if (summary.get("failed") or summary.get("result") == "failed") else EXIT_OK
+            summary["governance"] = gov
+            exit_code = EXIT_FAILED if (
+                summary.get("failed") or summary.get("result") == "failed" or _governance_enforcement_failed(gov)
+            ) else EXIT_OK
     except RuntimeError as err:
         summary.update(result="configuration_error", error=scrub(str(err)))
         exit_code = EXIT_CONFIG

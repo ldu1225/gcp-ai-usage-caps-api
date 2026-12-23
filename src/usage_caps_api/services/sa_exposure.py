@@ -29,7 +29,7 @@ class Exposure:
         self.policy = caps.effective_policy(ctx)
         self.off = (self.policy.get("enforcement_backend") or "iam_deny") != "iam_deny"
         self.projects = list(ctx.all_projects or ())
-        self.state = caps._load_user_caps_state(ctx)  # pylint: disable=protected-access
+        self.state = caps._load_user_caps_state(ctx, policy=self.policy)  # pylint: disable=protected-access
         self.model_rules = (user_model_rules.load_rules(ctx).get("rules") or {}
                             if user_model_rules.blocking_enabled(ctx) else {})
         doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC)
@@ -39,6 +39,7 @@ class Exposure:
             if isinstance(cap, dict) and (cap.get("action") or "hard_cap") == "hard_cap"
             and cap.get("lifted_period") != period and not spend_caps.exempts_service_accounts(cap)}
         self._holds: dict[str, dict] = {}
+        self._blocking_limits: dict[str, dict[tuple, tuple[float, frozenset]]] = {}
 
     def accounts(self) -> set[str]:
         """Service accounts with a record of their own, directly or through a group, and the registered protected ones
@@ -53,14 +54,23 @@ class Exposure:
         if self.off:
             return {}
         if email not in self._holds:
-            self._holds[email] = self._compute(email)
+            self._holds[email], self._blocking_limits[email] = self._compute(email)
         return self._holds[email]
 
-    def _compute(self, email: str) -> dict:
+    def blocking_limits(self, email: str) -> dict[tuple, tuple[float, frozenset]]:
+        """{(scope, service, dimension): (min_blocking_limit, denied_services)} for blocking checks of `email`."""
+        if self.off:
+            return {}
+        if email not in self._holds:
+            self._holds[email], self._blocking_limits[email] = self._compute(email)
+        return self._blocking_limits[email]
+
+    def _compute(self, email: str) -> tuple[dict, dict[tuple, tuple[float, frozenset]]]:
         from . import caps, groups, protection, user_model_rules
         if protection.of_state(self.state).reason(email):
-            return {}
+            return {}, {}
         policy, state, out = self.policy, self.state, {}
+        blims: dict[tuple, tuple[float, frozenset]] = {}
         mode = policy.get("enforcement_mode") or "manual"
         default = policy.get("default_block_services") or config.VALID_SERVICES
         metered = policy.get("metered_surfaces") or config.VALID_SERVICES
@@ -71,13 +81,24 @@ class Exposure:
 
         def add(checks, ceiling=None):
             for c in checks:
-                for scope, services in c.denies(ceiling).items():
+                denied_map = c.denies(ceiling)
+                for scope, services in denied_map.items():
                     limits.add_hold(out, scope, services)
+                    for svc in services:
+                        key = (scope, c.service, c.dimension, c.metered, svc)
+                        cur = blims.get(key)
+                        if cur is None or float(c.limit) < cur[0]:
+                            blims[key] = (float(c.limit), frozenset([svc]))
 
         if (rule or {}).get("type") not in ("allow", "block"):
             eff = caps.resolve_effective_limits(email, state, policy)
             add(limits.build_checks(eff, self.projects, eff.get("project_defaults") or {}, mode=mode, metered=metered,
                                     default_services=default), {} if eff["pending"] else None)
+        urule_own = (state.get("_user_rules") or {}).get(email)
+        pool_exempt = (isinstance(urule_own, dict) and urule_own.get("type") == "allow"
+                       if caps.group_resolution(policy) == "strictest"
+                       else (rule or {}).get("type") == "allow")
+        if not pool_exempt:
             for gid, pool in (state.get("_group_pools") or {}).items():
                 if email in ((state.get("_group_members") or {}).get(gid) or ()):
                     chain = limits.merge_chain([("pool:" + gid, pool)], defaults={}, default_action=None,
@@ -90,11 +111,11 @@ class Exposure:
         model = self.model_rules.get(email)
         if isinstance(model, dict) and user_model_rules.can_block(model):
             limits.add_hold(out, limits.ALL, model.get("block_services") or default)
-        return limits.normalize(out)
+        return limits.normalize(out), blims
 
 
 def _grown_accounts(before: Exposure, after: Exposure) -> dict[str, set]:
-    """{account: services} that could be denied somewhere they could not be denied before."""
+    """{account: services} that could be denied somewhere they could not be denied before, or at a stricter limit."""
     out: dict[str, set] = {}
     for email in after.accounts() | before.accounts() | {ANY_ACCOUNT}:
         old, new = before.holds(email), after.holds(email)
@@ -103,6 +124,11 @@ def _grown_accounts(before: Exposure, after: Exposure) -> dict[str, set]:
             more = frozenset(services) - everywhere - (frozenset(old.get(scope) or ()) if scope != limits.ALL else frozenset())
             if more:
                 out.setdefault(email, set()).update(more)
+        old_lims, new_lims = before.blocking_limits(email), after.blocking_limits(email)
+        for key, (new_val, svcs) in new_lims.items():
+            old_entry = old_lims.get(key)
+            if old_entry is None or new_val < old_entry[0] - 1e-9:
+                out.setdefault(email, set()).update(svcs)
     return out
 
 
@@ -161,25 +187,33 @@ def ask(ctx, before: Exposure, after: Exposure) -> None:
                               what="A hard cap on project '%s' stops its service accounts too (service_accounts=block)" % pid)
 
 
-def asks_first(apply=None):
+def asks_first(apply=None, *, freeze: bool = True):
     """Decorator for a write handler: 409 `service_account_confirmation_required` when a service account could be
     denied more than before and the request does not confirm it. `apply(sim)` replaces the handler for the trial run on
-    the in-memory copy, for handlers that also start an enforcement run."""
+    the in-memory copy, for handlers that also start an enforcement run. `freeze=False` lets handlers that validate an
+    optimistic lock (e.g. `update_policy`) call `freeze_service_account_rules` only after the lock passes."""
     def wrap(handler):
         @functools.wraps(handler)
         def checked(ctx, *args, **kwargs):
-            from . import caps, sa_impact
+            from . import caps, policy_preview, sa_impact
             if getattr(ctx, "simulation", False) or not identity.service_account_subjects():
                 return handler(ctx, *args, **kwargs)
-            if not sa_impact.confirmed(ctx):
+            is_confirmed = sa_impact.confirmed(ctx)
+            if not is_confirmed:
                 try:
                     _check(ctx, apply or handler)
                 except GcpError:
                     # The trial run reads less than the real one; what cannot be read there is asked, not assumed.
                     sa_impact.require(ctx, sa_impact.active_service_accounts(ctx), future=True,
                                       what="The effect of this change on service accounts could not be determined")
-            # Rules from an older version are judged by what decided before this write, not after it.
-            caps.freeze_service_account_rules(ctx)
+            if freeze:
+                # Avoid persisting legacy SA rule freezes before an invalid confirmed request fails validation.
+                if is_confirmed and caps.has_pending_sa_freeze(ctx):
+                    sim = policy_preview.simulate(ctx, body=dict(ctx.body or {}),
+                                                  path_params=dict(ctx.path_params or {}))
+                    (apply or handler)(sim)
+                # Rules from an older version are judged by what decided before this write, not after it.
+                caps.freeze_service_account_rules(ctx)
             return handler(ctx, *args, **kwargs)
         return checked
     return wrap

@@ -54,9 +54,9 @@ def api_url_allowed(url: str, environ=None) -> bool:
     return parts.scheme == "https" and port in (None, 443) and host.endswith(API_HOST_SUFFIXES)
 
 
-def check_api_url(url: str) -> None:
+def check_api_url(url: str, environ=None) -> None:
     """Central guard of every authenticated request: refuse before any credential is attached."""
-    if not api_url_allowed(url):
+    if not api_url_allowed(url, environ):
         try:
             host = urllib.parse.urlsplit(str(url or "")).hostname or ""
         except ValueError:
@@ -204,12 +204,14 @@ def _classify_api_error(err, module: str) -> GcpError:
 class Gcp:
     """Shared ADC credentials, thread-local HTTP sessions, BigQuery clients, and worker pools."""
 
-    def __init__(self, max_workers: int = 24, default_quota_project: str = ""):
+    def __init__(self, max_workers: int = 24, default_quota_project: str = "", *, environ=None, kms_key: str = ""):
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._base = None
         self._base_error_at = None   # monotonic time of the last ADC failure; None = never
         self._default_quota_project = str(default_quota_project or "").strip()
+        self._environ = environ
+        self._kms_key = str(kms_key or "").strip()
         self._scoped: dict = {}
         self._bq: dict = {}
         self._local = threading.local()
@@ -217,6 +219,9 @@ class Gcp:
         self._quota_rejected: set[tuple[str, str]] = set()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-q")
         self.subpool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="caps-sub")
+
+    def _env(self):
+        return os.environ if self._environ is None else self._environ
 
     def credentials(self, quota_project: str):
         with self._lock:
@@ -270,7 +275,7 @@ class Gcp:
 
     def request(self, method: str, url: str, *, quota_project: str = "", params=None, json_body=None, data=None,
                 headers=None, timeout: int = 30, expect_json: bool = True, allow_not_found: bool = False):
-        check_api_url(url)
+        check_api_url(url, self._env())
         import requests  # type: ignore
         quota_project = str(quota_project or self._default_quota_project or "").strip()
         host = urllib.parse.urlsplit(url).hostname or ""
@@ -314,8 +319,13 @@ class Gcp:
                         hdrs.pop(existing_key, None)
                     if headers:
                         hdrs.update(headers)
-                    resp_retry = self._session().request(method, url, params=params, json=json_body, data=data,
-                                                         headers=hdrs, timeout=timeout, allow_redirects=False)
+                    try:
+                        resp_retry = self._session().request(method, url, params=params, json=json_body, data=data,
+                                                             headers=hdrs, timeout=timeout, allow_redirects=False)
+                    except requests.exceptions.Timeout:
+                        raise GcpError("timeout", message="request timed out")
+                    except requests.exceptions.RequestException as err:
+                        raise GcpError("network", message=type(err).__name__)
                     if resp_retry.status_code < 300:
                         self._quota_rejected.add((rejected_project, host))
                         resp = resp_retry
@@ -427,8 +437,9 @@ class Gcp:
             labels={"app": "gcp-ai-usage-caps-api", "module": re.sub(r"[^a-z0-9_\-]", "_", module.lower())[:63]},
             maximum_bytes_billed=int(max_bytes),
         )
-        kms_key = os.environ.get("BIGQUERY_KMS_KEY", "").strip()
-        if kms_key:
+        env = self._env()
+        kms_key = str(env.get("BIGQUERY_KMS_KEY") or self._kms_key or "").strip()
+        if kms_key and kms_key.lower() != "auto":
             # gcp.restrictNonCmekServices: query results (anonymous tables) are encrypted with the dataset key.
             job_config.destination_encryption_configuration = bigquery.EncryptionConfiguration(kms_key_name=kms_key)
         job = None

@@ -19,14 +19,21 @@ PORT="${PORT:-8080}"
 SA_NAME="${E2E_SA_NAME:-caps-e2e-tester}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 STATE_DIR="${E2E_STATE_DIR:-$HOME/.caps-e2e}"
-mkdir -p "$STATE_DIR"
 KEY_FILE="$STATE_DIR/admin-key"
-if [[ -z "${CAPS_ADMIN_KEY:-}" ]]; then
-  [[ -s "$KEY_FILE" ]] || python3 -c "import secrets;print('gcpai_e2e_'+secrets.token_hex(24))" > "$KEY_FILE"
-  CAPS_ADMIN_KEY="$(cat "$KEY_FILE")"
-fi
-export CAPS_ADMIN_KEY
 CAPS_API_URL="${CAPS_API_URL:-http://127.0.0.1:${PORT}}"
+
+ensure_admin_key() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  if [[ -z "${CAPS_ADMIN_KEY:-}" ]]; then
+    if [[ ! -s "$KEY_FILE" ]]; then
+      (umask 077; python3 -c "import secrets;print('gcpai_e2e_'+secrets.token_hex(24))" > "$KEY_FILE")
+    fi
+    chmod 600 "$KEY_FILE"
+    CAPS_ADMIN_KEY="$(cat "$KEY_FILE")"
+  fi
+  export CAPS_ADMIN_KEY
+}
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -38,8 +45,8 @@ detect_org_id() {
     printf '%s\n' "$ORG_ID"
     return 0
   fi
-  local ptype pid
-  read -r ptype pid < <(gcloud projects describe "$PROJECT_ID" --format='value(parent.type,parent.id)' 2>/dev/null || true)
+  local ptype="" pid=""
+  read -r ptype pid < <(gcloud projects describe "$PROJECT_ID" --format='value(parent.type,parent.id)' 2>/dev/null || true) || true
   if [[ "$ptype" == "organization" && -n "$pid" ]]; then
     printf '%s\n' "$pid"
     return 0
@@ -92,6 +99,7 @@ all_e2e_projects() {
 }
 
 cmd_setup() {
+  ensure_admin_key
   command -v gcloud >/dev/null || { echo "gcloud CLI is required" >&2; exit 1; }
   local who org_id pid
   who="$(operator)"
@@ -141,6 +149,7 @@ cmd_setup() {
 }
 
 cmd_server() {
+  ensure_admin_key
   cd "$ROOT"
   local py="${E2E_PYTHON:-}"
   if [[ -z "$py" ]]; then
@@ -167,8 +176,9 @@ cmd_server() {
 }
 
 cmd_run() {
+  ensure_admin_key
   cd "$ROOT"
-  python3 scripts/e2e_live_test.py --api-url "$CAPS_API_URL" --admin-key "$CAPS_ADMIN_KEY" --project "$PROJECT_ID" \
+  CAPS_ADMIN_KEY="$CAPS_ADMIN_KEY" python3 scripts/e2e_live_test.py --api-url "$CAPS_API_URL" --project "$PROJECT_ID" \
     --test-sa "$SA_EMAIL" ${E2E_LOCATION:+--location "$E2E_LOCATION"} ${E2E_MODEL:+--model "$E2E_MODEL"} \
     --report "${E2E_REPORT:-$ROOT/e2e-report-${PROJECT_ID}-$(date +%Y%m%d-%H%M%S).md}" "$@"
 }
@@ -209,12 +219,31 @@ cmd_all() {
 }
 
 cmd_cleanup() {
-  log "Removing the test identity from the managed deny policy (if present) via the API"
-  curl -fsS -X POST -H "Authorization: Bearer ${CAPS_ADMIN_KEY}" -H "Content-Type: application/json" \
-    -d '{"reason":"e2e cleanup"}' "$CAPS_API_URL/v1/users/${SA_EMAIL}/unblock" >/dev/null 2>&1 || \
-    warn "API not reachable; remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed"
+  local pid
+  if [[ -z "${CAPS_ADMIN_KEY:-}" && -s "$KEY_FILE" ]]; then
+    CAPS_ADMIN_KEY="$(cat "$KEY_FILE")"
+  fi
+  if [[ -n "${CAPS_ADMIN_KEY:-}" ]]; then
+    log "Removing the test identity from the managed deny policy (if present) via the API"
+    curl -fsS -X POST -H "Authorization: Bearer ${CAPS_ADMIN_KEY}" -H "Content-Type: application/json" \
+      -d '{"reason":"e2e cleanup"}' "$CAPS_API_URL/v1/users/${SA_EMAIL}/unblock" >/dev/null 2>&1 || \
+      warn "API not reachable; remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed"
+  else
+    warn "No CAPS_ADMIN_KEY available; skipping API unblock (remove ${SA_EMAIL} from deny policy gcp-ai-caps-managed manually if needed)"
+  fi
+  while IFS= read -r pid; do
+    log "Removing roles/aiplatform.user binding for ${SA_EMAIL} on ${pid}"
+    gcloud projects remove-iam-policy-binding "$pid" --member "serviceAccount:${SA_EMAIL}" \
+      --role roles/aiplatform.user --condition=None --quiet >/dev/null 2>&1 || \
+      warn "could not remove roles/aiplatform.user for ${SA_EMAIL} on ${pid} (may already be absent)"
+  done < <(all_e2e_projects)
   log "Deleting ${SA_EMAIL}"
   gcloud iam service-accounts delete "$SA_EMAIL" --project "$PROJECT_ID" --quiet || true
+  if [[ -n "$STATE_DIR" && "$STATE_DIR" != "/" && -d "$STATE_DIR" ]]; then
+    rm -f "$KEY_FILE" "$STATE_DIR/server.log"
+    rm -rf "$STATE_DIR/state"
+    rmdir "$STATE_DIR" 2>/dev/null || true
+  fi
 }
 
 case "${1:-}" in

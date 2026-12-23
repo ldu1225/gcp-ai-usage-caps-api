@@ -17,6 +17,7 @@ excludes credits, committed-use discounts and taxes - see README "비용 산정 
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -29,7 +30,7 @@ LOG = logging.getLogger("usage_caps_api.pricing")
 CATALOG_V1 = "https://cloudbilling.googleapis.com/v1"
 CACHE_SECONDS = 6 * 3600
 MAX_USD_PER_SINGLE_TOKEN = 0.0005  # $500 / 1M tokens sanity bound
-TEXT_DIRECTIONS = ("input", "output", "cached", "cache_write")
+TEXT_DIRECTIONS = ("input", "output", "cached", "cache_write", "cache_write_5m", "cache_write_1h")
 # Modality SKUs (official Catalog "Audio Input", "Image Output", ...). Priced only from the per-modality token counts
 # in Gemini Platform usageMetadata (`*TokensDetails`); everything else stays at the text SKU.
 MODALITY_DIRECTIONS = ("audio_input", "image_input", "video_input", "audio_output", "image_output")
@@ -50,6 +51,9 @@ LONG_CONTEXT_RE = re.compile(
 THRESHOLD_RE = re.compile(r"(?i)(?:>|\u2265|>=|over|above|<=|\u2264|up to)\s*(\d+(?:\.\d+)?)\s*([km])")
 RANGE_START_RE = re.compile(r"(?i)from\s+([1-9]\d{4,})\s+to\s+\d")
 WORD_RE = re.compile(r"[a-z0-9.]+")
+_CW_5M_RE = re.compile(r"(?i)\b(?:5\s*m|5\s*min(?:ute)?s?)\b")
+_CW_1H_RE = re.compile(r"(?i)\b(?:1\s*h|1\s*hr|1\s*hour|60\s*m|60\s*min(?:ute)?s?)\b")
+_OVERRIDE_SUFFIX_RE = re.compile(r"^(?:[0-9]|preview\b|exp\b|latest\b)")
 CREDIT_MODEL_PREFIXES = ("gemini",)
 _MODEL_PATH_RE = re.compile(r"^(?:publishers/[^/]+/models/|models/)")
 TRAFFIC_TO_TIER = {"flex": "flex", "priority": "priority", "batch": "batch"}
@@ -120,7 +124,15 @@ def classify_sku(description, service=None, unit=None, pricing_unit=None):
         tokenish = "token" in low or "token" in (pricing_unit or "").lower() or (unit or "").lower() == "count"
         if not tokenish:
             return None
-        direction = "cache_write" if ("write" in words or "creation" in words or "writes" in words) else "cached"
+        if "write" in words or "creation" in words or "writes" in words:
+            if _CW_1H_RE.search(low):
+                direction = "cache_write_1h"
+            elif _CW_5M_RE.search(low):
+                direction = "cache_write_5m"
+            else:
+                direction = "cache_write"
+        else:
+            direction = "cached"
     else:
         measure = mc.classify_measure(description, unit, pricing_unit)
         if measure == "input_tokens":
@@ -167,6 +179,48 @@ def first_positive_money(tiers) -> float:
     return 0.0
 
 
+# ---------------------------------------------------------------------------
+# Cost reported by Google in the log row itself
+# ---------------------------------------------------------------------------
+# Antigravity log rows carry `metadata.estimatedPaygCostUsd` and `metadata.quotaUnitsConsumedWtu` (clients released
+# since mid December 2026). They already include what a token count times the list price cannot know: the regional
+# premium (measured: exactly 1.10 x list price on location `us`) and time-limited promotions. A row that carries the
+# amount is therefore priced with it; rows without it keep the SKU price. The amounts travel in the integer `extra`
+# counters (nano USD), next to the token counts they cover, so every merge / slice / export keeps them together.
+METERED_COST = "metered_cost_nano_usd"
+METERED_WTU = "metered_wtu"
+FAILED_REQUESTS = "failed_requests"
+_METERED_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
+                     "total_tokens", "long_requests", "long_input_tokens", "long_output_tokens",
+                     "long_cached_tokens", "long_cache_write_tokens")
+
+
+def reported_cost_nano(raw) -> int:
+    """USD amount of a log row -> nano USD; 0 when absent, invalid or not positive (then the SKU price is used)."""
+    val = to_float(raw) if not isinstance(raw, bool) else None
+    if val is None or not math.isfinite(val) or val <= 0:
+        return 0
+    return int(round(val * 1e9))
+
+
+def metered_extra(counts: dict, cost_nano: int, wtu: int) -> dict:
+    """`extra` counters for rows whose cost Google reported (`counts` = exactly the tokens the amount covers)."""
+    if cost_nano <= 0:
+        return {METERED_WTU: int(wtu)} if wtu > 0 else {}
+    out = {METERED_COST: int(cost_nano), METERED_WTU: max(0, int(wtu))}
+    for k in _METERED_COUNTERS:
+        if counts.get(k):
+            out["metered_" + k] = int(counts[k])
+    return {k: v for k, v in out.items() if v}
+
+
+def provider_metering(rec: dict | None) -> dict:
+    """Google-reported part of a usage record: requests and tokens it covers, WTU and USD."""
+    ex = (rec or {}).get("extra") or {}
+    return {"requests": to_int(ex.get("metered_requests")), "total_tokens": to_int(ex.get("metered_total_tokens")),
+            "wtu": to_int(ex.get(METERED_WTU)), "cost_usd": round(to_int(ex.get(METERED_COST)) / 1e9, 6)}
+
+
 @dataclass
 class PriceTable:
     currency: str
@@ -193,13 +247,25 @@ class PriceTable:
         return self.prices[best] if best else None
 
 
+def _override_matches(key: str, prefix: str) -> bool:
+    """Delimiter-aware prefix match so 'model-a' matches '-001'/'-preview'/'@001', never '-lite'/'-image'/'-tts'."""
+    if not key or not prefix:
+        return False
+    if key == prefix or key.startswith(prefix + "@"):
+        return True
+    if key.startswith(prefix + "-"):
+        return bool(_OVERRIDE_SUFFIX_RE.match(key[len(prefix) + 1:]))
+    return False
+
+
 @dataclass(frozen=True)
 class Pricing:
     currency: str = "USD"
     input_per_million: float = 0.0
     output_per_million: float = 0.0
-    models: tuple = ()         # ((prefix, input, output), ...) longest first
-    cached_models: tuple = ()  # ((prefix, cached), ...) longest first
+    models: tuple = ()            # ((prefix, input, output), ...) longest first
+    cached_models: tuple = ()     # ((prefix, cached), ...) longest first
+    override_details: tuple = ()  # ((prefix, ((direction, price), ...)), ...) longest first
     source: str = "auto"
     table: PriceTable | None = None
     provisioned: str = "on_demand"   # on_demand (price PT tokens at on-demand SKU) | zero (prepaid commitment)
@@ -216,9 +282,32 @@ class Pricing:
     def _override(self, model: str | None):
         key = str(model or "").lower()
         for prefix, pin, pout in self.models:
-            if key and (key == prefix or key.startswith(prefix)):
+            if _override_matches(key, prefix):
                 return pin, pout
         return None
+
+    def _override_detail(self, model: str | None) -> dict | None:
+        key = str(model or "").lower()
+        for prefix, items in self.override_details:
+            if _override_matches(key, prefix):
+                return dict(items)
+        return None
+
+    def override_detail_for_prefix(self, prefix: str) -> dict:
+        for pref, items in self.override_details:
+            if pref == prefix:
+                return dict(items)
+        return {}
+
+    def reported_rate(self, model: str | None) -> float | None:
+        """Factor for Google-reported USD amounts, or None when they must not be used: the customer set a contract
+        price for this model or a manual price source, or no exchange rate to the billing currency is known."""
+        if self.source != "auto" or self._override(model) is not None:
+            return None
+        if (self.currency or "USD").upper() == "USD":
+            return 1.0
+        rate = to_float(((self.table.fx if self.table else None) or {}).get("rate"))
+        return rate if rate and rate > 0 else None
 
     def entry(self, model: str | None) -> dict | None:
         if self.source == "auto" and self.table is not None and model:
@@ -233,11 +322,12 @@ class Pricing:
             hit = self.table.lookup(model)
             if hit:
                 pin, pout = float(hit.get("input") or 0), float(hit.get("output") or 0)
-                # Speech / image generation models may only list modality output SKUs (e.g. "Audio Output").
-                out_ok = bool(pout) or any(hit.get(d) for d in ("audio_output", "image_output"))
+                # Speech-only models (audio_output without image_output or text output) emit audio tokens only.
+                # Image-output-only models must NOT report priced=True for plain output when no image_output_tokens
+                # breakdown exists (prevents silent $0 underpricing; _cost_plan checks actual priced output).
                 if not pout and hit.get("audio_output") and not hit.get("image_output"):
-                    pout = float(hit["audio_output"])   # speech models: every output token is audio
-                return pin, pout, bool(pin and out_ok)
+                    pout = float(hit["audio_output"])
+                return pin, pout, bool(pin and pout)
             return 0.0, 0.0, False
         has_def = self.input_per_million > 0 or self.output_per_million > 0
         return self.input_per_million, self.output_per_million, has_def
@@ -245,7 +335,7 @@ class Pricing:
     def cached_price(self, model: str | None, input_price: float) -> tuple[float, bool]:
         key = str(model or "").lower()
         for prefix, pcached in self.cached_models:
-            if key and (key == prefix or key.startswith(prefix)):
+            if _override_matches(key, prefix):
                 return pcached, True
         if self._override(model) is None:
             hit = self.entry(model) or {}
@@ -254,32 +344,61 @@ class Pricing:
         return input_price, False
 
     def modality_rate(self, model: str | None, direction: str, tier: str | None = None) -> float | None:
-        """Official per-1M price of a modality SKU (e.g. `audio_input`), or None (-> text price applies).
-        Contract overrides are modality-agnostic, so they always return None."""
-        if direction not in MODALITY_DIRECTIONS or self._override(model) is not None:
+        """Official per-1M price of a modality SKU (e.g. `audio_input`), or explicit override modality rate.
+        Overrides without that modality field stay modality-agnostic and return None."""
+        if direction not in MODALITY_DIRECTIONS:
             return None
+        if self._override(model) is not None:
+            det = self._override_detail(model) or {}
+            return float(det[direction]) if det.get(direction) is not None else None
         hit = self.entry(model) or {}
         if tier:
             t = (hit.get("tiers") or {}).get(tier) or {}
             if t.get(direction) is not None:
                 return float(t[direction])
+            if tier.endswith("_long_context"):
+                base_t = (hit.get("tiers") or {}).get(tier[:-len("_long_context")]) or {}
+                if base_t.get(direction) is not None:
+                    return float(base_t[direction])
         return float(hit[direction]) if hit.get(direction) is not None else None
 
     def rates(self, model: str | None, tier: str | None = None) -> dict:
-        """{input, output, cached, cache_write, priced, tier_used} for one model and optional SKU tier."""
+        """{input, output, cached, cache_write, cache_write_5m, cache_write_1h, priced, tier_used} for one model/tier."""
         pin, pout, priced = self.price(model)
         pcached, _ = self.cached_price(model, pin)
-        hit = self.entry(model) if self._override(model) is None else None
-        pcw = float(hit["cache_write"]) if (hit and hit.get("cache_write") is not None) else pin
-        out = {"input": pin, "output": pout, "cached": pcached, "cache_write": pcw, "priced": priced, "tier_used": None}
+        is_ov = self._override(model) is not None
+        hit = None if is_ov else self.entry(model)
+        det = self._override_detail(model) if is_ov else None
+        src = det if is_ov else hit
+        pcw5 = float(src["cache_write_5m"]) if (src and src.get("cache_write_5m") is not None) else None
+        pcw1 = float(src["cache_write_1h"]) if (src and src.get("cache_write_1h") is not None) else None
+        if src and src.get("cache_write") is not None:
+            pcw = float(src["cache_write"])
+        elif pcw5 is not None:
+            pcw = pcw5
+        else:
+            pcw = pin
+        out = {"input": pin, "output": pout, "cached": pcached, "cache_write": pcw,
+               "cache_write_5m": pcw5, "cache_write_1h": pcw1, "priced": priced, "tier_used": None}
         if tier and hit:
-            t = (hit.get("tiers") or {}).get(tier)
-            if t:
-                out["input"] = float(t.get("input", out["input"]) or out["input"])
-                out["output"] = float(t.get("output", out["output"]) or out["output"])
-                out["cached"] = float(t.get("cached", out["cached"]) or out["cached"])
-                out["cache_write"] = float(t.get("cache_write", out["cache_write"]) or out["cache_write"])
-                out["tier_used"] = tier
+            tiers = hit.get("tiers") or {}
+            # For `<variant>_long_context`, overlay the variant tier first so a missing variant-long SKU falls back
+            # to the variant tier (e.g. batch) rather than upgrading to on-demand or standard.
+            chain = []
+            if tier.endswith("_long_context"):
+                variant = tier[:-len("_long_context")]
+                if tiers.get(variant):
+                    chain.append((variant, tiers[variant]))
+            if tiers.get(tier):
+                chain.append((tier, tiers[tier]))
+            for tname, t in chain:
+                for k in ("input", "output", "cached", "cache_write", "cache_write_5m", "cache_write_1h"):
+                    if t.get(k) is not None:
+                        out[k] = float(t[k])
+                if t.get("cache_write") is None and t.get("cache_write_5m") is not None and out["cache_write_5m"] is not None:
+                    if not (src and src.get("cache_write") is not None):
+                        out["cache_write"] = out["cache_write_5m"]
+                out["tier_used"] = tname
         return out
 
 
@@ -298,11 +417,50 @@ def _sku_ref(pricing: Pricing, model: str | None, tier: str | None, direction: s
     return str(name).rsplit("/", 1)[-1], str(name)
 
 
+def _split_long_from_bucket(c: dict, want: dict) -> dict:
+    """Deducts `want` (`long_*` counters) from bucket `c` while preserving `cached + cache_write <= input` in both."""
+    c_in = max(0, to_int(c.get("input_tokens")))
+    c_c = min(max(0, to_int(c.get("cached_tokens"))), c_in)
+    c_cw = min(max(0, to_int(c.get("cache_write_tokens"))), c_in - c_c)
+    c_unc = c_in - c_c - c_cw
+    c_out = max(0, to_int(c.get("output_tokens")))
+
+    w_in = max(0, to_int(want.get("input_tokens")))
+    w_c = max(0, to_int(want.get("cached_tokens")))
+    w_cw = max(0, to_int(want.get("cache_write_tokens")))
+    w_out = max(0, to_int(want.get("output_tokens")))
+
+    lc = min(w_c, c_c, w_in)
+    lcw = min(w_cw, c_cw, max(0, w_in - lc))
+    need_unc = max(0, w_in - lc - lcw)
+    l_unc = min(need_unc, c_unc)
+    # If legacy caller set long_input > c_unc without long_cached/long_cache_write, spill from c_c then c_cw
+    # so total input conservation holds without breaking `cached + cw <= input` on the remaining bucket.
+    short = need_unc - l_unc
+    if short > 0 and c_c > lc:
+        take = min(short, c_c - lc)
+        lc += take
+        short -= take
+    if short > 0 and c_cw > lcw:
+        take = min(short, c_cw - lcw)
+        lcw += take
+        short -= take
+    li = l_unc + lc + lcw
+    lo = min(w_out, c_out)
+
+    c["input_tokens"] = c_in - li
+    c["cached_tokens"] = c_c - lc
+    c["cache_write_tokens"] = c_cw - lcw
+    c["output_tokens"] = c_out - lo
+    return {"input_tokens": li, "output_tokens": lo, "cached_tokens": lc, "cache_write_tokens": lcw}
+
+
 def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dict], bool, int]:
     """Every priced token of one model aggregate as SKU lines: (lines with unrounded cost, priced, tokens).
 
-    Order: long-context tier -> per-modality SKUs (audio / image / video tokens from usageMetadata, taken out of the
-    standard bucket) -> Flex / Priority / Batch / Provisioned / on-demand text SKUs."""
+    Order per traffic bucket: skip `provisioned` when `provisioned == "zero"` -> split per-bucket `long_*` into
+    `<variant>_long_context` (or `long_context`) -> deduct per-modality SKUs from matching bucket (avoiding cached
+    collision) -> bill remaining standard and long text tokens (including Claude 5m/1h cache-write SKUs)."""
     tokens = to_int(agg.get("total_tokens") if "total_tokens" in agg else agg.get("tokens"))
     if "input_tokens" not in agg and ("promptTokens" in agg or "candidateTokens" in agg):
         agg = {"input_tokens": agg.get("promptTokens"), "output_tokens": agg.get("candidateTokens"),
@@ -313,8 +471,22 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
         agg["output_tokens"] = max(to_int(agg.get("output_tokens")), tokens - to_int(agg.get("input_tokens")), 0)
     bucket_keys = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")
     traffic = agg.get("by_traffic") or {}
+    bucket_long: dict[str, dict[str, int]] = {}
+    bucket_extra: dict[str, dict] = {}
+    has_bucket_extra = False
     if traffic:
-        buckets = {t: {k: max(0, to_int(v.get(k))) for k in bucket_keys} for t, v in traffic.items()}
+        buckets = {}
+        for t, v in traffic.items():
+            if not isinstance(v, dict):
+                continue
+            buckets[t] = {k: max(0, to_int(v.get(k))) for k in bucket_keys}
+            bl = {k: max(0, to_int(v.get("long_" + k))) for k in bucket_keys}
+            if any(bl.values()):
+                bucket_long[t] = bl
+            bex = v.get("extra")
+            if isinstance(bex, dict) and bex:
+                bucket_extra[t] = dict(bex)
+                has_bucket_extra = True
         # Rows from surfaces without trafficType (e.g. Antigravity mixed with Gemini Platform on the same model)
         # contribute to top-level `agg` totals but not to `by_traffic`. Price the unbucketed remainder at on_demand
         # so multi-surface usage never wipes out earlier surface cost.
@@ -325,16 +497,65 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
                 od[k] += v
     else:
         buckets = {"on_demand": {k: max(0, to_int(agg.get(k))) for k in bucket_keys}}
+
+    # Assign any unbucketed top-level `long_*` (legacy fixtures without per-traffic `long_*`) to a standard bucket
+    # before dropping `included_quota` or `provisioned(zero)` so already-bucketed long tokens are never shifted.
+    top_long = {k: max(0, to_int(agg.get("long_" + k))) for k in bucket_keys}
+    rem_long = {k: max(0, top_long[k] - sum(bl.get(k, 0) for bl in bucket_long.values())) for k in bucket_keys}
+    if any(rem_long.values()):
+        std_target = ("on_demand" if "on_demand" in buckets else
+                      OVERAGE_TRAFFIC if OVERAGE_TRAFFIC in buckets else
+                      next((k for k in buckets if k not in (INCLUDED_QUOTA_TRAFFIC, "provisioned")),
+                           next((k for k in buckets if k != "provisioned"),
+                                next(iter(buckets), None))))
+        if std_target is not None:
+            dst_l = bucket_long.setdefault(std_target, {k: 0 for k in bucket_keys})
+            for k, v in rem_long.items():
+                dst_l[k] += v
+
+    top_extra = agg.get("extra") if isinstance(agg.get("extra"), dict) else {}
+    if top_extra and not has_bucket_extra and buckets:
+        ex_target = ("on_demand" if "on_demand" in buckets else
+                     OVERAGE_TRAFFIC if OVERAGE_TRAFFIC in buckets else
+                     next((k for k in buckets if k not in (INCLUDED_QUOTA_TRAFFIC, "provisioned")),
+                          next((k for k in buckets if k != "provisioned"),
+                               next(iter(buckets), None))))
+        if ex_target is not None:
+            bucket_extra[ex_target] = dict(top_extra)
+
     # Seat-included quota (Antigravity REGULAR_QUOTA): always tracked separately in `by_traffic.included_quota`;
     # waived at $0 only when `pricing.exclude_included_quota` is True (otherwise billed at normal SKU list price).
-    included_tokens = 0
     if INCLUDED_QUOTA_TRAFFIC in buckets and pricing.exclude_included_quota:
-        buckets.pop(INCLUDED_QUOTA_TRAFFIC)
+        buckets.pop(INCLUDED_QUOTA_TRAFFIC, None)
+        bucket_long.pop(INCLUDED_QUOTA_TRAFFIC, None)
+        bucket_extra.pop(INCLUDED_QUOTA_TRAFFIC, None)
         included_tokens = to_int((traffic.get(INCLUDED_QUOTA_TRAFFIC) or {}).get("total_tokens"))
         tokens = max(0, tokens - included_tokens)
         if not buckets:
             return [], True, 0
+
     lines: list[dict] = []
+    # Rows with a Google-reported amount: take their tokens out of the SKU plan and charge the amount instead.
+    rate = pricing.reported_rate(model)
+    reported = False
+    for t in (list(buckets) if rate else ()):
+        ex = bucket_extra.get(t) or {}
+        nano = max(0, to_int(ex.get(METERED_COST)))
+        if not nano or (t == "provisioned" and pricing.provisioned == "zero"):
+            continue
+        reported = True
+        covered = max(0, to_int(ex.get("metered_total_tokens")))
+        for k in bucket_keys:
+            buckets[t][k] = max(0, buckets[t][k] - max(0, to_int(ex.get("metered_" + k))))
+            if t in bucket_long:
+                bucket_long[t][k] = max(0, bucket_long[t][k] - max(0, to_int(ex.get("metered_long_" + k))))
+        cost = nano / 1e9 * rate
+        lines.append({"tier": t, "component": "server_reported", "sku_id": None,
+                      "sku": "Cost reported by Google in the usage log", "quantity": {"value": covered, "unit": "tokens"},
+                      "unit_price_per_1m": (cost / covered * 1e6) if covered else 0.0, "cost": cost,
+                      "currency": pricing.currency})
+    unpriced_output = False
+    unpriced_input = False
 
     def add(tier_name: str, tier_key: str | None, component: str, rate_key: str, n: int, unit: float, used: bool):
         if n <= 0 or unit <= 0:
@@ -344,53 +565,107 @@ def _cost_plan(model: str | None, agg: dict, pricing: Pricing) -> tuple[list[dic
                       "quantity": {"value": n, "unit": "tokens"}, "unit_price_per_1m": unit,
                       "cost": n * unit / 1e6, "currency": pricing.currency})
 
-    def add_bucket(tier_name: str, tier_key: str | None, c: dict, r: dict):
+    def add_bucket(tier_name: str, tier_key: str | None, c: dict, r: dict, ex: dict | None = None,
+                   *, is_long: bool = False):
+        nonlocal unpriced_output, unpriced_input
         inp = max(0, to_int(c.get("input_tokens")))
         cached = min(max(0, to_int(c.get("cached_tokens"))), inp)
         cw = min(max(0, to_int(c.get("cache_write_tokens"))), inp - cached)
-        qty = {"input": inp - cached - cw, "cached_input": cached, "cache_write": cw,
-               "output": max(0, to_int(c.get("output_tokens")))}
+        out_n = max(0, to_int(c.get("output_tokens")))
+        uncached_in = inp - cached - cw
         used = bool(tier_key and r.get("tier_used") == tier_key)
-        for component, rate_key in COST_COMPONENTS:
-            add(tier_name, tier_key, component, rate_key, qty[component], float(r.get(rate_key) or 0.0), used)
+        eff_tier = r.get("tier_used") or (tier_key if used else None)
+        eff_used = bool(eff_tier)
+        if uncached_in > 0 and float(r.get("input") or 0.0) <= 0:
+            unpriced_input = True
+        if out_n > 0 and float(r.get("output") or 0.0) <= 0:
+            unpriced_output = True
+        add(tier_name, eff_tier, "input", "input", uncached_in, float(r.get("input") or 0.0), eff_used)
+        add(tier_name, eff_tier, "cached_input", "cached", cached, float(r.get("cached") or 0.0), eff_used)
+        if cw > 0:
+            k5 = "long_cache_write_5m_tokens" if is_long else "cache_write_5m_tokens"
+            k1 = "long_cache_write_1h_tokens" if is_long else "cache_write_1h_tokens"
+            r5 = r.get("cache_write_5m")
+            r1 = r.get("cache_write_1h")
+            cw_5m = min(max(0, to_int((ex or {}).get(k5))), cw) if r5 is not None else 0
+            cw_1h = min(max(0, to_int((ex or {}).get(k1))), cw - cw_5m) if r1 is not None else 0
+            cw_rem = cw - cw_5m - cw_1h
+            add(tier_name, eff_tier, "cache_write_5m", "cache_write_5m", cw_5m, float(r5 or 0.0), eff_used)
+            add(tier_name, eff_tier, "cache_write_1h", "cache_write_1h", cw_1h, float(r1 or 0.0), eff_used)
+            add(tier_name, eff_tier, "cache_write", "cache_write", cw_rem, float(r.get("cache_write") or 0.0), eff_used)
+        add(tier_name, eff_tier, "output", "output", out_n, float(r.get("output") or 0.0), eff_used)
 
-    long_c = {k: to_int(agg.get("long_" + k)) for k in ("input_tokens", "output_tokens", "cached_tokens")}
-    std_name = ("on_demand" if "on_demand" in buckets else
-                OVERAGE_TRAFFIC if OVERAGE_TRAFFIC in buckets else
-                next((k for k in buckets if k != INCLUDED_QUOTA_TRAFFIC), next(iter(buckets))))
-    std = buckets[std_name]
-    if any(long_c.values()):
-        for k, v in long_c.items():
-            take = min(v, to_int(std.get(k)))
-            std[k] = to_int(std.get(k)) - take
-            long_c[k] = take
-        add_bucket("long_context", "long_context", long_c, pricing.rates(model, "long_context"))
-    extra = agg.get("extra") or {}
-    if extra and not (std_name == "provisioned" and pricing.provisioned == "zero"):
-        std_tier = TRAFFIC_TO_TIER.get(std_name)
-        for direction in MODALITY_DIRECTIONS:
-            n = to_int(extra.get("%s_tokens" % direction))
-            unit = pricing.modality_rate(model, direction, std_tier) if n > 0 else None
-            if unit is None:
-                continue   # no modality SKU: these tokens stay in the text bucket
-            if direction.endswith("_input"):
-                inp = to_int(std.get("input_tokens"))
-                avail = inp - min(to_int(std.get("cached_tokens")), inp) - min(
-                    to_int(std.get("cache_write_tokens")), max(0, inp - to_int(std.get("cached_tokens"))))
-                take = min(n, max(0, avail))
-                std["input_tokens"] = inp - take
-            else:
-                take = min(n, max(0, to_int(std.get("output_tokens"))))
-                std["output_tokens"] = to_int(std.get("output_tokens")) - take
-            used = bool(std_tier and pricing.modality_rate(model, direction, std_tier) !=
-                        pricing.modality_rate(model, direction))
-            add(std_name, std_tier, direction, direction, take, unit, used)
     for t, c in buckets.items():
         if t == "provisioned" and pricing.provisioned == "zero":
             continue
-        tier = TRAFFIC_TO_TIER.get(t)
-        add_bucket(t, tier, c, pricing.rates(model, tier) if tier else base)
-    return lines, base["priced"], tokens
+        base_tier = TRAFFIC_TO_TIER.get(t)
+        long_tier = ("%s_long_context" % base_tier) if base_tier else "long_context"
+        long_name = long_tier
+        ex = dict(bucket_extra.get(t) or {})
+        long_c = None
+        if t in bucket_long and any(bucket_long[t].values()):
+            long_c = _split_long_from_bucket(c, bucket_long[t])
+            # Separate explicit long 5m/1h cache-write tokens from standard 5m/1h so they are never double-counted.
+            for ttl_tag in ("5m", "1h"):
+                lk = "long_cache_write_%s_tokens" % ttl_tag
+                sk = "cache_write_%s_tokens" % ttl_tag
+                lv = max(0, to_int(ex.get(lk)))
+                if lv > 0 and ex.get(sk) is not None:
+                    ex[sk] = max(0, to_int(ex.get(sk)) - lv)
+        if ex:
+            # Avoid charging cached prompt tokens as uncached modality tokens when promptTokensDetails includes cache.
+            tot_in = to_int(c.get("input_tokens")) + (to_int(long_c.get("input_tokens")) if long_c else 0)
+            tot_cached = min(to_int(c.get("cached_tokens")) + (to_int(long_c.get("cached_tokens")) if long_c else 0), tot_in)
+            tot_cw = min(to_int(c.get("cache_write_tokens")) + (to_int(long_c.get("cache_write_tokens")) if long_c else 0),
+                         tot_in - tot_cached)
+            tot_avail_in = max(0, tot_in - tot_cached - tot_cw)
+            tot_detail_in = sum(max(0, to_int(ex.get("%s_input_tokens" % m)))
+                                for m in ("text", "image", "audio", "video", "document"))
+            for direction in MODALITY_DIRECTIONS:
+                n = max(0, to_int(ex.get("%s_tokens" % direction)))
+                if n <= 0:
+                    continue
+                if direction.endswith("_input"):
+                    cached_mod = to_int(ex.get("cached_%s_tokens" % direction))
+                    if cached_mod > 0:
+                        n = max(0, n - cached_mod)
+                    elif tot_cached > 0 and tot_detail_in > tot_avail_in and tot_detail_in > 0:
+                        n = int(round(n * tot_avail_in / tot_detail_in))
+                targets = [(t, base_tier, c)]
+                if long_c is not None and any(long_c.values()):
+                    targets.append((long_name, long_tier, long_c))
+                rem_n = n
+                for tgt_name, tgt_tier, tgt_c in targets:
+                    if rem_n <= 0:
+                        break
+                    unit = pricing.modality_rate(model, direction, tgt_tier)
+                    if unit is None:
+                        continue
+                    if direction.endswith("_input"):
+                        inp = to_int(tgt_c.get("input_tokens"))
+                        avail = inp - min(to_int(tgt_c.get("cached_tokens")), inp) - min(
+                            to_int(tgt_c.get("cache_write_tokens")), max(0, inp - to_int(tgt_c.get("cached_tokens"))))
+                        take = min(rem_n, max(0, avail))
+                        tgt_c["input_tokens"] = inp - take
+                    else:
+                        out_v = to_int(tgt_c.get("output_tokens"))
+                        take = min(rem_n, max(0, out_v))
+                        tgt_c["output_tokens"] = out_v - take
+                    rem_n -= take
+                    used = bool(tgt_tier and pricing.modality_rate(model, direction, tgt_tier) !=
+                                pricing.modality_rate(model, direction))
+                    add(tgt_name, tgt_tier, direction, direction, take, unit, used)
+        if long_c is not None and any(long_c.values()):
+            add_bucket(long_name, long_tier, long_c, pricing.rates(model, long_tier), ex, is_long=True)
+        add_bucket(t, base_tier, c, pricing.rates(model, base_tier) if base_tier else base, ex, is_long=False)
+
+    priced = bool(base["priced"]) or (reported and not any(
+        b.get(k) for b in buckets.values() for k in ("input_tokens", "output_tokens")))
+    if not priced and pricing._override(model) is None:  # pylint: disable=protected-access
+        hit = pricing.entry(model)
+        if hit and (hit.get("image_output") or hit.get("audio_output")) and not unpriced_output and not unpriced_input:
+            priced = True
+    return lines, priced, tokens
 
 
 def model_cost(model: str | None, agg: dict, pricing: Pricing) -> tuple[float, bool, int]:
@@ -452,8 +727,21 @@ def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
         return "unpriced"
     if pricing._override(model) is not None:  # pylint: disable=protected-access
         return "override"
+    if not pricing.configured:
+        return "unpriced" if tokens > 0 else "no_tokens"
+    billed, extra = tokens, dict(agg.get("extra") or {})
+    if pricing.exclude_included_quota:           # the waived part is not priced by either method
+        billed = max(0, tokens - included)
+        waived = ((agg.get("by_traffic") or {}).get(INCLUDED_QUOTA_TRAFFIC) or {}).get("extra") or {}
+        extra = {k: to_int(v) - to_int(waived.get(k)) for k, v in extra.items()}
+    if to_int(extra.get(METERED_COST)) > 0 and to_int(extra.get("metered_total_tokens")) >= billed \
+            and pricing.reported_rate(model):
+        return "server_reported"
     if pricing.entry(model):
-        return "official_sku"
+        if tokens <= 0:
+            return "no_tokens"
+        _, priced, _ = _cost_plan(model, agg, pricing)
+        return "official_sku" if priced else "unpriced"
     if pricing.source != "auto" and (pricing.input_per_million or pricing.output_per_million):
         return "default_rate"
     return "unpriced" if to_int((agg or {}).get("total_tokens")) > 0 else "no_tokens"
@@ -500,6 +788,12 @@ def _split_model_quota(agg: dict) -> tuple[dict | None, dict | None]:
         if ir or it or ii or io:
             inc_bucket = {"requests": ir, "input_tokens": ii, "output_tokens": io,
                           "cached_tokens": ic, "cache_write_tokens": icw, "total_tokens": it}
+            for lk in ("long_requests", "long_input_tokens", "long_output_tokens",
+                       "long_cached_tokens", "long_cache_write_tokens"):
+                if inc_raw.get(lk):
+                    inc_bucket[lk] = max(0, to_int(inc_raw.get(lk)))
+            if isinstance(inc_raw.get("extra"), dict) and inc_raw.get("extra"):
+                inc_bucket["extra"] = dict(inc_raw["extra"])
             inc_agg = dict(inc_bucket, by_traffic={INCLUDED_QUOTA_TRAFFIC: dict(inc_bucket)})
 
     other_traffic = {t: dict(v) for t, v in traffic.items() if t != INCLUDED_QUOTA_TRAFFIC and isinstance(v, dict)}
@@ -516,11 +810,24 @@ def _split_model_quota(agg: dict) -> tuple[dict | None, dict | None]:
         ov_agg = dict(ov_counts)
         if other_traffic:
             ov_agg["by_traffic"] = other_traffic
-        for lk in ("long_requests", "long_input_tokens", "long_output_tokens", "long_cached_tokens"):
-            if agg.get(lk):
-                ov_agg[lk] = to_int(agg.get(lk))
+        for lk in ("long_requests", "long_input_tokens", "long_output_tokens",
+                   "long_cached_tokens", "long_cache_write_tokens"):
+            inc_lv = max(0, to_int((inc_raw or {}).get(lk))) if isinstance(inc_raw, dict) else 0
+            ov_lv = max(0, to_int(agg.get(lk)) - inc_lv)
+            if ov_lv:
+                ov_agg[lk] = ov_lv
         if agg.get("extra"):
-            ov_agg["extra"] = dict(agg["extra"])
+            ov_ex = dict(agg["extra"])
+            if isinstance(inc_raw, dict) and isinstance(inc_raw.get("extra"), dict):
+                for ek, ev in inc_raw["extra"].items():
+                    if ek in ov_ex:
+                        nv = max(0, to_int(ov_ex[ek]) - to_int(ev))
+                        if nv:
+                            ov_ex[ek] = nv
+                        else:
+                            ov_ex.pop(ek, None)
+            if ov_ex:
+                ov_agg["extra"] = ov_ex
     return inc_agg, ov_agg
 
 
@@ -532,8 +839,9 @@ def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
     bill_all_p = (Pricing(
         currency=pricing.currency, input_per_million=pricing.input_per_million,
         output_per_million=pricing.output_per_million, models=pricing.models,
-        cached_models=pricing.cached_models, source=pricing.source,
-        table=pricing.table, provisioned=pricing.provisioned, exclude_included_quota=False,
+        cached_models=pricing.cached_models, override_details=pricing.override_details,
+        source=pricing.source, table=pricing.table, provisioned=pricing.provisioned,
+        exclude_included_quota=False,
     ) if pricing is not None else None)
 
     inc_parts, ov_parts = {}, {}
@@ -553,7 +861,12 @@ def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
                 ov_c[k] += ov_agg[k]
             ov_parts[model] = ov_agg
 
-    if inc_c["total_tokens"] == 0:
+    def reported(parts_: dict) -> bool:
+        return any(to_int((a.get("extra") or {}).get(METERED_COST)) > 0 or any(
+            to_int(((t or {}).get("extra") or {}).get(METERED_COST)) > 0 for t in (a.get("by_traffic") or {}).values())
+            for a in parts_.values())
+
+    if inc_c["total_tokens"] == 0 and not reported(inc_parts):
         inc_list = 0.0
     elif bill_all_p is not None and bill_all_p.configured:
         inc_rec = {"by_model": inc_parts} if None not in inc_parts else inc_parts[None]
@@ -561,7 +874,7 @@ def quota_breakdown(rec: dict | None, pricing: Pricing | None) -> dict:
     else:
         inc_list = None
 
-    if ov_c["total_tokens"] == 0:
+    if ov_c["total_tokens"] == 0 and not reported(ov_parts):
         ov_list = 0.0
     elif bill_all_p is not None and bill_all_p.configured:
         ov_rec = {"by_model": ov_parts} if None not in ov_parts else ov_parts[None]
@@ -608,15 +921,15 @@ def merge_quota_breakdowns(items, *, exclude_included_quota: bool = False) -> di
         for k in _QB_COUNTER_KEYS:
             out["included_quota"][k] += to_int(inc.get(k))
             out["overage"][k] += to_int(ov.get(k))
-        if inc_toks > 0:
+        if inc_toks > 0 or inc.get("list_cost"):
             if inc.get("list_cost") is not None:
                 inc_list_vals.append(float(inc["list_cost"]))
             if inc.get("billed_cost") is not None:
                 inc_billed_vals.append(float(inc["billed_cost"]))
         waived_sum += float(inc.get("waived_cost") or 0.0)
-        if ov_toks > 0 and ov.get("list_cost") is not None:
+        if (ov_toks > 0 or ov.get("list_cost")) and ov.get("list_cost") is not None:
             ov_list_vals.append(float(ov["list_cost"]))
-    if out["included_quota"]["total_tokens"] == 0:
+    if out["included_quota"]["total_tokens"] == 0 and not inc_list_vals:
         out["included_quota"]["list_cost"] = 0.0
         out["included_quota"]["billed_cost"] = 0.0
     else:
@@ -626,7 +939,7 @@ def merge_quota_breakdowns(items, *, exclude_included_quota: bool = False) -> di
             else (round(sum(inc_billed_vals), 6) if inc_billed_vals else None)
         )
     out["included_quota"]["waived_cost"] = round(waived_sum, 6)
-    if out["overage"]["total_tokens"] == 0:
+    if out["overage"]["total_tokens"] == 0 and not ov_list_vals:
         out["overage"]["list_cost"] = 0.0
         out["overage"]["billed_cost"] = 0.0
     else:
@@ -654,25 +967,28 @@ def source_summary(pricing: Pricing | None) -> dict:
 
 
 def split_cost(rec: dict, pricing: Pricing | None, prefixes=CREDIT_MODEL_PREFIXES):
-    """Splits cost into (credit_eligible_cost, paid_other_cost, known, partial)."""
-    eligible, other = {}, {}
+    """Splits cost into (credit_eligible_cost, paid_other_cost, known, partial) without double-rounding."""
+    if pricing is None or not pricing.configured:
+        has_any = any(not (m and mc.is_non_token_model(m)) for m in (rec.get("by_model") or {}))
+        return 0.0, 0.0, (not has_any), has_any
+    elig_sum, other_sum = 0.0, 0.0
+    any_known, any_used, partial = False, False, False
     for model, agg in (rec.get("by_model") or {}).items():
-        (eligible if credit_eligible(model, prefixes) else other)[model] = agg
-    costs, any_known, any_part, partial = [], False, False, False
-    for part in (eligible, other):
-        if not part:
-            costs.append(0.0)
+        if model and mc.is_non_token_model(model):
             continue
-        any_part = True
-        cost, p_partial = estimate_cost({"by_model": part}, pricing)
-        partial = partial or p_partial
-        if cost is None:
-            cost = 0.0
-        else:
+        cost, priced, tokens = model_cost(model, agg, pricing)
+        if tokens > 0:
+            any_used = True
+        if cost > 0 or priced:
             any_known = True
-        costs.append(cost)
-    known = any_known if any_part else True
-    return costs[0], costs[1], known, partial
+        if not priced and tokens > 0:
+            partial = True
+        if credit_eligible(model, prefixes):
+            elig_sum += cost
+        else:
+            other_sum += cost
+    known = any_known if any_used else True
+    return elig_sum, other_sum, known, partial
 
 
 def _scale(entry: dict, rate: float) -> dict:
@@ -738,14 +1054,17 @@ def build_price_table(ctx, currency: str | None = None) -> PriceTable:
         if left and right:
             aliases[mc.normalize_model_id(left)] = mc.normalize_model_id(right)
     table.aliases = aliases
-    # model_overrides are contract prices in the cap currency (docs/cost-methodology.md): never FX-scale them.
-    for item in p_cfg.get("model_overrides") or []:
-        if not isinstance(item, dict) or not item.get("model"):
-            continue
-        mkey = mc.normalize_model_id(item["model"])
-        entry = {d: float(item[d]) for d in DIRECTIONS if to_float(item.get(d)) is not None}
-        if mkey and entry:
-            table.prices[mkey] = dict(entry, source="override")
+    # model_overrides are contract prices in the configured pricing currency (never FX-scale or copy into a different
+    # currency's PriceTable where USD rates would be misread as KRW/JPY).
+    cfg_currency = (p_cfg.get("currency") or "USD").upper()
+    if cap_currency == cfg_currency:
+        for item in p_cfg.get("model_overrides") or []:
+            if not isinstance(item, dict) or not item.get("model"):
+                continue
+            mkey = mc.normalize_model_id(item["model"])
+            entry = {d: float(item[d]) for d in DIRECTIONS if to_float(item.get(d)) is not None}
+            if mkey and entry:
+                table.prices[mkey] = dict(entry, source="override")
     return table
 
 
@@ -755,8 +1074,8 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
     currency = (pol.get("currency") or p_cfg.get("currency") or "USD").upper()
     source = pol.get("pricing_source") or p_cfg.get("source") or "auto"
     raw_overrides = list(pol.get("model_prices") or []) + list(p_cfg.get("model_overrides") or [])
-    models, cached_models = [], []
-    seen_m, seen_c = set(), set()
+    models, cached_models, override_details = [], [], []
+    seen_m, seen_c, seen_d = set(), set(), set()
     for item in raw_overrides:
         if not isinstance(item, dict) or not item.get("model"):
             continue
@@ -767,8 +1086,17 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
         if item.get("cached") not in (None, "") and m not in seen_c:
             seen_c.add(m)
             cached_models.append((m, float(item["cached"])))
+        if m not in seen_d:
+            extra_fields = tuple(sorted(
+                (d, float(item[d])) for d in DIRECTIONS
+                if d not in ("input", "output", "cached") and to_float(item.get(d)) is not None
+            ))
+            seen_d.add(m)
+            if extra_fields:
+                override_details.append((m, extra_fields))
     models.sort(key=lambda x: (-len(x[0]), x[0]))
     cached_models.sort(key=lambda x: (-len(x[0]), x[0]))
+    override_details.sort(key=lambda x: (-len(x[0]), x[0]))
     table = None
     if source == "auto":
         try:
@@ -789,6 +1117,7 @@ def resolve_pricing(ctx, policy: dict | None = None) -> Pricing:
         output_per_million=float(p_cfg.get("output_price_per_million") or 0),
         models=tuple(models),
         cached_models=tuple(cached_models),
+        override_details=tuple(override_details),
         source=source,
         table=table,
         provisioned=prov if prov in ("on_demand", "zero") else "on_demand",

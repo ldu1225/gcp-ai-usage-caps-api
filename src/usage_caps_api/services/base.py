@@ -235,16 +235,26 @@ class Ctx:
         return raw
 
     @property
+    def excluded_projects(self) -> set[str]:
+        return {
+            p.strip().lower()
+            for p in (self.ws.get("excluded_projects") or ())
+            if isinstance(p, str) and config.valid_project(p.strip().lower())
+        }
+
+    @property
     def all_projects(self) -> list[str]:
-        """All workspace projects: primary + configured + folder/org scope + optional CRM search."""
+        """All workspace projects: primary + configured + folder/org scope + optional CRM search,
+        minus `workspace.excluded_projects`."""
         from . import scope as scope_svc
         out: list[str] = []
         seen: set[str] = set()
+        excluded = self.excluded_projects
 
         def add(pid):
             if isinstance(pid, str):
                 p = pid.strip().lower()
-                if config.valid_project(p) and p not in seen:
+                if config.valid_project(p) and p not in seen and p not in excluded:
                     seen.add(p)
                     out.append(p)
 
@@ -360,11 +370,12 @@ class Ctx:
             sel = self.selected_project
             scope_type = (self.ws.get("scope_type") or "projects").strip().lower()
             scan_all = bool(self.ws.get("scan_all_projects", True))
-            excluded = [str(p).strip().lower() for p in (self.ws.get("excluded_projects") or ())
-                        if config.valid_project(str(p).strip().lower())]
+            excluded = sorted(self.excluded_projects)
             # Omit the truncated 300-ID IN(...) allowlist on central org-aggregated datasets when querying all
             # projects so projects #301+ are never silently dropped (apply NOT IN(excluded) only when configured).
             unbounded_central = (sel == "all" and (scope_type == "organization" or (scope_type == "projects" and scan_all)))
+            if not unbounded_central and not projects:
+                return None
             filter_projects = None if unbounded_central else projects
             exclude_projects = excluded if (unbounded_central and excluded) else None
             try:
@@ -374,7 +385,7 @@ class Ctx:
                     exclude_projects=exclude_projects, fresh=fresh,
                 )
             except GcpError as err:
-                if not optional:
+                if not optional or err.kind in ("denied", "timeout", "unavailable"):
                     self.warn_error("bigquery:%s.%s" % (central, dataset), err, "Audit dataset")
                 return None
             return src
@@ -399,7 +410,7 @@ class Ctx:
             elif isinstance(val, GcpError):
                 if val.kind in ("not_found", "denied"):
                     self._dataset_failed[pid] = True
-                if not optional and pid == self.project:
+                if (not optional and pid == self.project) or val.kind in ("denied", "timeout", "unavailable"):
                     self.warn_error("bigquery:%s.%s" % (pid, dataset), val, "Audit dataset")
         if not found:
             return None

@@ -13,27 +13,38 @@ import threading
 from . import __version__, auth, config, identity, timeutil
 from .cache import TTLCache
 from .gcp import Gcp
-from .httpkit import (ApiError, BaseHandler, RawResponse, Router, Server, now_iso, parse_json_object,
-                      parse_query)
+from .httpkit import (ApiError, BOOL_FALSE_VALUES, BOOL_SPELLINGS, BOOL_TRUE_VALUES, BaseHandler, RawResponse,
+                      Router, Server, now_iso, parse_bool_param, parse_json_object, parse_query)
 from .schema import SchemaRegistry
-from .services import (audit, base as svc_base, caps, chargeback, enforcers, groups, model_access, model_registry, operations,
-                       policy_preview, pricing_sync, protection, quotas, readiness, rollback, scope as scope_svc, spend_caps, surface_models, usage,
-                       usage_events, usage_facts, user_model_rules, user_quota, vertex_logging, webhooks, wtu)
+from .services import (audit, base as svc_base, cap_requests, caps, chargeback, enforcers, groups, model_access,
+                       model_registry, operations, policy_preview, pricing_sync, protection, quotas, readiness,
+                       rollback, scope as scope_svc, spend_caps, surface_models, usage, usage_events, usage_facts,
+                       user_model_rules, user_quota, vertex_logging, webhooks, wtu)
 from .store import StoreConflict, StoreError, make_doc_store
 
 OPENAPI_PLACEHOLDER_SERVER = "https://your-api-service.run.app"
 _SERVER_URL_RE = re.compile(r"https?://[A-Za-z0-9.\-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~\-/]*)?")
 # WS3-03: boolean query parameters accept only these spellings; anything else ('maybe', 'abc') is a 400 instead of
 # being read as false (a typo used to look like "no data").
-BOOL_QUERY_PARAMS = ("fresh", "used", "multi_project", "near_limit", "refresh", "dry_run", "include_helpers")
-_BOOL_SPELLINGS = frozenset(("", "1", "0", "true", "false", "yes", "no", "on", "off"))
+BOOL_QUERY_PARAMS = (
+    "fresh", "used", "multi_project", "near_limit", "refresh", "dry_run", "include_helpers",
+    "dryRun", "all", "include_usage", "include_members", "reconcile", "confirm_service_account_impact",
+)
+_BOOL_SPELLINGS = BOOL_SPELLINGS
 
 
 def validate_bool_params(params: dict) -> None:
     for name in BOOL_QUERY_PARAMS:
         raw = params.get(name)
-        if raw is not None and str(raw).strip().lower() not in _BOOL_SPELLINGS:
+        if raw is None:
+            continue
+        text = str(raw).strip().lower()
+        if text not in _BOOL_SPELLINGS:
             raise ApiError("bad_request", "Parameter '%s' must be true or false." % name)
+        if text in BOOL_TRUE_VALUES:
+            params[name] = "true"
+        elif text in BOOL_FALSE_VALUES:
+            params[name] = "false"
 
 
 LOG = logging.getLogger("usage_caps_api.app")
@@ -41,7 +52,8 @@ LOG = logging.getLogger("usage_caps_api.app")
 # Features a client may rely on. Clients decide from this list, never from the version: 1.8.x ignores unknown fields.
 CAPABILITIES = ("service_account_caps", "policy_preview", "protected_service_accounts", "rule_actions",
                 "rule_metered_services", "service_caps", "group_service_account_action", "project_cap_service_accounts",
-                "policy_revision", "block_batch_prediction", "unmetered_requests", "rollback_check")
+                "policy_revision", "block_batch_prediction", "unmetered_requests", "rollback_check",
+                "group_resolution", "user_warning_thresholds", "cap_requests", "usage_source")
 
 ROUTER = Router()
 
@@ -60,13 +72,6 @@ def _configure_logging():
 # ---------------------------------------------------------------------------
 
 def _health(ctx) -> dict:
-    if ctx.caller is not None and str(ctx.params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
-        scope_svc.invalidate_discovery(ctx)
-        if hasattr(ctx.store, "clear_cache"):
-            ctx.store.clear_cache(caps.POLICY_DOC)
-        ctx.invalidate_tz_cache()
-    pol = caps.effective_policy(ctx)
-    doc, _ = ctx.store.load(caps.USER_CAPS_DOC)
     base = {
         "status": "ok",
         "service": "gcp-ai-usage-caps-api",
@@ -74,6 +79,14 @@ def _health(ctx) -> dict:
         "timestamp": now_iso(),
     }
     if ctx.caller is not None:
+        if parse_bool_param(ctx.params, "fresh"):
+            scope_svc.invalidate_discovery(ctx)
+            if hasattr(ctx.store, "clear_cache"):
+                ctx.store.clear_cache(caps.POLICY_DOC)
+                ctx.store.clear_cache(caps.USER_CAPS_DOC)
+            ctx.invalidate_tz_cache()
+        pol = caps.effective_policy(ctx)
+        doc, _ = ctx.store.load(caps.USER_CAPS_DOC)
         hub_cfg = ctx.config.get("hub") or {}
         runtime_sa = (hub_cfg.get("runtime_service_account") or "").strip() or (
             "ai-usage-caps-api@%s.iam.gserviceaccount.com" % ctx.project if ctx.project else ""
@@ -94,6 +107,7 @@ def _health(ctx) -> dict:
             "enforcer_service_account": enforcer_sa or None,
             "audit_project": ctx.central_audit_project or ctx.project or None,
             "audit_dataset": ctx.audit_dataset or None,
+            "usage_source": (ctx.config.get("caps") or {}).get("usage_source") or "auto",
             "storage": {"backend": ctx.store.kind, "durable": ctx.store.durable},
             "enforcement": {
                 "mode": pol.get("enforcement_mode"),
@@ -192,6 +206,18 @@ ROUTER.route("GET", "/v1/caps/users/{email}", scope="caps:read", rate="general")
 ROUTER.route("PUT", "/v1/caps/users/{email}", scope="caps:write", rate="write")(caps.put_user_cap)
 ROUTER.route("DELETE", "/v1/caps/users/{email}", scope="caps:write", rate="write")(caps.delete_user_cap)
 ROUTER.route("POST", "/v1/caps/enforce", scope="caps:write", rate="enforce")(caps.enforce_handler)
+
+# -- Cap increase requests (REQ-6.F2) ------------------------------------------
+ROUTER.route("POST", "/v1/cap-requests", scope=("users:write", "caps:write"),
+             rate="write")(cap_requests.create_request)
+ROUTER.route("GET", "/v1/cap-requests", scope="caps:read", rate="general")(cap_requests.list_requests)
+ROUTER.route("GET", "/v1/cap-requests/{request_id}", scope="caps:read", rate="general")(cap_requests.get_request)
+ROUTER.route("POST", "/v1/cap-requests/{request_id}/approve", scope="caps:write",
+             rate="write")(cap_requests.approve_request)
+ROUTER.route("POST", "/v1/cap-requests/{request_id}/reject", scope="caps:write",
+             rate="write")(cap_requests.reject_request)
+ROUTER.route("POST", "/v1/cap-requests/{request_id}/cancel", scope=("users:write", "caps:write"),
+             rate="write")(cap_requests.cancel_request)
 
 ROUTER.route("POST", "/v1/users/{email}/block", scope="users:write", rate="write")(caps.block_user)
 ROUTER.route("POST", "/v1/users/{email}/unblock", scope="users:write", rate="write")(caps.unblock_user)
@@ -346,7 +372,9 @@ class App:
                            protected=(hub_cfg.get("runtime_service_account"), hub_cfg.get("enforcer_service_account"),
                                       auth.runtime_service_account(self.environ)),
                            uid_hash_key=self.environ.get("UID_HASH_KEY"))
-        self.gcp = gcp if gcp is not None else Gcp()
+        self.gcp = gcp if gcp is not None else Gcp(
+            environ=self.environ, kms_key=str(hub_cfg.get("kms_key") or "").strip(),
+        )
         self.registry = SchemaRegistry(self.gcp)
         self.cache = TTLCache(1024)
         self.store = store if store is not None else make_doc_store(self.config, self.gcp, self.environ)
@@ -400,6 +428,7 @@ class App:
                 is_public = bool(opts.get("public"))
                 optional_auth = bool(opts.get("optional_auth"))
                 caller = None
+                anon_checked = False
                 try:
                     if not is_public or optional_auth:
                         has_auth_hdr = bool((self.headers.get("Authorization") or "").strip())
@@ -407,6 +436,7 @@ class App:
                                                if has_auth_hdr else (False, 0))
                         if not has_auth_hdr:
                             app.limiter.check("anon:" + rip, "general")
+                            anon_checked = True
                         try:
                             # WS3-04: an IP with too many failed attempts is locked for INVALID credentials only. A
                             # valid key / token from the same egress IP (shared NAT, Cloud Run egress) still works;
@@ -429,8 +459,8 @@ class App:
                             raise ApiError("insufficient_scope",
                                            "Missing required scope '%s'." % needed, status=403)
                         app.limiter.check(caller.rate_key, opts.get("rate") or "general")
-                    else:
-                        app.limiter.check("anon:" + rip, "general")
+                    elif not anon_checked:
+                        app.limiter.check("anon:" + rip, opts.get("rate") or "general")
 
                     validate_bool_params(params)
                     body = {}
@@ -438,7 +468,7 @@ class App:
                         raw = self.read_body_bytes()
                         if raw:
                             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                            if ctype and ctype != "application/json":
+                            if ctype != "application/json":
                                 raise ApiError("bad_request", "Content-Type must be application/json.")
                             body = parse_json_object(raw)
 
@@ -446,7 +476,7 @@ class App:
                     ctx = svc_base.Ctx(app, app.config, caller, params=params, path_params=path_params, body=body,
                                        headers=fwd_headers)
                     if opts.get("range"):
-                        if str(params.get("fresh") or "").strip().lower() in ("1", "true", "yes"):
+                        if parse_bool_param(params, "fresh"):
                             if hasattr(ctx.store, "clear_cache"):
                                 ctx.store.clear_cache(caps.POLICY_DOC)
                             ctx.invalidate_tz_cache()
@@ -465,7 +495,9 @@ class App:
                     result = dict(result, warnings=ctx.warnings)
                 created = path in ("/v1/admin/api-keys", "/v1/admin/webhooks", "/v1/groups") or (
                     path == "/v1/quota-requests" and isinstance(result, dict) and result.get("object") == "quota_request"
-                    and result.get("status") != "dry_run" and not result.get("idempotent_replay"))
+                    and result.get("status") != "dry_run" and not result.get("idempotent_replay")) or (
+                    path == "/v1/cap-requests" and isinstance(result, dict) and result.get("object") == "cap_request"
+                    and not result.get("idempotent_replay"))
                 status = 201 if (method == "POST" and created) else 200
                 self.send_json(status, result)
 

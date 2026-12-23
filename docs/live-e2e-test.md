@@ -41,7 +41,7 @@ git clone https://github.com/ldu1225/gcp-ai-usage-caps-api.git
 cd gcp-ai-usage-caps-api
 
 export PROJECT_ID=<your-test-project>
-# 선택: 모델 지정 (미지정 시 GET /v1/models 의 최신 GA flash 계열 모델을 자동 선택)
+# 선택: 모델 지정 (미지정 시 GET /v1/models 의 활성 GA 텍스트 모델 중 단가 메타데이터가 있고 최신인 모델을 자동 선택)
 # export E2E_MODEL=<model-id>
 
 scripts/e2e_live.sh all
@@ -90,7 +90,7 @@ export CAPS_API_URL=http://127.0.0.1:8080
 | 구간 | 일반적인 값 |
 |---|---|
 | 추론 로그가 API에 반영되는 시간 | 1~5분 (Cloud Logging 수집 지연) |
-| IAM Deny 적용 후 403까지 | 약 1~2분 (최대 7분까지 대기) |
+| IAM Deny 적용 후 403까지 | 약 1~2분 (기본 최대 10분 / 600초, `--propagation-wait`) |
 | 해제 후 200 복구까지 | 약 1~2분 |
 | 전체 | 약 15~25분 |
 
@@ -104,4 +104,4 @@ export CAPS_API_URL=http://127.0.0.1:8080
 | A7 / B6 / C2 403 미발생 | 전파 지연 | `--propagation-wait 900`으로 재실행, `gcloud iam policies list --attachment-point=cloudresourcemanager.googleapis.com/projects/<p> --kind=denypolicies` 로 정책 확인 |
 | 모델 호출 404 | 모델 ID/리전 불일치 | `E2E_MODEL`, `E2E_LOCATION` 지정 |
 
-정리: `scripts/e2e_live.sh cleanup` 은 테스트 서비스 계정을 deny 정책에서 제거하고 계정을 삭제합니다.
+정리: `scripts/e2e_live.sh cleanup` 은 테스트 서비스 계정을 deny 정책에서 제거하고, 부여된 IAM 바인딩과 테스트 서비스 계정, 생성된 로컬 키/상태 파일을 정리합니다.

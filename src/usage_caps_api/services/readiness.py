@@ -54,11 +54,16 @@ _TRUE = ("1", "true", "yes", "on")
 def resolve_projects(ctx) -> tuple[list[str], dict]:
     """(hub + managed projects, scope info). Works with live Gcp and with the CLI StaticTokenGcp."""
     info = {"scope_type": ctx.ws.get("scope_type") or "projects", "truncated": False, "errors": []}
+    excluded = ctx.excluded_projects
     try:
         projects = list(ctx.all_projects)
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("readiness project resolution failed: %s", type(err).__name__)
-        projects = [ctx.project] + [p for p in ctx.ws.get("projects") or [] if config.valid_project(p)]
+        projects = [ctx.project] + [
+            p.strip().lower() for p in (ctx.ws.get("projects") or [])
+            if isinstance(p, str) and config.valid_project(p.strip().lower())
+            and p.strip().lower() not in excluded
+        ]
     spec = scope_svc.scope_spec(ctx)
     if spec is not None:
         found = None
@@ -69,8 +74,8 @@ def resolve_projects(ctx) -> tuple[list[str], dict]:
         except Exception as err:  # pylint: disable=broad-except
             info["errors"].append(getattr(err, "kind", type(err).__name__))
         for item in (found or {}).get("projects") or []:
-            pid = str(item.get("id") or "")
-            if config.valid_project(pid) and pid not in projects:
+            pid = str(item.get("id") or "").strip().lower()
+            if config.valid_project(pid) and pid not in excluded and pid not in projects:
                 projects.append(pid)
         info["truncated"] = bool((found or {}).get("truncated"))
         info["errors"] += list((found or {}).get("errors") or [])
@@ -120,7 +125,8 @@ def _project_run(run, pid: str) -> dict:
     if run.wants("apis"):
         checks += _guard(run, proj_mod.api_checks, pid)
     groups = []
-    for cat, fn in (("orgpolicy", org_mod.orgpolicy_checks), ("vpcsc", net_mod.vpcsc_checks),
+    for cat, fn in (("orgpolicy", org_mod.orgpolicy_checks),
+                    ("vpcsc", lambda r, p: net_mod.vpcsc_checks(r, p, include_accessible=not r.is_hub(p))),
                     ("bigquery", data_mod.bigquery_checks), ("logging", data_mod.logging_checks),
                     ("surfaces", _surfaces), ("iam", iam_mod.iam_checks), ("quotas", iam_mod.quota_checks)):
         if run.wants(cat):
@@ -129,6 +135,8 @@ def _project_run(run, pid: str) -> dict:
     for cat, _ in groups:
         ok, value = res.get(cat, (False, None))
         checks += value if ok and isinstance(value, list) else []
+    if run.is_hub(pid) and run.wants("vpcsc"):
+        checks += _guard(run, net_mod.hub_accessible_services_check)
     return _project_entry(run, pid, checks)
 
 
@@ -167,13 +175,37 @@ def _config_checks(run, scope_info: dict) -> list[dict]:
                              len(run.projects), ", truncated" if scope_info.get("truncated") else "",
                              (", errors: " + ", ".join(sorted(set(scope_info["errors"])))) if scope_info.get("errors")
                              else ""), data=scope_info))
-    out.append(check("config.dataset_mode", "config", "info", "로그 데이터세트 구성", "Log dataset topology",
-                     ("Central dataset %s:%s receives sinks from every managed project." % (run.dataset_project,
-                                                                                            run.dataset))
-                     if run.central else
-                     ("Per-project datasets (%s in each project). The central hub dataset (--central-dataset, "
-                      "AUDIT_PROJECT_ID=%s) is recommended for many projects." % (run.dataset, run.hub)),
-                     data={"central": run.central, "dataset_project": run.dataset_project, "dataset": run.dataset}))
+    if not getattr(run, "use_bigquery", True):
+        total_p = int(scope_info.get("total_projects") or len(run.projects))
+        out.append(check("config.dataset_mode", "config", "info", "로그 데이터세트 구성", "Log dataset topology",
+                         "usage_source=logging: BigQuery dataset and Log Router sinks are not created or used.",
+                         data={"usage_source": "logging", "central": False, "dataset_project": None, "dataset": None}))
+        scale_note = (
+            " Currently configured with %d projects (>15): reduce managed projects to <=15 or switch to "
+            "--usage-source auto|bigquery." % total_p if total_p > 15 else ""
+        )
+        out.append(check(
+            "config.usage_source", "config", "warn",
+            "사용량 수집 모드 (logging - BigQuery 미사용)", "Usage source mode (logging - No BigQuery)",
+            "usage_source=logging avoids BigQuery cost, with three limitations: "
+            "(1) Gemini Enterprise per-user request counts are unavailable; "
+            "(2) usage history is limited to Cloud Logging bucket retention (default 30 days); "
+            "(3) more than 15 managed projects are not supported in logging mode (Cloud Logging Read API 60 QPM limit).%s "
+            "[안내] logging 모드는 BigQuery 비용이 없지만 (1) Gemini Enterprise 사용자별 요청 수 집계 불가, "
+            "(2) Cloud Logging 보존 기간(기본 30일)으로 이력 제한, (3) 15개 초과 관리 프로젝트 미지원 제약이 있습니다." % scale_note,
+            impact=["usage", "gemini_enterprise"],
+            data={"usage_source": "logging", "project_count": total_p, "max_supported_projects": 15,
+                  "exceeds_project_limit": total_p > 15,
+                  "limitations": ["gemini_enterprise_unavailable", "log_retention_limited", "max_15_projects"]},
+        ))
+    else:
+        out.append(check("config.dataset_mode", "config", "info", "로그 데이터세트 구성", "Log dataset topology",
+                         ("Central dataset %s:%s receives sinks from every managed project." % (run.dataset_project,
+                                                                                                run.dataset))
+                         if run.central else
+                         ("Per-project datasets (%s in each project). The central hub dataset (--central-dataset, "
+                          "AUDIT_PROJECT_ID=%s) is recommended for many projects." % (run.dataset, run.hub)),
+                         data={"central": run.central, "dataset_project": run.dataset_project, "dataset": run.dataset}))
     if not (run.runtime_sa_configured and run.enforcer_sa_configured):
         out.append(check("config.service_accounts", "config", "info", "서비스 계정 설정", "Service accounts",
                          "Using installer default service accounts (runtime %s, enforcer %s)." % (
@@ -253,9 +285,43 @@ def service_account_checks(run) -> list[dict]:
     return out
 
 
+def external_deny_changes_check(run) -> list[dict]:
+    """Warns for 24 h when an enforcement cycle detected managed IAM Deny changes made outside this hub."""
+    if run.enforcement_backend != "iam_deny":
+        return []
+    store = getattr(run.ctx, "store", None)
+    if store is None or not hasattr(store, "load"):
+        return []
+    from . import caps as caps_svc
+    try:
+        try:
+            doc, _ = store.load(caps_svc.USER_CAPS_DOC, fresh=True)
+        except TypeError:
+            doc, _ = store.load(caps_svc.USER_CAPS_DOC)
+    except Exception:  # pylint: disable=broad-except
+        return []
+    rec = caps_svc.active_external_deny_changes(doc, now=caps_svc.utcnow())
+    if not rec:
+        return []
+    atts = rec["attachments"]
+    people = rec["people"]
+    return [check(
+        "enforcement.external_deny_changes", "enforcement", "warn",
+        "외부에서 관리 IAM Deny 정책이 변경됨",
+        "Managed IAM Deny policy changed outside this hub",
+        "In the last 24 h, %d previously applied denial(s) were missing from managed IAM Deny policy on %s "
+        "(first seen %s, last seen %s). Another hub or process is likely modifying the same policy. "
+        "Fix: assign one project to one hub (exclude it from one of them), or configure a different "
+        "DENY_POLICY_ID per hub."
+        % (len(people), ", ".join(atts), rec["first_seen_at"], rec["last_seen_at"]),
+        impact=["enforcement"],
+        data=rec,
+    )]
+
+
 def _central_dataset_checks(run) -> list[dict]:
     """Central audit project outside the governed projects: dataset + location policy."""
-    if not run.central or run.audit_project in run.projects:
+    if not getattr(run, "use_bigquery", True) or not run.central or run.audit_project in run.projects:
         return []
     out = []
     if run.wants("bigquery"):
@@ -269,9 +335,24 @@ def _central_dataset_checks(run) -> list[dict]:
         if err is not None:
             item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "skip", *title,
                          "Could not read the location policy of %s." % run.audit_project)
-        elif pol and pol.get("set") and loc_verdict(loc, pol) is False:
-            item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "fail", *title,
-                         "Dataset location %s is not allowed in %s." % (loc, run.audit_project), impact=["usage"])
+        elif pol and pol.get("set"):
+            verdict = loc_verdict(loc, pol)
+            cond_note = (" Note: conditional org policy rule(s) cannot be evaluated statically."
+                         if pol.get("conditional") else "")
+            cond_data = {"conditional": True} if pol.get("conditional") else None
+            if verdict is False:
+                item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "fail", *title,
+                             "Dataset location %s is not allowed in %s.%s" % (loc, run.audit_project, cond_note),
+                             impact=["usage"], data=cond_data)
+            elif verdict is None:
+                allowed_txt = ", ".join(pol.get("raw_allowed", [])[:10]) or "-"
+                item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "warn", *title,
+                             "Dataset location '%s' cannot be confirmed in %s (allowed: %s).%s"
+                             % (loc, run.audit_project, allowed_txt, cond_note),
+                             impact=["deployment", "usage"], data=cond_data)
+            else:
+                item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "pass", *title,
+                             "Location %s allowed in %s." % (loc, run.audit_project))
         else:
             item = check("orgpolicy.gcp.resourceLocations", "orgpolicy", "pass", *title,
                          "Location %s allowed in %s." % (loc, run.audit_project))
@@ -305,6 +386,7 @@ def _cross_checks(run, scope_info: dict) -> list[dict]:
         out += _guard(run, iam_mod.deny_state_checks)
         out += _guard(run, iam_mod.deny_scale_check)
         out += _guard(run, service_account_checks)
+        out += _guard(run, external_deny_changes_check)
     if run.wants("iam"):
         out += _guard(run, iam_mod.scope_permission_checks)
         out += _guard(run, iam_mod.deployer_org_permission_check)
@@ -339,10 +421,14 @@ def _capability(run, pid: str) -> dict:
     quotas_api = run.fact(pid, "quotas_api")
     if run.api_enabled(pid, "cloudquotas.googleapis.com") is False:
         quotas_api = False
+    gp = surf("gemini_platform")
+    vlocs = run.fact(run.hub, "vertex_locations")
+    if gp.get("available") and vlocs:
+        gp["locations"] = list(vlocs)
     return {
         "project_id": pid,
         "role": run.role(pid),
-        "gemini_platform": surf("gemini_platform"),
+        "gemini_platform": gp,
         "gemini_enterprise": surf("gemini_enterprise"),
         "antigravity": surf("antigravity"),
         "org_policy_writable": org_writable,
@@ -449,10 +535,6 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
                       project_limit_truncated=len(plist) > limit)
     plist = plist[:limit]
     run = Run(ctx, plist, set(cats))
-    if run.wants("surfaces"):
-        vertex_models = _guard(run, surf_mod.vertex_models_check)
-    else:
-        vertex_models = []
     res = run.parallel({pid: (lambda p=pid: _project_run(run, p)) for pid in plist})
     entries = []
     for pid in plist:
@@ -466,7 +548,8 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
             hub_entry["checks"] += _guard(run, net_mod.network_checks)
         if run.wants("enforcement"):
             hub_entry["checks"] += _guard(run, iam_mod.hub_resource_checks)
-        hub_entry["checks"] += vertex_models
+        if run.wants("surfaces"):
+            hub_entry["checks"] += _guard(run, surf_mod.vertex_models_check)
     cross = _cross_checks(run, scope_info)
     org = run.org_of(run.hub) if run.hub in plist else ""
     report = {
@@ -481,9 +564,10 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
             "runtime_service_account": run.runtime_sa,
             "enforcer_service_account": run.enforcer_sa,
             "organization_id": org or None,
-            "audit_dataset": run.dataset,
-            "audit_project": run.audit_project or None,
-            "dataset_mode": "central" if run.central else "per_project",
+            "audit_dataset": run.dataset if getattr(run, "use_bigquery", True) else None,
+            "audit_project": (run.audit_project or None) if getattr(run, "use_bigquery", True) else None,
+            "dataset_mode": ("central" if run.central else "per_project") if getattr(run, "use_bigquery", True) else "disabled",
+            "usage_source": getattr(run, "usage_source", "auto"),
             "vpc_network": run.vpc_network or None,
             "vpc_subnet": run.vpc_subnet or None,
             "identity_mode": run.identity_mode,
@@ -492,7 +576,7 @@ def _execute(ctx, projects: list[str] | None, categories: list[str] | None, *, i
         "projects": entries,
         "cross_project": cross,
         "capabilities": {pid: _capability(run, pid) for pid in plist},
-        "adaptations": dict(run.adaptations),
+        "adaptations": run.adaptations_copy(),
         "scope": scope_info,
     }
     report["summary"] = summarize(report)

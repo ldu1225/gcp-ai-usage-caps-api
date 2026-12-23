@@ -5,8 +5,9 @@
 > `X-Webhook-Id`, `X-Webhook-Event`, `X-Webhook-Timestamp` and
 > `X-Signature-256: sha256=HMAC_SHA256(secret, "{timestamp}.{body}")`. This page lists every event in
 > `SUPPORTED_EVENTS` (`services/webhooks.py`), when it fires, and an example `data` payload taken from the emitting code
-> (`caps.py`, `usage_events.py`, `spend_caps.py`, `model_access.py`, `surface_models.py`, `user_model_rules.py`,
-> `quotas.py`, `governance_cycle.py`, `model_registry.py`, `groups.py`, `app.py`). All 20 events are emitted. Threshold, rate-limit,
+> (`caps.py`, `cap_requests.py`, `usage_events.py`, `spend_caps.py`, `model_access.py`, `surface_models.py`,
+> `user_model_rules.py`, `quotas.py`, `governance_cycle.py`, `model_registry.py`, `groups.py`, `app.py`). All 29 events
+> are emitted. Threshold, rate-limit,
 > project-cap, model-lifecycle and readiness events are de-duplicated server-side; receivers should still de-duplicate
 > on the envelope `id`. Since 1.2.0, `cap.*` carry `scope`/`project` (per-project caps), `user.blocked` carries
 > `projects` (list or `"all"`), and `model.first_seen` / `model.catalog_changed` report new models from logs and Model
@@ -113,6 +114,7 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 | `usage.unmetered_requests` | 예 — `notify_once` | `<사용자 이메일>\|<기간 시작 또는 all>` — 사람·기간별 1회 |
 | `wtu.pool_threshold_reached` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>\|<임계값 %>` — 풀 윈도·임계값별 1회 |
 | `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` | 예 — `notify_once` | `<project_id>\|<edition>\|<location>\|<window_start>` — 풀 윈도별 1회 |
+| `enforcement.external_change` | 예 — 24시간 롤링 원장 + `notify_once` | 부착 지점(`attachment`)별 24시간(86,400초)당 최대 1회 |
 | `model.catalog_changed` | 부분 — 변경이 있을 때만 | Model Garden 동기화 결과에 `added`/`delisted`가 있을 때 1회(최초 동기화는 발송 안 함) |
 | 그 외 모든 이벤트 | 아니오 | 상태 변경이 일어날 때마다 1회 디스패치 |
 
@@ -154,9 +156,12 @@ def verify(secret: str, headers: dict, raw_body: bytes, tolerance: int = 300) ->
 | `group.blocked` | `POST /v1/groups/{group_id}/block` 성공 | `groups.block_group` | 발송 |
 | `group.unblocked` | `POST /v1/groups/{group_id}/unblock` 성공 | `groups.unblock_group` | 발송 |
 | `group.membership_changed` | 멤버 추가·제거, 예외 추가·제거, Google Group 동기화로 그룹의 **유효 멤버**가 바뀜 | `groups._edit_list`, `groups._sync_one` | 발송 |
+| `cap_request.created` | 한도 상향 요청(`POST /v1/cap-requests`) 신규 생성 (`Idempotency-Key` 재전송 제외) | `cap_requests.create_request` | 발송 |
+| `cap_request.decided` | 한도 상향 요청 승인(`approved`)·반려(`rejected`)·취소(`cancelled`) (`Idempotency-Key` 재전송 제외) | `cap_requests.approve_request`, `cap_requests.reject_request`, `cap_requests.cancel_request` | 발송 |
+| `enforcement.external_change` | 이전 집행 주기에서 적용된 IAM Deny 차단이 읽기 가능한 비외부(non-foreign) 관리 정책에서 일부 또는 전부 사라진 것을 감지 — 부착 지점별 24시간당 1회 | `caps.enforce_cycle` | 발송 |
 
 > [!NOTE]
-> `events`를 생략하고 구독하면 위 20개 이벤트를 모두 받습니다. `readiness.degraded`는 API로 readiness를 실행할 때만
+> `events`를 생략하고 구독하면 위 29개 이벤트를 모두 받습니다. `readiness.degraded`는 API로 readiness를 실행할 때만
 > 평가되며(캐시 응답은 제외), 사전 점검 CLI(`scripts/preflight.sh`)나 스케줄러는 이 이벤트를 발생시키지 않습니다.
 
 ## 6. 이벤트별 페이로드
@@ -580,6 +585,73 @@ Model Garden 동기화(카탈로그 TTL 만료 또는 `POST /v1/models/sync`)에
 
 `wtu.pool_exhaustion_forecast`는 `threshold_pct` 대신 `burn_rate_wtu_per_hour`, `projected_exhaustion_at`,
 `projected_usage_pct_at_reset`을, `wtu.pool_reset`은 `previous_window_start`를 담습니다.
+
+### 6.19 `cap_request.created` / `cap_request.decided`
+
+한도 상향 요청 생성(`POST /v1/cap-requests`)과 결정(`approve` / `reject` / `cancel`) 시 발송됩니다. `Idempotency-Key` 재전송(`idempotent_replay: true`)에는 다시 발송하지 않습니다.
+
+`cap_request.created`:
+
+```json
+{
+  "id": "cr_0123456789abcdef",
+  "email": "alice@example.com",
+  "requested": {"cost_cap": 200.0},
+  "current": {"cost_cap": 100.0, "token_cap": null, "request_cap": null, "currency": "USD"},
+  "duration": "period_end",
+  "reason": "Q4 모델 평가 배치 작업으로 임시 증액 필요",
+  "created_by": "key:1a2b3c4d5e6f",
+  "created_at": "2026-11-26T11:40:58Z"
+}
+```
+
+`cap_request.decided`:
+
+```json
+{
+  "id": "cr_0123456789abcdef",
+  "email": "alice@example.com",
+  "status": "approved",
+  "requested": {"cost_cap": 200.0},
+  "approved": {"cost_cap": 150.0},
+  "duration": "period_end",
+  "restore_at": "2026-12-01T00:00:00Z",
+  "note": "월말까지 150 USD로 승인",
+  "decided_by": "key:9f8e7d6c5b4a",
+  "decided_at": "2026-11-26T12:05:10Z"
+}
+```
+
+| 필드 | 값 |
+|---|---|
+| `status` (`decided`) | `approved` · `rejected` · `cancelled` |
+| `approved` (`decided`) | 승인 시 실제 적용된 한도 객체(`{cost_cap?, token_cap?, request_cap?}`), 반려·취소 시 `null` |
+| `duration` | `period_end`(다음 기간 리셋 시 이전 규칙 복원) · `permanent` |
+| `restore_at` (`decided`) | `approved` + `period_end`일 때 복원 예정 시각(RFC 3339), 그 외 `null` |
+
+### 6.20 `enforcement.external_change`
+
+이전 집행 주기(또는 직접 차단 적용)에서 성공적으로 기록된 IAM Deny 차단이 현재 주기의 계획에서도 여전히 필요한데, 읽기 가능한 비외부(non-foreign) 관리 Deny 정책에서 일부 서비스·프로젝트 또는 전체가 사라진 것을 감지하면 발송됩니다. 같은 부착 지점(`attachment`)에 대해서는 24시간당 최대 1회 발송됩니다.
+
+```json
+{
+  "attachment": "cloudresourcemanager.googleapis.com/projects/team-a",
+  "policy_id": "gcp-ai-caps-managed",
+  "people": ["alice@example.com"],
+  "count": 1,
+  "first_seen_at": "2026-11-26T11:40:00Z",
+  "last_seen_at": "2026-11-26T11:45:00Z",
+  "remediation": "Assign one project to one hub (exclude it from one of them), or configure a different DENY_POLICY_ID per hub."
+}
+```
+
+| 필드 | 값 |
+|---|---|
+| `attachment` | 외부 변경이 감지된 IAM Deny 부착 지점 (`projects/...`, `folders/...`, `organizations/...`) |
+| `policy_id` | 이 허브가 관리하는 Deny 정책 ID (`DENY_POLICY_ID`) |
+| `people` | 이전 적용분 중 해당 부착 지점에서 누락이 확인된 사용자/서비스 계정 목록 |
+| `first_seen_at` / `last_seen_at` | 최근 24시간 구간에서 해당 부착 지점의 외부 변경이 처음/마지막으로 관측된 시각 (RFC 3339) |
+| `remediation` | 권장 조치 안내 (한 프로젝트 = 한 허브 원칙으로 다른 허브에서 프로젝트 제외, 또는 허브별 별도 `DENY_POLICY_ID` 설정) |
 
 ## 7. 수신 측 구현 권장사항
 

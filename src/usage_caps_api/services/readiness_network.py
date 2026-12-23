@@ -138,7 +138,7 @@ def _summary(per: dict | None) -> dict | None:
 # Per-project VPC-SC checks
 # ---------------------------------------------------------------------------
 
-def vpcsc_checks(run, pid: str) -> list[dict]:
+def vpcsc_checks(run, pid: str, *, include_accessible: bool = True) -> list[dict]:
     title = ("VPC 서비스 제어 경계", "VPC Service Controls perimeter")
     cid = "vpcsc.perimeter"
     number = run.project_number(pid)
@@ -193,7 +193,7 @@ def vpcsc_checks(run, pid: str) -> list[dict]:
                              impact=["security"], data={"policy": summ["policy"]}, docs_url=DOCS["vpcsc"],
                              commands=["gcloud access-context-manager policies create --organization=%s "
                                        "--title=org-access-policy" % org]))
-        if run.is_hub(pid):
+        if run.is_hub(pid) and include_accessible:
             out.extend(_accessible_services(run, pid, summ))
         probe = caller_access_check(run, pid, loc["enforced"], summ)
         if probe:
@@ -283,6 +283,24 @@ def caller_access_check(run, pid: str, per: dict, summ: dict) -> dict | None:
                  impact=["deployment"], commands=caller_remediation(per, caller), data=data, docs_url=DOCS["vpcsc"])
 
 
+def _get_adaptation(run, key: str, default=None):
+    if hasattr(run, "adaptation"):
+        return run.adaptation(key, default)
+    lock = getattr(run, "_lock", None)
+    if lock is not None:
+        with lock:
+            return run.adaptations.get(key, default)
+    return run.adaptations.get(key, default)
+
+
+def hub_accessible_services_check(run) -> list[dict]:
+    """Evaluates vpcsc.accessible_services for the hub after orgpolicy checks have populated vpc_egress_required."""
+    per = run.fact(run.hub, "perimeter")
+    if not per:
+        return []
+    return _accessible_services(run, run.hub, _summary(per))
+
+
 def _accessible_services(run, pid, summ) -> list[dict]:
     vas = summ.get("vpc_accessible_services") or {}
     if not vas.get("enableRestriction"):
@@ -292,7 +310,7 @@ def _accessible_services(run, pid, summ) -> list[dict]:
         allowed = sorted(set(allowed) | set(summ["restricted_services"]))
     missing = [s for s in HUB_SERVICES if s not in allowed and "*" not in allowed]
     title = ("VPC 접근 가능 서비스 제한", "VPC accessible services restriction")
-    uses_vpc = bool(run.vpc_network and run.vpc_subnet) or run.adaptations.get("vpc_egress_required")
+    uses_vpc = bool(run.vpc_network and run.vpc_subnet) or bool(_get_adaptation(run, "vpc_egress_required"))
     if not missing:
         return [check("vpcsc.accessible_services", "vpcsc", "pass", *title, "All services used are VPC-accessible.")]
     return [check("vpcsc.accessible_services", "vpcsc", "warn" if uses_vpc else "info", *title,
@@ -349,16 +367,10 @@ def org_egress_yaml(identities, services) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _egress_to_any(rules, sas) -> bool:
-    """True when some egress rule lets every product SA (or any identity) reach resources '*'."""
-    for rule in rules or []:
-        frm = (rule or {}).get("egressFrom") or {}
-        to = (rule or {}).get("egressTo") or {}
-        ids = {str(i).lower() for i in frm.get("identities") or []}
-        any_id = str(frm.get("identityType") or "") in ANY_IDENTITY_TYPES
-        if "*" in [str(r) for r in to.get("resources") or []] and (any_id or all(s.lower() in ids for s in sas)):
-            return True
-    return False
+def _egress_to_any(rules, sas, services=None) -> bool:
+    """True when egress rules let every product SA (or any identity) call every required service on resources '*'."""
+    needed = ORG_EGRESS_SERVICES if services is None else services
+    return _rules_cover(rules, "egressFrom", "egressTo", sas, needed, "*")
 
 
 def org_egress_commands(run, per: dict, services) -> list[str]:
@@ -381,7 +393,7 @@ def hub_org_egress_check(run) -> dict | None:
         return None
     title = ("허브 경계의 조직/폴더 수준 호출", "Hub perimeter egress to organization/folder level")
     sas = ["serviceAccount:%s" % run.runtime_sa, "serviceAccount:%s" % run.enforcer_sa]
-    if _egress_to_any(per["status"].get("egressPolicies"), sas):
+    if _egress_to_any(per["status"].get("egressPolicies"), sas, services):
         return check("vpcsc.hub_org_egress", "vpcsc", "pass", *title,
                      "Perimeter '%s' has an egress rule to '*' for the runtime and enforcer service accounts."
                      % per["title"])
@@ -396,44 +408,122 @@ def hub_org_egress_check(run) -> dict | None:
                  data={"services": services}, docs_url=DOCS["vpcsc"])
 
 
-def _identities_match(frm: dict, identities) -> bool:
+def _identity_matches(frm: dict, ident: str) -> bool:
+    low = str(ident).lower()
     ids = {str(i).lower() for i in frm.get("identities") or []}
     itype = str(frm.get("identityType") or "")
     if itype == "ANY_IDENTITY":
         return True
     if itype == "ANY_SERVICE_ACCOUNT":
-        return all(str(i).startswith("serviceAccount:") for i in identities)
-    return all(str(i).lower() in ids for i in identities)
+        return low.startswith("serviceaccount:")
+    return low in ids
+
+
+def _identities_match(frm: dict, identities) -> bool:
+    return all(_identity_matches(frm, i) for i in identities)
+
+
+def _op_covers_all_methods(op: dict) -> bool:
+    """True when an ApiOperation allows all methods of its service (no methodSelectors, or contains '*')."""
+    selectors = op.get("methodSelectors")
+    if not selectors:
+        return True
+    return any(
+        isinstance(ms, dict) and (str(ms.get("method") or "") == "*" or str(ms.get("permission") or "") == "*")
+        for ms in selectors
+    )
+
+
+def _covered_services(to: dict) -> set[str] | None:
+    """Returns None when operations cover '*' with all methods, else the set of fully-covered service names."""
+    names: set[str] = set()
+    for op in to.get("operations") or []:
+        if not isinstance(op, dict):
+            continue
+        svc = str(op.get("serviceName") or "")
+        if not svc or not _op_covers_all_methods(op):
+            continue
+        if svc == "*":
+            return None
+        names.add(svc)
+    return names
 
 
 def _rules_cover(rules, side_from: str, side_to: str, identities, services, target_number,
                  source_number=None) -> bool:
-    """True when the rules let all `identities` call every one of `services` on projects/<target_number>.
-    Ingress rules must also accept the source (any access level '*', or the source project)."""
-    remaining = set(services)
-    target = "projects/%s" % target_number
-    for rule in rules or []:
-        frm = (rule or {}).get(side_from) or {}
-        to = (rule or {}).get(side_to) or {}
-        if not _identities_match(frm, identities):
-            continue
-        res = [str(r) for r in to.get("resources") or []]
-        if "*" not in res and target not in res:
-            continue
-        if side_from == "ingressFrom":
-            srcs = frm.get("sources") or []
-            ok_src = any(str(s.get("accessLevel") or "") == "*" or
-                         (source_number and str(s.get("resource") or "") == "projects/%s" % source_number)
-                         for s in srcs if isinstance(s, dict))
-            if not ok_src:
+    """True when the rules let every identity in `identities` call every one of `services` on target (different
+    identities and services may be satisfied by separate rules). Ingress rules must also accept the source."""
+    if not identities or not services:
+        return True
+    target = "*" if str(target_number) == "*" else "projects/%s" % target_number
+    for ident in identities:
+        remaining = set(services)
+        for rule in rules or []:
+            frm = (rule or {}).get(side_from) or {}
+            to = (rule or {}).get(side_to) or {}
+            if not _identity_matches(frm, ident):
                 continue
-        names = {str(o.get("serviceName") or "") for o in to.get("operations") or [] if isinstance(o, dict)}
-        if "*" in names:
-            return True
-        remaining -= names
-        if not remaining:
-            return True
-    return not remaining
+            res = [str(r) for r in to.get("resources") or []]
+            if "*" not in res and target not in res:
+                continue
+            if side_from == "ingressFrom":
+                srcs = frm.get("sources") or []
+                ok_src = any(str(s.get("accessLevel") or "") == "*" or
+                             (source_number and str(s.get("resource") or "") == "projects/%s" % source_number)
+                             for s in srcs if isinstance(s, dict))
+                if not ok_src:
+                    continue
+            covered = _covered_services(to)
+            if covered is None:
+                remaining.clear()
+                break
+            remaining -= covered
+            if not remaining:
+                break
+        if remaining:
+            return False
+    return True
+
+
+def _sink_writers(run, managed: str, man_num: str) -> tuple[list[str], bool]:
+    """(writer_identities, unique_writer_unknown) for sinks routing from `managed` into the hub/audit project."""
+    default_writer = "serviceAccount:service-%s@gcp-sa-logging.iam.gserviceaccount.com" % (man_num or "MANAGED_NUMBER")
+    discovered = run.fact(managed, "sink_writers")
+    if discovered is None and not run.fact(managed, "sinks_unreadable") and hasattr(run, "paginate"):
+        try:
+            sinks, _ = run.paginate("%s/projects/%s/sinks" % (LOGGING_V2, urllib.parse.quote(managed, safe="")),
+                                    "sinks", page_size=200, max_pages=3, project_hint=managed)
+            target_projects = {run.hub, getattr(run, "dataset_project", run.hub)}
+            found = []
+            for s in sinks:
+                if s.get("disabled") or s.get("name") in ("_Required", "_Default"):
+                    continue
+                w = str(s.get("writerIdentity") or "").strip()
+                dest = str(s.get("destination") or "")
+                if not w:
+                    continue
+                parts = dest.split("/")
+                proj = parts[parts.index("projects") + 1] if (
+                    "projects" in parts and parts.index("projects") + 1 < len(parts)) else ""
+                if (dest.startswith("bigquery.googleapis.com/") and proj in target_projects) or (
+                        dest.startswith("pubsub.googleapis.com/") and proj == run.hub):
+                    norm_w = w if ":" in w else "serviceAccount:" + w
+                    if norm_w not in found:
+                        found.append(norm_w)
+            discovered = found
+        except Exception:  # pylint: disable=broad-except
+            discovered = []
+    writers = []
+    for w in (discovered or []):
+        s = str(w or "").strip()
+        if not s:
+            continue
+        norm_w = s if ":" in s else "serviceAccount:" + s
+        if norm_w not in writers:
+            writers.append(norm_w)
+    if not writers:
+        return [default_writer], True
+    return writers, False
 
 
 def cross_project_check(run, managed: str) -> dict | None:
@@ -477,8 +567,9 @@ def cross_project_check(run, managed: str) -> dict | None:
     sas = ["serviceAccount:%s" % run.runtime_sa, "serviceAccount:%s" % run.enforcer_sa]
     hub_num = run.project_number(run.hub)
     man_num = run.project_number(managed)
-    writer = "serviceAccount:service-%s@gcp-sa-logging.iam.gserviceaccount.com" % (man_num or "MANAGED_NUMBER")
-    man_sink_services = [s for s in SINK_SERVICES if man_per and not hub_per and s in _restricted(man_per["status"])]
+    writers, writer_unknown = _sink_writers(run, managed, man_num)
+    writers_display = ", ".join(w.split(":", 1)[-1] for w in writers)
+    man_sink_services = [s for s in SINK_SERVICES if man_per and s in _restricted(man_per["status"])]
     needs = []  # (key, ok, description)
     if man_per and services:
         ok = _rules_cover(man_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", sas, services,
@@ -489,12 +580,12 @@ def cross_project_check(run, managed: str) -> dict | None:
         needs.append(("hub_egress", ok, "egress from the hub perimeter to %s for the runtime/enforcer service accounts"
                       % managed))
     if hub_per and sink_services:
-        ok = _rules_cover(hub_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", [writer],
+        ok = _rules_cover(hub_per["status"].get("ingressPolicies"), "ingressFrom", "ingressTo", writers,
                           sink_services, hub_num, source_number=man_num if man_per else None)
         needs.append(("hub_ingress_sink_writer", ok, "ingress into the hub for the Log Router writer %s of %s"
-                      % (writer.split(":", 1)[1], managed)))
+                      % (writers_display, managed)))
     if man_sink_services:
-        ok = _rules_cover(man_per["status"].get("egressPolicies"), "egressFrom", "egressTo", [writer],
+        ok = _rules_cover(man_per["status"].get("egressPolicies"), "egressFrom", "egressTo", writers,
                           man_sink_services, hub_num)
         needs.append(("managed_egress_sink_writer", ok, "egress from %s's perimeter to the hub for its Log Router "
                       "writer" % managed))
@@ -510,10 +601,10 @@ def cross_project_check(run, managed: str) -> dict | None:
             y = egress_yaml(sas, services, man_num or "MANAGED_NUMBER")
             per, flag, fname = hub_per, "--set-egress-policies", "vpcsc-egress-hub-to-%s.yaml" % managed
         elif key == "hub_ingress_sink_writer":
-            y = ingress_yaml([writer], man_num if man_per else None, sink_services, hub_num or "HUB_NUMBER")
+            y = ingress_yaml(writers, man_num if man_per else None, sink_services, hub_num or "HUB_NUMBER")
             per, flag, fname = hub_per, "--set-ingress-policies", "vpcsc-ingress-sinks-%s.yaml" % managed
         else:
-            y = egress_yaml([writer], man_sink_services, hub_num or "HUB_NUMBER")
+            y = egress_yaml(writers, man_sink_services, hub_num or "HUB_NUMBER")
             per, flag, fname = man_per, "--set-egress-policies", "vpcsc-egress-sinks-%s.yaml" % managed
         yaml_blocks[key] = y
         commands.append("cat > %s <<'YAML'\n%sYAML" % (fname, y))
@@ -521,22 +612,30 @@ def cross_project_check(run, managed: str) -> dict | None:
                         "# gcloud access-context-manager perimeters update %s --policy=%s %s=%s"
                         % (flag, per["name"].rsplit("/", 1)[-1], per["policy"], flag, fname))
     data = {"hub_perimeter": hub_name, "managed_perimeter": man_name, "restricted_services": services,
-            "sink_services": sink_services, "yaml": yaml_blocks, "missing": missing}
+            "sink_services": sink_services, "managed_sink_services": man_sink_services,
+            "sink_writers": writers, "yaml": yaml_blocks, "missing": missing}
+    if writer_unknown:
+        data["unique_writer_unknown"] = True
+    writer_note = (
+        " Note: no existing sink writer identity was discovered (checked fallback %s); if the sink uses a unique "
+        "writer identity (--unique-writer-identity), verify or update the perimeter rule with its actual writerIdentity."
+        % writers_display
+    ) if (writer_unknown and (sink_services or man_sink_services)) else ""
     if not missing:
         item = check(cid, "vpcsc", "pass", *title,
                      "Hub (%s) and %s (%s) are in different perimeters; existing ingress/egress rules cover the product "
-                     "service accounts, the services %s and the Log Router writer %s."
+                     "service accounts, the services %s and the Log Router writer %s.%s"
                      % (hub_name or "none", managed, man_name or "none", ", ".join(services or sink_services),
-                        writer.split(":", 1)[1]), data=data)
+                        writers_display, writer_note), data=data)
     else:
         item = check(cid, "vpcsc", "fail", *title,
                      "Hub (%s) and %s (%s) are separated by VPC Service Controls restricting %s. Missing: %s. Until a "
                      "perimeter administrator adds the rules below (or a perimeter bridge), the hub runtime and "
                      "enforcer cannot read logs, apply deny/model policies or quotas there, and the Log Router sink "
-                     "cannot deliver into the hub dataset/topic." % (hub_name or "no perimeter", managed,
-                                                                     man_name or "no perimeter",
-                                                                     ", ".join(services or sink_services),
-                                                                     "; ".join(missing)),
+                     "cannot deliver into the hub dataset/topic.%s" % (hub_name or "no perimeter", managed,
+                                                                       man_name or "no perimeter",
+                                                                       ", ".join(services or sink_services),
+                                                                       "; ".join(missing), writer_note),
                      impact=["usage", "caps_enforcement", "model_governance", "quota_management"],
                      commands=commands, data=data, docs_url=DOCS["vpcsc"])
     item["project"] = managed
@@ -546,9 +645,10 @@ def cross_project_check(run, managed: str) -> dict | None:
 
 def denials_check(run) -> dict | None:
     """vpcsc.denials: VPC-SC denials actually observed while running the readiness reads."""
-    if not run.vpcsc_denials:
+    denials = run.vpcsc_denials_copy() if hasattr(run, "vpcsc_denials_copy") else list(run.vpcsc_denials)
+    if not denials:
         return None
-    items = run.vpcsc_denials[:20]
+    items = denials[:20]
     caller_only = getattr(run, "identity_mode", "caller") != "caller"
     org_level = all(("/organizations/" in d["what"] or "/folders/" in d["what"]) for d in items)
     hub_per = run.fact(run.hub, "perimeter")
@@ -595,7 +695,7 @@ def _network_name(value: str) -> str:
 
 def network_checks(run) -> list[dict]:
     out = []
-    required = bool(run.adaptations.get("vpc_egress_required"))
+    required = bool(_get_adaptation(run, "vpc_egress_required"))
     title = ("Cloud Run VPC 서브넷", "Cloud Run VPC subnet")
     if not (run.vpc_network and run.vpc_subnet):
         hub_per = run.fact(run.hub, "perimeter")

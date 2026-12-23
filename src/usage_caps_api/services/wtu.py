@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import re
 
 from ..gcp import GcpError
@@ -51,6 +52,13 @@ CACHE_NS = "wtu_status"
 DEFAULT_THRESHOLDS = (75, 90, 100)
 DEFAULT_USER_WARNINGS = (75, 90)
 FORECAST_HORIZON_HOURS = 24 * 14
+# Clock anchoring. Besides the window that carries the week's usage, a pool also publishes tiny side windows (observed
+# live: 50 WTU next to 33 million) that start and expire on their own. They must never move the reset everyone shares.
+CLOCK_VERSION = 2                 # persisted records without it may hold a side window (written before v1.9.1)
+CLOCK_MIN_SHARE = 0.05            # a window below 5 % of the largest one is a side window
+CLOCK_MIN_LIMIT_SHARE = 0.001     # a new cycle is only adopted once it used 0.1 % of the pool limit
+CLOCK_TOLERANCE = dt.timedelta(minutes=10)
+ANCHOR_KEEP_SHARE = 0.25          # keep the current anchor pool while it carries >= 25 % of the busiest pool
 # Candidate tiers (Monitoring accepts one exact metric type per timeSeries.list request).
 CANDIDATE_POOL_TIERS = tuple("agentic_wtu_tier_enterprise_%s_pp_weekly_regional" % e for e in EDITIONS)
 CANDIDATE_USER_TIERS = tuple("agentic_wtu_tier_enterprise_%s_%s_weekly_regional" % (e, s)
@@ -58,7 +66,7 @@ CANDIDATE_USER_TIERS = tuple("agentic_wtu_tier_enterprise_%s_%s_weekly_regional"
 _TIER_RE = re.compile(r"^(agentic_wtu_tier_[a-z0-9_]+)\Z")
 _EDITION_RE = re.compile(r"enterprise_(plus|standard)")
 _SCOPE_RE = re.compile(r"_(pp|pppu|ppu)_")
-_EPOCH_RE = re.compile(r"^\d{9,13}(\.\d+)?\Z")
+_EPOCH_RE = re.compile(r"^\d{9,16}(\.\d+)?\Z")
 _LOCATION_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}\Z")
 
 
@@ -183,23 +191,28 @@ def _location(labels: dict) -> str:
 # metric per request"), so the tiers are read with exact metric types. Each tier's `net_usage` is read first; `limit`
 # and `exceeded` are only read for tiers that exist, so an unused edition costs a single (cheap, empty) call.
 
-def _list_series(ctx, project: str, metric_type: str, now: dt.datetime, *, hours: int, align_s: int) -> list[dict]:
+def _list_series(ctx, project: str, metric_type: str, now: dt.datetime, *, hours: int, align_s: int,
+                 aligner: str = "ALIGN_MAX") -> list[dict]:
     params = {
         "filter": 'metric.type="%s"' % metric_type,
         "interval.startTime": iso_z(now - dt.timedelta(hours=hours)),
         "interval.endTime": iso_z(now),
         "aggregation.alignmentPeriod": "%ds" % align_s,
-        "aggregation.perSeriesAligner": "ALIGN_MAX",
+        "aggregation.perSeriesAligner": aligner,
         "view": "FULL",
     }
     url = "%s/projects/%s/timeSeries" % (MONITORING, project)
     try:
-        series, _ = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="timeSeries", params=params,
-                                     max_pages=20, page_size=1000)
+        series, truncated = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="timeSeries",
+                                             params=params, max_pages=20, page_size=1000)
     except GcpError as err:
         if err.kind == "not_found":
             return []          # the metric type is not defined for this project (e.g. per-user tiers not enabled)
         raise
+    if truncated:
+        ctx.warn("wtu", "monitoring_series_truncated",
+                 "Cloud Monitoring timeSeries results for %s on project '%s' reached the pagination limit."
+                 % (metric_type, project))
     return series or []
 
 
@@ -221,8 +234,9 @@ def read_series(ctx, project: str, *, scope: str = "pool", now: dt.datetime | No
         out.extend(usage)
         out.extend(limit)
         if usage:
+            # `exceeded` is a DELTA metric (rejected requests): must use ALIGN_SUM, not ALIGN_MAX.
             out.extend(_list_series(ctx, project, base + "exceeded", now, hours=st["lookback_hours"],
-                                    align_s=st["alignment_seconds"]))
+                                    align_s=st["alignment_seconds"], aligner="ALIGN_SUM"))
     return out
 
 
@@ -289,13 +303,72 @@ def _windows(series_list: list[dict], now: dt.datetime) -> list[dict]:
             continue
         ws = parse_window_start(_labels(s).get("window_start_time"))
         reset = ws + dt.timedelta(seconds=WEEK_SECONDS) if ws else None
+        if reset is not None:
+            is_active = reset > now
+        else:
+            # Missing window_start_time must not stay active forever; require a sample within the last 7-day window.
+            is_active = (now - pts[-1][0]).total_seconds() < WEEK_SECONDS
         out.append({"_points": pts, "_start": ws, "_reset": reset, "usage": pts[-1][1],
-                    "active": bool(reset is None or reset > now)})
+                    "active": bool(is_active)})
     out.sort(key=lambda w: (w["_start"] or dt.datetime.min.replace(tzinfo=dt.timezone.utc)))
     return out
 
 
-def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict) -> list[dict]:
+def _roll(start: dt.datetime, now: dt.datetime) -> dt.datetime:
+    """`start` moved forward in whole 7-day steps to the cycle that contains `now`."""
+    steps = math.floor((now - start).total_seconds() / WEEK_SECONDS)
+    return start + dt.timedelta(seconds=max(0, steps) * WEEK_SECONDS)
+
+
+def _main_window(wins: list[dict], floor: float = 0.0) -> dict | None:
+    """Earliest window that carries real usage (side windows and windows below `floor` are ignored)."""
+    dated = [w for w in wins if w["_start"] is not None]
+    top = max((w["usage"] for w in dated), default=0.0)
+    need = max(top * CLOCK_MIN_SHARE, floor)
+    return next((w for w in dated if w["usage"] >= need), None)
+
+
+def _clock(wins: list[dict], limit: float, known: dt.datetime | None, now: dt.datetime) -> dt.datetime | None:
+    """Start of the pool's current main window (not rolled forward; see `_roll`).
+
+    The clock moves only when the main window has expired AND a new window with real usage started after that. A
+    window that merely overlaps the main one never takes over, so consecutive cycles never overlap or shift by hours.
+    `known` is the persisted main window start: Monitoring stops returning an expired window after about a week.
+    """
+    week = dt.timedelta(seconds=WEEK_SECONDS)
+    start = known if known is not None and known <= now else None
+    pool_wins = wins
+    if start is not None:
+        same = next((w for w in wins if w["_start"] and abs(w["_start"] - start) <= dt.timedelta(minutes=1)), None)
+        if same is not None:
+            later = max((w["usage"] for w in wins if w["_start"] and w["_start"] >= same["_start"]), default=0.0)
+            if same["usage"] < later * CLOCK_MIN_SHARE:
+                # It was only a side window: the real one showed up after it. Never look further back.
+                pool_wins = [w for w in wins if w["_start"] and w["_start"] > same["_start"]]
+                start = None
+        elif start + week > now and _main_window([w for w in wins if w["_start"] and w["_start"] > start],
+                                                 limit * CLOCK_MIN_LIMIT_SHARE):
+            # The running window is gone and real usage is in a later one: the pool was reset early.
+            pool_wins = [w for w in wins if w["_start"] and w["_start"] > start]
+            start = None
+    if start is None:
+        first = _main_window(pool_wins)
+        start = first["_start"] if first else None
+    while start is not None and start + week <= now:
+        nxt = _main_window([w for w in wins if w["_start"] and w["_start"] >= start + week - CLOCK_TOLERANCE],
+                           limit * CLOCK_MIN_LIMIT_SHARE)
+        if nxt is None:
+            break
+        start = nxt["_start"]
+    return start
+
+
+def _known_clock(known: dict | None, edition: str, location: str) -> dict:
+    rec = ((known or {}).get("pools") or {}).get("%s|%s" % (edition, location)) or {}
+    return rec if rec.get("clock_version") == CLOCK_VERSION else {}
+
+
+def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict, known: dict | None = None) -> list[dict]:
     groups: dict[tuple, dict[str, list]] = {}
     for s in series:
         meta = classify_metric(((s.get("metric") or {}).get("type")) or "")
@@ -315,9 +388,12 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict) -
         active = [w for w in wins if w["active"]]
         usage = sum(w["usage"] for w in active)
         limit = limit_pts[-1][1] if limit_pts else 0.0
-        first_active = active[0] if active else None
-        ws = first_active["_start"] if first_active else None
-        next_refill = min((w["_reset"] for w in active if w["_reset"]), default=None)
+        rec = _known_clock(known, edition, location) if scope == "pool" else {}
+        clock = _clock(wins, limit, parse_rfc3339(rec.get("window_start")), now)
+        ws = _roll(clock, now) if active and clock else None
+        rolled = bool(ws and ws != clock)
+        next_reset = ws + dt.timedelta(seconds=WEEK_SECONDS) if ws else None
+        busiest = max((w["usage"] for w in wins), default=0.0)
         full_refill = max((w["_reset"] for w in active if w["_reset"]), default=None)
         last_ended = max((w["_reset"] for w in wins if w["_reset"] and not w["active"]), default=None)
         last_sample = max((w["_points"][-1][0] for w in wins), default=None)
@@ -336,23 +412,27 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict) -
             "remaining_wtu": int(max(0.0, limit - usage)) if limit else None,
             "utilization_pct": round(usage / limit * 100.0, 2) if limit else None,
             "active_windows": len(active),
-            "window_start": iso_z(ws) if ws else (iso_z(last_ended - dt.timedelta(seconds=WEEK_SECONDS))
-                                                  if last_ended else None),
-            "next_reset": iso_z(next_refill) if next_refill else None,
+            "window_start": iso_z(ws or clock) if (ws or clock) else None,
+            "next_reset": iso_z(next_reset) if next_reset else None,
             "full_refill_at": iso_z(full_refill) if full_refill else None,
-            "seconds_until_reset": int((next_refill - now).total_seconds()) if next_refill else None,
+            "seconds_until_reset": int((next_reset - now).total_seconds()) if next_reset else None,
             "last_window_ended_at": iso_z(last_ended) if (last_ended and not active) else None,
             "refill_schedule": refills[:20],
             "exceeded_requests": int(exceeded),
             "last_sample_at": iso_z(last_sample) if last_sample else None,
+            "clock_weight_wtu": int(max(busiest, float(rec.get("main_usage_wtu") or 0),
+                                        float(rec.get("previous_main_usage_wtu") or 0))),
+            "clock_source": ("extrapolated" if rolled else "live") if active else ("refilled" if clock else "none"),
         }
         if active:
-            entry.update(_forecast(active, usage, limit, next_refill, now, st["forecast_hours"]))
+            entry.update(_forecast(active, usage, limit, next_reset, now, st["forecast_hours"]))
         else:
             entry.update({"burn_rate_wtu_per_hour": 0.0 if wins else None, "forecast_basis": "idle" if wins else None,
                           "projected_exhaustion_at": None, "projected_usage_pct_at_reset": None, "at_risk": False})
         if scope == "user":
             entry["user"] = user
+            for internal in ("clock_weight_wtu", "clock_source"):
+                entry.pop(internal)
         entries.append(entry)
     return entries
 
@@ -369,7 +449,7 @@ def _from_last_known(project: str, known: dict, now: dt.datetime) -> list[dict]:
         ws = parse_rfc3339(rec.get("window_start"))
         if ws is None:
             continue
-        extrapolated = False
+        extrapolated, base = False, ws
         reset = ws + dt.timedelta(seconds=WEEK_SECONDS)
         if reset <= now:
             steps = int((now - ws).total_seconds() // WEEK_SECONDS)
@@ -381,11 +461,14 @@ def _from_last_known(project: str, known: dict, now: dt.datetime) -> list[dict]:
         out.append({
             "edition": edition, "license_tier": license_tier(edition), "location": rec.get("location") or "global",
             "tier_metric": rec.get("tier_metric"), "active": False, "usage_wtu": None, "limit_wtu": limit,
+            "clock_base": iso_z(base),
             "remaining_wtu": None, "utilization_pct": None, "active_windows": 0, "window_start": iso_z(ws),
             "next_reset": iso_z(reset), "full_refill_at": None, "last_window_ended_at": None, "refill_schedule": [],
             "seconds_until_reset": int((reset - now).total_seconds()), "exceeded_requests": 0,
             "last_sample_at": rec.get("last_sample_at"), "burn_rate_wtu_per_hour": None, "forecast_basis": None,
             "projected_exhaustion_at": None, "projected_usage_pct_at_reset": None, "at_risk": False,
+            "clock_weight_wtu": int(max(float(rec.get("main_usage_wtu") or 0),
+                                        float(rec.get("previous_main_usage_wtu") or 0))),
             "clock_source": "extrapolated" if extrapolated else "last_known",
         })
     return out
@@ -404,10 +487,9 @@ def project_status(ctx, project: str, *, include_users: bool = False, now: dt.da
     now_v = now or utcnow()
     out = {"object": "wtu_pool_status", "project_id": project, "observed_at": iso_z(now_v), "source": "cloud_monitoring",
            "active": False, "pools": [], "primary": None, "users": None, "error": None, "cached": False}
+    known_doc = _last_known(ctx, project)
     try:
-        pools = _build_entries(read_series(ctx, project, scope="pool", now=now_v), "pool", now_v, st)
-        for p in pools:
-            p["clock_source"] = "live" if p["active"] else ("refilled" if p["window_start"] else "none")
+        pools = _build_entries(read_series(ctx, project, scope="pool", now=now_v), "pool", now_v, st, known_doc)
         if include_users:
             users = _build_entries(read_series(ctx, project, scope="user", now=now_v), "user", now_v, st)
             out["users"] = {"available": bool(users), "count": len(users),
@@ -415,18 +497,35 @@ def project_status(ctx, project: str, *, include_users: bool = False, now: dt.da
     except GcpError as err:
         out["error"] = err.kind
         pools = []
-    if not any(p["window_start"] for p in pools):
-        known = _from_last_known(project, _last_known(ctx, project), now_v)
-        if known:
-            pools = known if not pools else pools + [k for k in known if not any(
-                p["edition"] == k["edition"] and p["location"] == k["location"] for p in pools)]
-            out["source"] = "last_known" if out["error"] else out["source"]
-        elif out["error"]:
-            out["source"] = "unavailable"
+    # Per-(edition, location) fallback to last-known clock so a live `plus` pool never hides a `standard` fallback
+    # (or a live limit-only pool without a window_start).
+    known = _from_last_known(project, known_doc, now_v)
+    if known:
+        known_by_key = {(k["edition"], k["location"]): k for k in known}
+        merged_pools = []
+        seen_keys = set()
+        for p in pools:
+            pk = (p["edition"], p["location"])
+            seen_keys.add(pk)
+            if not p.get("window_start") and pk in known_by_key:
+                k = known_by_key[pk]
+                p = dict(p, window_start=k["window_start"], next_reset=k["next_reset"],
+                         seconds_until_reset=k["seconds_until_reset"], clock_source=k["clock_source"],
+                         clock_base=k["clock_base"])
+            merged_pools.append(p)
+        for pk, k in sorted(known_by_key.items()):
+            if pk not in seen_keys:
+                merged_pools.append(k)
+        pools = merged_pools
+        if out["error"]:
+            out["source"] = "last_known"
+    elif out["error"]:
+        out["source"] = "unavailable"
     out["pools"] = pools
     out["active"] = any(p["active"] for p in pools)
     ranked = sorted(pools, key=lambda p: (not p["active"], -(p.get("utilization_pct") or 0.0)))
     out["primary"] = ranked[0] if ranked else None
+    out["clock_anchor"] = known_doc.get("clock_anchor")
     if cache is not None and now is None and st["cache_ttl_seconds"] > 0 and not out["error"]:
         cache.set(key, dict(out), st["cache_ttl_seconds"])
     return out
@@ -459,7 +558,7 @@ def list_pools_handler(ctx) -> dict:
     """GET /v1/wtu/pools?project=&include=users&fresh="""
     st = settings(ctx.config)
     validate_enum_param(ctx.params, "include", ("users",), multi=True)
-    include_users = "users" in str(ctx.params.get("include") or "").lower().split(",")
+    include_users = "users" in [tok.strip() for tok in str(ctx.params.get("include") or "").lower().split(",")]
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     if ctx.selected_project != "all":
         targets, total, truncated = [_require_managed(ctx, ctx.selected_project)], 1, False
@@ -496,7 +595,7 @@ def get_pool_handler(ctx) -> dict:
     """GET /v1/wtu/pools/{project_id}?include=users&fresh=&as_of="""
     project = _require_managed(ctx, ctx.path_params.get("project_id"))
     validate_enum_param(ctx.params, "include", ("users",), multi=True)
-    include_users = "users" in str(ctx.params.get("include") or "").lower().split(",")
+    include_users = "users" in [tok.strip() for tok in str(ctx.params.get("include") or "").lower().split(",")]
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     return project_status(ctx, project, include_users=include_users, fresh=fresh, now=_as_of(ctx))
 
@@ -513,7 +612,13 @@ def anchor_project(ctx, policy: dict) -> str:
     return ctx.project if ctx.project in managed or not managed else managed[0]
 
 
-def _select_pool(pools: list[dict], policy: dict) -> dict | None:
+def _select_pool(pools: list[dict], policy: dict, now: dt.datetime | None = None,
+                 anchor: str | None = None) -> dict | None:
+    """Pool whose clock drives `wtu_cycle`. Ranked by real usage and kept while it stays relevant.
+
+    Right after its reset the main pool is empty and briefly inactive; a side pool (other edition or location) with a
+    handful of WTUs must not take the clock over at that moment.
+    """
     edition = str(policy.get("wtu_edition") or "auto").strip().lower()
     location = str(policy.get("wtu_location") or "").strip().lower()
     cands = [p for p in pools if p.get("window_start")]
@@ -521,8 +626,35 @@ def _select_pool(pools: list[dict], policy: dict) -> dict | None:
         cands = [p for p in cands if p.get("edition") == edition] or cands
     if location:
         cands = [p for p in cands if p.get("location") == location] or cands
-    # Prefer the live window, then the edition developers draw from first (Plus), then the most used pool.
-    cands.sort(key=lambda p: (not p.get("active"), p.get("edition") != "plus", -(p.get("utilization_pct") or 0.0)))
+    now = now or utcnow()
+    week = dt.timedelta(seconds=WEEK_SECONDS)
+
+    def stale(p: dict) -> bool:             # not used at all for one whole cycle after its last window
+        ws = parse_rfc3339(p.get("clock_base") or p["window_start"])     # the last window it really had
+        return not p.get("active") and ws is not None and now - ws >= 2 * week
+
+    def weight(p: dict) -> float:
+        return float(p.get("clock_weight_wtu") or p.get("usage_wtu") or 0)
+
+    def cycle_start(p: dict) -> dt.datetime:
+        ws = parse_rfc3339(p["window_start"])
+        return _roll(ws, now) if ws else now
+
+    top = max((weight(p) for p in cands if not stale(p)), default=0.0)
+    kept = next((p for p in cands if anchor and _pool_key(p) == anchor), None)
+    if kept is not None:
+        if not stale(kept) and weight(kept) >= top * ANCHOR_KEEP_SHARE:
+            return kept
+        # Another pool is the real one now. Follow it from its next cycle on: taking over a cycle that started before
+        # the current one would bring back spend that was already reset, for everyone.
+        cands = [p for p in cands if p is kept or (not stale(p) and weight(p) >= top * CLOCK_MIN_SHARE
+                                                   and cycle_start(p) >= cycle_start(kept))]
+        if len(cands) == 1:
+            return kept
+        cands.remove(kept)
+    # Pools with real usage first, then the edition developers draw from first (Plus), then the busiest pool.
+    cands.sort(key=lambda p: (stale(p), weight(p) < top * CLOCK_MIN_SHARE, p.get("edition") != "plus", -weight(p),
+                              not p.get("active"), str(p.get("location"))))
     return cands[0] if cands else None
 
 
@@ -535,15 +667,15 @@ def cycle_window(ctx, policy: dict, now: dt.datetime | None = None, *, fallback=
     project = anchor_project(ctx, policy)
     pool = None
     try:
-        status = project_status(ctx, project, now=None)
-        pool = _select_pool(status.get("pools") or [], policy)
+        status = project_status(ctx, project, now=now)
+        pool = _select_pool(status.get("pools") or [], policy, now, status.get("clock_anchor"))
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("wtu cycle window unavailable for %s: %s", project, type(err).__name__)
     ws = parse_rfc3339((pool or {}).get("window_start")) if pool else None
     if ws is not None:
         reset = ws + dt.timedelta(seconds=WEEK_SECONDS)
-        if reset <= now:
-            steps = int((now - ws).total_seconds() // WEEK_SECONDS)
+        if reset <= now or ws > now:
+            steps = math.floor((now - ws).total_seconds() / WEEK_SECONDS)
             ws = ws + dt.timedelta(seconds=steps * WEEK_SECONDS)
             reset = ws + dt.timedelta(seconds=WEEK_SECONDS)
         if ws <= now < reset:
@@ -578,14 +710,27 @@ _FAILURE_HINTS = {
 }
 
 
+def _usage_weights(p: dict, prev: dict) -> dict:
+    """Usage of the current and the previous main window (which pool is the real one, even right after a reset)."""
+    current = int(p.get("usage_wtu") or 0)
+    same = prev.get("clock_version") == CLOCK_VERSION and prev.get("window_start") == p.get("window_start")
+    if same:
+        before = int(prev.get("main_usage_wtu") or 0)
+        # Written only when it grew by 10 %, so an unchanged clock does not rewrite the document on every run.
+        return {"main_usage_wtu": current if current > before * 1.1 else before,
+                "previous_main_usage_wtu": int(prev.get("previous_main_usage_wtu") or 0)}
+    return {"main_usage_wtu": current, "previous_main_usage_wtu": int(prev.get("main_usage_wtu") or 0)}
+
+
 def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
     """Governance-cycle step: refresh pool clocks, persist last-known windows, emit WTU webhooks."""
-    from . import webhooks
+    from . import caps as caps_svc, webhooks
     st = settings(ctx.config)
     if not st["enabled"]:
         return {"skipped": "disabled"}
     targets, _, _ = ctx.bounded_projects(st["max_projects"])
     now = now or utcnow()
+    policy = caps_svc.effective_policy(ctx)
     checked, notified, failed = 0, 0, 0
     failures: list[dict] = []
     updates: dict[str, dict] = {}
@@ -599,24 +744,34 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
                                                           "Cloud Monitoring time series could not be read.")})
             continue
         checked += 1
-        known = _last_known(ctx, project).get("pools") or {}
+        known_doc = _last_known(ctx, project)
+        known = known_doc.get("pools") or {}
         new_known: dict[str, dict] = {}
         for p in status.get("pools") or []:
-            if p.get("clock_source") not in ("live", "refilled") or not p.get("window_start"):
+            if not p.get("window_start") or not (p.get("active") or p.get("clock_source") == "refilled"):
                 continue
             pk = _pool_key(p)
-            new_known[pk] = {"edition": p["edition"], "location": p["location"], "tier_metric": p.get("tier_metric"),
-                             "window_start": p["window_start"], "limit_wtu": p.get("limit_wtu"),
-                             "last_sample_at": p.get("last_sample_at"), "observed_at": iso_z(now)}
+            # A cycle that is only extrapolated (main window expired, no new real window yet) is not a new clock.
+            confirmed = p.get("clock_source") in ("live", "refilled")
+            if confirmed:
+                new_known[pk] = {"edition": p["edition"], "location": p["location"], "tier_metric": p.get("tier_metric"),
+                                 "window_start": p["window_start"], "limit_wtu": p.get("limit_wtu"),
+                                 "last_sample_at": p.get("last_sample_at"), "observed_at": iso_z(now),
+                                 "clock_version": CLOCK_VERSION}
+                new_known[pk].update(_usage_weights(p, known.get(pk) or {}))
             base = {"project_id": project, "edition": p["edition"], "license_tier": p["license_tier"],
                     "location": p["location"], "usage_wtu": p["usage_wtu"], "limit_wtu": p["limit_wtu"],
                     "utilization_pct": p["utilization_pct"], "window_start": p["window_start"],
                     "next_reset": p["next_reset"]}
             prev = known.get(pk) or {}
-            if prev.get("window_start") and prev["window_start"] != p["window_start"]:
-                if webhooks.notify_once(ctx, "%s|%s|%s" % (project, pk, p["window_start"]), "wtu.pool_reset",
-                                        dict(base, previous_window_start=prev["window_start"])):
-                    notified += 1
+            if confirmed and prev.get("window_start") and prev["window_start"] != p["window_start"]:
+                prev_ws_dt = parse_rfc3339(prev["window_start"])
+                cur_ws_dt = parse_rfc3339(p["window_start"])
+                # Only treat a forward jump as a pool reset (overlapping-window expiry or jitter must not re-fire).
+                if prev_ws_dt is None or cur_ws_dt is None or cur_ws_dt > prev_ws_dt:
+                    if webhooks.notify_once(ctx, "%s|%s|%s" % (project, pk, p["window_start"]), "wtu.pool_reset",
+                                            dict(base, previous_window_start=prev["window_start"])):
+                        notified += 1
             util = p.get("utilization_pct")
             if p.get("active") and util is not None:
                 for thr in st["pool_thresholds"]:
@@ -634,15 +789,18 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
         def _strip(pools: dict) -> dict:
             return {k: {f: v for f, v in (rec or {}).items() if f not in ("observed_at", "last_sample_at")}
                     for k, rec in pools.items()}
-        if new_known and any(_strip({k: v}) != _strip({k: known.get(k)}) for k, v in new_known.items()):
-            updates[project] = new_known
+        chosen = _select_pool(status.get("pools") or [], policy, now, known_doc.get("clock_anchor"))
+        anchor = _pool_key(chosen) if chosen else known_doc.get("clock_anchor")
+        if anchor != known_doc.get("clock_anchor") or \
+                any(_strip({k: v}) != _strip({k: known.get(k)}) for k, v in new_known.items()):
+            updates[project] = {"pools": new_known, "clock_anchor": anchor}
     if updates:
         def save(doc):
             projects = dict(doc.get("projects") or {})
-            for pid, pools in updates.items():
+            for pid, upd in updates.items():
                 merged = dict((projects.get(pid) or {}).get("pools") or {})
-                merged.update(pools)
-                projects[pid] = {"pools": merged, "updated_at": now_iso()}
+                merged.update(upd["pools"])
+                projects[pid] = {"pools": merged, "clock_anchor": upd["clock_anchor"], "updated_at": now_iso()}
             doc["projects"] = projects
             return doc
         ctx.store.mutate(STATE_DOC, save)

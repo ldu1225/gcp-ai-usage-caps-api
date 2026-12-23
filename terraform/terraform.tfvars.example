@@ -13,6 +13,9 @@ scope_ids         = []
 grant_scope_roles = false
 
 # Logs: ONE central dataset in the hub (default). Adopt an existing dataset with reuse_dataset = "PROJECT:DATASET".
+# Set usage_source = "logging" for No-BigQuery mode (no BigQuery API/dataset/sinks/roles; caveats: no Gemini Enterprise
+# per-user request counts, history limited to Cloud Logging retention, >15 projects unsupported).
+usage_source            = "auto" # auto | bigquery | logging
 central_dataset         = true
 audit_dataset_id        = "ge_analytics"
 reuse_dataset           = ""

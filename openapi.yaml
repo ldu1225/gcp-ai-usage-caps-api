@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.9.0
+  version: 1.10.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.8.2 }
+                  version: { type: string, example: 1.10.0 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -112,6 +112,7 @@ paths:
                   enforcer_service_account: { type: ["string", "null"], description: "Caps API enforcer service account email (included when authenticated)" }
                   audit_project: { type: ["string", "null"], description: "BigQuery audit dataset project ID (included when authenticated)" }
                   audit_dataset: { type: ["string", "null"], description: "BigQuery audit dataset ID (included when authenticated)" }
+                  usage_source: { type: string, enum: [auto, bigquery, logging], description: "Configured usage log source (included when authenticated)" }
                   storage:
                     type: object
                     description: "State storage backend summary (included when authenticated)"
@@ -126,12 +127,14 @@ paths:
                       backend: { type: string, enum: [iam_deny, notify_only] }
                       deny_policy_id: { type: ["string", "null"] }
                       deny_attachment: { type: string }
-                      last_run: { type: ["object", "null"] }
+                      last_run:
+                        type: ["object", "null"]
+                        description: "Summary of the most recent enforcement run. When previously applied IAM Deny entries were missing on a readable, non-foreign managed policy, includes `external_deny_changes` ({people, attachments, first_seen_at, last_seen_at})."
                   spend_caps_enabled: { type: boolean, description: "Whether optional Cloud Billing spend-cap sync is enabled (included when authenticated)" }
                   capabilities:
                     type: array
                     items: { type: string }
-                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. 1.9.0: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests"
+                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. Includes: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests, rollback_check, group_resolution, user_warning_thresholds, cap_requests, usage_source"
                   service_account_subjects: { type: boolean, description: "Whether service accounts are metered and can have limits (SERVICE_ACCOUNT_SUBJECTS)" }
                   service_account_caps: { type: string, enum: [explicit_only, inherit] }
                   enforcer: { $ref: "#/components/schemas/EnforcerStatus" }
@@ -935,6 +938,164 @@ paths:
               schema: { $ref: "#/components/schemas/EnforceResult" }
 
   # ---------------------------------------------------------------------------
+  # Cap increase requests (REQ-6.F2)
+  # ---------------------------------------------------------------------------
+  /v1/cap-requests:
+    post:
+      tags: [Spend Caps]
+      summary: File a spend/token/request cap increase request for a user
+      description: |
+        Requires scope `users:write` or `caps:write`. At most one `open` request per person is allowed (`409
+        cap_request_open`). Supports atomic `Idempotency-Key` header (replaying the exact same payload returns `200`
+        with `idempotent_replay: true`; reusing a key with a different payload returns `409 conflict`). Emits webhook
+        `cap_request.created`.
+      parameters:
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CapRequestCreateInput" }
+      responses:
+        "201":
+          description: Cap increase request created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "200":
+          description: Idempotent replay of an existing cap increase request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { description: "cap_request_open or Idempotency-Key conflict", $ref: "#/components/responses/Error" }
+    get:
+      tags: [Spend Caps]
+      summary: List cap increase requests
+      description: Requires scope `caps:read`. Includes `open_count` and per-status `summary` across all requests.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [open, approved, rejected, cancelled] } }
+        - { name: email, in: query, schema: { type: string }, description: "Filter by exact email or workforce principal" }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Paginated list of cap increase requests
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/ListEnvelope" }
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/CapRequest" }
+                      open_count: { type: integer }
+                      summary:
+                        type: object
+                        properties:
+                          open: { type: integer }
+                          approved: { type: integer }
+                          rejected: { type: integer }
+                          cancelled: { type: integer }
+                          total: { type: integer }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /v1/cap-requests/{request_id}:
+    get:
+      tags: [Spend Caps]
+      summary: Get one cap increase request
+      description: Requires scope `caps:read`.
+      parameters:
+        - { name: request_id, in: path, required: true, schema: { type: string, pattern: "^cr_[0-9a-f]{16}$" } }
+      responses:
+        "200":
+          description: Cap increase request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/cap-requests/{request_id}/approve:
+    post:
+      tags: [Spend Caps]
+      summary: Approve a cap increase request and apply the updated user cap
+      description: |
+        Requires scope `caps:write`. Applies the approved amounts through the standard `PUT /v1/caps/users/{email}`
+        path, preserving every other field of an existing user rule (scope, project_caps, service_caps, on_limit,
+        metered_services, services, untouched dimensions) and releasing any active suspension if usage is now below
+        the new cap. Approved amounts cannot be lower than the current effective cap (`400 bad_request`).
+        With `duration: period_end`, the person's previous own rule (or absence of one) is restored automatically by
+        the enforcement cycle after the reset, unless an administrator modified the rule in the meantime.
+        Supports `Idempotency-Key`. Concurrent approvals are serialized atomically so exactly one wins; a failed cap
+        write leaves the request `open`. Emits webhook `cap_request.decided`.
+        409 codes: `cap_request_already_decided`, `user_block_rule_active` (person currently has an active `type=block`
+        rule; lift/remove it first), `conflict` (Idempotency-Key mismatch), `service_account_confirmation_required`,
+        `protected_principal`, `enforcer_not_ready`.
+      parameters:
+        - { name: request_id, in: path, required: true, schema: { type: string, pattern: "^cr_[0-9a-f]{16}$" } }
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CapRequestApproveInput" }
+      responses:
+        "200":
+          description: Approved cap request with applied user rule and enforcement summary
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/cap-requests/{request_id}/reject:
+    post:
+      tags: [Spend Caps]
+      summary: Reject an open cap increase request
+      description: Requires scope `caps:write`. Supports `Idempotency-Key`. Emits webhook `cap_request.decided`.
+      parameters:
+        - { name: request_id, in: path, required: true, schema: { type: string, pattern: "^cr_[0-9a-f]{16}$" } }
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CapRequestDecisionInput" }
+      responses:
+        "200":
+          description: Rejected cap request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "cap_request_already_decided or Idempotency-Key conflict", $ref: "#/components/responses/Error" }
+
+  /v1/cap-requests/{request_id}/cancel:
+    post:
+      tags: [Spend Caps]
+      summary: Cancel an open cap increase request
+      description: Requires scope `users:write` or `caps:write`. Supports `Idempotency-Key`. Emits webhook `cap_request.decided`.
+      parameters:
+        - { name: request_id, in: path, required: true, schema: { type: string, pattern: "^cr_[0-9a-f]{16}$" } }
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CapRequestDecisionInput" }
+      responses:
+        "200":
+          description: Cancelled cap request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CapRequest" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "cap_request_already_decided or Idempotency-Key conflict", $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------------------
   # Groups: first-class policy subjects (same capabilities as users)
   # ---------------------------------------------------------------------------
   /v1/groups:
@@ -1316,6 +1477,7 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/Start" }
         - { $ref: "#/components/parameters/End" }
+        - { name: granularity, in: query, schema: { type: string, enum: [day, week], default: day } }
         - { name: surface, in: query, schema: { type: string, enum: [all, antigravity, gemini_platform, gemini_enterprise] } }
         - { $ref: "#/components/parameters/Limit" }
         - { $ref: "#/components/parameters/Cursor" }
@@ -1331,6 +1493,7 @@ paths:
         - { $ref: "#/components/parameters/GroupId" }
         - { $ref: "#/components/parameters/Start" }
         - { $ref: "#/components/parameters/End" }
+        - { name: granularity, in: query, schema: { type: string, enum: [day, week], default: day } }
         - { name: surface, in: query, schema: { type: string } }
       responses:
         "200": { description: Group usage }
@@ -1545,7 +1708,7 @@ paths:
       tags: [Internal]
       summary: Sync official Cloud Billing Catalog token prices & FX rates
       description: |
-        Requires OIDC scheduler SA or `admin` scope. Writes a `pricing.synced` audit entry. A rate from a secondary FX
+        Requires `internal:pubsub` (OIDC scheduler SA) or `admin` scope. Writes a `pricing.synced` audit entry. A rate from a secondary FX
         source (`pricing.fx_sources`) outside 0.01 .. 5,000,000 per USD, or more than x2 / less than x0.5 of the rate
         stored within the last 30 days, is rejected: the stored rate is kept and the rejection is listed in
         `fx_rejected`.
@@ -1653,6 +1816,9 @@ paths:
                       - wtu.pool_threshold_reached
                       - wtu.pool_exhaustion_forecast
                       - wtu.pool_reset
+                      - cap_request.created
+                      - cap_request.decided
+                      - enforcement.external_change
                 enabled: { type: boolean, default: true }
       responses:
         "201":
@@ -1841,6 +2007,8 @@ paths:
         - $ref: "#/components/parameters/ScopeType"
         - $ref: "#/components/parameters/ScopeId"
         - { name: If-Match, in: header, schema: { type: string } }
+        - { name: dryRun, in: query, schema: { type: boolean } }
+        - { name: dry_run, in: query, schema: { type: boolean }, description: "Alias for dryRun." }
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessPolicyInput" } } }
@@ -1853,11 +2021,13 @@ paths:
     delete:
       tags: [Model Access]
       summary: Remove the policy (scope inherits from its parent)
-      description: Requires `models:write`. Supports `?dryRun=true`.
+      description: Requires `models:write`. Supports `?dryRun=true` (or `?dry_run=true`) and `If-Match`.
       parameters:
         - $ref: "#/components/parameters/ScopeType"
         - $ref: "#/components/parameters/ScopeId"
+        - { name: If-Match, in: header, schema: { type: string } }
         - { name: dryRun, in: query, schema: { type: boolean } }
+        - { name: dry_run, in: query, schema: { type: boolean }, description: "Alias for dryRun." }
       responses:
         "200": { description: Change result, content: { application/json: { schema: { $ref: "#/components/schemas/ModelAccessChange" } } } }
         default: { $ref: "#/components/responses/Error" }
@@ -1968,6 +2138,8 @@ paths:
       description: Requires `models:read`. `write_mode=console_required`; use per-user model rules for API enforcement.
       parameters:
         - { name: project, in: query, schema: { type: string } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200": { description: Antigravity model configs }
         default: { $ref: "#/components/responses/Error" }
@@ -1975,6 +2147,8 @@ paths:
       tags: [Surface Models]
       summary: Always 409 console_required (Google restricts UpdateDevToolsConfig to the Cloud Console)
       description: Requires `models:write`. Explicit, documented behaviour so portals can deep-link the console.
+      parameters:
+        - { name: project, in: query, schema: { type: string } }
       responses:
         "409": { $ref: "#/components/responses/Error" }
 
@@ -2157,6 +2331,9 @@ paths:
         - { name: location, in: query, schema: { type: string } }
         - { name: metric, in: query, schema: { type: string } }
         - { name: all, in: query, schema: { type: boolean } }
+        - { name: include_usage, in: query, schema: { type: boolean, default: true } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200": { description: Rate limits }
         default: { $ref: "#/components/responses/Error" }
@@ -2308,6 +2485,7 @@ paths:
         - { name: email, in: path, required: true, schema: { type: string } }
         - $ref: "#/components/parameters/Start"
         - $ref: "#/components/parameters/End"
+        - { name: granularity, in: query, schema: { type: string, enum: [day, week], default: day } }
         - { name: project, in: query, schema: { type: string } }
         - { name: include, in: query, schema: { type: string, enum: [iam] } }
       responses:
@@ -2358,7 +2536,7 @@ paths:
         spend / token / request cap with remaining amount and next reset, the Gemini Enterprise WTU pool(s) the person
         draws from (usage %, exact reset = window_start_time + 7 d, burn-rate forecast), the person's own WTU slot when
         per-user WTU metrics exist, the `limiting_factor` that will stop the person first, warning `level`
-        (`ok | warning | critical | exhausted | unknown`, thresholds `wtu.user_warning_thresholds`, default 75/90),
+        (`ok | warning | critical | exhausted | unknown`, policy `user_warning_thresholds` falling back to `wtu.user_warning_thresholds`, default 75/90),
         tips, and — when blocked — which limit was hit, `restore_at` and the support contact.
       parameters:
         - { name: email, in: path, required: true, schema: { type: string } }
@@ -2491,6 +2669,7 @@ paths:
         (`aiplatform.googleapis.com/inference_request`) is the only log-based source of Gemini Platform token counts.
       parameters:
         - { name: project_id, in: path, required: true, schema: { type: string } }
+        - { name: fresh, in: query, schema: { type: boolean } }
       responses:
         "200": { description: Status, content: { application/json: { schema: { $ref: "#/components/schemas/VertexLoggingStatus" } } } }
         "403": { description: Project is not managed by this hub, $ref: "#/components/responses/Error" }
@@ -2500,7 +2679,7 @@ paths:
       tags: [Readiness]
       summary: Enable Gemini Platform inference request metadata logging (project-wide)
       description: |
-        Requires `admin`. Calls v1beta1 `setPublisherModelConfig` with `inferenceEventLoggingConfig.state=ENABLED`.
+        Requires `caps:write` or `admin`. Calls v1beta1 `setPublisherModelConfig` with `inferenceEventLoggingConfig.state=ENABLED`.
         Needs `aiplatform.endpoints.setPublisherModelConfig` on the project. Cloud Logging ingestion charges apply.
       parameters:
         - { name: project_id, in: path, required: true, schema: { type: string } }
@@ -2516,7 +2695,7 @@ paths:
     post:
       tags: [Readiness]
       summary: Enable Gemini Platform inference request metadata logging on many managed projects
-      description: Requires `admin`. `dryRun` defaults to true.
+      description: Requires `caps:write` or `admin`. `dryRun` defaults to true.
       requestBody:
         content:
           application/json:
@@ -2614,7 +2793,7 @@ components:
       type: object
       properties:
         source: { type: string }
-        code: { type: string }
+        code: { type: string, description: "Machine-readable warning code (e.g. `logging_mode_scale_limit` when `usage_source=logging` is configured with >15 managed projects, or `deny_policy_changed_outside` when managed IAM Deny entries applied by a previous run were modified or removed outside this hub)." }
         message: { type: string }
 
     Surface:
@@ -2758,6 +2937,15 @@ components:
         granularity: { type: string, enum: [day, week] }
         timezone: { type: string }
 
+    ProviderMetering:
+      type: object
+      description: "Subset of a row whose cost/WTU Google logged directly on the usage record (e.g. Antigravity estimatedPaygCostUsd / WTU)."
+      properties:
+        requests: { type: integer }
+        total_tokens: { type: integer }
+        wtu: { type: integer }
+        cost_usd: { type: number }
+
     UserUsage:
       type: object
       properties:
@@ -2776,6 +2964,8 @@ components:
           type: array
           items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
         requests: { type: integer }
+        failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
+        provider_metering: { $ref: "#/components/schemas/ProviderMetering" }
         input_tokens: { type: integer }
         output_tokens: { type: integer }
         cached_tokens: { type: integer }
@@ -2793,9 +2983,11 @@ components:
               model: { type: string }
               publisher: { type: ["string", "null"] }
               surface: { type: string }
-              cost_basis: { type: string }
+              cost_basis: { type: string, description: "official_sku | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens" }
               by_traffic: { type: object }
               requests: { type: integer }
+              failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
+              provider_metering: { $ref: "#/components/schemas/ProviderMetering" }
               input_tokens: { type: integer }
               output_tokens: { type: integer }
               cached_tokens: { type: integer }
@@ -3118,12 +3310,12 @@ components:
 
     CostLine:
       type: object
-      description: One list-price line (official Catalog SKU or contract override) x log token count
+      description: One list-price line (official Catalog SKU, contract override, or server_reported metering) x log token count
       properties:
         model: { type: string }
         tier: { type: string, description: "on_demand | flex | priority | batch | provisioned | long_context | overage | included_quota" }
-        component: { type: string, enum: [input, cached_input, cache_write, output, audio_input, image_input, video_input, audio_output, image_output] }
-        sku_id: { type: ["string", "null"], description: "Cloud Billing Catalog SKU id; null for contract overrides" }
+        component: { type: string, enum: [input, cached_input, cache_write, output, audio_input, image_input, video_input, audio_output, image_output, server_reported] }
+        sku_id: { type: ["string", "null"], description: "Cloud Billing Catalog SKU id; null for contract overrides or server_reported rows" }
         sku: { type: ["string", "null"], description: "services/{service}/skus/{sku_id}" }
         quantity:
           type: object
@@ -3164,6 +3356,8 @@ components:
         traffic: { type: ["string", "null"], description: "on_demand | flex | priority | provisioned | batch (Gemini Platform)" }
         reasoning_level: { type: ["string", "null"], description: "Antigravity experience level (minimal | low | medium | high | max)" }
         requests: { type: integer }
+        failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
+        provider_metering: { $ref: "#/components/schemas/ProviderMetering" }
         input_tokens: { type: integer }
         uncached_input_tokens: { type: integer }
         cached_tokens: { type: integer }
@@ -3192,7 +3386,7 @@ components:
         list_cost: { type: ["number", "null"] }
         cost_partial: { type: boolean }
         currency: { type: ["string", "null"] }
-        cost_basis: { type: string, description: "official_sku | override | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
+        cost_basis: { type: string, description: "official_sku | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
         quota_type: { type: ["string", "null"], enum: [included_quota, overage, mixed, null], description: "Antigravity quota classification for this fact (null for non-Antigravity rows)" }
         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         billing: { type: array, items: { $ref: "#/components/schemas/CostLine" } }
@@ -3303,14 +3497,15 @@ components:
         remaining_wtu: { type: ["integer", "null"] }
         utilization_pct: { type: ["number", "null"] }
         active_windows: { type: integer, description: "overlapping quota windows still counting against the pool" }
-        window_start: { type: ["string", "null"] }
-        next_reset: { type: ["string", "null"], description: "next refill (earliest active window end)" }
+        clock_weight_wtu: { type: integer, description: "WTU weight of the main quota window driving window_start and next_reset" }
+        window_start: { type: ["string", "null"], description: "Start of the main quota window (tiny side windows are ignored)" }
+        next_reset: { type: ["string", "null"], description: "Next reset following the main quota window (every refill is still listed in refill_schedule)" }
         full_refill_at: { type: ["string", "null"], description: "when every active window has ended" }
         last_window_ended_at: { type: ["string", "null"] }
         refill_schedule:
           type: array
           items: { type: object, properties: { at: { type: string }, wtu: { type: integer }, window_start: { type: string } } }
-        seconds_until_reset: { type: ["integer", "null"] }
+        seconds_until_reset: { type: ["integer", "null"], description: "Seconds until next_reset of the main quota window" }
         exceeded_requests: { type: integer }
         last_sample_at: { type: ["string", "null"] }
         burn_rate_wtu_per_hour: { type: ["number", "null"] }
@@ -3318,7 +3513,8 @@ components:
         projected_exhaustion_at: { type: ["string", "null"] }
         projected_usage_pct_at_reset: { type: ["number", "null"] }
         at_risk: { type: boolean }
-        clock_source: { type: string, enum: [live, refilled, last_known, extrapolated, none] }
+        clock_base: { type: string, format: date-time, description: "Only when the clock comes from the stored state: start of the last quota window that was really observed." }
+        clock_source: { type: string, enum: [live, refilled, last_known, extrapolated, none], description: "extrapolated can also occur on an active pool when the main window ended and no new real window has appeared yet" }
 
     WtuPoolStatus:
       type: object
@@ -3328,6 +3524,7 @@ components:
         observed_at: { type: string }
         source: { type: string, enum: [cloud_monitoring, last_known, unavailable] }
         active: { type: boolean }
+        clock_anchor: { type: ["string", "null"], description: "Shared pool clock anchor (edition|location), or null when unavailable" }
         pools: { type: array, items: { $ref: "#/components/schemas/WtuPool" } }
         primary: { oneOf: [{ $ref: "#/components/schemas/WtuPool" }, { type: "null" }] }
         users:
@@ -3428,6 +3625,15 @@ components:
         webhook_thresholds:
           type: array
           items: { type: integer }
+        user_warning_thresholds:
+          type: array
+          items: { type: integer, minimum: 1, maximum: 100 }
+          description: "Effective warning thresholds for GET /v1/users/{email}/quota-status (1-5 sorted ints; defaults to wtu.user_warning_thresholds [75, 90])"
+        group_resolution:
+          type: string
+          enum: [priority, strictest]
+          default: priority
+          description: "How multi-group membership is resolved: priority (lowest priority wins) or strictest (lowest positive cap per dimension across groups; group block wins over group limit/allow; user rule still wins)"
         service_account_caps: { type: string, enum: [explicit_only, inherit], description: "Default caps on service accounts. explicit_only (default, also when nothing is stored) = they only alert; inherit = they act as for people" }
         block_batch_prediction: { type: boolean, description: "Also deny creating batch prediction jobs to whoever is blocked on gemini_platform. Without it a blocked caller can still run paid batch jobs" }
         batch_prediction_block: { $ref: "#/components/schemas/BatchPredictionBlock" }
@@ -3497,6 +3703,15 @@ components:
         webhook_thresholds:
           type: array
           items: { type: integer, minimum: 1, maximum: 100 }
+        user_warning_thresholds:
+          type: ["array", "null"]
+          maxItems: 5
+          items: { type: integer, minimum: 1, maximum: 100 }
+          description: "1-5 integers (1-100, sorted & deduped) for GET /v1/users/{email}/quota-status; null or [] resets to config default (75/90)"
+        group_resolution:
+          type: string
+          enum: [priority, strictest]
+          description: "priority (default) or strictest (lowest positive value across groups; turning strictest on can newly suspend users)"
         cap_scope:
           type: string
           enum: [total, per_project]
@@ -3516,6 +3731,65 @@ components:
           maxItems: 20
           items: { type: string, pattern: "^[A-Z0-9_]{1,64}$" }
           description: "Antigravity quotaType values classified as included_quota ([] disables classification)"
+
+    CapRequestAmounts:
+      type: object
+      description: "One or more positive cap amounts (at least one required)"
+      properties:
+        cost_cap: { type: ["number", "null"], exclusiveMinimum: 0, maximum: 1000000000 }
+        token_cap: { type: ["integer", "null"], minimum: 1, maximum: 1000000000000 }
+        request_cap: { type: ["integer", "null"], minimum: 1, maximum: 1000000000 }
+
+    CapRequestCreateInput:
+      type: object
+      required: [email, requested, reason]
+      properties:
+        email: { type: string, description: "Target user email or workforce principal" }
+        requested: { $ref: "#/components/schemas/CapRequestAmounts" }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+        duration: { type: string, enum: [period_end, permanent], default: period_end }
+
+    CapRequestApproveInput:
+      type: object
+      properties:
+        approved: { $ref: "#/components/schemas/CapRequestAmounts", description: "Optional override of requested amounts (must not be lower than current effective cap)" }
+        duration: { type: string, enum: [period_end, permanent] }
+        note: { type: string, maxLength: 500 }
+        confirm_service_account_impact: { type: boolean, default: false }
+
+    CapRequestDecisionInput:
+      type: object
+      properties:
+        note: { type: string, maxLength: 500 }
+
+    CapRequest:
+      type: object
+      properties:
+        object: { type: string, enum: [cap_request] }
+        id: { type: string, example: "cr_0123456789abcdef" }
+        email: { type: string }
+        status: { type: string, enum: [open, approved, rejected, cancelled] }
+        requested: { $ref: "#/components/schemas/CapRequestAmounts" }
+        current:
+          type: ["object", "null"]
+          properties:
+            cost_cap: { type: ["number", "null"] }
+            token_cap: { type: ["integer", "null"] }
+            request_cap: { type: ["integer", "null"] }
+            currency: { type: string }
+        approved: { oneOf: [{ $ref: "#/components/schemas/CapRequestAmounts" }, { type: "null" }] }
+        reason: { type: string }
+        duration: { type: string, enum: [period_end, permanent] }
+        created_at: { type: string, format: date-time }
+        created_by: { type: ["string", "null"] }
+        decided_at: { type: ["string", "null"], format: date-time }
+        decided_by: { type: ["string", "null"] }
+        note: { type: ["string", "null"] }
+        restore_at: { type: ["string", "null"], format: date-time }
+        restore_status: { type: ["string", "null"], enum: [pending, restored, skipped_admin_modified, null] }
+        idempotent_replay: { type: boolean }
+        rule: { type: ["object", "null"], description: "Included on approve responses" }
+        enforcement: { type: ["object", "null"], description: "Included on approve responses" }
 
     UserCap:
       type: object
@@ -3749,6 +4023,34 @@ components:
                   type: object
                   additionalProperties: { type: integer }
         governance: { type: ["object", "null"] }
+        external_deny_changes:
+          $ref: "#/components/schemas/ExternalDenyChanges"
+          description: "Present only when this enforcement run detected previously applied denials missing from a readable, non-foreign managed IAM Deny policy."
+        warnings:
+          type: array
+          items: { $ref: "#/components/schemas/Warning" }
+
+    ExternalDenyChanges:
+      type: object
+      description: "Details of managed IAM Deny entries applied by a previous run that were found missing before this run applied IAM changes."
+      required: [people, attachments, first_seen_at, last_seen_at]
+      properties:
+        people:
+          type: array
+          items: { type: string }
+          description: "Affected person keys whose previously applied denial was missing (fully or partially)."
+        attachments:
+          type: array
+          items: { type: string }
+          description: "Managed IAM Deny attachment points where previously applied denials were missing."
+        first_seen_at:
+          type: string
+          format: date-time
+          description: "First timestamp (within the rolling 24 h window) when external changes were observed on the affected attachment(s)."
+        last_seen_at:
+          type: string
+          format: date-time
+          description: "Timestamp of the current enforcement run that observed the missing denial(s)."
 
     ListEnvelope:
       type: object
@@ -3831,7 +4133,9 @@ components:
         by_traffic: { type: object }
         unattributed_requests: { type: integer }
         unattributed_tokens: { type: integer }
-        cost_basis: { type: string, enum: [official_sku, override, default_rate, license, included_quota, not_token_priced, unpriced, no_tokens] }
+        failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
+        provider_metering: { $ref: "#/components/schemas/ProviderMetering" }
+        cost_basis: { type: string, enum: [official_sku, override, server_reported, default_rate, license, included_quota, not_token_priced, unpriced, no_tokens] }
         catalog_status: { type: string, enum: [model_garden, observed_only] }
         first_seen_in_range: { type: [string, "null"] }
         last_seen: { type: [string, "null"] }

@@ -34,6 +34,7 @@ LOG = logging.getLogger("usage_caps_api.auth")
 API_KEYS_DOC = "api_keys"
 KEY_PREFIX = "gcpai"
 KEY_ID_RE = re.compile(r"^[0-9a-f]{8,16}\Z")
+BOOTSTRAP_KEY_MIN_CHARS = 16
 ALL_SCOPES = ("usage:read", "caps:read", "caps:write", "users:write",
               "models:read", "models:write", "quotas:read", "quotas:write", "admin")
 ALL_SCOPES_SET = frozenset(ALL_SCOPES)
@@ -322,6 +323,9 @@ class Authenticator:
         self.environ = os.environ if environ is None else environ
         # Hash bootstrap admin key in memory only; never keep plaintext around.
         raw_boot = (self.environ.get("BOOTSTRAP_ADMIN_KEY") or "").strip()
+        if raw_boot and len(raw_boot) < BOOTSTRAP_KEY_MIN_CHARS:
+            LOG.warning("BOOTSTRAP_ADMIN_KEY is shorter than %d characters; rotate to a longer random secret",
+                        BOOTSTRAP_KEY_MIN_CHARS)
         self._bootstrap_salt = secrets.token_hex(16) if raw_boot else ""
         self._bootstrap_hash = _hash_secret(self._bootstrap_salt, raw_boot) if raw_boot else ""
         self._last_used_touch: dict[str, float] = {}
@@ -348,12 +352,19 @@ class Authenticator:
         except Exception:
             pass
 
+    def _verify_bootstrap(self, token: str) -> Caller | None:
+        if not self._bootstrap_hash:
+            return None
+        cand = _hash_secret(self._bootstrap_salt, token)
+        if hmac.compare_digest(cand.encode("ascii"), self._bootstrap_hash.encode("ascii")):
+            return Caller(id="bootstrap-admin", name="Bootstrap Admin Key", auth_type="bootstrap",
+                          scopes=frozenset(ALL_SCOPES), rate_key="key:bootstrap")
+        return None
+
     def _verify_api_key(self, token: str, cheap: bool = False) -> Caller:
-        if self._bootstrap_hash:
-            cand = _hash_secret(self._bootstrap_salt, token)
-            if hmac.compare_digest(cand.encode("ascii"), self._bootstrap_hash.encode("ascii")):
-                return Caller(id="bootstrap-admin", name="Bootstrap Admin Key", auth_type="bootstrap",
-                              scopes=frozenset(ALL_SCOPES), rate_key="key:bootstrap")
+        boot = self._verify_bootstrap(token)
+        if boot is not None:
+            return boot
         parsed = parse_api_key(token)
         if parsed is None:
             raise ApiError("unauthenticated", "Invalid API key format.")
@@ -430,7 +441,11 @@ class Authenticator:
         auth = headers.get("Authorization") or ""
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if token:
-            # JWTs have two dots; API keys start with gcpai_ or match bootstrap key.
+            boot = self._verify_bootstrap(token)
+            if boot is not None:
+                return boot
+            # JWTs have two dots; API keys start with gcpai_ (bootstrap key already checked above so keys
+            # containing two dots are not misrouted to OIDC).
             if token.count(".") == 2 and not token.startswith(KEY_PREFIX + "_"):
                 return self._verify_oidc(token, path)
             return self._verify_api_key(token, cheap=cheap)

@@ -239,6 +239,8 @@ def _bindings_granted(run, pid: str, member: str):
 def _applicable(run, pid: str, table) -> list[tuple]:
     out = []
     for perm, role, level, feature, where in table:
+        if not getattr(run, "use_bigquery", True) and perm.startswith("bigquery."):
+            continue
         if where == "hub" and not run.is_hub(pid):
             continue
         if where == "dataset" and pid not in ([run.dataset_project] if run.central else run.projects):
@@ -398,7 +400,7 @@ def enforcer_permission_check(run, pid: str) -> dict | None:
                 "Project-level permissions of %s on %s are present; organization %s IAM allow policy is not readable "
                 "by the runtime identity, so organization-level %s could not be verified from bindings."
                 % (run.enforcer_sa, pid, org_id, ", ".join(sorted(missing_roles))),
-                commands=item.get("commands") or [],
+                commands=(item.get("remediation") or {}).get("commands") or [],
                 data=dict(item.get("data") or {}, org_policy_unreadable=True),
             )
     if item["status"] == "fail":
@@ -413,6 +415,8 @@ def deployer_permission_check(run, pid: str) -> dict | None:
     title = ("설치 실행 계정 권한", "Deployer (caller) permissions")
     cid = "iam.deployer.permissions"
     table = DEPLOYER_HUB if run.is_hub(pid) else DEPLOYER_MANAGED
+    if not getattr(run, "use_bigquery", True):
+        table = tuple((p, r) for p, r in table if not p.startswith("bigquery."))
     asked = list(dict.fromkeys([p for p, _ in table] + [p for p, _ in DEPLOYER_OPTIONAL]))
     try:
         granted, valid = test_permissions(run, "%s/projects/%s:testIamPermissions" % (
@@ -619,44 +623,46 @@ def scope_permission_checks(run) -> list[dict]:
         url = ("%s/folders/%s:testIamPermissions" % (CRM_V3, sid)) if coll == "folders" else (
             "%s/organizations/%s:testIamPermissions" % (CRM_V1, sid))
         member = sa_member(run.enforcer_sa)
-        if run.identity_mode == "caller":
-            try:
-                granted, valid = test_permissions(run, url, list(SCOPE_PERMISSIONS))
-            except GcpError as err:
-                item = skipped("iam.scope.permissions", "iam", *title, err, what="%s/%s testIamPermissions" % (coll, sid))
-                item["project"] = "%s/%s" % (coll, sid)
-                out.append(item)
-                continue
-            missing = [p for p in SCOPE_PERMISSIONS if p in valid and p not in granted]
+        # Always evaluate enforcer_sa from allow-policy bindings (matching enforcer_permission_check): inside Cloud Run
+        # (`caller` mode) the caller is runtime_sa, so testIamPermissions would test the wrong service account.
+        granted = set()
+        org_unreadable = False
+        org = run.org_of(run.hub) if coll == "folders" else sid
+        pol, err = run.try_call("POST", url.replace(":testIamPermissions", ":getIamPolicy"),
+                                json_body={"options": {"requestedPolicyVersion": 3}})
+        if err is not None:
+            item = skipped("iam.scope.permissions", "iam", *title, err, what="%s/%s IAM policy" % (coll, sid))
+            item["project"] = "%s/%s" % (coll, sid)
+            out.append(item)
+            continue
+        policies = [pol or {}]
+        if coll == "folders" and org:
+            opol, oerr = run.try_call("POST", "%s/organizations/%s:getIamPolicy" % (CRM_V1, org),
+                                      json_body={"options": {"requestedPolicyVersion": 3}})
+            if oerr is None and opol:
+                policies.append(opol)
+            elif oerr is not None:
+                org_unreadable = True
+        for role in _member_roles(policies, member):
+            granted |= _role_permissions(role)
+        missing = [p for p in SCOPE_PERMISSIONS if p not in granted]
+        if coll == "folders":
+            # Never pass a folder ID to `gcloud organizations add-iam-policy-binding`; omit command if org is unknown.
+            cmds = [cmd_bind_org(org, member, "roles/iam.denyAdmin")] if org else []
         else:
-            granted = set()
-            pol, err = run.try_call("POST", url.replace(":testIamPermissions", ":getIamPolicy"),
-                                    json_body={"options": {"requestedPolicyVersion": 3}})
-            if err is not None:
-                item = skipped("iam.scope.permissions", "iam", *title, err, what="%s/%s IAM policy" % (coll, sid))
-                item["project"] = "%s/%s" % (coll, sid)
-                out.append(item)
-                continue
-            policies = [pol or {}]
-            if coll == "folders":
-                org = run.org_of(run.hub)
-                if org:
-                    opol, oerr = run.try_call("POST", "%s/organizations/%s:getIamPolicy" % (CRM_V1, org),
-                                              json_body={"options": {"requestedPolicyVersion": 3}})
-                    if oerr is None and opol:
-                        policies.append(opol)
-            for role in _member_roles(policies, member):
-                granted |= _role_permissions(role)
-            missing = [p for p in SCOPE_PERMISSIONS if p not in granted]
-        cmd = (cmd_bind_folder(sid, member, "roles/iam.denyAdmin") if coll == "folders"
-               else cmd_bind_org(sid, member, "roles/iam.denyAdmin"))
-        if missing:
+            cmds = [cmd_bind_org(sid, member, "roles/iam.denyAdmin")]
+        if missing and org_unreadable:
+            item = check("iam.scope.permissions", "iam", "skip", *title,
+                         "Organization %s IAM allow policy is not readable, so organization-level roles/iam.denyAdmin "
+                         "for %s on %s/%s could not be verified from bindings." % (org, run.enforcer_sa, coll, sid),
+                         commands=cmds, data={"org_policy_unreadable": True})
+        elif missing:
+            extra = (" Organization ID could not be resolved; grant roles/iam.denyAdmin on the parent organization."
+                     if (coll == "folders" and not org) else "")
             item = check("iam.scope.permissions", "iam", "fail", *title,
                          "The enforcer cannot manage deny policies on %s/%s (missing %s). Deny Admin is granted on the "
-                         "organization (it is inherited by folders)." % (coll, sid, ", ".join(missing)),
-                         impact=["caps_enforcement"], commands=[cmd_bind_org(run.org_of(run.hub) or sid,
-                                                                             member, "roles/iam.denyAdmin")
-                                                                if coll == "folders" else cmd],
+                         "organization (it is inherited by folders).%s" % (coll, sid, ", ".join(missing), extra),
+                         impact=["caps_enforcement"], commands=cmds,
                          blocking=False, auto_fixable=True)
         else:
             item = check("iam.scope.permissions", "iam", "pass", *title,

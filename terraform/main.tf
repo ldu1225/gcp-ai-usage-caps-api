@@ -60,7 +60,9 @@ locals {
   bootstrap_secret   = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
   dataset_location   = var.dataset_location != "" ? var.dataset_location : var.region
   run_url            = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
-  public_base_url    = var.public_base_url != "" ? trimsuffix(var.public_base_url, "/") : local.run_url
+  public_base_urls   = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
+  public_base_url    = length(local.public_base_urls) > 0 ? join(",", local.public_base_urls) : local.run_url
+  primary_base_url   = length(local.public_base_urls) > 0 ? local.public_base_urls[0] : local.run_url
   enforcer_job_name  = "${var.service_name}-enforcer"
   enforcer_job_ref   = "projects/${var.project_id}/locations/${var.region}/jobs/${local.enforcer_job_name}"
   usage_topic_name   = "${var.service_name}-usage-events"
@@ -68,20 +70,20 @@ locals {
   usage_sub_ref      = "projects/${var.project_id}/subscriptions/${local.usage_sub_id}"
 
   # Hub-and-spoke topology ---------------------------------------------------------------------------------------
+  use_bigquery     = var.usage_source != "logging"
   managed_projects = [for p in distinct(concat(var.managed_projects, var.linked_projects)) : p if p != var.project_id]
   sink_projects    = concat([var.project_id], local.managed_projects)
-  reuse            = var.reuse_dataset != ""
+  reuse            = local.use_bigquery && var.reuse_dataset != ""
   reuse_parts      = local.reuse ? split(":", var.reuse_dataset) : ["", ""]
   dataset_id       = local.reuse ? local.reuse_parts[1] : var.audit_dataset_id
   central          = local.reuse || var.central_dataset
-  audit_project    = local.reuse ? local.reuse_parts[0] : (var.central_dataset ? (var.audit_project_id != "" ? var.audit_project_id : var.project_id) : "")
-  # Projects whose dataset this configuration creates (none when an existing dataset is adopted).
-  dataset_projects = var.create_audit_sink && !local.reuse ? (local.central ? [local.audit_project] : local.sink_projects) : []
+  audit_project    = local.use_bigquery ? (local.reuse ? local.reuse_parts[0] : (var.central_dataset ? (var.audit_project_id != "" ? var.audit_project_id : var.project_id) : "")) : ""
+  # Projects whose dataset this configuration creates (none when an existing dataset is adopted or usage_source=logging).
+  dataset_projects = local.use_bigquery && var.create_audit_sink && !local.reuse ? (local.central ? [local.audit_project] : local.sink_projects) : []
   sink_destination = { for p in local.sink_projects : p => (local.central ? local.audit_project : p) }
   scope_grants     = var.grant_scope_roles && contains(["folder", "organization"], var.scope_type)
 
   required_apis = concat([
-    "bigquery.googleapis.com",
     "logging.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "iam.googleapis.com",
@@ -99,7 +101,7 @@ locals {
     "monitoring.googleapis.com",
     "aiplatform.googleapis.com",
     "cloudidentity.googleapis.com",
-  ], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [])
+  ], local.use_bigquery ? ["bigquery.googleapis.com"] : [], var.spend_caps_enabled ? ["billingbudgets.googleapis.com"] : [])
 
   managed_apis = concat([
     "logging.googleapis.com",
@@ -109,12 +111,10 @@ locals {
     "orgpolicy.googleapis.com",
     "cloudquotas.googleapis.com",
     "monitoring.googleapis.com",
-  ], local.central ? [] : ["bigquery.googleapis.com"])
+  ], local.use_bigquery && !local.central ? ["bigquery.googleapis.com"] : [])
 
-  api_roles = [
+  api_roles = concat([
     "roles/browser",
-    "roles/bigquery.dataViewer",
-    "roles/bigquery.jobUser",
     "roles/logging.viewer",
     "roles/logging.privateLogViewer",
     "roles/logging.logWriter",
@@ -127,12 +127,10 @@ locals {
     "roles/pubsub.viewer",
     "roles/cloudscheduler.viewer",
     "roles/run.viewer",
-  ]
+  ], local.use_bigquery ? ["roles/bigquery.dataViewer", "roles/bigquery.jobUser"] : [])
 
   enforcer_roles = [
     "roles/browser",
-    "roles/bigquery.dataViewer",
-    "roles/bigquery.jobUser",
     "roles/logging.viewer",
     "roles/logging.privateLogViewer",
     "roles/logging.logWriter",
@@ -140,6 +138,7 @@ locals {
     "roles/cloudquotas.viewer",
     "roles/monitoring.viewer",
   ]
+  enforcer_hub_roles = concat(local.enforcer_roles, local.use_bigquery ? ["roles/bigquery.dataViewer", "roles/bigquery.jobUser"] : [])
 
   api_managed_roles = concat([
     "roles/browser",
@@ -149,7 +148,7 @@ locals {
     "roles/cloudquotas.admin",
     "roles/discoveryengine.editor",
     "roles/serviceusage.serviceUsageConsumer",
-  ], local.central ? [] : ["roles/bigquery.dataViewer"])
+  ], local.use_bigquery && !local.central ? ["roles/bigquery.dataViewer"] : [])
 
   enforcer_managed_roles = concat([
     "roles/browser",
@@ -157,7 +156,7 @@ locals {
     "roles/logging.privateLogViewer",
     "roles/cloudquotas.viewer",
     "roles/monitoring.viewer",
-  ], local.central ? [] : ["roles/bigquery.dataViewer"])
+  ], local.use_bigquery && !local.central ? ["roles/bigquery.dataViewer"] : [])
 
   # Organization-only roles: Deny Admin (enforcer), Deny Reviewer + Organization Policy Administrator (API, model
   # governance writes of constraints/vertexai.allowedModels).
@@ -211,8 +210,9 @@ locals {
     SCAN_PROJECTS                  = join(",", local.managed_projects)
     SCAN_ALL_PROJECTS              = "false"
     QUOTA_PROJECT_ID               = var.quota_project_id
-    AUDIT_DATASET_ID               = local.dataset_id
+    AUDIT_DATASET_ID               = local.use_bigquery ? local.dataset_id : ""
     AUDIT_PROJECT_ID               = local.audit_project
+    USAGE_SOURCE                   = var.usage_source
     SCOPE_TYPE                     = var.scope_type
     SCOPE_IDS                      = join(",", var.scope_ids)
     BILLING_ACCOUNT_ID             = var.billing_account_id
@@ -287,6 +287,7 @@ resource "google_service_account" "api_sa" {
   display_name = "GCP AI Usage Caps API runtime"
   description  = "Read/query runtime identity for headless GCP AI Usage & Spend Caps API"
   project      = var.project_id
+  depends_on   = [google_project_service.apis]
 }
 
 resource "google_service_account" "enforcer_sa" {
@@ -294,69 +295,78 @@ resource "google_service_account" "enforcer_sa" {
   display_name = "GCP AI Usage Caps Enforcer Job"
   description  = "Dedicated Cloud Run Job identity holding IAM Deny Admin for spend cap enforcement"
   project      = var.project_id
+  depends_on   = [google_project_service.apis]
 }
 
 resource "google_project_iam_member" "api_roles" {
-  for_each = toset(local.api_roles)
-  project  = var.project_id
-  role     = each.value
-  member   = local.api_sa_member
+  for_each   = toset(local.api_roles)
+  project    = var.project_id
+  role       = each.value
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_project_iam_member" "enforcer_roles" {
-  for_each = toset(local.enforcer_roles)
-  project  = var.project_id
-  role     = each.value
-  member   = local.enforcer_sa_member
+  for_each   = toset(local.enforcer_hub_roles)
+  project    = var.project_id
+  role       = each.value
+  member     = local.enforcer_sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # Central dataset hosted outside the hub: read access for both identities.
 resource "google_project_iam_member" "audit_project_readers" {
-  for_each = local.central && local.audit_project != var.project_id ? {
+  for_each = local.use_bigquery && local.central && local.audit_project != var.project_id ? {
     api      = local.api_sa_member
     enforcer = local.enforcer_sa_member
   } : {}
-  project = local.audit_project
-  role    = "roles/bigquery.dataViewer"
-  member  = each.value
+  project    = local.audit_project
+  role       = "roles/bigquery.dataViewer"
+  member     = each.value
+  depends_on = [google_project_service.apis]
 }
 
 # Managed projects: least-privilege roles on EVERY managed project ...
 resource "google_project_iam_member" "api_managed_roles" {
-  for_each = local.api_managed_pairs
-  project  = each.value.project
-  role     = each.value.role
-  member   = local.api_sa_member
+  for_each   = local.api_managed_pairs
+  project    = each.value.project
+  role       = each.value.role
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 resource "google_project_iam_member" "enforcer_managed_roles" {
-  for_each = local.enforcer_managed_pairs
-  project  = each.value.project
-  role     = each.value.role
-  member   = local.enforcer_sa_member
+  for_each   = local.enforcer_managed_pairs
+  project    = each.value.project
+  role       = each.value.role
+  member     = local.enforcer_sa_member
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 # ... or once on the governed folders / organization (var.grant_scope_roles).
 resource "google_folder_iam_member" "scope_roles" {
-  for_each = var.scope_type == "folder" ? local.scope_role_pairs : {}
-  folder   = "folders/${each.value.id}"
-  role     = each.value.role
-  member   = each.value.member
+  for_each   = var.scope_type == "folder" ? local.scope_role_pairs : {}
+  folder     = "folders/${each.value.id}"
+  role       = each.value.role
+  member     = each.value.member
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_organization_iam_member" "scope_roles" {
-  for_each = var.scope_type == "organization" ? local.scope_role_pairs : {}
-  org_id   = each.value.id
-  role     = each.value.role
-  member   = each.value.member
+  for_each   = var.scope_type == "organization" ? local.scope_role_pairs : {}
+  org_id     = each.value.id
+  role       = each.value.role
+  member     = each.value.member
+  depends_on = [google_project_service.apis]
 }
 
 # Organization-only roles (Deny Admin ONLY for the Enforcer Job; Deny Reviewer + Org Policy Admin for the API)
 resource "google_organization_iam_member" "org_roles" {
-  for_each = var.grant_org_roles && var.organization_id != "" ? local.org_role_grants : {}
-  org_id   = var.organization_id
-  role     = split("|", each.key)[1]
-  member   = each.value
+  for_each   = var.grant_org_roles && var.organization_id != "" ? local.org_role_grants : {}
+  org_id     = var.organization_id
+  role       = split("|", each.key)[1]
+  member     = each.value
+  depends_on = [google_project_service.apis]
 }
 
 # Large-scale deny: one deny policy holds only ~500-850 principals and a resource 2,500 across all deny policies. The
@@ -422,6 +432,7 @@ resource "google_billing_account_iam_member" "api_billing_costs_manager" {
   billing_account_id = var.billing_account_id
   role               = "roles/billing.costsManager"
   member             = local.api_sa_member
+  depends_on         = [google_project_service.apis]
 }
 
 # Spend caps are authorized on each capped project: billing.resourcebudgets.configureSpendCap (not in costsManager).
@@ -432,6 +443,7 @@ resource "google_project_iam_custom_role" "spend_cap_configurer" {
   title       = "GCP AI Caps spend cap configurer"
   description = "Configure Cloud Billing spend caps for this project (GCP AI Usage Caps API)"
   permissions = ["billing.resourcebudgets.configureSpendCap", "billing.resourcebudgets.read", "billing.resourcebudgets.write"]
+  depends_on  = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 resource "google_project_iam_member" "api_spend_cap_configurer" {
@@ -468,6 +480,8 @@ resource "google_storage_bucket" "state" {
       type = "Delete"
     }
   }
+
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_storage_bucket_iam_member" "api_state_rw" {
@@ -495,6 +509,7 @@ data "google_bigquery_dataset" "reused" {
   count      = local.reuse ? 1 : 0
   project    = local.audit_project
   dataset_id = local.dataset_id
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_bigquery_dataset" "audit" {
@@ -508,7 +523,7 @@ resource "google_bigquery_dataset" "audit" {
 }
 
 resource "google_logging_project_sink" "ai_logs_bq" {
-  for_each               = var.create_audit_sink ? toset(local.sink_projects) : toset([])
+  for_each               = local.use_bigquery && var.create_audit_sink ? toset(local.sink_projects) : toset([])
   name                   = "${var.service_name}-ai-logs"
   project                = each.value
   destination            = "bigquery.googleapis.com/projects/${local.sink_destination[each.value]}/datasets/${local.dataset_id}"
@@ -517,7 +532,12 @@ resource "google_logging_project_sink" "ai_logs_bq" {
   bigquery_options {
     use_partitioned_tables = true
   }
-  depends_on = [google_bigquery_dataset.audit, data.google_bigquery_dataset.reused]
+  depends_on = [
+    google_project_service.apis,
+    google_project_service.managed_apis,
+    google_bigquery_dataset.audit,
+    data.google_bigquery_dataset.reused,
+  ]
 }
 
 resource "google_bigquery_dataset_iam_member" "sink_writer" {
@@ -543,6 +563,7 @@ resource "google_project_iam_audit_config" "vertex_data_access" {
   audit_log_config {
     log_type = "DATA_WRITE"
   }
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 # Gemini Platform inference request metadata logging (aiplatform.googleapis.com/inference_request): the only log-based
@@ -572,9 +593,31 @@ resource "terraform_data" "vertex_inference_logging" {
     command = <<-EOT
       set -uo pipefail
       out="$(mktemp)"
-      code="$(curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X POST \
-        -H "Authorization: Bearer $ACCESS_TOKEN" -H "Content-Type: application/json" "$SET_URL" \
-        -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' || echo 000)"
+      trap 'rm -f "$out"' EXIT
+      code="000"
+      for try in 1 2 3 4 5 6; do
+        code="$(curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X POST \
+          -H "Authorization: Bearer $ACCESS_TOKEN" -H "X-Goog-User-Project: $PROJECT" \
+          -H "Content-Type: application/json" "$SET_URL" \
+          -d '{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}' || echo 000)"
+        case "$code" in
+          2??|409) break ;;
+          403)
+            if grep -Eq 'VPC Service Controls|SECURITY_POLICY_VIOLATED' "$out" 2>/dev/null; then
+              break
+            fi
+            if [ "$try" -lt 6 ]; then
+              sleep 20
+              continue
+            fi ;;
+          429|5??|000)
+            if [ "$try" -lt 6 ]; then
+              sleep 20
+              continue
+            fi ;;
+          *) break ;;
+        esac
+      done
       case "$code" in
         2??) echo "$PROJECT: Gemini Platform inference request metadata logging ENABLED" ;;
         409) echo "$PROJECT: Gemini Platform inference request metadata logging already ENABLED (409)" ;;
@@ -583,15 +626,13 @@ resource "terraform_data" "vertex_inference_logging" {
             echo "warning: $PROJECT: aiplatform.googleapis.com is disabled (Gemini Platform unused); logging not enabled" >&2
           else
             echo "error: $PROJECT: setPublisherModelConfig failed (HTTP $code): $(head -c 400 "$out")" >&2
-            rm -f "$out"
             exit 1
           fi ;;
       esac
-      rm -f "$out"
     EOT
   }
 
-  depends_on = [google_project_service.apis]
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 # One-permission custom role so the runtime can read the logging state (readiness + GET /v1/projects/{p}/vertex-logging).
@@ -603,6 +644,7 @@ resource "google_project_iam_custom_role" "vertex_logging_reader" {
   description = "Read Gemini Platform inference request logging state (GCP AI Usage Caps API)"
   permissions = ["aiplatform.endpoints.fetchPublisherModelConfig"]
   stage       = "GA"
+  depends_on  = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 resource "google_project_iam_member" "api_vertex_logging_reader" {
@@ -619,6 +661,7 @@ resource "google_cloud_run_v2_service" "api" {
   project              = var.project_id
   ingress              = var.ingress
   invoker_iam_disabled = var.no_invoker_iam_check
+  deletion_protection  = var.deletion_protection
 
   dynamic "binary_authorization" {
     for_each = var.binary_authorization_policy != "" ? [1] : []
@@ -723,7 +766,7 @@ resource "google_secret_manager_secret_iam_member" "api_bootstrap" {
   secret_id  = local.bootstrap_secret
   role       = "roles/secretmanager.secretAccessor"
   member     = local.api_sa_member
-  depends_on = [google_secret_manager_secret.bootstrap]
+  depends_on = [google_project_service.apis, google_secret_manager_secret.bootstrap]
 }
 
 # Public edge (the application still enforces Bearer API key / OIDC). Skipped when domain restricted sharing forbids
@@ -750,7 +793,7 @@ resource "google_cloud_run_v2_job" "enforcer" {
   name                = local.enforcer_job_name
   location            = var.region
   project             = var.project_id
-  deletion_protection = false
+  deletion_protection = var.deletion_protection
 
   dynamic "binary_authorization" {
     for_each = var.binary_authorization_policy != "" ? [1] : []
@@ -832,6 +875,7 @@ resource "google_logging_project_sink" "usage_events" {
   destination            = "pubsub.googleapis.com/projects/${var.project_id}/topics/${google_pubsub_topic.usage_events[0].name}"
   filter                 = local.realtime_filter
   unique_writer_identity = true
+  depends_on             = [google_project_service.apis, google_project_service.managed_apis]
 }
 
 resource "google_pubsub_topic_iam_member" "usage_sink_pub" {
@@ -876,7 +920,7 @@ resource "google_pubsub_subscription" "usage_events_push" {
     push_endpoint = "${local.run_url}/v1/internal/usage-event"
     oidc_token {
       service_account_email = google_service_account.api_sa.email
-      audience              = "${local.public_base_url}/v1/internal/usage-event"
+      audience              = "${local.primary_base_url}/v1/internal/usage-event"
     }
   }
 
@@ -929,7 +973,7 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
     headers     = { "Content-Type" = "application/json" }
     oidc_token {
       service_account_email = google_service_account.api_sa.email
-      audience              = "${local.public_base_url}/v1/internal/pricing/sync"
+      audience              = "${local.primary_base_url}/v1/internal/pricing/sync"
     }
   }
 

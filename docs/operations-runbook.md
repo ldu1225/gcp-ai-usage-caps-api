@@ -11,7 +11,8 @@
 > cost & attribution operations (official SKU price sync — no Cloud Billing export —, enabling Gemini Platform inference
 > request logging, reading `telemetry.attribution`, handling unattributed usage, new-model tracking), and §11 on user
 > group operations (lifting a group block, exclusions and user-level allows, Google Group sync troubleshooting,
-> diagnosing who or what blocked a person).
+> diagnosing who or what blocked a person), and §12 on operating cost drivers, parameterized cost formula with links to
+> official Google Cloud pricing pages, and No-BigQuery (`--usage-source logging`) mode operations.
 
 ---
 
@@ -28,6 +29,7 @@
 9. [업그레이드·롤백](#9-업그레이드롤백)
 10. [비용·단가·사용자 귀속 운영](#10-비용단가사용자-귀속-운영)
 11. [그룹 운영](#11-그룹-운영)
+12. [운영 비용 (Operating Cost) 및 No-BigQuery 모드](#12-운영-비용-operating-cost-및-no-bigquery-모드)
 
 공통 변수(예시):
 
@@ -44,7 +46,7 @@ ADMIN_KEY=gcpai_xxxxxxxxxxxx_yyyyyyyy...   # admin 스코프 키
 | 점검 | 명령 | 정상 기준 |
 |---|---|---|
 | API 생존 | `curl -s $API/v1/health` | `{"status":"ok", "version": ...}` (인증 불필요) |
-| 상세 상태 | `curl -s -H "Authorization: Bearer $ADMIN_KEY" $API/v1/health` | `workspace_configured: true`, `storage.durable: true`(GCS), `enforcement.mode/backend`, `enforcement.last_run` 최근 시각 |
+| 상세 상태 | `curl -s -H "Authorization: Bearer $ADMIN_KEY" $API/v1/health` | `workspace_configured: true`, `storage.durable: true`(GCS), `usage_source`(`auto`/`bigquery`/`logging`), `enforcement.mode/backend`, `enforcement.last_run` 최근 시각 |
 | 환경 준비도 | `curl -s -H "Authorization: Bearer $ADMIN_KEY" "$API/v1/admin/readiness" \| jq '.overall,.summary'` | `ready` 또는 예상된 `ready_with_warnings` |
 | Enforcer Job 실행 이력 | `gcloud run jobs executions list --job $SVC-enforcer --region $REGION --project $HUB --limit 5` | 5분 간격 성공 실행 |
 | 스케줄러 | `gcloud scheduler jobs describe $SVC-enforce-schedule --location $REGION --project $HUB --format='value(state,lastAttemptTime,status)'` | `ENABLED`, 최근 시도 성공 |
@@ -192,6 +194,7 @@ done
 | 모델 접근 정책 변경 시 `403`/`forbidden`, `org_policy_writable=false` | 런타임 SA에 조직 수준 `roles/orgpolicy.policyAdmin` 없음, `orgpolicy.googleapis.com` 비활성, `ALLOW_ORG_POLICY_WRITES=false`, 조직 없는 프로젝트 | `iam.runtime.permissions`의 `data.missing`, `api.orgpolicy.enabled`, `capabilities.org_policy_writable` | 조직 관리자가 `roles/orgpolicy.policyAdmin` 부여 (조직 전용 역할) |
 | 쿼터 조회/요청 `403` ("lacks cloudquotas.quotas.update") | `roles/cloudquotas.admin` 없음, API 비활성 | `quotas.api` | `gcloud projects add-iam-policy-binding P --member=serviceAccount:ai-usage-caps-api@HUB.iam.gserviceaccount.com --role=roles/cloudquotas.admin`, API 활성화 |
 | 차단이 적용되지 않음 / `deny_policy_unreadable`, G1 게이트 실패 | 집행 SA에 조직 `roles/iam.denyAdmin` 없음, 런타임 SA에 `roles/iam.denyReviewer` 없음 | `iam.enforcer.permissions`, `enforcement.deny_policies`, `GET /v1/health`의 `enforcement.last_run` | 조직 역할 부여([multi-project-deployment.md §3.3](multi-project-deployment.md#33-조직-전용-역할)). 조직이 없으면 `notify_only` |
+| 차단이 주기적으로 풀림 / 경고 `deny_policy_changed_outside`, readiness `enforcement.external_deny_changes`, 웹훅 `enforcement.external_change` | 두 개 이상의 허브(예: 별도 설치본·`scan-all` 허브)가 같은 프로젝트를 동일한 `DENY_POLICY_ID`로 동시에 관리하거나, 외부 콘솔·스크립트가 관리 Deny 정책을 삭제·수정함 | `GET /v1/health`의 `enforcement.last_run.external_deny_changes`, `GET /v1/audit-logs`(`caps.enforce`), `GET /v1/admin/readiness`의 `enforcement.external_deny_changes` | **한 프로젝트 = 한 허브** 원칙을 지킵니다: 겹치는 프로젝트를 한쪽 허브의 제외 목록(`EXCLUDED_PROJECTS` / `--exclude-projects`)에 추가하거나, 허브마다 서로 다른 `DENY_POLICY_ID`를 설정합니다 |
 | `RESOURCE_EXHAUSTED` / 429 on `iam.googleapis.com/v2` | IAM v2 deny 읽기 한도(quota 프로젝트당 **분당 5회**) 초과 — 관리 프로젝트가 많거나 readiness를 자주 강제 실행 | Enforcer 로그, `enforcement.deny_policies` `skip`("preserve the IAM v2 read quota") | `?refresh=true` 남용 자제, `deny_attachment=scope`로 부착 지점 축소, 별도 `QUOTA_PROJECT_ID`, IAM 쿼터 증설 요청. Enforcer는 쿼터 오류 시 20초·40초 대기 후 재시도 |
 | Pub/Sub 푸시가 계속 실패 (`401`/`403`) | `PUBLIC_BASE_URL`과 OIDC audience 불일치, 푸시 SA가 허용 목록에 없음, Pub/Sub 서비스 에이전트에 TokenCreator 없음, 인그레스 제한 | `enforcement.pubsub.subscription`(엔드포인트가 `/v1/internal/usage-event`인지), Cloud Run 요청 로그 | audience는 `<PUBLIC_BASE_URL>/v1/internal/usage-event`(또는 base URL) 이어야 함. 푸시 SA = 런타임 SA(자동 허용, `RUNTIME_SERVICE_ACCOUNT` 설정 확인). 다른 SA를 쓰면 `OIDC_ALLOWED_SERVICE_ACCOUNTS`와 `auth.oidc_internal_service_accounts` **둘 다**에 추가(그렇지 않으면 `403 forbidden` — `internal:pubsub` 없음). `service-<허브 번호>@gcp-sa-pubsub.iam.gserviceaccount.com`에 런타임 SA `roles/iam.serviceAccountTokenCreator` |
 | 푸시는 `200`인데 반영 안 됨 | 응답 `action`이 `ignored`(`invalid_payload`, `not_matching_inference_entry`, `status_unavailable`), `over_cap_manual_mode`, `over_cap_notify_only`, `allowed` | Cloud Run 로그의 응답 본문 | 의도된 동작인지 확인. 메시지 데이터는 60KB 이하 base64 JSON이어야 함. 수동 모드면 자동 정지 안 함 |
@@ -320,7 +323,7 @@ gcloud run services update $SVC --region $REGION --project $HUB \
 | `model_policies.json`, `model_catalog.json`, `user_model_rules.json` | 모델 거버넌스 의도·카탈로그(Model Garden `models` + 로그 관측 `observed`)·사용자 모델 규칙 |
 | `user_directory.json` | 헤더 라벨 `uid` → 사용자 매핑 |
 | `groups.json` | 그룹 정의(`members`, `excluded`, `google_group`, `synced_members`, `sync_error`, `priority`) |
-| `quota_requests.json`, `operations.json`, `governance_cycle.json`, `readiness.json` | 쿼터 요청, 비동기 작업, 거버넌스 주기 상태, readiness 캐시 |
+| `quota_requests.json`, `cap_requests.json`, `operations.json`, `governance_cycle.json`, `readiness.json` | 쿼터 요청, 사용자 한도 상향 요청(`period_end` 복원 메타데이터 포함), 비동기 작업, 거버넌스 주기 상태, readiness 캐시 |
 
 ```bash
 BUCKET=gs://$HUB-$SVC-state
@@ -357,7 +360,7 @@ gcloud run jobs execute $SVC-enforcer --region $REGION --project $HUB --wait
 ```
 
 - 재실행 시 사전 점검이 먼저 돌고, 새 버전이 요구하는 API·권한을 자동으로 보완합니다.
-- **관리 프로젝트 전체 목록과 기존 옵션**(`--mode`, `--vpc-*`, `--reuse-dataset` 등)을 반드시 동일하게 전달하세요.
+- **관리 프로젝트 전체 목록과 기존 옵션**(`--mode`, `--usage-source`, `--vpc-*`, `--reuse-dataset` 등)을 반드시 동일하게 전달하세요. `--usage-source`를 생략하고 업그레이드하면 기존 Cloud Run 서비스의 `USAGE_SOURCE` 설정을 자동 계승합니다.
 
 ### 9.2 Terraform
 
@@ -397,7 +400,7 @@ gcloud run jobs update $SVC-enforcer --region $REGION --project $HUB --image=<PR
 
 | 항목 | 내용 |
 |---|---|
-| 스케줄 | Cloud Scheduler `$SVC-pricing-sync` → `POST /v1/internal/pricing/sync` (OIDC, 기본 매일 03:00 워크스페이스 TZ, `PRICING_SYNC_SCHEDULE`/`pricing_sync_schedule`) |
+| 스케줄 | Cloud Scheduler `$SVC-pricing-sync` → `POST /v1/internal/pricing/sync` (OIDC, `deploy.sh` 기본 `17 3 * * *` `Etc/UTC` [`PRICING_SYNC_SCHEDULE`/`PRICING_SYNC_TIME_ZONE`], Terraform 기본 `0 3 * * *` 워크스페이스 TZ [`pricing_sync_schedule`]) |
 | 결과 | GCS `pricing.json`: 모델 키별 `input/output/cached/cache_write`, `tiers`(long_context·flex·priority·batch), `skus`(SKU 리소스 이름), 환율 `fx` |
 | 확인 | `GET /v1/pricing` → `pricing_source.catalog_synced_at`, `official_sku_models`; 특정 모델 `?model=<model-id>` |
 | 수동 실행 | `curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" "$API/v1/internal/pricing/sync"` → `services_scanned`, `models_synced`, `models_with_tiers`, `families_learned`, `currencies_synced` |
@@ -408,7 +411,12 @@ gcloud scheduler jobs run $SVC-pricing-sync --location $REGION --project $HUB   
 curl -s -H "Authorization: Bearer $ADMIN_KEY" "$API/v1/pricing" | jq '.pricing_source, (.data | length)'
 ```
 
-계약 단가가 있으면 `config.local.yaml`의 `pricing.model_overrides`(1M 토큰당, 캡 통화)로 넣고 재배포합니다. 응답의 `cost_basis`가 `override`로 바뀝니다.
+계약 단가가 있으면 `pricing.model_overrides: [{model, input, output, cached}]`(1M 토큰당, 캡 통화 기준, 모델 ID 접두사 일치)를 사용합니다. 적용 후 응답의 `cost_basis`가 `override`로 바뀝니다.
+
+> [!IMPORTANT]
+> `config.local.yaml`은 로컬 비밀 유출을 막기 위해 `.gcloudignore`·`.dockerignore`·`Dockerfile`에서 의도적으로 제외되어 있으므로 **로컬 실행(`python3 src/server.py`)에만** 적용됩니다. 저장소 루트에 `config.local.yaml`만 두고 `deploy.sh`나 Cloud Build로 재배포하면 컨테이너 이미지에 포함되지 않아 계약 단가가 반영되지 않습니다. Cloud Run에서는 아래 두 방법 중 하나로 API 서비스(`$SVC`)와 Enforcer Job(`$SVC-enforcer`) **모두**에 같은 이미지를 배포하세요(단, `/app` 디렉터리에 시크릿 볼륨을 마운트하면 기존 `/app` 파일이 가려지므로 사용하지 마세요).
+> 1. **파생 컨테이너 이미지(권장)**: 기본 이미지 위에 단가만 담은 `config.local.yaml`을 복사(`FROM <base-image>` + `COPY config.local.yaml /app/config.local.yaml`)해 비공개 Artifact Registry에 빌드·푸시한 뒤 `scripts/deploy.sh --image <derived-image>`(또는 Terraform `container_image`)로 배포합니다.
+> 2. **`config.yaml` 직접 편집(단가만, 비밀 키 금지)**: 비공개 포크/복사본의 `config.yaml`에 `pricing.model_overrides`를 넣고 다시 빌드·배포합니다.
 
 ### 10.2 Gemini Platform 추론 요청 로그 켜기·확인
 
@@ -541,9 +549,100 @@ curl -s "$BASE/v1/caps/users/erin%40example.com" -H "Authorization: Bearer $KEY"
 | `block_source: group:<id>` | 그룹 차단 또는 그룹 `type=block` 캡 규칙 상속 | `POST /v1/groups/{id}/unblock`, 예외 추가, 또는 사용자 수준 allow |
 | `block_source: rule` | 개인 `type=block` 캡 규칙 | 규칙 삭제/변경(`DELETE /v1/caps/users/{email}`) 또는 `POST /v1/users/{email}/unblock` |
 | `block_source: auto_cap` | 캡 초과 자동 정지(개인 캡 또는 공유 풀 그룹 캡) | 캡 상향, 기간 리셋 자동 복구, 또는 `POST /v1/users/{email}/unblock` |
-| `rule_source: user` / `policy` / `group:<id>` | 적용 중인 캡 규칙이 사용자 규칙 / 전역 정책 / 그룹 규칙 | 해당 위치의 규칙 수정 |
+| `rule_source: user` / `policy` / `group:<id>` / `group:<id1>+group:<id2>` | 적용 중인 캡 규칙이 사용자 규칙 / 전역 정책 / 단일 그룹 규칙 / `strictest` 복수 그룹 합성 규칙 | 해당 위치의 규칙 또는 `group_resolution` 수정 |
 
 모델 규칙 위반 차단은 `GET /v1/model-violations?email=...`와 `effective_model_rule_source`로 확인합니다([model-governance.md §4.1](model-governance.md#41-그룹-모델-규칙)).
+
+## 12. 운영 비용 (Operating Cost) 및 No-BigQuery 모드
+
+### 12.1 비용이 발생하는 Google Cloud 리소스
+
+이 API는 Cloud Billing Export를 사용하지 않습니다. 실제 월간 인프라 비용은 아래 리소스에서 발생하며, `--usage-source logging`(No-BigQuery 모드)을 사용하면 BigQuery 비용은 0이 됩니다.
+
+| 리소스 | 과금 기준 | 비고 |
+|---|---|---|
+| **Cloud Run 서비스** (`$SVC`) | vCPU-초, 메모리 GiB-초, 요청 수 | 요청 기반 과금(min-instances=0 기본), 트래픽이 적으면 유휴 비용 최소화 |
+| **Cloud Run Job** (`$SVC-enforcer`) | 실행당 vCPU-초, 메모리 GiB-초 | 기본 5분 주기 실행(월 약 8,640회) |
+| **Cloud Logging** | 로그 수집(GiB) 및 보관(기본 30일 초과분) | `inference_response`, `inference_request`, 선택적 Data Access 감사 로그 |
+| **BigQuery** (`usage_source != logging`일 때만) | 테이블 스토리지(GiB-월) + 쿼리 스캔 바이트(TiB) | `usage_source=logging`에서는 데이터세트·싱크를 만들지 않으므로 **미과금** |
+| **Pub/Sub** (`realtime=true`일 때만) | 메시지 처리량(데이터 볼륨 GiB) | 추론 로그 실시간 푸시 구독 (`$SVC-usage-events-push`) |
+| **Cloud Storage** (상태 버킷) | 표준 스토리지(GiB-월) + Class A/B 연산 + 버전 보관 | JSON 상태 문서는 보통 수 MB 이하 |
+| **Artifact Registry** | 컨테이너 이미지 저장(GiB-월) | 허브 리전 내 이미지 보관 |
+| **Secret Manager** | 활성 시크릿 버전 수 + 접근 연산 수 | 부트스트랩 키 등 (기본 1개 시크릿) |
+| **Cloud Scheduler** | 작업(Job) 수 | 기본 2개(`enforce-schedule`, `pricing-sync`) |
+| **Cloud KMS** (선택, `--kms-key` 사용 시) | 활성 키 버전 수 + 암호화/복호화 연산 수 | CMEK 미사용 시 0 |
+| **VPC / Cloud NAT** (선택, VPC egress 사용 시) | NAT 게이트웨이 시간 + 처리 데이터(GiB) + VPC 커넥터 | 기본 공개 egress 사용 시 0 |
+
+### 12.2 월간 비용 산정 공식
+
+공식 단가는 리전·무료 등급(Free Tier)·계약 할인에 따라 달라지므로 아래 공식에 각 서비스 공식 가격표의 최신 단가를 대입해 산정합니다.
+
+**입력 변수**
+
+| 기호 | 의미 |
+|---|---|
+| `N_req` | 월간 전체 관리 프로젝트의 AI 추론 요청 수 |
+| `S_log` | 요청 1건당 평균 로그 크기 (GiB, 일반적으로 수 KiB 수준을 GiB로 환산) |
+| `D_log` | 월간 로그 수집량 = `N_req * S_log` (GiB) |
+| `R_bq` | BigQuery 테이블 보관 일수(월 환산 `R_bq / 30`) |
+| `B_scan` | 사용량·집행 쿼리 1회당 평균 스캔 데이터량 (TiB, 기간 파티션 범위 내 로그 크기) |
+| `Q_bq` | 월간 BigQuery 쿼리 실행 횟수 (Enforcer 실행 + 대시보드/API 조회) |
+| `C_job` | 월간 Enforcer Job 실행 횟수 (5분 주기 기준 `8,640`회) |
+| `T_job`, `V_job`, `M_job` | Enforcer Job 1회 평균 실행 시간(초), 할당 vCPU, 할당 메모리(GiB) |
+| `Q_api`, `T_api`, `V_api`, `M_api` | 월간 API 요청 수, 요청당 평균 처리 시간(초), 할당 vCPU, 할당 메모리(GiB) |
+| `F_rt` | 실시간 Pub/Sub 대상 로그 비율 (`0` 또는 `1`, `realtime=false`이면 `0`) |
+| `U_*` | 각 Google Cloud 서비스의 공식 단가 (아래 12.4 링크 참조, 무료 등급 차감 후) |
+
+**산정식**
+
+```text
+Cost_CloudRun  = (C_job * T_job * (V_job * U_run_vcpu + M_job * U_run_mem))
+               + (Q_api * T_api * (V_api * U_run_vcpu + M_api * U_run_mem))
+               + (Q_api * U_run_req)
+
+Cost_Logging   = max(0, D_log - FreeTier_log) * U_log_ingest
+               + Retained_Over_30d_GiB * U_log_retention
+
+Cost_BigQuery  = 0                                                    # usage_source = logging
+               = (D_log * (R_bq / 30)) * U_bq_storage
+               + max(0, Q_bq * B_scan - FreeTier_bq_query) * U_bq_query   # usage_source = bigquery / auto
+
+Cost_PubSub    = F_rt * max(0, D_log - FreeTier_pubsub) * U_pubsub_data
+
+Cost_Platform  = Cost_GCS_state + Cost_ArtifactRegistry + Cost_SecretManager + Cost_Scheduler
+               + Cost_Optional_KMS_VPC_NAT
+
+Total_Monthly  = Cost_CloudRun + Cost_Logging + Cost_BigQuery + Cost_PubSub + Cost_Platform
+```
+
+### 12.3 No-BigQuery 모드 (`--usage-source logging`) 운영 안내
+
+고객 보안·비용 정책상 BigQuery를 전혀 사용할 수 없는 경우, 설치·배포·Terraform에서 `logging` 모드를 지정할 수 있습니다.
+
+- **설치 스크립트**: `scripts/install.sh` / `scripts/prepare.sh` / `scripts/deploy.sh`에 `--usage-source logging` 지정(또는 환경변수 `USAGE_SOURCE=logging`). 업그레이드 시 기존 Cloud Run 서비스의 `USAGE_SOURCE`가 자동 보존되며, API 서비스와 Enforcer Job **모두**에 `USAGE_SOURCE=logging`이 전달됩니다.
+- **Terraform**: `usage_source = "logging"` 변수 설정. BigQuery API·데이터세트·BigQuery 로그 싱크·BigQuery IAM 역할이 생성·부여되지 않습니다.
+- **사전 점검 및 Readiness**: `scripts/preflight.sh --usage-source logging` 및 `GET /v1/admin/readiness`가 BigQuery API·데이터세트·싱크·역할·CMEK 검사를 건너뛰고 `config.usage_source` 경고 항목에 아래 제한사항을 표시합니다. `bq` CLI도 필요하지 않습니다.
+
+> [!WARNING]
+> **`--usage-source logging` 모드의 3가지 제한사항**
+> 1. **Gemini Enterprise 사용자별 요청 수 미지원**: Cloud Logging 직접 조회 경로에서는 Gemini Enterprise의 per-user 요청 카운트를 집계할 수 없습니다.
+> 2. **조회 이력이 Cloud Logging 보관 기간으로 제한**: 기본 `_Default` 로그 버킷 보관 기간(30일)을 넘는 과거 기간 조회·장기 차지백이 불가합니다. 장기 보관이 필요하면 로그 버킷 보관 기간을 늘리거나 `bigquery` 모드를 사용하세요.
+> 3. **관리 프로젝트 15개 초과 미지원**: Cloud Logging `entries:list` 호출 한도로 인해 관리 프로젝트가 **15개 이하**인 환경에서만 지원됩니다. 16개 이상을 설정하면 런타임이 `logging_mode_scale_limit` 경고를 반환하므로 `bigquery` 모드로 전환해야 합니다.
+
+### 12.4 공식 Google Cloud 가격표
+
+최신 리전별 단가와 무료 등급은 아래 공식 문서를 확인하세요.
+
+- Cloud Run: <https://cloud.google.com/run/pricing>
+- Cloud Logging (Google Cloud Observability): <https://cloud.google.com/stackdriver/pricing>
+- BigQuery: <https://cloud.google.com/bigquery/pricing>
+- Pub/Sub: <https://cloud.google.com/pubsub/pricing>
+- Cloud Storage: <https://cloud.google.com/storage/pricing>
+- Artifact Registry: <https://cloud.google.com/artifact-registry/pricing>
+- Secret Manager: <https://cloud.google.com/secret-manager/pricing>
+- Cloud Scheduler: <https://cloud.google.com/scheduler/pricing>
+- Cloud KMS: <https://cloud.google.com/kms/pricing>
+- VPC / Cloud NAT: <https://cloud.google.com/vpc/network-pricing>
 
 관련 문서: [preflight-checklist.md](preflight-checklist.md) · [multi-project-deployment.md](multi-project-deployment.md) ·
 [security.md](security.md) · [webhooks.md](webhooks.md) · [enforcement-logic.md](enforcement-logic.md) · [cost-methodology.md](cost-methodology.md)

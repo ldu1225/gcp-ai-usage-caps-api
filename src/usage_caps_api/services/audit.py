@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 
+from .. import config
 from ..gcp import GcpError
 from ..httpkit import now_iso, paginate_list
 
@@ -14,6 +15,7 @@ LOG = logging.getLogger("usage_caps_api.audit")
 
 LOGGING_V2 = "https://logging.googleapis.com/v2"
 LOCAL_AUDIT_DOC = "audit_local"
+DEFAULT_AUDIT_LOG_NAME = "gcp-ai-usage-caps-audit"
 MAX_LOCAL_ENTRIES = 2000
 # A failed Cloud Logging write is a gap in the durable audit trail: it is logged at WARNING (action name and error
 # class only, never the entry), at most once per WARN_INTERVAL_SECONDS with the number of failures in between.
@@ -36,6 +38,19 @@ def _warn_cloud_write_failed(action: str, kind: str, status=None) -> None:
 def reset_warning_throttle() -> None:
     with _WARN_LOCK:
         _WARN["at"], _WARN["suppressed"] = None, 0
+
+
+def _audit_log_name(ctx) -> str:
+    raw = (ctx.config.get("caps") or {}).get("audit_log_name")
+    if isinstance(raw, str):
+        candidate = raw.strip()
+        if candidate and config.LOG_NAME_RE.fullmatch(candidate):
+            return candidate
+        if candidate:
+            LOG.warning("Ignoring invalid caps.audit_log_name; using default %s", DEFAULT_AUDIT_LOG_NAME)
+    elif raw is not None:
+        LOG.warning("Ignoring non-string caps.audit_log_name; using default %s", DEFAULT_AUDIT_LOG_NAME)
+    return DEFAULT_AUDIT_LOG_NAME
 
 
 def write_audit(ctx, action: str, *, target: str | None = None, details: dict | None = None) -> bool:
@@ -66,7 +81,7 @@ def write_audit(ctx, action: str, *, target: str | None = None, details: dict | 
         LOG.warning("local audit buffer write failed: %s", type(err).__name__)
 
     # Mirror to Cloud Logging when running against live GCP.
-    log_name = ((ctx.config.get("caps") or {}).get("audit_log_name") or "gcp-ai-usage-caps-audit")
+    log_name = _audit_log_name(ctx)
     body = {
         "logName": "projects/%s/logs/%s" % (ctx.project, log_name),
         "resource": {"type": "global", "labels": {"project_id": ctx.project}},
@@ -84,7 +99,7 @@ def write_audit(ctx, action: str, *, target: str | None = None, details: dict | 
 
 
 def _read_cloud_logging(ctx, limit: int = 200) -> list[dict]:
-    log_name = ((ctx.config.get("caps") or {}).get("audit_log_name") or "gcp-ai-usage-caps-audit")
+    log_name = _audit_log_name(ctx)
     flt = 'logName="projects/%s/logs/%s"' % (ctx.project, log_name)
     try:
         data = ctx.rest(

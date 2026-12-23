@@ -142,6 +142,13 @@ init_defaults() {
   SCOPE_TYPE_EXPLICIT=0
   DENY_ATTACHMENT_EXPLICIT=0
   MANAGED_PROJECTS_CLEAR=0
+  CLEAR_VPC_NETWORK=0
+  DATASET_EXPLICIT=0
+  DATASET_LOCATION_EXPLICIT=0
+  DATASET_MODE_EXPLICIT=0
+  AUDIT_PROJECT_EXPLICIT=0
+  REALTIME_EXPLICIT=0
+  KMS_KEY_EXPLICIT=0
   REALTIME=1
   VPC_NETWORK=""
   VPC_SUBNET=""
@@ -163,7 +170,12 @@ init_defaults() {
   # v1.2: Gemini Platform inference request metadata logging (token source of Gemini Platform usage), enabled by prepare.sh on
   # every project unless ENABLE_VERTEX_INFERENCE_LOGGING=false / --no-vertex-inference-logging.
   ENABLE_VERTEX_INFERENCE_LOGGING="${ENABLE_VERTEX_INFERENCE_LOGGING:-true}"
+  VERTEX_LOGGING_ENDPOINT_EXPLICIT=0
+  [[ -n "${VERTEX_LOGGING_ENDPOINT:-}" ]] && VERTEX_LOGGING_ENDPOINT_EXPLICIT=1
   VERTEX_LOGGING_ENDPOINT="${VERTEX_LOGGING_ENDPOINT:-https://aiplatform.googleapis.com/v1beta1}"
+  SCAN_ALL_PROJECTS_EXPLICIT=0
+  [[ -n "${SCAN_ALL_PROJECTS:-}" ]] && SCAN_ALL_PROJECTS_EXPLICIT=1
+  SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-}"
   SERVICE_ACCOUNT_SUBJECTS="${SERVICE_ACCOUNT_SUBJECTS:-}"
   # explicit_only (default when unset): default caps only alert on service accounts. inherit: they block them.
   SERVICE_ACCOUNT_CAPS="${SERVICE_ACCOUNT_CAPS:-}"
@@ -174,6 +186,9 @@ init_defaults() {
   ENFORCEMENT_BACKEND_EXPLICIT=0
   [[ -n "${ENFORCEMENT_BACKEND:-}" ]] && ENFORCEMENT_BACKEND_EXPLICIT=1
   ENFORCEMENT_BACKEND="${ENFORCEMENT_BACKEND:-iam_deny}"
+  USAGE_SOURCE_EXPLICIT=0
+  [[ -n "${USAGE_SOURCE:-}" ]] && USAGE_SOURCE_EXPLICIT=1
+  USAGE_SOURCE="${USAGE_SOURCE:-auto}"
   CAP_SCOPE="${CAP_SCOPE:-}"
   VERTEX_USER_HEADER_LABEL="${VERTEX_USER_HEADER_LABEL:-}"
   METERED_SURFACES="${METERED_SURFACES:-}"
@@ -193,6 +208,12 @@ init_defaults() {
   DENY_CAPACITY_RESERVE="${DENY_CAPACITY_RESERVE:-}"
   PRICING_SYNC_SCHEDULE="${PRICING_SYNC_SCHEDULE:-17 3 * * *}"
   PRICING_SYNC_TIME_ZONE="${PRICING_SYNC_TIME_ZONE:-Etc/UTC}"
+  CURRENT_SERVICE_ENV=""
+  CURRENT_SERVICE_SECRETS=""
+  CURRENT_SERVICE_KMS_KEY=""
+  CURRENT_SERVICE_ENV_LOADED=0
+  SERVICE_SETTINGS_INHERITED=0
+  EXTRA_ENV_PAIRS=()
 }
 
 COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh, teardown.sh):
@@ -238,6 +259,10 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
                                 metadata logging (default: enabled on hub and every managed project; env
                                 ENABLE_VERTEX_INFERENCE_LOGGING=false)
   --enforcement-backend iam_deny|notify_only   (env ENFORCEMENT_BACKEND, default iam_deny)
+  --usage-source auto|bigquery|logging         (env USAGE_SOURCE, default auto; logging = No-BigQuery mode: skips
+                                               BigQuery API, dataset, sinks and roles; caveats: no Gemini Enterprise
+                                               per-user request counts, history limited to Cloud Logging retention,
+                                               >15 managed projects unsupported)
   --cap-scope total|per_project --metered-surfaces A,B --vertex-user-header-label L
   --model-violation-block-scope project|all    Optional runtime settings (also read from the same-named env vars)
   --skip-preflight              Do not run the readiness preflight
@@ -262,12 +287,12 @@ parse_common_args() {
       --region) need_value "$@"; REGION="$2"; shift 2 ;;
       --timezone) need_value "$@"; WORKSPACE_TIMEZONE="$2"; WORKSPACE_TIMEZONE_EXPLICIT=1; shift 2 ;;
       --service-name) need_value "$@"; SERVICE_NAME="$2"; shift 2 ;;
-      --dataset) need_value "$@"; DATASET="$2"; shift 2 ;;
-      --dataset-location) need_value "$@"; DATASET_LOCATION="$2"; shift 2 ;;
-      --central-dataset) DATASET_MODE="central"; shift ;;
-      --per-project-datasets) DATASET_MODE="per_project"; shift ;;
-      --audit-project) need_value "$@"; AUDIT_PROJECT="$2"; DATASET_MODE="central"; shift 2 ;;
-      --reuse-dataset) need_value "$@"; REUSE_DATASET="$2"; DATASET_MODE="central"; shift 2 ;;
+      --dataset) need_value "$@"; DATASET="$2"; DATASET_EXPLICIT=1; shift 2 ;;
+      --dataset-location) need_value "$@"; DATASET_LOCATION="$2"; DATASET_LOCATION_EXPLICIT=1; shift 2 ;;
+      --central-dataset) DATASET_MODE="central"; DATASET_MODE_EXPLICIT=1; shift ;;
+      --per-project-datasets) DATASET_MODE="per_project"; DATASET_MODE_EXPLICIT=1; shift ;;
+      --audit-project) need_value "$@"; AUDIT_PROJECT="$2"; DATASET_MODE="central"; DATASET_MODE_EXPLICIT=1; AUDIT_PROJECT_EXPLICIT=1; shift 2 ;;
+      --reuse-dataset) need_value "$@"; REUSE_DATASET="$2"; DATASET_MODE="central"; DATASET_MODE_EXPLICIT=1; AUDIT_PROJECT_EXPLICIT=1; DATASET_EXPLICIT=1; shift 2 ;;
       --reuse-sinks) REUSE_SINKS=1; shift ;;
       --enable-data-access-logs) ENABLE_DATA_ACCESS_LOGS=1; shift ;;
       --skip-data-access-logs|--no-data-access-logs) ENABLE_DATA_ACCESS_LOGS=0; shift ;;
@@ -277,20 +302,22 @@ parse_common_args() {
       --billing-account) need_value "$@"; BILLING_ACCOUNT="$2"; shift 2 ;;
       --spend-caps) SPEND_CAPS="true"; shift ;;
       --mode) need_value "$@"; MODE="$2"; MODE_EXPLICIT=1; shift 2 ;;
-      --no-realtime) REALTIME=0; shift ;;
+      --no-realtime) REALTIME=0; REALTIME_EXPLICIT=1; shift ;;
+      --realtime) REALTIME=1; REALTIME_EXPLICIT=1; shift ;;
       --vpc-network) need_value "$@"; VPC_NETWORK="$2"; shift 2 ;;
       --vpc-subnet) need_value "$@"; VPC_SUBNET="$2"; shift 2 ;;
       --vpc-egress) need_value "$@"; VPC_EGRESS="$2"; shift 2 ;;
       --worker-pool) need_value "$@"; WORKER_POOL="$2"; shift 2 ;;
       --image) need_value "$@"; PREBUILT_IMAGE="$2"; shift 2 ;;
       --rebuild) FORCE_REBUILD=1; shift ;;
-      --kms-key) need_value "$@"; KMS_KEY="$2"; shift 2 ;;
+      --kms-key) need_value "$@"; KMS_KEY="$2"; KMS_KEY_EXPLICIT=1; shift 2 ;;
       --dataset-kms-key) need_value "$@"; DATASET_KMS_KEY="$2"; shift 2 ;;
       --quota-contact-email) need_value "$@"; QUOTA_CONTACT_EMAIL="$2"; shift 2 ;;
       --model-violation-action) need_value "$@"; MODEL_VIOLATION_ACTION="$2"; shift 2 ;;
       --enable-vertex-inference-logging) ENABLE_VERTEX_INFERENCE_LOGGING="true"; shift ;;
       --no-vertex-inference-logging|--skip-vertex-logging) ENABLE_VERTEX_INFERENCE_LOGGING="false"; shift ;;
       --enforcement-backend) need_value "$@"; ENFORCEMENT_BACKEND="$2"; ENFORCEMENT_BACKEND_EXPLICIT=1; shift 2 ;;
+      --usage-source) need_value "$@"; USAGE_SOURCE="$2"; USAGE_SOURCE_EXPLICIT=1; shift 2 ;;
       --cap-scope) need_value "$@"; CAP_SCOPE="$2"; shift 2 ;;
       --metered-surfaces) need_value "$@"; METERED_SURFACES="$2"; shift 2 ;;
       --vertex-user-header-label) need_value "$@"; VERTEX_USER_HEADER_LABEL="$2"; shift 2 ;;
@@ -343,6 +370,19 @@ _norm_bool() {
   esac
 }
 
+_CAPS_KMS_KEY_RE='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$'
+_CAPS_VERTEX_LOGGING_ENDPOINT_RE='^https://([[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*-)?aiplatform(-[[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*\.p)?\.googleapis\.com(:443)?/v1beta1$'
+
+# _is_inheritable_env VALUE: values join into ^|^-delimited --set-env-vars; reject delimiter or quotes.
+_is_inheritable_env() { [[ -n "$1" && "$1" != *"|"* && "$1" != *"'"* && "$1" != *'"'* ]]; }
+
+# validate_env_pair KEY=VALUE: refuses '|' (the ^|^ delimiter of --set-env-vars) or newlines.
+validate_env_pair() {
+  local pair="$1" key="${1%%=*}"
+  [[ "$pair" != *"|"* ]] || die "environment variable ${key} contains '|', which conflicts with the Cloud Run --set-env-vars delimiter (^|^)"
+  [[ "$pair" != *$'\n'* && "$pair" != *$'\r'* ]] || die "environment variable ${key} contains a newline, which is not supported in --set-env-vars"
+}
+
 # Validates arguments and derives HUB / dataset / service-account variables.
 finalize_args() {
   command -v gcloud >/dev/null || die "gcloud CLI is required"
@@ -383,6 +423,8 @@ finalize_args() {
   case "$MODE" in manual|auto) ;; *) die "--mode must be manual or auto" ;; esac
   case "$VPC_EGRESS" in ""|all-traffic|private-ranges-only) ;; *) die "--vpc-egress must be all-traffic or private-ranges-only" ;; esac
   case "$ENFORCEMENT_BACKEND" in iam_deny|notify_only) ;; *) die "--enforcement-backend / ENFORCEMENT_BACKEND must be iam_deny or notify_only" ;; esac
+  USAGE_SOURCE="$(printf '%s' "$USAGE_SOURCE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$USAGE_SOURCE" in auto|bigquery|logging) ;; *) die "--usage-source / USAGE_SOURCE must be auto, bigquery, or logging" ;; esac
   case "$ENABLE_VERTEX_INFERENCE_LOGGING" in true|false|1|0) ;; *) die "ENABLE_VERTEX_INFERENCE_LOGGING must be true or false" ;; esac
   [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "1" ]] && ENABLE_VERTEX_INFERENCE_LOGGING="true"
   [[ "$ENABLE_VERTEX_INFERENCE_LOGGING" == "0" ]] && ENABLE_VERTEX_INFERENCE_LOGGING="false"
@@ -405,6 +447,9 @@ finalize_args() {
   if [[ -n "$BLOCK_BATCH_PREDICTION" ]]; then
     BLOCK_BATCH_PREDICTION="$(_norm_bool "$BLOCK_BATCH_PREDICTION")" || die "BLOCK_BATCH_PREDICTION must be true or false"
   fi
+  if [[ -n "${SCAN_ALL_PROJECTS:-}" ]]; then
+    SCAN_ALL_PROJECTS="$(_norm_bool "$SCAN_ALL_PROJECTS")" || die "SCAN_ALL_PROJECTS must be true or false"
+  fi
   [[ -z "$SERVICE_ACCOUNT_CAPS" || "$SERVICE_ACCOUNT_CAPS" == "explicit_only" || "$SERVICE_ACCOUNT_CAPS" == "inherit" ]] \
     || die "SERVICE_ACCOUNT_CAPS must be explicit_only or inherit"
   [[ -z "$DENY_OVERFLOW_TAG_KEY" || "$DENY_OVERFLOW_TAG_KEY" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] \
@@ -420,27 +465,28 @@ finalize_args() {
   # The installer sends the caller's bearer token to VERTEX_LOGGING_ENDPOINT (enable_vertex_inference_logging) and
   # passes it to the deployed service, whose config accepts only the Vertex AI API host family: enforce the same host
   # rule here so a misconfigured or untrusted host fails before any token is sent.
-  local _vle_re='^https://([[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*-)?aiplatform(-[[:lower:][:digit:]]+(-[[:lower:][:digit:]]+)*\.p)?\.googleapis\.com(:443)?/v1beta1$'
-  [[ "$VERTEX_LOGGING_ENDPOINT" =~ $_vle_re ]] \
+  [[ "$VERTEX_LOGGING_ENDPOINT" =~ $_CAPS_VERTEX_LOGGING_ENDPOINT_RE ]] \
     || die "VERTEX_LOGGING_ENDPOINT must be https://[REGION-]aiplatform.googleapis.com/v1beta1 (or a Private Service Connect aiplatform-*.p.googleapis.com endpoint)"
   local _vpc_net_norm _vpc_sub_norm
-  _vpc_net_norm="$(printf '%s' "$VPC_NETWORK" | xargs 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-  _vpc_sub_norm="$(printf '%s' "$VPC_SUBNET" | xargs 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  _vpc_net_norm="$(trim "$VPC_NETWORK" | tr '[:upper:]' '[:lower:]')"
+  _vpc_sub_norm="$(trim "$VPC_SUBNET" | tr '[:upper:]' '[:lower:]')"
   if [[ "$_vpc_net_norm" == "none" || "$_vpc_sub_norm" == "none" ]]; then
     VPC_NETWORK=""
     VPC_SUBNET=""
     CLEAR_VPC_NETWORK=1
     CAPS_VPCSC_AUTO_NETWORK="false"
-  elif [[ "${CAPS_VPCSC_AUTO_NETWORK:-true}" == "false" && -z "$VPC_NETWORK" ]]; then
-    CLEAR_VPC_NETWORK=1
   fi
   if [[ -n "$VPC_NETWORK" && -z "$VPC_SUBNET" ]] || [[ -z "$VPC_NETWORK" && -n "$VPC_SUBNET" ]]; then
     die "--vpc-network and --vpc-subnet go together (or pass --vpc-network none to clear)"
   fi
-  local kms_re='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}/cryptoKeys/[A-Za-z0-9_-]{1,63}$'
-  [[ -z "$KMS_KEY" || "$KMS_KEY" == "auto" || "$KMS_KEY" =~ $kms_re ]] \
+  local _chk_var
+  for _chk_var in QUOTA_CONTACT_EMAIL VPC_NETWORK VPC_SUBNET MODEL_VIOLATION_ACTION AUDIT_PROJECT \
+                  SERVICE_ACCOUNT_SUBJECTS OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS; do
+    [[ -n "${!_chk_var:-}" ]] && validate_env_pair "${_chk_var}=${!_chk_var}"
+  done
+  [[ -z "$KMS_KEY" || "$KMS_KEY" == "auto" || "$KMS_KEY" =~ $_CAPS_KMS_KEY_RE ]] \
     || die "--kms-key must be 'auto' or projects/P/locations/L/keyRings/R/cryptoKeys/K"
-  [[ -z "$DATASET_KMS_KEY" || "$DATASET_KMS_KEY" =~ $kms_re ]] \
+  [[ -z "$DATASET_KMS_KEY" || "$DATASET_KMS_KEY" =~ $_CAPS_KMS_KEY_RE ]] \
     || die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
   [[ -z "$DATASET_KMS_KEY" || -n "$KMS_KEY" ]] || die "--dataset-kms-key needs --kms-key"
   HUB="$PROJECT_ID"
@@ -512,7 +558,9 @@ all_projects() {
 
 managed_csv() { managed_list | paste -sd, - ; }
 
-# Materializes MANAGED_ARR / ALL_ARR (hub first) so loops never share stdin with gcloud (bash 3.2 compatible).
+# Materializes MANAGED_ARR / ALL_ARR / PREP_MANAGED_ARR / PREP_ALL_ARR (hub first) so loops never share stdin with
+# gcloud (bash 3.2 compatible). Under --aggregated-sink with folder/org scope, PREP_* contains only HUB plus projects
+# explicitly passed via --managed-projects so auto-discovered scope projects are never mutated unexpectedly.
 load_project_arrays() {
   local p
   MANAGED_ARR=()
@@ -524,6 +572,62 @@ load_project_arrays() {
   while IFS= read -r p; do
     SCOPE_ID_ARR+=("$p")
   done < <(split_csv "$SCOPE_IDS")
+  PREP_MANAGED_ARR=()
+  if [[ "${AGGREGATED_SINK:-0}" == "1" && "${SCOPE_TYPE:-projects}" != "projects" ]]; then
+    if [[ -n "${MANAGED_PROJECTS:-}" ]]; then
+      local prep_seen=" ${HUB} "
+      while IFS= read -r p; do
+        p="$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]')"
+        [[ "$p" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || continue
+        if [[ "$prep_seen" != *" ${p} "* ]]; then
+          prep_seen="${prep_seen}${p} "
+          PREP_MANAGED_ARR+=("$p")
+        fi
+      done < <(split_csv "$MANAGED_PROJECTS")
+    fi
+  else
+    PREP_MANAGED_ARR=(${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"})
+  fi
+  PREP_ALL_ARR=("$HUB" ${PREP_MANAGED_ARR[@]+"${PREP_MANAGED_ARR[@]}"})
+}
+
+# hub_in_aggregated_scope: returns 0 when HUB is confirmed inside one of SCOPE_ID_ARR for SCOPE_TYPE
+# (folder|organization), or 1 when HUB is outside or ancestry cannot be confirmed in live mode.
+# In --dry-run with organization scope and unreadable ancestry (offline stub), assumes HUB belongs to the target
+# organization unless ORG_ID / PREFLIGHT_ORG_ID / ancestry reports a different organization.
+hub_in_aggregated_scope() {
+  local stype="${SCOPE_TYPE:-projects}" anc="" aid="" atype="" sid="" ptype="" pid="" hub_org=""
+  [[ "$stype" == "folder" || "$stype" == "organization" ]] || return 1
+  anc="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud projects get-ancestors "$HUB" \
+    --format='value(id,type)' </dev/null 2>/dev/null || true)"
+  if [[ -n "$anc" ]]; then
+    while read -r aid atype; do
+      [[ "$atype" == "$stype" && -n "$aid" ]] || continue
+      for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
+        [[ "$aid" == "$sid" ]] && return 0
+      done
+    done <<<"$anc"
+    return 1
+  fi
+  read -r ptype pid < <(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud projects describe "$HUB" \
+    --format='value(parent.type,parent.id)' </dev/null 2>/dev/null || true) || true
+  if [[ "$ptype" == "$stype" && -n "$pid" ]]; then
+    for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
+      [[ "$pid" == "$sid" ]] && return 0
+    done
+    return 1
+  fi
+  if [[ "$stype" == "organization" ]]; then
+    hub_org="${ORG_ID:-${PREFLIGHT_ORG_ID:-}}"
+    if [[ -n "$hub_org" ]]; then
+      for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
+        [[ "$hub_org" == "$sid" ]] && return 0
+      done
+      return 1
+    fi
+    [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  fi
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -535,21 +639,60 @@ load_project_arrays() {
 # lines; empty on a first install or when the service cannot be read) and inherit_service_settings applies every
 # setting this run does not give. Flags always win.
 CURRENT_SERVICE_ENV=""
+CURRENT_SERVICE_SECRETS=""
+CURRENT_SERVICE_KMS_KEY=""
+CURRENT_SERVICE_ENV_LOADED=0
+SERVICE_SETTINGS_INHERITED=0
+EXTRA_ENV_PAIRS=()
 load_current_service_env() {
   # Never interactive: on a fresh project run.googleapis.com is not enabled yet and gcloud would otherwise wait on
   # "enable and retry? (y/N)" forever (live rehearsal finding).
-  CURRENT_SERVICE_ENV="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" \
+  CURRENT_SERVICE_ENV_LOADED=1
+  CURRENT_SERVICE_ENV=""
+  CURRENT_SERVICE_SECRETS=""
+  CURRENT_SERVICE_KMS_KEY=""
+  local raw line kind rest
+  raw="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" \
       --region="$REGION" --format=json </dev/null 2>/dev/null | python3 -c '
 import json, sys
 try:
     svc = json.load(sys.stdin)
 except Exception:
     sys.exit(0)
-containers = (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+tpl = (svc.get("spec") or {}).get("template") or {}
+ann = (tpl.get("metadata") or {}).get("annotations") or {}
+kms = ann.get("run.googleapis.com/encryption-key")
+if isinstance(kms, str) and kms and "\n" not in kms and "\r" not in kms:
+    print("KMS:" + kms)
+containers = (tpl.get("spec") or {}).get("containers") or []
 for env in (containers[0].get("env") or []) if containers else []:
-    if isinstance(env, dict) and isinstance(env.get("value"), str) and "\n" not in env["value"]:
-        print("%s=%s" % (env.get("name"), env["value"]))
+    if not isinstance(env, dict):
+        continue
+    name = env.get("name")
+    if not isinstance(name, str) or not name or "\n" in name or "\r" in name:
+        continue
+    val = env.get("value")
+    if isinstance(val, str) and "\n" not in val and "\r" not in val:
+        print("ENV:%s=%s" % (name, val))
+        continue
+    sref = (env.get("valueFrom") or {}).get("secretKeyRef")
+    if isinstance(sref, dict) and name != "BOOTSTRAP_ADMIN_KEY":
+        sname, skey = sref.get("name"), sref.get("key")
+        if isinstance(sname, str) and sname and isinstance(skey, str) and skey:
+            if "\n" not in sname and "\r" not in sname and "\n" not in skey and "\r" not in skey:
+                print("SEC:%s=%s:%s" % (name, sname, skey))
 ' 2>/dev/null || true)"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    kind="${line%%:*}"
+    rest="${line#*:}"
+    case "$kind" in
+      ENV) CURRENT_SERVICE_ENV="${CURRENT_SERVICE_ENV:+${CURRENT_SERVICE_ENV}$'\n'}${rest}" ;;
+      SEC) CURRENT_SERVICE_SECRETS="${CURRENT_SERVICE_SECRETS:+${CURRENT_SERVICE_SECRETS}$'\n'}${rest}" ;;
+      KMS) CURRENT_SERVICE_KMS_KEY="$rest" ;;
+    esac
+  done <<<"$raw"
+  return 0
 }
 
 # state_bucket_label NAME: value of a label of the state bucket, empty when there is none or it cannot be read.
@@ -597,13 +740,26 @@ check_existing_deployment() {
   image="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
       --format='value(spec.template.spec.containers[0].image)' </dev/null 2>/dev/null | head -n 1 || true)"
   running="$(printf '%s' "$image" | sed -n \
-    -e 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9]\{8\}-[0-9]\{6\}$/\1/p' \
-    -e 's/^.*:\([0-9][0-9A-Za-z.+]*\)-[0-9a-f]\{7,12\}$/\1/p' | head -n 1)"
+    -e 's/@sha256:[0-9a-fA-F]\{64\}$//' \
+    -e 's/^.*:\([0-9][0-9A-Za-z.+-]*\)-[0-9]\{8\}-[0-9]\{6\}$/\1/p' \
+    -e 's/^.*:\([0-9][0-9A-Za-z.+-]*\)-[0-9a-f]\{7,12\}$/\1/p' | head -n 1)"
   [[ -n "$running" ]] || return 0
   if python3 - "$running" "$mine" <<'PYVER' 2>/dev/null
 import re, sys
 def key(v):
-    return [int(x) for x in re.findall(r"[0-9]+", v)[:4]]
+    base = v.split("+", 1)[0]
+    if "-" in base:
+        core, pre = base.split("-", 1)
+        is_release = 0
+        pre_parts = tuple(
+            (0, int(p)) if p.isdigit() else (1, p.lower())
+            for p in re.findall(r"[0-9]+|[A-Za-z]+", pre)
+        )
+    else:
+        core, is_release, pre_parts = base, 1, ()
+    nums = tuple(int(x) for x in re.findall(r"[0-9]+", core)[:4])
+    nums = nums + (0,) * (4 - len(nums))
+    return (nums, is_release, pre_parts)
 sys.exit(0 if key(sys.argv[1]) > key(sys.argv[2]) else 1)
 PYVER
   then
@@ -618,11 +774,60 @@ current_service_env() {
   printf '%s\n' "$CURRENT_SERVICE_ENV" | awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }'
 }
 
+# org_roles_already_granted ORG_ID "member|role"...: true only when every pair is bound on the organization without a
+# condition. Read-only; an unreadable policy counts as "not granted", so the instructions are still printed.
+org_roles_already_granted() {
+  local org="$1" policy=""
+  shift
+  [[ $# -gt 0 ]] || return 1
+  policy="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud organizations get-iam-policy "$org" --format=json </dev/null 2>/dev/null || true)"
+  [[ -n "$policy" ]] || return 1
+  printf '%s' "$policy" | python3 -c '
+import json, sys
+try:
+    policy = json.load(sys.stdin)
+    have = {(m, b.get("role")) for b in policy.get("bindings") or [] if not b.get("condition") for m in b.get("members") or []}
+except Exception:
+    sys.exit(1)
+sys.exit(0 if all(tuple(p.split("|", 1)) in have for p in sys.argv[1:]) else 1)
+' "$@"
+}
+
+# Env keys managed by deploy.sh / inherit_service_settings (plus Cloud Run reserved vars).
+# Unrecognized plain env vars on the running service are preserved verbatim in EXTRA_ENV_PAIRS; keys listed here
+# are handled explicitly (e.g. MODEL_VIOLATION_ACTION resets to notify, invalid typed DENY_*/SERVICE_ACCOUNT_CAPS
+# values are dropped, and cleared flags stay cleared).
+_CAPS_MANAGED_ENV_KEYS="PROJECT_ID HUB_REGION SERVICE_NAME AUDIT_DATASET_ID AUDIT_PROJECT_ID DATASET_MODE SETTINGS_BUCKET PUBLIC_BASE_URL RUNTIME_SERVICE_ACCOUNT ENFORCER_SERVICE_ACCOUNT ENFORCEMENT_BACKEND ENFORCEMENT_MODE ENFORCEMENT_JOB DENY_ATTACHMENT SPEND_CAPS_ENABLED MODEL_VIOLATION_ACTION SCAN_ALL_PROJECTS SCAN_PROJECTS SCOPE_TYPE SCOPE_IDS ORG_ID VPC_NETWORK VPC_SUBNET VPC_EGRESS USAGE_EVENTS_TOPIC USAGE_EVENTS_SUBSCRIPTION REALTIME QUOTA_CONTACT_EMAIL BIGQUERY_KMS_KEY KMS_KEY BILLING_ACCOUNT_ID CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_BLOCK_SCOPE MODEL_PUBLISHERS LONG_CONTEXT_THRESHOLD_TOKENS PROVISIONED_THROUGHPUT_COST VERTEX_LOGGING_ENDPOINT SERVICE_ACCOUNT_SUBJECTS SERVICE_ACCOUNT_CAPS BLOCK_BATCH_PREDICTION OIDC_ALLOWED_SERVICE_ACCOUNTS OIDC_INTERNAL_SERVICE_ACCOUNTS WORKSPACE_TIMEZONE DENY_POLICY_ID DENY_OVERFLOW DENY_OVERFLOW_TAG_KEY DENY_SHARD_PRINCIPALS DENY_SHARD_BYTES DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE USAGE_SOURCE PYTHONPATH BOOTSTRAP_ADMIN_KEY K_SERVICE K_REVISION K_CONFIGURATION PORT"
+
+# Preserves USAGE_SOURCE from an existing Cloud Run deployment during prepare.sh / install.sh upgrades before bq checks.
+inherit_usage_source_if_unset() {
+  [[ "${USAGE_SOURCE_EXPLICIT:-0}" != "1" ]] || return 0
+  if [[ -z "$CURRENT_SERVICE_ENV" && "${CURRENT_SERVICE_ENV_LOADED:-0}" != "1" ]]; then
+    load_current_service_env
+    CURRENT_SERVICE_ENV_LOADED=1
+  fi
+  local v
+  v="$(current_service_env USAGE_SOURCE)"
+  if [[ "$v" == "auto" || "$v" == "bigquery" || "$v" == "logging" ]]; then
+    USAGE_SOURCE="$v"
+  fi
+  return 0
+}
+
+warn_logging_usage_source() {
+  [[ "${USAGE_SOURCE:-auto}" == "logging" ]] || return 0
+  warn "USAGE_SOURCE=logging (No-BigQuery mode): BigQuery dataset, sinks, API and roles are skipped. Caveats: (1) Gemini Enterprise per-user request counts are unavailable; (2) history is limited to Cloud Logging bucket retention (default 30 days); (3) >15 projects are not supported in logging mode (Cloud Logging Read API 60 QPM limit). [안내] BigQuery 미사용(logging) 모드 제약: (1) Gemini Enterprise 사용자별 요청 수 집계 불가, (2) Cloud Logging 보존 기간(기본 30일)으로 이력 제한, (3) 15개 초과 프로젝트 미지원."
+  if [[ ${#ALL_ARR[@]} -gt 15 ]]; then
+    warn "USAGE_SOURCE=logging configured with ${#ALL_ARR[@]} projects (>15): more than 15 projects are not supported in logging mode. Reduce managed projects to <=15 or switch to --usage-source auto|bigquery."
+  fi
+  return 0
+}
+
 inherit_service_settings() {
-  [[ -n "$CURRENT_SERVICE_ENV" ]] || return 0
+  SERVICE_SETTINGS_INHERITED=1
+  EXTRA_ENV_PAIRS=()
+  [[ -n "$CURRENT_SERVICE_ENV" || -n "${CURRENT_SERVICE_KMS_KEY:-}" ]] || return 0
   local v var kept=()
-  # Values become part of the ^|^-delimited --set-env-vars list: never inherit one with the delimiter or a quote.
-  _inheritable() { [[ -n "$1" && "$1" != *"|"* && "$1" != *"'"* && "$1" != *'"'* ]]; }
   v="$(current_service_env SCOPE_TYPE)"
   if [[ "$SCOPE_TYPE_EXPLICIT" != "1" && ( "$v" == "folder" || "$v" == "organization" ) ]]; then
     die "the running service ${SERVICE_NAME} governs ${v} $(current_service_env SCOPE_IDS). Re-run with the same scope
@@ -632,6 +837,72 @@ inherit_service_settings() {
     v="$(current_service_env SCAN_PROJECTS)"
     if [[ "$v" =~ ^[a-z0-9.:,-]+$ ]]; then MANAGED_PROJECTS="$v"; kept+=("managed projects ${v}"); fi
   fi
+  if [[ "${DATASET_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env AUDIT_DATASET_ID)"
+    if [[ -n "$v" && "$v" =~ ^[A-Za-z0-9_]+$ && ${#v} -le 1024 && "$v" != "$DATASET" ]]; then
+      DATASET="$v"; kept+=("--dataset ${v}")
+    fi
+  fi
+  if [[ "${DATASET_MODE_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env DATASET_MODE)"
+    if [[ "$v" == "per_project" && "$DATASET_MODE" != "per_project" ]]; then
+      DATASET_MODE="per_project"; AUDIT_PROJECT=""; kept+=("--per-project-datasets")
+    elif [[ "$v" == "central" && "$DATASET_MODE" != "central" ]]; then
+      DATASET_MODE="central"; AUDIT_PROJECT="${AUDIT_PROJECT:-$HUB}"
+    fi
+  fi
+  if [[ "$DATASET_MODE" == "central" && "${AUDIT_PROJECT_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env AUDIT_PROJECT_ID)"
+    if [[ -n "$v" && "$v" =~ ^[a-z][a-z0-9.:-]{4,99}$ && "$v" != "$AUDIT_PROJECT" ]]; then
+      AUDIT_PROJECT="$v"; kept+=("--audit-project ${v}")
+    fi
+  fi
+  if [[ "${VERTEX_LOGGING_ENDPOINT_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env VERTEX_LOGGING_ENDPOINT)"
+    if [[ -n "$v" && "$v" =~ $_CAPS_VERTEX_LOGGING_ENDPOINT_RE && "$v" != "$VERTEX_LOGGING_ENDPOINT" ]]; then
+      VERTEX_LOGGING_ENDPOINT="$v"; kept+=("VERTEX_LOGGING_ENDPOINT=${v}")
+    fi
+  fi
+  if [[ -z "$KMS_KEY" ]]; then
+    v="$(current_service_env KMS_KEY)"
+    [[ -n "$v" ]] || v="${CURRENT_SERVICE_KMS_KEY:-}"
+    if [[ "$v" == "auto" || "$v" =~ $_CAPS_KMS_KEY_RE ]]; then
+      KMS_KEY="$v"; kept+=("--kms-key ${v}")
+    fi
+  fi
+  if [[ -z "$DATASET_KMS_KEY" && "${KMS_KEY_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env BIGQUERY_KMS_KEY)"
+    if [[ "$v" =~ $_CAPS_KMS_KEY_RE ]]; then
+      DATASET_KMS_KEY="$v"
+      [[ "$v" != "$KMS_KEY" ]] && kept+=("--dataset-kms-key ${v}")
+      if [[ "${DATASET_LOCATION_EXPLICIT:-0}" != "1" ]]; then
+        local _dloc
+        _dloc="$(kms_location "$DATASET_KMS_KEY")"
+        if [[ -n "$_dloc" && "$_dloc" != "$(printf '%s' "$DATASET_LOCATION" | tr '[:upper:]' '[:lower:]')" ]]; then
+          DATASET_LOCATION="$_dloc"
+          kept+=("--dataset-location ${_dloc}")
+          guide_ctx dataset_location "$DATASET_LOCATION"
+        fi
+      fi
+    fi
+  fi
+  if [[ "${SCAN_ALL_PROJECTS_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env SCAN_ALL_PROJECTS)"
+    if [[ -n "$v" ]] && v="$(_norm_bool "$v" 2>/dev/null)"; then
+      SCAN_ALL_PROJECTS="$v"
+      [[ "$v" != "true" ]] && kept+=("SCAN_ALL_PROJECTS=${v}")
+    fi
+  fi
+  if [[ "${REALTIME_EXPLICIT:-0}" != "1" ]]; then
+    v="$(current_service_env REALTIME)"
+    if [[ -n "$v" ]] && v="$(_norm_bool "$v" 2>/dev/null)"; then
+      if [[ "$v" == "false" && "$REALTIME" != "0" ]]; then
+        REALTIME=0; kept+=("--no-realtime")
+      fi
+    elif [[ -n "$(current_service_env PROJECT_ID)" && -z "$(current_service_env USAGE_EVENTS_TOPIC)" && "$REALTIME" != "0" ]]; then
+      REALTIME=0; kept+=("--no-realtime")
+    fi
+  fi
   v="$(current_service_env ENFORCEMENT_MODE)"
   if [[ "$MODE_EXPLICIT" != "1" && ( "$v" == "manual" || "$v" == "auto" ) && "$v" != "$MODE" ]]; then
     MODE="$v"; kept+=("--mode ${v}")
@@ -640,12 +911,19 @@ inherit_service_settings() {
   if [[ "$ENFORCEMENT_BACKEND_EXPLICIT" != "1" && ( "$v" == "iam_deny" || "$v" == "notify_only" ) && "$v" != "$ENFORCEMENT_BACKEND" ]]; then
     ENFORCEMENT_BACKEND="$v"; kept+=("--enforcement-backend ${v}")
   fi
+  v="$(current_service_env USAGE_SOURCE)"
+  if [[ "${USAGE_SOURCE_EXPLICIT:-0}" != "1" && ( "$v" == "auto" || "$v" == "bigquery" || "$v" == "logging" ) && "$v" != "$USAGE_SOURCE" ]]; then
+    USAGE_SOURCE="$v"; kept+=("--usage-source ${v}")
+  fi
   v="$(current_service_env DENY_ATTACHMENT)"
   if [[ "$DENY_ATTACHMENT_EXPLICIT" != "1" && ( "$v" == "projects" || "$v" == "scope" || "$v" == "auto" ) && "$v" != "$DENY_ATTACHMENT" ]]; then
     DENY_ATTACHMENT="$v"; kept+=("--deny-attachment ${v}")
   fi
   # MODEL_VIOLATION_ACTION is deliberately NOT inherited: an upgrade moves to the safe default (notify) unless this run
-  # passes --model-violation-action block_service explicitly.
+  # passes --model-violation-action block_service explicitly. Say so: rules that blocked until now only notify afterwards.
+  if [[ "$(current_service_env MODEL_VIOLATION_ACTION)" == "block_service" && "$MODEL_VIOLATION_ACTION" != "block_service" ]]; then
+    warn "model rules of this deployment block today (MODEL_VIOLATION_ACTION=block_service) and will only notify after this run. To keep blocking, re-run with: --model-violation-action block_service [한국어] 지금은 모델 규칙 위반을 차단하지만 이번 실행 뒤에는 알림만 보냅니다. 차단을 유지하려면 --model-violation-action block_service 를 붙여 실행하세요."
+  fi
   v="$(current_service_env BILLING_ACCOUNT_ID)"
   if [[ -z "$BILLING_ACCOUNT" && "$v" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]]; then
     BILLING_ACCOUNT="$v"; kept+=("--billing-account ${v}")
@@ -654,12 +932,12 @@ inherit_service_settings() {
     SPEND_CAPS="true"; kept+=("--spend-caps")
   fi
   v="$(current_service_env QUOTA_CONTACT_EMAIL)"
-  if [[ -z "$QUOTA_CONTACT_EMAIL" ]] && _inheritable "$v"; then QUOTA_CONTACT_EMAIL="$v"; kept+=("--quota-contact-email"); fi
+  if [[ -z "$QUOTA_CONTACT_EMAIL" ]] && _is_inheritable_env "$v"; then QUOTA_CONTACT_EMAIL="$v"; kept+=("--quota-contact-email"); fi
   # Shared VPC / Direct VPC egress of an earlier run (unless this run passes --vpc-network, or none to clear it).
   if [[ -z "$VPC_NETWORK" && "${CLEAR_VPC_NETWORK:-0}" != "1" ]]; then
     local net sub egress
     net="$(current_service_env VPC_NETWORK)"; sub="$(current_service_env VPC_SUBNET)"; egress="$(current_service_env VPC_EGRESS)"
-    if _inheritable "$net" && _inheritable "$sub"; then
+    if _is_inheritable_env "$net" && _is_inheritable_env "$sub"; then
       VPC_NETWORK="$net"; VPC_SUBNET="$sub"
       [[ -z "$VPC_EGRESS" && ( "$egress" == "all-traffic" || "$egress" == "private-ranges-only" ) ]] && VPC_EGRESS="$egress"
       kept+=("--vpc-network ${net} --vpc-subnet ${sub} (pass --vpc-network none to clear)")
@@ -673,7 +951,7 @@ inherit_service_settings() {
              DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
     [[ -z "${!var:-}" ]] || continue
     v="$(current_service_env "$var")"
-    _inheritable "$v" || continue
+    _is_inheritable_env "$v" || continue
     case "$var" in
       WORKSPACE_TIMEZONE)
         [[ "$v" =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$ ]] || continue ;;
@@ -697,6 +975,22 @@ inherit_service_settings() {
     printf -v "$var" '%s' "$v"
     kept+=("${var}=${v}")
   done
+  if [[ -n "$CURRENT_SERVICE_ENV" ]]; then
+    local _line _k _v
+    while IFS= read -r _line; do
+      [[ -n "$_line" && "$_line" == *=* ]] || continue
+      _k="${_line%%=*}"
+      _v="${_line#*=}"
+      [[ "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+      [[ " ${_CAPS_MANAGED_ENV_KEYS} " == *" ${_k} "* ]] && continue
+      if ! _is_inheritable_env "$_v"; then
+        warn "skipping inherited env var ${_k} (empty or contains '|', single quote, or double quote)"
+        continue
+      fi
+      EXTRA_ENV_PAIRS+=("${_k}=${_v}")
+      kept+=("${_k}=${_v}")
+    done <<<"$CURRENT_SERVICE_ENV"
+  fi
   if [[ ${#kept[@]} -gt 0 ]]; then
     log "keeping the settings of the running service ${SERVICE_NAME} (flags on this run win):"
     for v in "${kept[@]}"; do info "  ${v}"; done
@@ -723,25 +1017,98 @@ load_preflight_env() {
 }
 
 preflight_args() {
-  local -a args=(--project "$HUB" --quota-project "$HUB" --region "$REGION" --dataset "$DATASET"
-                 --service-name "$SERVICE_NAME" --lang "$PREFLIGHT_LANG" --deny-attachment "$DENY_ATTACHMENT"
-                 --enforcement-backend "$ENFORCEMENT_BACKEND")
-  [[ -n "$DATASET_LOCATION" ]] && args+=(--dataset-location "$DATASET_LOCATION")
-  [[ -n "$KMS_KEY" ]] && args+=(--kms-key "$KMS_KEY")
-  [[ -n "$MANAGED_PROJECTS" ]] && args+=(--managed-projects "$MANAGED_PROJECTS")
+  local p_managed="${MANAGED_PROJECTS:-}" SPEND_CAPS="${SPEND_CAPS:-false}" BILLING_ACCOUNT="${BILLING_ACCOUNT:-}"
+  local p_vpc_net="${VPC_NETWORK:-}" p_vpc_sub="${VPC_SUBNET:-}" p_vpc_egress="${VPC_EGRESS:-}"
+  local p_backend="${ENFORCEMENT_BACKEND:-iam_deny}" p_deny_att="${DENY_ATTACHMENT:-projects}"
+  local p_usage_source="${USAGE_SOURCE:-auto}"
+  local p_kms="${KMS_KEY:-}" p_audit="${AUDIT_PROJECT:-}" p_ds_mode="${DATASET_MODE:-central}"
+  local p_dataset="${DATASET:-}" p_ds_loc="${DATASET_LOCATION:-}"
+  local d_ov="${DENY_OVERFLOW:-}" d_tkey="${DENY_OVERFLOW_TAG_KEY:-}" qce="${QUOTA_CONTACT_EMAIL:-}"
+  # When called before inherit_service_settings (e.g. install.sh --preflight-only or standalone preflight_args),
+  # read the running service at most once so preflight evaluates the effective deployment settings without
+  # redundant describe calls. deploy.sh sets SERVICE_SETTINGS_INHERITED=1 beforehand.
+  if [[ "${SERVICE_SETTINGS_INHERITED:-0}" != "1" ]]; then
+    if [[ -z "$CURRENT_SERVICE_ENV" && "${CURRENT_SERVICE_ENV_LOADED:-0}" != "1" && "${DRY_RUN:-0}" != "1" ]]; then
+      load_current_service_env
+      CURRENT_SERVICE_ENV_LOADED=1
+    fi
+    if [[ -n "$CURRENT_SERVICE_ENV" || -n "${CURRENT_SERVICE_KMS_KEY:-}" ]]; then
+      local _pv
+      if [[ -z "$p_managed" && "${MANAGED_PROJECTS_CLEAR:-0}" != "1" && "$SCOPE_TYPE" == "projects" ]]; then
+        _pv="$(current_service_env SCAN_PROJECTS)"
+        [[ "$_pv" =~ ^[a-z0-9.:,-]+$ ]] && p_managed="$_pv"
+      fi
+      if [[ "$SPEND_CAPS" != "true" && "$(current_service_env SPEND_CAPS_ENABLED)" == "true" ]]; then
+        SPEND_CAPS="true"
+      fi
+      if [[ -z "$BILLING_ACCOUNT" ]]; then
+        _pv="$(current_service_env BILLING_ACCOUNT_ID)"
+        [[ "$_pv" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]] && BILLING_ACCOUNT="$_pv"
+      fi
+      if [[ -z "$p_vpc_net" && "${CLEAR_VPC_NETWORK:-0}" != "1" ]]; then
+        local _pnet _psub _peg
+        _pnet="$(current_service_env VPC_NETWORK)"; _psub="$(current_service_env VPC_SUBNET)"; _peg="$(current_service_env VPC_EGRESS)"
+        if _is_inheritable_env "$_pnet" && _is_inheritable_env "$_psub"; then
+          p_vpc_net="$_pnet"; p_vpc_sub="$_psub"
+          [[ -z "$p_vpc_egress" && ( "$_peg" == "all-traffic" || "$_peg" == "private-ranges-only" ) ]] && p_vpc_egress="$_peg"
+        fi
+      fi
+      if [[ "${ENFORCEMENT_BACKEND_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env ENFORCEMENT_BACKEND)"
+        [[ "$_pv" == "iam_deny" || "$_pv" == "notify_only" ]] && p_backend="$_pv"
+      fi
+      if [[ "${USAGE_SOURCE_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env USAGE_SOURCE)"
+        [[ "$_pv" == "auto" || "$_pv" == "bigquery" || "$_pv" == "logging" ]] && p_usage_source="$_pv"
+      fi
+      if [[ "${DENY_ATTACHMENT_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env DENY_ATTACHMENT)"
+        [[ "$_pv" == "projects" || "$_pv" == "scope" || "$_pv" == "auto" ]] && p_deny_att="$_pv"
+      fi
+      if [[ -z "$p_kms" ]]; then
+        _pv="$(current_service_env KMS_KEY)"
+        [[ -n "$_pv" ]] || _pv="${CURRENT_SERVICE_KMS_KEY:-}"
+        [[ "$_pv" == "auto" || "$_pv" =~ $_CAPS_KMS_KEY_RE ]] && p_kms="$_pv"
+      fi
+      if [[ -z "${DATASET_KMS_KEY:-}" && "${KMS_KEY_EXPLICIT:-0}" != "1" && "${DATASET_LOCATION_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env BIGQUERY_KMS_KEY)"
+        if [[ "$_pv" =~ $_CAPS_KMS_KEY_RE ]]; then
+          local _p_dloc
+          _p_dloc="$(kms_location "$_pv")"
+          [[ -n "$_p_dloc" ]] && p_ds_loc="$_p_dloc"
+        fi
+      fi
+      if [[ "${DATASET_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env AUDIT_DATASET_ID)"
+        [[ -n "$_pv" && "$_pv" =~ ^[A-Za-z0-9_]+$ && ${#_pv} -le 1024 ]] && p_dataset="$_pv"
+      fi
+      if [[ "${DATASET_MODE_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env DATASET_MODE)"
+        [[ "$_pv" == "per_project" ]] && { p_ds_mode="per_project"; p_audit=""; }
+        [[ "$_pv" == "central" ]] && p_ds_mode="central"
+      fi
+      if [[ "$p_ds_mode" == "central" && "${AUDIT_PROJECT_EXPLICIT:-0}" != "1" ]]; then
+        _pv="$(current_service_env AUDIT_PROJECT_ID)"
+        [[ -n "$_pv" && "$_pv" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] && p_audit="$_pv"
+      fi
+      [[ -z "$d_ov" ]] && d_ov="$(current_service_env DENY_OVERFLOW)"
+      [[ -z "$d_tkey" ]] && d_tkey="$(current_service_env DENY_OVERFLOW_TAG_KEY)"
+      [[ -z "$qce" ]] && qce="$(current_service_env QUOTA_CONTACT_EMAIL)"
+    fi
+  fi
+  local -a args=(--project "$HUB" --quota-project "$HUB" --region "$REGION" --dataset "$p_dataset"
+                 --service-name "$SERVICE_NAME" --lang "$PREFLIGHT_LANG" --deny-attachment "$p_deny_att"
+                 --enforcement-backend "$p_backend" --usage-source "$p_usage_source")
+  [[ -n "$p_ds_loc" ]] && args+=(--dataset-location "$p_ds_loc")
+  [[ -n "$p_kms" ]] && args+=(--kms-key "$p_kms")
+  [[ -n "$p_managed" ]] && args+=(--managed-projects "$p_managed")
   [[ "$SCOPE_TYPE" != "projects" ]] && args+=(--scope-type "$SCOPE_TYPE" --scope-ids "$SCOPE_IDS")
-  [[ -n "$AUDIT_PROJECT" ]] && args+=(--audit-project "$AUDIT_PROJECT")
-  [[ "${DATASET_MODE:-central}" == "per_project" ]] && args+=(--per-project-datasets)
-  [[ -n "$VPC_NETWORK" ]] && args+=(--vpc-network "$VPC_NETWORK" --vpc-subnet "$VPC_SUBNET")
-  [[ -n "$VPC_EGRESS" ]] && args+=(--vpc-egress "$VPC_EGRESS")
+  [[ -n "$p_audit" ]] && args+=(--audit-project "$p_audit")
+  [[ "$p_ds_mode" == "per_project" ]] && args+=(--per-project-datasets)
+  [[ -n "$p_vpc_net" ]] && args+=(--vpc-network "$p_vpc_net" --vpc-subnet "$p_vpc_sub")
+  [[ -n "$p_vpc_egress" ]] && args+=(--vpc-egress "$p_vpc_egress")
   [[ -n "$ORG_ID" ]] && args+=(--org-id "$ORG_ID")
   [[ "${GRANT_ORG_ROLES:-0}" == "1" ]] && args+=(--grant-org-roles)
-  local d_ov="${DENY_OVERFLOW:-}" d_tkey="${DENY_OVERFLOW_TAG_KEY:-}"
-  if [[ ( -z "$d_ov" || -z "$d_tkey" ) && "${DRY_RUN:-0}" != "1" ]]; then
-    [[ -n "$CURRENT_SERVICE_ENV" ]] || load_current_service_env
-    [[ -z "$d_ov" ]] && d_ov="$(current_service_env DENY_OVERFLOW)"
-    [[ -z "$d_tkey" ]] && d_tkey="$(current_service_env DENY_OVERFLOW_TAG_KEY)"
-  fi
   [[ -n "$d_ov" ]] && d_ov="$(_norm_bool "$d_ov" 2>/dev/null || true)"
   [[ "$d_ov" == "true" || "$d_ov" == "false" ]] && args+=(--deny-overflow "$d_ov")
   [[ "$d_tkey" =~ ^[0-9]{1,30}/[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$ ]] && args+=(--deny-overflow-tag-key "$d_tkey")
@@ -749,14 +1116,6 @@ preflight_args() {
   # part of it with --spend-caps (otherwise the report claimed "handled automatically" for an API never enabled).
   [[ "${SPEND_CAPS:-false}" == "true" ]] && args+=(--spend-caps)
   [[ "${BILLING_ACCOUNT:-}" =~ ^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$ ]] && args+=(--billing-account "$BILLING_ACCOUNT")
-  # WS2-03: the preflight runs before deploy.sh inherits settings from the running service, so it judged an upgrade
-  # without --quota-contact-email as "QUOTA_CONTACT_EMAIL is empty" although the deployed value is kept. Pass the value
-  # the deployment will use: the flag, else the running service's (a read-only describe; empty on a first install).
-  local qce="${QUOTA_CONTACT_EMAIL:-}"
-  if [[ -z "$qce" && "${DRY_RUN:-0}" != "1" ]]; then
-    [[ -n "$CURRENT_SERVICE_ENV" ]] || load_current_service_env
-    qce="$(current_service_env QUOTA_CONTACT_EMAIL)"
-  fi
   [[ "$qce" =~ ^[^[:space:]\|\'\"]+@[^[:space:]\|\'\"]+$ ]] && args+=(--quota-contact-email "$qce")
   args+=(--runtime-sa "$API_SA" --enforcer-sa "$ENFORCER_SA")
   printf '%s\n' "${args[@]}"
@@ -851,7 +1210,7 @@ check_local_env() {
     die "python3 ${CAPS_MIN_PYTHON} or newer is required (found ${pyv:-unknown}). Nothing was created or changed.
   [안내] python3 버전이 낮습니다(현재 ${pyv:-확인 불가}, 필요 ${CAPS_MIN_PYTHON} 이상). Google Cloud Shell 에서 실행하거나 Python 을 올린 뒤 다시 실행하세요."
   fi
-  if [[ "$mode" == "install" && "${DRY_RUN:-0}" != "1" ]] && ! command -v bq >/dev/null 2>&1; then
+  if [[ "$mode" == "install" && "${DRY_RUN:-0}" != "1" && "${USAGE_SOURCE:-auto}" != "logging" ]] && ! command -v bq >/dev/null 2>&1; then
     guide_block tool_missing "bq not found" "message=bq CLI not found"
     guide_stopped_by_blockers
     die "bq CLI is required (it creates the BigQuery dataset and its access entries) and was not found. Nothing was created or changed.
@@ -868,23 +1227,29 @@ check_local_env() {
   return 0
 }
 
-# check_gcloud_run_flag FLAG: stops with an upgrade hint when this gcloud does not know a 'gcloud run deploy' flag the
-# install needs (read from the local help text: offline, no API call). Old Google Cloud CLI releases reject
-# --no-invoker-iam-check with "unrecognized arguments" in the middle of the install.
+# check_gcloud_run_flag FLAG [SUBCMD] [MODE]: checks whether this gcloud knows a 'gcloud run <SUBCMD>' flag
+# (read from local help text: offline, no API call). SUBCMD defaults to "deploy"; MODE defaults to "die"
+# (pass "warn" to emit a warning and return 1 without aborting, e.g. in the post-deploy allUsers fallback).
 check_gcloud_run_flag() {
-  local flag="$1"
+  local flag="$1" subcmd="${2:-deploy}" mode="${3:-die}" help msg
+  local -a sub_arr=()
   [[ "${DRY_RUN:-0}" == "1" ]] && return 0
-  local help
-  help="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run deploy --help 2>/dev/null </dev/null || true)"
+  read -r -a sub_arr <<<"$subcmd"
+  help="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run "${sub_arr[@]}" --help 2>/dev/null </dev/null || true)"
   # No help text at all (stubbed or broken gcloud): cannot tell, let the deploy step report it.
   [[ -n "$help" ]] || return 0
   if [[ "$help" != *"${flag#--no-}"* ]]; then
-    guide_block tool_missing "gcloud does not support ${flag}" "message=gcloud run deploy does not support ${flag}"
-    guide_stopped_by_blockers
-    die "this Google Cloud CLI does not support --no-invoker-iam-check ('gcloud run deploy ${flag}'), which the install needs under domain restricted sharing. Nothing was deployed yet.
+    msg="this Google Cloud CLI does not support ${flag} ('gcloud run ${subcmd} ${flag}'), which the install needs under domain restricted sharing.
   [안내] 설치된 gcloud 버전이 낮아 '${flag}' 옵션을 지원하지 않습니다(도메인 제한 공유 환경에서 필요). 조치:
     gcloud components update            # 패키지 관리자 설치본: sudo apt-get install --only-upgrade google-cloud-cli
-  확인: gcloud run deploy --help | grep -- '${flag#--no-}'   → 같은 명령 다시 실행 (Cloud Shell 은 최신 버전입니다)"
+  확인: gcloud run ${subcmd} --help | grep -- '${flag#--no-}'   → 같은 명령 다시 실행 (Cloud Shell 은 최신 버전입니다)"
+    if [[ "$mode" == "warn" ]]; then
+      warn "${msg}"
+      return 1
+    fi
+    guide_block tool_missing "gcloud does not support ${flag}" "message=gcloud run ${subcmd} does not support ${flag}"
+    guide_stopped_by_blockers
+    die "${msg}"
   fi
   return 0
 }
@@ -909,7 +1274,14 @@ enable_apis() {
   # `|| true`: under set -e + pipefail a failing `gcloud services list` used to end the installer silently here.
   enabled=" $(gcloud services list --enabled --project="$project" --format='value(config.name)' 2>/dev/null | tr '\n' ' ' || true) "
   for api in ${req[@]+"${req[@]}"}; do [[ "$enabled" == *" ${api} "* ]] || req_todo+=("$api"); done
-  for api in ${opt[@]+"${opt[@]}"}; do [[ "$enabled" == *" ${api} "* ]] || opt_todo+=("$api"); done
+  for api in ${opt[@]+"${opt[@]}"}; do
+    if [[ "$enabled" == *" ${api} "* ]]; then
+      FAILED_OPTIONAL_APIS=" ${FAILED_OPTIONAL_APIS:-} "
+      FAILED_OPTIONAL_APIS="${FAILED_OPTIONAL_APIS// ${project}:${api} / }"
+    else
+      opt_todo+=("$api")
+    fi
+  done
   if [[ ${#req_todo[@]} -gt 0 ]] && ! gcloud services enable "${req_todo[@]}" --project="$project" --quiet >/dev/null 2>&1; then
     for api in "${req_todo[@]}"; do
       err="$(gcloud services enable "$api" --project="$project" --quiet 2>&1 >/dev/null)" \
@@ -922,11 +1294,23 @@ enable_apis() {
     조치 후 같은 명령을 다시 실행하세요(이어서 진행합니다)."
     done
   fi
-  if [[ ${#opt_todo[@]} -gt 0 ]] && ! gcloud services enable "${opt_todo[@]}" --project="$project" --quiet >/dev/null 2>&1; then
-    for api in "${opt_todo[@]}"; do
-      gcloud services enable "$api" --project="$project" --quiet >/dev/null 2>&1 \
-        || warn "could not enable ${api} on ${project}; continuing with its fallback"
-    done
+  if [[ ${#opt_todo[@]} -gt 0 ]]; then
+    if gcloud services enable "${opt_todo[@]}" --project="$project" --quiet >/dev/null 2>&1; then
+      for api in "${opt_todo[@]}"; do
+        FAILED_OPTIONAL_APIS=" ${FAILED_OPTIONAL_APIS:-} "
+        FAILED_OPTIONAL_APIS="${FAILED_OPTIONAL_APIS// ${project}:${api} / }"
+      done
+    else
+      for api in "${opt_todo[@]}"; do
+        if gcloud services enable "$api" --project="$project" --quiet >/dev/null 2>&1; then
+          FAILED_OPTIONAL_APIS=" ${FAILED_OPTIONAL_APIS:-} "
+          FAILED_OPTIONAL_APIS="${FAILED_OPTIONAL_APIS// ${project}:${api} / }"
+        else
+          FAILED_OPTIONAL_APIS=" ${FAILED_OPTIONAL_APIS:-} ${project}:${api} "
+          warn "could not enable ${api} on ${project}; continuing with its fallback"
+        fi
+      done
+    fi
   fi
   return 0
 }
@@ -1655,11 +2039,14 @@ ensure_deny_overflow_setup() {
 caller_service_account() {
   local sa="${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
   [[ -n "$sa" ]] || sa="$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)"
+  sa="$(trim "$sa")"
   [[ "$sa" == "(unset)" ]] && sa=""
-  sa="${sa##*,}"
+  while [[ "$sa" == *, ]]; do sa="$(trim "${sa%,}")"; done
+  sa="$(trim "${sa##*,}")"
   if [[ -z "$sa" ]]; then
     sa="${CLOUDSDK_CORE_ACCOUNT:-}"
     [[ -n "$sa" ]] || sa="$(gcloud config get-value account 2>/dev/null || true)"
+    sa="$(trim "$sa")"
     [[ "$sa" == *.gserviceaccount.com ]] || sa=""
   fi
   printf '%s' "$sa"
@@ -1969,25 +2356,33 @@ ensure_cmek() {
   cmek_vars
   [[ -z "$KMS_KEY" ]] && return 0
   log "CMEK: Cloud KMS key(s) and service agent grants (${REGION_KMS_KEY})"
-  local num key bq_sa gcs_sa p
+  local num key bq_sa gcs_sa p cmek_apis
   local -a ds_projects=()
-  enable_apis "$HUB" "cloudkms.googleapis.com storage.googleapis.com bigquery.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com" "pubsub.googleapis.com"
+  cmek_apis="cloudkms.googleapis.com storage.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com"
+  [[ "${USAGE_SOURCE:-auto}" != "logging" ]] && cmek_apis="${cmek_apis} bigquery.googleapis.com"
+  enable_apis "$HUB" "$cmek_apis" "pubsub.googleapis.com"
   if [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run, Cloud Scheduler and BigQuery service agents"
+    if [[ "${USAGE_SOURCE:-auto}" == "logging" ]]; then
+      echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run and Cloud Scheduler service agents (BigQuery skipped: usage_source=logging)"
+    else
+      echo "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${CMEK_ROLE} to the GCS, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run, Cloud Scheduler and BigQuery service agents"
+    fi
     echo "[dry-run] gcloud scheduler cmek-config update --location=${REGION} --kms-key-name=${REGION_KMS_KEY} --project=${HUB}"
     return 0
   fi
   if [[ "$KMS_KEY" == "auto" ]]; then
     _ensure_kms_key "$REGION_KMS_KEY"
-    [[ -z "$DATASET_KMS_KEY" && "$DATASET_KMS_KEY_EFFECTIVE" != "$REGION_KMS_KEY" ]] && _ensure_kms_key "$DATASET_KMS_KEY_EFFECTIVE"
+    [[ "${USAGE_SOURCE:-auto}" != "logging" && -z "$DATASET_KMS_KEY" && "$DATASET_KMS_KEY_EFFECTIVE" != "$REGION_KMS_KEY" ]] && _ensure_kms_key "$DATASET_KMS_KEY_EFFECTIVE"
   fi
   local rloc dloc
   rloc="$(kms_location "$REGION_KMS_KEY")"
-  dloc="$(kms_location "$DATASET_KMS_KEY_EFFECTIVE")"
   [[ "$rloc" == "$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]')" ]] \
     || warn "--kms-key is in ${rloc}, the hub region is ${REGION}: Cloud Storage, Artifact Registry, Secret Manager and Cloud Run need a key in ${REGION}"
-  [[ "$dloc" == "$(printf '%s' "$DATASET_LOCATION" | tr '[:upper:]' '[:lower:]')" ]] \
-    || die "the BigQuery dataset key is in ${dloc} but the dataset location is ${DATASET_LOCATION}: pass --dataset-kms-key with a key in ${DATASET_LOCATION} (or --kms-key auto)"
+  if [[ "${USAGE_SOURCE:-auto}" != "logging" ]]; then
+    dloc="$(kms_location "$DATASET_KMS_KEY_EFFECTIVE")"
+    [[ "$dloc" == "$(printf '%s' "$DATASET_LOCATION" | tr '[:upper:]' '[:lower:]')" ]] \
+      || die "the BigQuery dataset key is in ${dloc} but the dataset location is ${DATASET_LOCATION}: pass --dataset-kms-key with a key in ${DATASET_LOCATION} (or --kms-key auto)"
+  fi
   num="${PREFLIGHT_PROJECT_NUMBER:-$(_project_number "$HUB")}"
   [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read the project number of ${HUB}"
   for svc in secretmanager.googleapis.com artifactregistry.googleapis.com pubsub.googleapis.com run.googleapis.com; do
@@ -2027,19 +2422,23 @@ ensure_cmek() {
   else
     warn "cloudscheduler.googleapis.com could not be enabled; Scheduler CMEK config skipped"
   fi
-  if [[ "$DATASET_MODE" == "central" ]]; then
-    ds_projects=("$AUDIT_PROJECT")
-  else
-    ds_projects=(${ALL_ARR[@]+"${ALL_ARR[@]}"})
-  fi
-  for p in ${ds_projects[@]+"${ds_projects[@]}"}; do
-    bq_sa="$(bq --headless --project_id="$p" show --encryption_service_account 2>/dev/null | grep -Eo '[a-z0-9.-]+@bigquery-encryption\.iam\.gserviceaccount\.com' | head -n 1 || true)"
-    if [[ -z "$bq_sa" ]]; then
-      bq_sa="bq-$(_project_number "$p")@bigquery-encryption.iam.gserviceaccount.com"
+  if [[ "${USAGE_SOURCE:-auto}" != "logging" ]]; then
+    if [[ "$DATASET_MODE" == "central" ]]; then
+      ds_projects=("$AUDIT_PROJECT")
+    else
+      ds_projects=(${ALL_ARR[@]+"${ALL_ARR[@]}"})
     fi
-    _grant_key "$DATASET_KMS_KEY_EFFECTIVE" "serviceAccount:${bq_sa}"
-  done
-  info "CMEK keys: hub ${REGION_KMS_KEY}; BigQuery ${DATASET_KMS_KEY_EFFECTIVE}"
+    for p in ${ds_projects[@]+"${ds_projects[@]}"}; do
+      bq_sa="$(bq --headless --project_id="$p" show --encryption_service_account 2>/dev/null | grep -Eo '[a-z0-9.-]+@bigquery-encryption\.iam\.gserviceaccount\.com' | head -n 1 || true)"
+      if [[ -z "$bq_sa" ]]; then
+        bq_sa="bq-$(_project_number "$p")@bigquery-encryption.iam.gserviceaccount.com"
+      fi
+      _grant_key "$DATASET_KMS_KEY_EFFECTIVE" "serviceAccount:${bq_sa}"
+    done
+    info "CMEK keys: hub ${REGION_KMS_KEY}; BigQuery ${DATASET_KMS_KEY_EFFECTIVE}"
+  else
+    info "CMEK keys: hub ${REGION_KMS_KEY} (BigQuery skipped: usage_source=logging)"
+  fi
 }
 
 # check_build_path: cloudbuild.allowedWorkerPools forbids the default Cloud Build pool. Fail BEFORE anything is created

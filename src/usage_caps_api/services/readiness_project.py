@@ -55,8 +55,9 @@ def managed_apis(run) -> tuple:
         ("orgpolicy.googleapis.com", "required", ["model_governance"], "project model access policy"),
         ("cloudquotas.googleapis.com", "required", ["quota_management"], "project quota management"),
         ("monitoring.googleapis.com", "optional", ["quota_management"], "quota usage time series"),
-        ("bigquery.googleapis.com", "optional" if run.central else "required", ["usage"],
-         "per-project audit dataset" if not run.central else "not needed with the central hub dataset"),
+        ("bigquery.googleapis.com", "optional" if (run.central or not getattr(run, "use_bigquery", True)) else "required", ["usage"],
+         "not needed with usage_source=logging" if not getattr(run, "use_bigquery", True) else
+         ("per-project audit dataset" if not run.central else "not needed with the central hub dataset")),
         ("aiplatform.googleapis.com", "surface", ["gemini_platform"],
          "Gemini Platform usage (inference request metadata logs)"),
         ("discoveryengine.googleapis.com", "surface", ["gemini_enterprise"], "Gemini Enterprise apps"),
@@ -68,12 +69,15 @@ def managed_apis(run) -> tuple:
 # APIs the installer enables only when an option is given: service -> (installer flag, Korean feature name).
 CONDITIONAL_APIS = {
     "billingbudgets.googleapis.com": ("--spend-caps", "프로젝트 지출 한도(spend caps)"),
+    "bigquery.googleapis.com": ("--usage-source auto|bigquery", "BigQuery 감사 로그 저장소"),
 }
 
 
 def _conditional_api_needed(run, service: str) -> bool:
     if service == "billingbudgets.googleapis.com":
         return bool((run.cfg.get("caps") or {}).get("spend_caps_enabled"))
+    if service == "bigquery.googleapis.com":
+        return bool(getattr(run, "use_bigquery", True))
     return True
 
 

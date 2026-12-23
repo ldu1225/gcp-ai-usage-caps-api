@@ -192,6 +192,7 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   exit "$PF_RC"
 fi
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
+inherit_usage_source_if_unset
 check_local_env install
 
 run_preflight

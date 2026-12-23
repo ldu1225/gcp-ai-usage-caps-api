@@ -11,11 +11,14 @@ Every such write returns an `operation` object (long-running operation polling):
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 import secrets
 
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
 from ..timeutil import parse_rfc3339
+
+LOG = logging.getLogger("usage_caps_api.operations")
 
 OPERATIONS_DOC = "operations"
 OPERATION_ID_RE = re.compile(r"^op_[0-9a-f]{16}\Z")
@@ -51,6 +54,9 @@ def create(ctx, kind: str, *, target: str, detail: str, result: dict | None = No
         "verify": verify or {},
     }
 
+    if getattr(ctx, "simulation", False):
+        return public_view(op)
+
     def save(doc):
         items = [o for o in (doc.get("operations") or []) if isinstance(o, dict)]
         items.append(op)
@@ -62,6 +68,8 @@ def create(ctx, kind: str, *, target: str, detail: str, result: dict | None = No
 
 
 def update(ctx, op_id: str, **fields) -> dict | None:
+    if getattr(ctx, "simulation", False):
+        return None
     out = {"op": None}
 
     def save(doc):
@@ -97,12 +105,16 @@ def get_operation(ctx) -> dict:
         due = parse_rfc3339(op.get("expected_effective_by"))
         verifier = VERIFIERS.get(op.get("kind", "").split(".", 1)[0])
         verdict = None
+        verifier_failed = False
         if verifier is not None:
             try:
                 verdict = verifier(ctx, op)
-            except Exception:  # pylint: disable=broad-except
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.warning("operation verifier failed id=%s kind=%s error=%s",
+                            op_id, op.get("kind"), type(err).__name__)
                 verdict = None
-        if verdict == "succeeded" or (verdict is None and due is not None and utcnow() >= due):
+                verifier_failed = True
+        if verdict == "succeeded" or (verdict is None and not verifier_failed and due is not None and utcnow() >= due):
             op = update(ctx, op_id, status="succeeded") or op
         elif verdict == "failed":
             op = update(ctx, op_id, status="failed") or op

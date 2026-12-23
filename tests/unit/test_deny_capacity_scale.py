@@ -513,7 +513,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
     # -- P0-1: retry items cleanliness through enforce_cycle & enforce_job --
     def test_p0_1_enforce_cycle_succeeds_after_size_learning_retry(self):
         from usage_caps_api import enforce_job
-        app, ctx, fake = self._setup(policy_max=260, deny_shard_principals=400)
+        app, ctx, fake = self._setup(policy_max=260, deny_shard_principals=400, change_budget_ratio=1.0)
         blocks = {identity.person_key(wf(i)): {"services": ["antigravity"], "reason": "scale"} for i in range(600)}
         app.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
         out = caps.enforce_cycle(ctx, trigger="admin", dry_run=False)
@@ -526,7 +526,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
             enforcers.project_attachment("test-ai-project"))), 600)
         # enforce_job exits 0 when retry succeeds on a fresh trigger
         fake2 = ScaleFakeGcp(policy_max=260)
-        app2, _ = build_test_app(cfg=scale_config(deny_shard_principals=400), gcp=fake2)
+        app2, _ = build_test_app(cfg=scale_config(deny_shard_principals=400, change_budget_ratio=1.0), gcp=fake2)
         app2.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
         import io
         from contextlib import redirect_stdout
@@ -663,7 +663,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
 
     # -- P0-8: _lift_state & notify_only preserve physical across shards & overflow hosts --
     def test_p0_8_unblock_and_notify_only_release_clear_shards_and_overflow(self):
-        app, ctx, fake = self._setup()
+        app, ctx, fake = self._setup(change_budget_ratio=1.0)
         p_ap = enforcers.project_attachment("test-ai-project")
         blocks = {identity.person_key(wf(i)): {"services": ["antigravity"], "reason": "scale"} for i in range(2503)}
         app.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
@@ -1037,7 +1037,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
         entra_prefix = "principal://iam.googleapis.com/locations/global/workforcePools/enterprise-entra-prod/subject/oid-"
         entra = lambda i: "%s%022d-aaaa" % (entra_prefix, i)  # len == 124
         self.assertGreaterEqual(len(entra(0)), 123)
-        app, ctx, fake = self._setup()
+        app, ctx, fake = self._setup(change_budget_ratio=1.0)
         p_ap = enforcers.project_attachment("test-ai-project")
         blocks = {identity.person_key(entra(i)): {"services": ["antigravity"], "reason": "scale"} for i in range(2503)}
         app.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
@@ -1070,7 +1070,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
         # then retry cleanly to 100% enforcement of all 2,503 Entra-length principals.
         entra_prefix = "principal://iam.googleapis.com/locations/global/workforcePools/enterprise-entra-prod/subject/oid-"
         entra = lambda i: "%s%022d-aaaa" % (entra_prefix, i)
-        app, ctx, fake = self._setup(deny_resource_bytes=350000)
+        app, ctx, fake = self._setup(deny_resource_bytes=350000, change_budget_ratio=1.0)
         p_ap = enforcers.project_attachment("test-ai-project")
         blocks = {identity.person_key(entra(i)): {"services": ["antigravity"], "reason": "scale"} for i in range(2503)}
         app.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
@@ -1156,7 +1156,8 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
         # -> auto-learns shard_principals and hands off to apply_layout -> enforce_cycle succeeds!
         entra_prefix = "principal://iam.googleapis.com/locations/global/workforcePools/enterprise-entra-prod/subject/oid-"
         entra = lambda i: "%s%022d-aaaa" % (entra_prefix, i)
-        app, ctx, fake = self._setup(policy_max=480, deny_shard_principals=650, deny_shard_bytes=200000)
+        app, ctx, fake = self._setup(policy_max=480, deny_shard_principals=650, deny_shard_bytes=200000,
+                                     change_budget_ratio=1.0)
         p_ap = enforcers.project_attachment("test-ai-project")
         blocks = {identity.person_key(entra(i)): {"services": ["antigravity"], "reason": "scale"} for i in range(650)}
         app.store.mutate(caps.USER_CAPS_DOC, lambda d: d.update(blocks=blocks) or d)
@@ -1177,7 +1178,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
         # Default DENY_SHARD_PRINCIPALS=400 on fresh project with 350 managed users (<=400) + 2,200 foreign
         # principals in a customer policy: legacy _execute hits HTTP 429 QUOTA_EXCEEDED -> auto-hands off to
         # apply_layout -> measures foreign=2200 -> puts 300 on project and overflows 50 to Org!
-        app, ctx, fake = self._setup()
+        app, ctx, fake = self._setup(change_budget_ratio=1.0)
         p_ap = enforcers.project_attachment("test-ai-project")
         foreign_url = enforcers._collection_url(p_ap) + "/customer-deny"  # pylint: disable=protected-access
         fake.deny_policies[foreign_url] = {

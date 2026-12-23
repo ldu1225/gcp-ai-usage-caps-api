@@ -8,6 +8,7 @@ in usage logs (`learn_families`), so SKUs of brand-new model families are parsed
 from __future__ import annotations
 
 import re
+import threading
 
 QUALIFIER_RE = re.compile(
     r"(?i)(?:<=|>=|=<|=>|<|>|\u2264|\u2265|up to|over|above|below)\s*\d+(?:\.\d+)?\s*[km]\b"
@@ -28,6 +29,7 @@ FAMILIES = {
     "gemini", "gemma", "medgemma", "claude", "llama", "mistral", "mixtral", "codestral",
     "ministral", "pixtral", "imagen", "veo", "chirp", "lyria", "jamba", "deepseek", "qwen", "gpt", "embedding",
 }
+_LOCK = threading.RLock()
 _LEARNED_FAMILIES: set[str] = set()
 _KNOWN_MODELS: dict[tuple[str, ...], str] = {}   # word sequence -> normalized model key (live catalog + logs)
 NON_TOKEN_FAMILIES = frozenset({"imagen", "veo", "chirp", "lyria"})
@@ -104,38 +106,45 @@ def display_from_key(key: str) -> str:
 
 
 def families() -> set[str]:
-    return FAMILIES | _LEARNED_FAMILIES
+    with _LOCK:
+        return FAMILIES | _LEARNED_FAMILIES
 
 
 def learn_families(model_ids) -> int:
     """Adds the leading word of each model id (e.g. `newbrand` from `newbrand-2-ultra`) to the SKU parser."""
     added = 0
-    for mid in model_ids or ():
-        head = re.split(r"[-_.@/]", str(mid or "").strip().lower().rsplit("/", 1)[-1], maxsplit=1)[0]
-        if head and head.isalpha() and 2 < len(head) <= 24 and head not in STOP_WORDS and head not in GENERIC_WORDS \
-                and head not in SKIP_WORDS and head not in families():
-            _LEARNED_FAMILIES.add(head)
-            added += 1
+    with _LOCK:
+        for mid in model_ids or ():
+            head = re.split(r"[-_.@/]", str(mid or "").strip().lower().rsplit("/", 1)[-1], maxsplit=1)[0]
+            if head and head.isalpha() and 2 < len(head) <= 24 and head not in STOP_WORDS \
+                    and head not in GENERIC_WORDS and head not in SKIP_WORDS \
+                    and head not in FAMILIES and head not in _LEARNED_FAMILIES:
+                _LEARNED_FAMILIES.add(head)
+                added += 1
     return added
 
 
 def learn_models(model_ids) -> int:
     """Registers concrete model ids (Model Garden + observed in logs) so SKU descriptions that spell the model name
     without a version number or known tier word are still matched (e.g. a brand-new naming scheme)."""
-    added = learn_families(model_ids)
-    for mid in model_ids or ():
-        key = normalize_model_id(str(mid or ""))
-        words = tuple(w for w in key.split("-") if w)
-        if len(words) >= 2 and words not in _KNOWN_MODELS:
-            _KNOWN_MODELS[words] = key
-            added += 1
+    items = list(model_ids or ())
+    with _LOCK:
+        added = learn_families(items)
+        for mid in items:
+            key = normalize_model_id(str(mid or ""))
+            words = tuple(w for w in key.split("-") if w)
+            if len(words) >= 2 and words not in _KNOWN_MODELS:
+                _KNOWN_MODELS[words] = key
+                added += 1
     return added
 
 
 def _known_model(low: list[str]):
     """Longest known model whose words appear contiguously in the SKU words -> (key, start_index)."""
+    with _LOCK:
+        snapshot = list(_KNOWN_MODELS.items())
     best = None
-    for words, key in _KNOWN_MODELS.items():
+    for words, key in snapshot:
         n = len(words)
         for i in range(0, len(low) - n + 1):
             if tuple(low[i:i + n]) == words and (best is None or n > len(best[2])):
@@ -194,8 +203,11 @@ def parse_sku(description: str, service: str | None = None) -> dict | None:
     number) the description is matched against model ids learned from the live catalog and usage logs. A learned
     match is only accepted when the next word ends the model name, so `<x> flash lite` never maps to `<x>-flash`."""
     out = _parse_standard(description, service)
-    if out is not None or not _KNOWN_MODELS or not isinstance(description, str):
+    if out is not None or not isinstance(description, str):
         return out
+    with _LOCK:
+        if not _KNOWN_MODELS:
+            return out
     text = FOOTNOTE_RE.sub(" ", QUALIFIER_RE.sub(" ", description))
     original = [w.strip(".") for w in WORD_SPLIT_RE.split(PAREN_RE.sub(" ", text)) if w.strip(".")]
     low = [w.lower() for w in original]

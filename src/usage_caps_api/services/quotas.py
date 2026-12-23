@@ -21,7 +21,7 @@ import logging
 import re
 import secrets
 
-from .. import config
+from .. import config, timeutil
 from ..gcp import GcpError, log_safe, upstream_reason_suffix
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
 from . import audit, operations, webhooks
@@ -36,6 +36,7 @@ LIMIT_ID_RE = re.compile(r"^rl_[0-9a-f]{16}\Z")
 AI_QUOTA_RE = re.compile(r"(?i)(generate_?content|prediction|predict|token|base_model|maas|anthropic|llama|gemini|"
                          r"online_prediction|global_)")
 MAX_REQUESTS = 2000
+IDEMPOTENCY_INFLIGHT_TTL = 180
 STATUSES = ("pending", "approved", "partially_approved", "denied", "applied", "cancelled", "failed")
 TERMINAL = ("approved", "denied", "applied", "cancelled", "failed")
 SAFETY_CHECKS = ("QUOTA_DECREASE_BELOW_USAGE", "QUOTA_DECREASE_PERCENTAGE_TOO_HIGH")
@@ -88,15 +89,22 @@ def _metric_kind(info: dict) -> str:
 
 def _quota_infos(ctx, project: str) -> list[dict]:
     url = "%s/projects/%s/locations/global/services/%s/quotaInfos" % (CLOUDQUOTAS, project, service_name(ctx))
-    items, _ = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="quotaInfos", max_pages=20,
-                                page_size=500)
+    items, truncated = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="quotaInfos", max_pages=20,
+                                        page_size=500)
+    if truncated:
+        ctx.warn("quotas", "quota_infos_truncated",
+                 "Cloud Quotas listing for %s exceeded pagination limit; some quotas may be omitted." % project)
     return items
 
 
 def _preferences(ctx, project: str) -> list[dict]:
     url = "%s/projects/%s/locations/global/quotaPreferences" % (CLOUDQUOTAS, project)
-    items, _ = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="quotaPreferences", max_pages=10,
-                                params={"filter": 'service="%s"' % service_name(ctx)})
+    items, truncated = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="quotaPreferences",
+                                        max_pages=10, params={"filter": 'service="%s"' % service_name(ctx)})
+    if truncated:
+        ctx.warn("quotas", "quota_preferences_truncated",
+                 "Cloud Quotas preferences for %s exceeded pagination limit; some preferences may be omitted."
+                 % project)
     return items
 
 
@@ -114,24 +122,37 @@ def _usage_peaks(ctx, project: str, hours: int = 24) -> dict:
         "view": "FULL",
     }
     url = "%s/projects/%s/timeSeries" % (MONITORING, project)
-    series, _ = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="timeSeries", params=params,
-                                 max_pages=10)
-    out: dict = {}
-    for ts in series or []:
+    series, truncated = ctx.gcp.paginate(url, quota_project=ctx.quota_project, items_key="timeSeries", params=params,
+                                         max_pages=10)
+    if truncated:
+        ctx.warn("quotas", "quota_usage_truncated",
+                 "Cloud Monitoring quota usage for %s exceeded pagination limit; peak usage may be understated."
+                 % project)
+    by_minute: dict[tuple, dict] = {}
+    totals: dict[tuple, int] = {}
+    for s_idx, ts in enumerate(series or []):
         mlabels = ((ts.get("metric") or {}).get("labels") or {})
         rlabels = ((ts.get("resource") or {}).get("labels") or {})
         qm = mlabels.get("quota_metric") or ""
         loc = rlabels.get("location") or "global"
         base_model = next((v for k, v in mlabels.items() if "base_model" in k), None)
         key = (qm, loc, base_model)
-        agg = out.setdefault(key, {"peak_per_minute": 0, "sum": 0})
-        for p in ts.get("points") or []:
+        buckets = by_minute.setdefault(key, {})
+        for p_idx, p in enumerate(ts.get("points") or []):
             val = (p.get("value") or {})
             n = _int(val.get("int64Value")) if val.get("int64Value") is not None else int(float(val.get("doubleValue") or 0))
             n = n or 0
-            agg["sum"] += n
-            agg["peak_per_minute"] = max(agg["peak_per_minute"], n)
-    return out
+            interval = p.get("interval") if isinstance(p.get("interval"), dict) else {}
+            raw_ts = interval.get("endTime") or interval.get("startTime")
+            if raw_ts:
+                parsed = timeutil.parse_rfc3339(str(raw_ts))
+                bucket = parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M") if parsed else str(raw_ts)
+            else:
+                bucket = ("anon", s_idx, p_idx)
+            buckets[bucket] = buckets.get(bucket, 0) + n
+            totals[key] = totals.get(key, 0) + n
+    return {key: {"peak_per_minute": max(buckets.values(), default=0), "sum": totals.get(key, 0)}
+            for key, buckets in by_minute.items()}
 
 
 def _flatten(ctx, project: str, infos: list[dict], prefs: list[dict], usage: dict | None, ai_only: bool) -> list[dict]:
@@ -159,8 +180,11 @@ def _flatten(ctx, project: str, infos: list[dict], prefs: list[dict], usage: dic
                 if hit:
                     peak = hit["sum"] if kind.endswith("per_day") else hit["peak_per_minute"]
             headroom = None
+            utilization = None
             if value and value > 0 and peak is not None:
-                headroom = round(max(0.0, 100.0 * (1 - float(peak) / float(value))), 2)
+                ratio_pct = 100.0 * float(peak) / float(value)
+                utilization = round(ratio_pct, 2)
+                headroom = round(max(0.0, 100.0 - ratio_pct), 2)
             elig = info.get("quotaIncreaseEligibility") or {}
             rows.append({
                 "object": "rate_limit",
@@ -182,7 +206,7 @@ def _flatten(ctx, project: str, infos: list[dict], prefs: list[dict], usage: dic
                 "limit": value,
                 "usage_peak": peak,
                 "usage_window_hours": 24 if usage is not None else None,
-                "utilization_pct": (round(100.0 - headroom, 2) if headroom is not None else None),
+                "utilization_pct": utilization,
                 "headroom_pct": headroom,
                 "increase_eligible": elig.get("isEligible"),
                 "ineligibility_reason": elig.get("ineligibilityReason"),
@@ -202,11 +226,13 @@ def _flatten(ctx, project: str, infos: list[dict], prefs: list[dict], usage: dic
 def project_limits(ctx, project: str, *, with_usage: bool = True, ai_only: bool = True) -> tuple[list[dict], dict]:
     """Returns (rate limit rows, warnings) for one project; cached briefly."""
     def load(c):
+        sub = c.child()
         warn = {}
-        tasks = {"infos": lambda: _quota_infos(c, project), "prefs": lambda: _preferences(c, project)}
+        tasks = {"infos": lambda: _quota_infos(sub, project), "prefs": lambda: _preferences(sub, project)}
         if with_usage:
-            tasks["usage"] = lambda: _usage_peaks(c, project)
-        res = c.run(tasks)
+            tasks["usage"] = lambda: _usage_peaks(sub, project)
+        res = sub.run(tasks)
+        c.absorb(sub)
         if not res["infos"][0]:
             err = res["infos"][1]
             kind = getattr(err, "kind", "error")
@@ -222,6 +248,9 @@ def project_limits(ctx, project: str, *, with_usage: bool = True, ai_only: bool 
                 usage = res["usage"][1]
             else:
                 warn["usage"] = getattr(res["usage"][1], "kind", "error")
+        trunc_codes = sorted({w["code"] for w in sub.warnings if str(w.get("code") or "").endswith("_truncated")})
+        if trunc_codes:
+            warn["truncated"] = trunc_codes
         return _flatten(c, project, res["infos"][1], prefs, usage, ai_only), warn
     return ctx.memo("quota_limits", (project, with_usage, ai_only), load, ttl=120)
 
@@ -341,15 +370,15 @@ def _status_from_pref(rec: dict, pref: dict) -> tuple[str, int | None, str | Non
     if pref.get("reconciling"):
         return "pending", granted, detail
     if granted is None:
-        return "pending", granted, detail
+        return ("denied" if detail else "pending"), granted, detail
     if rec["kind"] == "decrease":
-        return ("applied" if granted <= requested else "pending"), granted, detail
+        return ("applied" if granted <= requested else "denied"), granted, detail
     if granted >= requested:
         return "approved", granted, detail
     prev = rec.get("previous_value") or 0
     if granted > prev:
         return "partially_approved", granted, detail
-    return ("denied" if detail else "pending"), granted, detail
+    return "denied", granted, detail
 
 
 def _public(rec: dict) -> dict:
@@ -361,13 +390,94 @@ def _load_requests(ctx) -> list[dict]:
     return [r for r in doc.get("requests") or [] if isinstance(r, dict)]
 
 
-def _save_request(ctx, rec: dict):
+def _trim_requests(items: list[dict], limit: int = MAX_REQUESTS) -> list[dict]:
+    """Prunes oldest terminal requests first so pending / partially_approved requests are preserved."""
+    if len(items) <= limit:
+        return items
+    excess = len(items) - limit
+    drop: set[int] = set()
+    for idx, rec in enumerate(items):
+        if len(drop) >= excess:
+            break
+        if rec.get("status") in TERMINAL:
+            drop.add(idx)
+    if len(drop) < excess:
+        for idx in range(len(items)):
+            if len(drop) >= excess:
+                break
+            if idx not in drop:
+                drop.add(idx)
+    return [rec for idx, rec in enumerate(items) if idx not in drop]
+
+
+def _save_request(ctx, rec: dict, *, clear_inflight: tuple[str, str] | None = None):
     def save(doc):
         items = [r for r in doc.get("requests") or [] if isinstance(r, dict) and r.get("id") != rec["id"]]
         items.append(rec)
-        doc["requests"] = items[-MAX_REQUESTS:]
+        doc["requests"] = _trim_requests(items, MAX_REQUESTS)
+        if clear_inflight is not None:
+            slot, token = clear_inflight
+            inflight = dict(doc.get("idempotency_inflight") or {})
+            if isinstance(inflight.get(slot), dict) and inflight[slot].get("token") == token:
+                inflight.pop(slot, None)
+                doc["idempotency_inflight"] = inflight
         return doc
     ctx.store.mutate(REQUESTS_DOC, save)
+
+
+def _reserve_idempotency(ctx, project: str, idem: str, lid: str, requested: int, *, force: bool) -> dict:
+    """Atomically checks replay/conflict/pending and reserves `idem` in the store before calling Cloud Quotas."""
+    slot = "%s|%s" % (project, idem)
+    token = secrets.token_hex(8)
+    now_dt = utcnow()
+    now_s = iso_z(now_dt)
+    outcome: dict = {}
+
+    def reserve(doc):
+        outcome.clear()
+        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        for rec in items:
+            if rec.get("idempotency_key") == idem and rec.get("project_id") == project:
+                if rec.get("limit_id") != lid or rec.get("requested_value") != requested:
+                    outcome["state"] = "conflict"
+                else:
+                    outcome.update(state="replay", rec=dict(rec))
+                return doc
+        inflight = dict(doc.get("idempotency_inflight") or {})
+        for k, entry in list(inflight.items()):
+            at = timeutil.parse_rfc3339((entry or {}).get("at")) if isinstance(entry, dict) else None
+            if at is None or (now_dt - at).total_seconds() > IDEMPOTENCY_INFLIGHT_TTL:
+                inflight.pop(k, None)
+        if isinstance(inflight.get(slot), dict):
+            doc["idempotency_inflight"] = inflight
+            outcome["state"] = "in_progress"
+            return doc
+        if not force:
+            for rec in items:
+                if rec.get("limit_id") == lid and rec.get("status") == "pending":
+                    doc["idempotency_inflight"] = inflight
+                    outcome.update(state="pending_exists", rid=rec.get("id"))
+                    return doc
+        inflight[slot] = {"limit_id": lid, "requested_value": requested, "at": now_s, "token": token}
+        doc["idempotency_inflight"] = inflight
+        outcome.update(state="reserved", slot=slot, token=token)
+        return doc
+
+    ctx.store.mutate(REQUESTS_DOC, reserve)
+    return outcome
+
+
+def _release_idempotency(ctx, slot: str, token: str) -> None:
+    def release(doc):
+        inflight = dict(doc.get("idempotency_inflight") or {})
+        if isinstance(inflight.get(slot), dict) and inflight[slot].get("token") == token:
+            inflight.pop(slot, None)
+            doc["idempotency_inflight"] = inflight
+        return doc
+    try:
+        ctx.store.mutate(REQUESTS_DOC, release)
+    except Exception:  # pylint: disable=broad-except
+        LOG.warning("failed to release idempotency reservation")
 
 
 def _resolve_target(ctx, project: str, body: dict) -> dict:
@@ -451,20 +561,37 @@ def _submit(ctx, row: dict, body: dict) -> dict:
         raise ApiError("unprocessable", "Requested value %d is below the observed 24h peak usage %d; this will cause "
                        "429 errors. Pass force=true to confirm." % (requested, row["usage_peak"]))
     idem = ctx.headers.get("idempotency-key") or body.get("idempotency_key")
-    if idem:
-        if not isinstance(idem, str) or len(idem) > 128:
-            raise ApiError("bad_request", "Idempotency-Key must be a string up to 128 characters.")
-        for rec in _load_requests(ctx):
-            if rec.get("idempotency_key") == idem and rec.get("project_id") == project:
-                if rec.get("limit_id") != row["id"] or rec.get("requested_value") != requested:
-                    raise ApiError("conflict",
-                                   "Idempotency-Key '%s' was already used for a different quota request." % idem,
-                                   status=409)
-                return dict(_public(rec), idempotent_replay=True)
-    for rec in _load_requests(ctx):
-        if rec.get("limit_id") == row["id"] and rec.get("status") == "pending" and not force:
+    if idem and (not isinstance(idem, str) or len(idem) > 128):
+        raise ApiError("bad_request", "Idempotency-Key must be a string up to 128 characters.")
+    reservation: tuple[str, str] | None = None
+    if idem and not dry_run:
+        res = _reserve_idempotency(ctx, project, idem, row["id"], requested, force=force)
+        if res["state"] == "replay":
+            return dict(_public(res["rec"]), idempotent_replay=True)
+        if res["state"] == "conflict":
+            raise ApiError("conflict",
+                           "Idempotency-Key '%s' was already used for a different quota request." % idem, status=409)
+        if res["state"] == "in_progress":
+            raise ApiError("conflict",
+                           "A quota request with Idempotency-Key '%s' is already in progress; retry shortly." % idem,
+                           status=409)
+        if res["state"] == "pending_exists":
             raise ApiError("quota_request_pending", "A pending quota request (%s) already exists for this limit; "
-                           "cancel it or pass force=true to supersede." % rec["id"])
+                           "cancel it or pass force=true to supersede." % res["rid"])
+        reservation = (res["slot"], res["token"])
+    else:
+        if idem:
+            for rec in _load_requests(ctx):
+                if rec.get("idempotency_key") == idem and rec.get("project_id") == project:
+                    if rec.get("limit_id") != row["id"] or rec.get("requested_value") != requested:
+                        raise ApiError("conflict",
+                                       "Idempotency-Key '%s' was already used for a different quota request." % idem,
+                                       status=409)
+                    return dict(_public(rec), idempotent_replay=True)
+        for rec in _load_requests(ctx):
+            if rec.get("limit_id") == row["id"] and rec.get("status") == "pending" and not force:
+                raise ApiError("quota_request_pending", "A pending quota request (%s) already exists for this limit; "
+                               "cancel it or pass force=true to supersede." % rec["id"])
     preview = {
         "object": "quota_request",
         "project_id": project,
@@ -496,40 +623,50 @@ def _submit(ctx, row: dict, body: dict) -> dict:
         params["ignoreSafetyChecks"] = list(SAFETY_CHECKS)
     existing = (row.get("preference") or {}).get("name")
     try:
-        if existing:
-            pref_body["name"] = existing
-            params.update({"updateMask": "quotaConfig.preferredValue,justification,contactEmail",
-                           "allowMissing": "true"})
-            pref = ctx.rest("PATCH", "%s/%s" % (CLOUDQUOTAS, existing), params=params, json_body=pref_body,
-                            timeout=60) or {}
-        else:
-            pref_id = "gcpai-%s" % secrets.token_hex(6)
-            params["quotaPreferenceId"] = pref_id
-            pref = ctx.rest("POST", "%s/projects/%s/locations/global/quotaPreferences" % (CLOUDQUOTAS, project),
-                            params=params, json_body=pref_body, timeout=60) or {}
-    except GcpError as err:
-        if err.kind == "denied":
-            raise ApiError("forbidden", "The service account lacks cloudquotas.quotas.update on %s "
-                           "(grant roles/cloudquotas.admin)." % project)
-        if err.kind == "invalid":
-            LOG.warning("Cloud Quotas rejected the request project=%s reason=%s message=%s", project,
-                        log_safe(err.reason, 80), log_safe(err.message))
-            raise ApiError("unprocessable", "Cloud Quotas rejected the request as invalid%s. The upstream detail is in "
-                           "the server log." % upstream_reason_suffix(err))
-        raise ApiError("upstream_error", "Cloud Quotas request failed (%s)." % err.kind)
-    now = now_iso()
-    rec = dict(preview, id="qr_" + secrets.token_hex(8), justification=justification or None,
-               contact_email=contact or None, preference_name=pref.get("name") or existing,
-               created_at=now, updated_at=now, created_by=ctx.caller.id, idempotency_key=idem, history=[])
-    status, granted, detail = _status_from_pref(rec, pref) if pref else ("pending", None, None)
-    rec.update(status=status, granted_value=granted, status_detail=detail)
-    rec["history"].append({"at": now, "status": status, "granted_value": granted})
-    op = operations.create(ctx, "quota.%s" % kind, target=rec["preference_name"] or project,
-                           detail=("Quota decrease submitted; applied shortly." if kind == "decrease" else
-                                   "Quota increase submitted to Google Cloud for review (hours to days)."),
-                           result={"quota_request_id": rec["id"]}, verify={"quota_request_id": rec["id"]})
-    rec["operation_id"] = op["id"]
-    _save_request(ctx, rec)
+        try:
+            if existing:
+                pref_body["name"] = existing
+                mask = ["quotaConfig.preferredValue"]
+                if "justification" in pref_body:
+                    mask.append("justification")
+                if "contactEmail" in pref_body:
+                    mask.append("contactEmail")
+                params.update({"updateMask": ",".join(mask), "allowMissing": "true"})
+                pref = ctx.rest("PATCH", "%s/%s" % (CLOUDQUOTAS, existing), params=params, json_body=pref_body,
+                                timeout=60) or {}
+            else:
+                pref_id = "gcpai-%s" % secrets.token_hex(6)
+                params["quotaPreferenceId"] = pref_id
+                pref = ctx.rest("POST", "%s/projects/%s/locations/global/quotaPreferences" % (CLOUDQUOTAS, project),
+                                params=params, json_body=pref_body, timeout=60) or {}
+        except GcpError as err:
+            if err.kind == "denied":
+                raise ApiError("forbidden", "The service account lacks cloudquotas.quotas.update on %s "
+                               "(grant roles/cloudquotas.admin)." % project)
+            if err.kind == "invalid":
+                LOG.warning("Cloud Quotas rejected the request project=%s reason=%s message=%s", project,
+                            log_safe(err.reason, 80), log_safe(err.message))
+                raise ApiError("unprocessable", "Cloud Quotas rejected the request as invalid%s. The upstream detail is in "
+                               "the server log." % upstream_reason_suffix(err))
+            raise ApiError("upstream_error", "Cloud Quotas request failed (%s)." % err.kind)
+        now = now_iso()
+        rec = dict(preview, id="qr_" + secrets.token_hex(8), justification=justification or None,
+                   contact_email=contact or None, preference_name=pref.get("name") or existing,
+                   created_at=now, updated_at=now, created_by=ctx.caller.id, idempotency_key=idem, history=[])
+        status, granted, detail = _status_from_pref(rec, pref) if pref else ("pending", None, None)
+        rec.update(status=status, granted_value=granted, status_detail=detail)
+        rec["history"].append({"at": now, "status": status, "granted_value": granted})
+        op = operations.create(ctx, "quota.%s" % kind, target=rec["preference_name"] or project,
+                               detail=("Quota decrease submitted; applied shortly." if kind == "decrease" else
+                                       "Quota increase submitted to Google Cloud for review (hours to days)."),
+                               result={"quota_request_id": rec["id"]}, verify={"quota_request_id": rec["id"]})
+        rec["operation_id"] = op["id"]
+        _save_request(ctx, rec, clear_inflight=reservation)
+        reservation = None
+    except BaseException:
+        if reservation is not None:
+            _release_idempotency(ctx, *reservation)
+        raise
     if getattr(ctx.app, "cache", None) is not None:
         ctx.app.cache.clear("quota_limits")
     audit.write_audit(ctx, "quota_request.created", target=rec["id"], details={
@@ -610,9 +747,9 @@ def _apply_pref_refresh(ctx, rec: dict, pref: dict) -> dict:
         rec["history"] = list(rec.get("history") or []) + [{"at": now, "status": status, "granted_value": granted}]
         _save_request(ctx, rec)
         if rec.get("operation_id") and status in TERMINAL + ("partially_approved",):
-            operations.update(ctx, rec["operation_id"], status="succeeded" if status in ("approved", "applied") else
-                              ("failed" if status == "denied" else "succeeded"), result={"quota_request_id": rec["id"],
-                                                                                          "status": status})
+            op_status = "failed" if status in ("denied", "failed", "cancelled") else "succeeded"
+            operations.update(ctx, rec["operation_id"], status=op_status,
+                              result={"quota_request_id": rec["id"], "status": status})
         audit.write_audit(ctx, "quota_request.status_changed", target=rec["id"],
                           details={"status": status, "granted_value": granted})
         webhooks.dispatch_event(ctx, "quota_request.updated", _public(rec))
@@ -702,14 +839,23 @@ def cancel_request(ctx) -> dict:
     body = {"name": rec["preference_name"], "service": rec["service"], "quotaId": rec["quota_id"],
             "quotaConfig": {"preferredValue": str(target)}, "dimensions": rec.get("dimensions") or {}}
     try:
-        ctx.rest("PATCH", "%s/%s" % (CLOUDQUOTAS, rec["preference_name"]),
-                 params={"updateMask": "quotaConfig.preferredValue"}, json_body=body, timeout=60)
+        patched = ctx.rest("PATCH", "%s/%s" % (CLOUDQUOTAS, rec["preference_name"]),
+                           params={"updateMask": "quotaConfig.preferredValue"}, json_body=body, timeout=60) or {}
     except GcpError as err:
         raise ApiError("upstream_error", "Cancelling the quota request failed (%s)." % err.kind)
     now = now_iso()
     rec = dict(rec, status="cancelled", updated_at=now)
     rec["history"] = list(rec.get("history") or []) + [{"at": now, "status": "cancelled", "granted_value": target}]
+    if isinstance(patched, dict):
+        lro_name = patched.get("name")
+        if isinstance(lro_name, str) and "/operations/" in lro_name:
+            rec["cancel_operation"] = lro_name
     _save_request(ctx, rec)
+    if rec.get("operation_id"):
+        operations.update(ctx, rec["operation_id"], status="failed", detail="Quota request cancelled.",
+                          result={"quota_request_id": rec["id"], "status": "cancelled"})
+    if getattr(ctx.app, "cache", None) is not None:
+        ctx.app.cache.clear("quota_limits")
     audit.write_audit(ctx, "quota_request.cancelled", target=rec["id"], details={"restored_value": target})
     webhooks.dispatch_event(ctx, "quota_request.updated", _public(rec))
     return _public(rec)
@@ -725,7 +871,7 @@ def _verify_quota(ctx, op: dict):
     rec = refresh_request(ctx, rec)
     if rec.get("status") in ("approved", "applied", "partially_approved"):
         return "succeeded"
-    if rec.get("status") in ("denied", "failed"):
+    if rec.get("status") in ("denied", "failed", "cancelled"):
         return "failed"
     return None
 

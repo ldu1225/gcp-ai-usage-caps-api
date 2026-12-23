@@ -268,7 +268,7 @@ def _active_cap_rule_projects(ctx) -> set[str]:
     return out
 
 
-def resolve_attachment_points(ctx, *, prefetched: dict | None = None) -> list[str]:
+def resolve_attachment_points(ctx, *, prefetched: dict | None = None, meta: dict | None = None) -> list[str]:
     cfg = ctx.config
     ws = cfg.get("workspace") or {}
     caps = cfg.get("caps") or {}
@@ -313,9 +313,22 @@ def resolve_attachment_points(ctx, *, prefetched: dict | None = None) -> list[st
         for p in explicit_projects:
             _add_keep(p)
         selected = keep[:MAX_PROJECT_DENY_ATTACHMENTS] if keep else raw_projects[:MAX_PROJECT_DENY_ATTACHMENTS]
-        LOG.debug("deny_attachment=%s restricted %d workspace projects to %d explicit/active target(s); "
-                  "use DENY_ATTACHMENT=auto with org IAM Deny roles for organization-wide enforcement",
-                  mode, len(raw_projects), len(selected))
+        omitted = len(raw_projects) - len(selected)
+        if omitted > 0:
+            LOG.warning("deny_attachment=%s covers %d of %d workspace projects (%d omitted); "
+                        "grant org IAM Deny roles and use DENY_ATTACHMENT=auto for organization-wide enforcement",
+                        mode, len(selected), len(raw_projects), omitted)
+            if meta is not None:
+                meta["incomplete_coverage"] = True
+                meta["total_projects"] = len(raw_projects)
+                meta["selected_projects"] = len(selected)
+                meta["omitted_projects"] = omitted
+            warn_fn = getattr(ctx, "warn", None)
+            if callable(warn_fn):
+                warn_fn("iam_deny", "incomplete_deny_coverage",
+                        "deny_attachment=%s covers %d of %d managed projects (%d omitted); grant org IAM Deny roles "
+                        "and use DENY_ATTACHMENT=auto or scope for organization-wide enforcement."
+                        % (mode, len(selected), len(raw_projects), omitted))
         raw_projects = selected
     out, seen = [], set()
     for pid in raw_projects:
@@ -374,22 +387,23 @@ def lift_markers(ctx, now: float | None = None) -> dict[str, dict]:
     return out
 
 
-def ledger_update(ctx, *, add=(), remove=(), lifted: dict | None = None, now: float | None = None) -> None:
+def ledger_update(ctx, *, add=(), remove=(), lifted: dict | None = None, now: float | None = None) -> bool:
     """Records attachment points written (add), points whose managed policy is gone (remove) and people whose deny
-    entries were just removed (lifted: {person_key: [attachment points]}). Best effort: never fails a write."""
+    entries were just removed (lifted: {person_key: [attachment points]}). Returns True on success or no-op, False when
+    the store mutation failed."""
     add = [a for a in dict.fromkeys(add or ()) if isinstance(a, str)]
     remove = {a for a in (remove or ()) if isinstance(a, str)} - set(add)
     lifted = {p: list(v or ()) for p, v in (lifted or {}).items() if p}
     if not (add or remove or lifted):
-        return
+        return True
     store = getattr(ctx, "store", None)
     if store is None or not hasattr(store, "mutate"):
-        return
+        return True
     now = time.time() if now is None else now
     cur = _ledger_doc(ctx)
     have = set(cur.get("attachments") or [])
     if not lifted and set(add) <= have and not (remove & have):
-        return
+        return True
 
     def _mut(doc):
         pts = [a for a in (doc.get("attachments") or []) if isinstance(a, str) and a not in remove]
@@ -404,8 +418,10 @@ def ledger_update(ctx, *, add=(), remove=(), lifted: dict | None = None, now: fl
 
     try:
         store.mutate(LEDGER_DOC, _mut)
+        return True
     except Exception:  # pylint: disable=broad-except
-        LOG.warning("deny ledger update failed (best effort)")
+        LOG.warning("deny ledger update failed")
+        return False
 
 
 def reconcile_points(ctx, *, for_enforcement: bool = False) -> list[str]:
@@ -549,14 +565,17 @@ def by_service_map(desired_by_principal: dict[str, frozenset[str]]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 class DenyPolicyClient:
-    def __init__(self, ctx, *, sleep=time.sleep, polls: int = DEFAULT_POLLS, quota_waits=None, read_only: bool = False):
+    def __init__(self, ctx, *, sleep=time.sleep, polls: int = DEFAULT_POLLS, quota_waits=None, read_only: bool = False,
+                 allow_stale_reuse: bool = True):
         self.ctx = ctx
         self.sleep = sleep
         self.polls = max(0, int(polls))
         self.read_only = bool(read_only)
+        self.allow_stale_reuse = bool(allow_stale_reuse)
         self.stale_reads: list[str] = []   # attachment points served from the last good read (429)
         self.withheld: set[str] = set()    # principals removed from a write by the protection guard
         self.batch: bool | None = None     # write Gemini Platform rules with the batch permission (set by apply)
+        self.known_sa_coverage = None      # optional predicate(uri, perm, ap, cond_expr) -> bool for unreadable guard
         if quota_waits is None:
             if getattr(ctx, "simulation", False) is True:
                 quota_waits = PREVIEW_QUOTA_WAIT_SECONDS
@@ -620,7 +639,8 @@ class DenyPolicyClient:
             pressure = at is not None and now - at < DENY_QUOTA_COOLDOWN
             # Only read-only status clients reuse a recent read on fresh=True under quota pressure;
             # enforcement/write clients (read_only=False) MUST always read live on fresh=True.
-            if entry is not None and (not fresh or (self.read_only and pressure and now - entry["t"] < DENY_READ_REUSE)):
+            if entry is not None and (not fresh or (self.read_only and self.allow_stale_reuse
+                                                    and pressure and now - entry["t"] < DENY_READ_REUSE)):
                 return copy.deepcopy(entry["v"])
         url = _policy_url(ap, pid)
         quota_tries = transient_tries = 0
@@ -660,36 +680,53 @@ class DenyPolicyClient:
             self._cache_put(ap, pid, val)
             return copy.deepcopy(val)
 
-    def _guarded(self, ap: str, pid: str, policy: dict) -> dict:
-        """The policy without identities that are protected at this moment (services/protection.py)."""
+    def _guarded_info(self, ap: str, pid: str, policy: dict) -> tuple[dict, set[str]]:
+        """The policy without identities that are protected at this moment (services/protection.py), plus removed."""
         if pid == PROJECT_CAP_POLICY_ID:
-            return policy       # denies public:all; protected identities are its exceptionPrincipals
+            return policy, set()       # denies public:all; protected identities are its exceptionPrincipals
         from . import protection
         clean, removed = protection.guard_policy(self, ap, pid, policy)
         self.withheld.update(removed)
-        return clean
+        return clean, removed
+
+    def _guarded(self, ap: str, pid: str, policy: dict) -> dict:
+        return self._guarded_info(ap, pid, policy)[0]
 
     def create(self, ap: str, pid: str, policy: dict) -> dict:
-        policy = self._guarded(ap, pid, policy)
+        policy, removed = self._guarded_info(ap, pid, policy)
         if not policy.get("rules"):
-            return {"name": None, "done": True, "error": None, "response": None}
+            out = {"name": None, "done": True, "error": None, "response": None, "written_policy": policy}
+            if removed:
+                out["guarded_removed"] = sorted(removed)
+            return out
         self._cache_drop(ap, pid)
         op = self.ctx.rest("POST", _collection_url(ap), json_body=policy,
                            params={"policyId": _checked_id(pid)}, timeout=REQUEST_TIMEOUT)
         res = self.wait(op)
         if res["done"] and res["error"] is None and isinstance(res["response"], dict) and res["response"].get("etag"):
             self._cache_put(ap, pid, res["response"])
+        res["written_policy"] = policy
+        if removed:
+            res["guarded_removed"] = sorted(removed)
         return res
 
     def update(self, ap: str, pid: str, policy: dict) -> dict:
         had_rules = bool(policy.get("rules"))
-        policy = self._guarded(ap, pid, policy)
+        policy, removed = self._guarded_info(ap, pid, policy)
         if had_rules and not policy.get("rules"):
-            return self.delete(ap, pid, etag=policy.get("etag"))
+            dres = self.delete(ap, pid, etag=policy.get("etag"))
+            dres["written_policy"] = policy
+            dres["deleted"] = True
+            if removed:
+                dres["guarded_removed"] = sorted(removed)
+            return dres
         self._cache_drop(ap, pid)
         res = self.wait(self.ctx.rest("PUT", _policy_url(ap, pid), json_body=policy, timeout=REQUEST_TIMEOUT))
         if res["done"] and res["error"] is None and isinstance(res["response"], dict) and res["response"].get("etag"):
             self._cache_put(ap, pid, res["response"])
+        res["written_policy"] = policy
+        if removed:
+            res["guarded_removed"] = sorted(removed)
         return res
 
     def delete(self, ap: str, pid: str, etag: str | None = None) -> dict:
@@ -755,6 +792,9 @@ class DenyState:
     skipped: list = field(default_factory=list)
     # Physical layout (shards per resource, tag-conditioned overflow hosts) once deny_capacity is active, else None.
     physical: dict | None = None
+    # True when >25 managed projects were truncated because org IAM Deny was unavailable/unset.
+    incomplete_coverage: bool = False
+    omitted_projects: int = 0
 
     def _usable(self) -> list[AttachmentState]:
         return [st for st in self.attachments if st.error is None and not st.foreign]
@@ -925,15 +965,20 @@ def _read_one(client: DenyPolicyClient, ap: str, pid: str, *, fresh: bool = Fals
     return AttachmentState(ap) if pol is None else _state_of(ap, pol)
 
 
-def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None, fresh: bool = False) -> DenyState:
+def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None, fresh: bool = False,
+               existing_physical: dict | None = None) -> DenyState:
     prefetched: dict = {}
+    resolve_meta: dict = {}
+    reuse_phys = dict(existing_physical) if existing_physical else {}
     try:
         points = list(dict.fromkeys(
-            attachments if attachments is not None else resolve_attachment_points(ctx, prefetched=prefetched)
+            attachments if attachments is not None
+            else resolve_attachment_points(ctx, prefetched=prefetched, meta=resolve_meta)
         ))
         client = client or DenyPolicyClient(ctx)
         pid = policy_id(ctx.config)
-        to_fetch = [ap for ap in points if ap not in prefetched]
+        to_fetch = [ap for ap in points
+                    if ap not in prefetched and not (ap in reuse_phys and not reuse_phys[ap].error)]
         tasks = {ap: (lambda ap=ap: _read_one(client, ap, pid, fresh=fresh)) for ap in to_fetch}
         results = ctx.run(tasks) if tasks else {}
     except Exception:  # pylint: disable=broad-except
@@ -945,6 +990,11 @@ def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None,
             pol = prefetched[ap]
             client._cache_put(ap, pid, pol)  # pylint: disable=protected-access
             val = AttachmentState(ap) if pol is None else _state_of(ap, pol)
+        elif ap in reuse_phys and not reuse_phys[ap].error:
+            host = reuse_phys[ap]
+            bsh = host.shards.get(pid)
+            val = AttachmentState(ap, exists=bool(any(sh.exists for sh in host.shards.values())),
+                                  etag=(bsh.etag if bsh is not None else None), foreign=bool(host.foreign))
         else:
             ok, val = results.get(ap, (False, None))
             if not (ok and isinstance(val, AttachmentState)):
@@ -952,7 +1002,9 @@ def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None,
         states.append(val)
     if any(st.error is None for st in states):
         ctx.add_source(SOURCE)
-    out = DenyState(states)
+    out = DenyState(states, physical=(reuse_phys if reuse_phys else None),
+                    incomplete_coverage=bool(resolve_meta.get("incomplete_coverage")),
+                    omitted_projects=int(resolve_meta.get("omitted_projects") or 0))
     try:
         from . import deny_capacity
         out = deny_capacity.augment(ctx, out, client, fresh=fresh)
@@ -1000,7 +1052,7 @@ def extend_state(ctx, state: DenyState, extra_points, *, client: DenyPolicyClien
     missing = [ap for ap in dict.fromkeys(extra_points or ()) if ap not in have and ap in allowed]
     if not missing:
         return state
-    more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
+    more = read_state(ctx, attachments=missing, client=client, fresh=fresh, existing_physical=state.physical)
     return _merge_states(ctx, state, more.attachments, list(state.skipped), more)
 
 
@@ -1014,7 +1066,7 @@ def extend_state_loose(ctx, state: DenyState, extra_points, *, client: DenyPolic
     missing = [ap for ap in dict.fromkeys(extra_points or ()) if ap not in have and ap in allowed]
     if not missing:
         return state
-    more = read_state(ctx, attachments=missing, client=client, fresh=fresh)
+    more = read_state(ctx, attachments=missing, client=client, fresh=fresh, existing_physical=state.physical)
     good = [st for st in more.attachments if st.error is None and not st.foreign]
     skipped = list(state.skipped) + [{"attachment": st.attachment, "error": st.error or "foreign_policy"}
                                      for st in more.attachments if st.error is not None or st.foreign]
@@ -1031,7 +1083,9 @@ def extend_state_loose(ctx, state: DenyState, extra_points, *, client: DenyPolic
 def _merge_states(ctx, state: DenyState, extra_atts, skipped, more: DenyState) -> DenyState:
     """Combines two reads. With an active deny layout the logical views are rebuilt from the merged physical hosts
     (a project view depends on overflow rules held by ancestors)."""
-    merged = DenyState(list(state.attachments) + list(extra_atts), skipped)
+    merged = DenyState(list(state.attachments) + list(extra_atts), skipped,
+                       incomplete_coverage=bool(state.incomplete_coverage or more.incomplete_coverage),
+                       omitted_projects=max(int(state.omitted_projects or 0), int(more.omitted_projects or 0)))
     if state.physical is None and more.physical is None:
         return merged
     physical = dict(state.physical or {})
@@ -1159,15 +1213,129 @@ def _rebase(st: AttachmentState, changes: dict[str, frozenset[str] | None]) -> d
     return out
 
 
+def _is_rate_limited(kind: str, message: str, status_code=None, rpc_code=None) -> bool:
+    msg_l = str(message or "").lower()
+    return (
+        status_code == 429
+        or rpc_code == 8
+        or (kind == "unavailable" and ("429" in msg_l or "quota" in msg_l or "rate" in msg_l
+                                       or "resource_exhausted" in msg_l or "too many" in msg_l))
+    )
+
+
+def build_sa_coverage(ctx, state: DenyState, *, physical: dict | None = None, subtree: dict | None = None,
+                      tkey: str = ""):
+    """Returns a predicate `(uri, perm, ap, cond_expr) -> bool` answering whether a service account `uri` is already
+    denied `perm` covering `(ap, cond_expr)` in the live IAM snapshot. Used by `protection.guard_policy` only when the
+    registered protected list is unreadable so MBB/shard moves preserve existing denials without widening scope."""
+    from . import deny_capacity, deny_layout as dl
+    sa_prefix = identity.SA_PRINCIPAL_PREFIX.lower()
+    phys = physical if physical is not None else getattr(state, "physical", None)
+    if not tkey:
+        tkey = deny_capacity.tag_key(ctx) if ctx is not None else ""
+    sub: dict[str, set[str]] = {k: set(v) for k, v in (subtree or {}).items()}
+    managed = [p for p in dict.fromkeys(getattr(ctx, "all_projects", None) or ()) if config.valid_project(p)]
+    if ctx is not None and not sub:
+        hmap = deny_capacity.hierarchy_map(deny_capacity.layout_doc(ctx))
+        for proj, ancs in hmap.items():
+            for anc in ancs:
+                sub.setdefault(anc, set()).add(proj)
+    org_ap = org_attachment(configured_org_id(getattr(ctx, "config", None) or {})) if ctx is not None else None
+    all_projs = set(managed) | {p for st in (state.attachments if state else ()) if (p := attachment_project(st.attachment))}
+    if org_ap and all_projs:
+        sub.setdefault(org_ap, set()).update(all_projs)
+    for st in (state.attachments if state else ()):
+        if "/organizations/" in st.attachment and all_projs:
+            sub.setdefault(st.attachment, set()).update(all_projs)
+
+    exact_pairs: set[tuple[str, str, str, str | None]] = set()
+    covered: dict[tuple[str, str], set[str]] = {}
+
+    def _scopes(hap: str, cond) -> set[str]:
+        pid = attachment_project(hap)
+        if pid is not None:
+            return {pid}
+        if cond is not None and cond[0] == "projects":
+            return set(cond[1])
+        return set(sub.get(hap) or ()) | {"__scope__:" + hap}
+
+    def _perms(svcs, batch_named: bool, batch_unnamed: bool) -> list[str]:
+        out = []
+        for s in svcs:
+            if s in SERVICE_PERMISSIONS:
+                out.append(SERVICE_PERMISSIONS[s])
+                if s == BATCH_SERVICE and batch_named and not batch_unnamed:
+                    out.append(BATCH_PERMISSION)
+        return out
+
+    seen_aps: set[str] = set()
+    if phys:
+        for hap, host in phys.items():
+            if host is None or host.error or host.foreign:
+                continue
+            seen_aps.add(hap)
+            for sh in (host.shards or {}).values():
+                if not sh.exists:
+                    continue
+                deleted = getattr(sh, "deleted", None) or ()
+                for (svcs, cond), ps in (sh.rules or {}).items():
+                    try:
+                        cexpr = dl.condition_expression(cond, tkey) if cond is not None else None
+                    except ValueError:
+                        cexpr = None
+                    scopes = _scopes(hap, cond)
+                    perms = _perms(svcs, bool(sh.batch_named), bool(sh.batch_unnamed))
+                    for uri in ps:
+                        if not (isinstance(uri, str) and uri.lower().startswith(sa_prefix)) or uri in deleted:
+                            continue
+                        for perm in perms:
+                            exact_pairs.add((uri, perm, hap, cexpr))
+                            covered.setdefault((uri, perm), set()).update(scopes)
+    for st in (state.attachments if state else ()):
+        if st.error is not None or st.foreign or st.attachment in seen_aps:
+            continue
+        scopes = _scopes(st.attachment, None)
+        perms_cache: dict = {}
+        for uri, svcs in (st.by_principal or {}).items():
+            if not (isinstance(uri, str) and uri.lower().startswith(sa_prefix)) or uri in st.deleted:
+                continue
+            key_s = frozenset(svcs)
+            perms = perms_cache.setdefault(key_s, _perms(key_s, bool(st.batch_named), bool(st.batch_unnamed)))
+            for perm in perms:
+                exact_pairs.add((uri, perm, st.attachment, None))
+                covered.setdefault((uri, perm), set()).update(scopes)
+
+    def _allowed(uri: str, perm: str, ap: str, cond_expr: str | None) -> bool:
+        if (uri, perm, ap, cond_expr) in exact_pairs:
+            return True
+        have = covered.get((uri, perm))
+        if not have:
+            return False
+        pid = attachment_project(ap)
+        if pid is not None:
+            return cond_expr in (None, "") and pid in have
+        cond = dl.parse_condition(cond_expr, tkey)
+        if cond is False:
+            return False
+        need = _scopes(ap, cond)
+        return bool(need) and need <= have
+
+    return _allowed
+
+
 def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState, item: dict,
              desired: dict[str, frozenset[str]], allowed: list[str]) -> dict:
+    from . import deny_capacity
     missing: list[str] = []
-    attempt = 1
+    rate_limit_tries = 0
+    non_rl_tries = 0
     changes = _delta(st, desired)
     while True:
         op = item["op"]
         if op != "create" and not st.etag:
             return _done(item, "failed", "missing_etag", missing)
+        status_code = None
+        rpc_code = None
         try:
             if op == "create":
                 res = client.create(st.attachment, pid, build_policy(desired, batch=client.batch))
@@ -1176,11 +1344,25 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             else:
                 res = client.delete(st.attachment, pid, etag=st.etag)
         except GcpError as err:
+            status_code = err.status
             kind, message = err.kind, err.message
             LOG.warning("deny policy %s failed kind=%s message=%s", op, kind, log_safe(message))
         else:
             if res["error"] is None:
-                return _done(item, "applied" if res["done"] else "pending", None, missing)
+                wp = res.get("written_policy")
+                eff_item = dict(item)
+                out_status = "applied" if res["done"] else "pending"
+                if wp is not None and op == "create" and not wp.get("rules"):
+                    eff_item["op"] = "none"
+                    out_status = "skipped"
+                elif res.get("deleted") and op == "update":
+                    eff_item["op"] = "delete"
+                out = _done(eff_item, out_status, None, missing)
+                if res.get("guarded_removed"):
+                    out["guarded_removed"] = list(res["guarded_removed"])
+                    out["written"] = _state_of(st.attachment, wp).by_principal if (wp and wp.get("rules")) else {}
+                return out
+            rpc_code = res["error"].get("code")
             kind, message = _op_error_kind(res["error"]), res["error"].get("message")
         # Legacy single-policy writes can still hit GCP's per-policy size limit (400) or per-resource
         # principal/byte limit (429 QUOTA_EXCEEDED, e.g. when foreign customer deny policies occupy headroom).
@@ -1192,7 +1374,6 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             out["attempted_principals"] = len(desired)
             return out
         if op in ("create", "update"):
-            from . import deny_capacity
             lm = deny_capacity._LIMIT_RE.search(msg_str)  # pylint: disable=protected-access
             if lm:
                 out = _done(item, "failed", "resource_principal_limit", missing)
@@ -1209,12 +1390,20 @@ def _execute(client: DenyPolicyClient, cfg: dict, pid: str, st: AttachmentState,
             desired = {k: v for k, v in desired.items() if k != gone}
             changes.pop(gone, None)
             item = plan(DenyState([st]), desired, batch=client.batch)[0]
-        elif attempt >= WRITE_ATTEMPTS or not retryable:
+        elif not retryable:
             return _done(item, "failed", kind, missing)
         else:
-            wait = WRITE_BACKOFF_SECONDS[min(attempt - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
-            client.sleep(wait + random.uniform(0, wait / 2))
-            attempt += 1
+            if _is_rate_limited(kind, msg_str, status_code, rpc_code):
+                rate_limit_tries += 1
+                if rate_limit_tries >= deny_capacity.RATE_LIMIT_ATTEMPTS:
+                    return _done(item, "failed", kind, missing)
+                client.sleep(min(60, 6 * rate_limit_tries))
+            else:
+                non_rl_tries += 1
+                if non_rl_tries >= WRITE_ATTEMPTS:
+                    return _done(item, "failed", kind, missing)
+                wait = WRITE_BACKOFF_SECONDS[min(non_rl_tries - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
+                client.sleep(wait + random.uniform(0, wait / 2))
             st = _read_one(client, st.attachment, pid, fresh=True)
             if st.error is None and not st.foreign:
                 # A protected entry another writer left behind is dropped here, not carried along.
@@ -1236,8 +1425,13 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
     client = client or DenyPolicyClient(ctx)
     client.withheld = set()
     client.batch = batch_setting(ctx)
-    res = _apply(ctx, state, cfg, desired, dry_run=dry_run, client=client, attachments=attachments,
-                 per_attachment=per_attachment)
+    prev_cov = client.known_sa_coverage
+    client.known_sa_coverage = build_sa_coverage(ctx, state)
+    try:
+        res = _apply(ctx, state, cfg, desired, dry_run=dry_run, client=client, attachments=attachments,
+                     per_attachment=per_attachment)
+    finally:
+        client.known_sa_coverage = prev_cov
     withheld = set(guard["withheld"]) | set(client.withheld)
     if withheld:
         # New denials of service accounts left out: protected in the meantime, or the protected list is unreadable.
@@ -1280,8 +1474,13 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
         else:
             writes.append(idx)
     # Record every point about to receive a managed rule BEFORE writing it: a crash / lost record after the write must
-    # never leave a rule on a point that reconciliation does not read again (WS3-07).
-    ledger_update(ctx, add=[items[i]["attachment"] for i in writes if items[i]["op"] in ("create", "update")])
+    # never leave a rule on a point that reconciliation does not read again (WS3-07). If the pre-write ledger mutation
+    # fails on a create/new point, abort those writes instead of creating an untracked orphan policy.
+    add_aps = [items[i]["attachment"] for i in writes if items[i]["op"] in ("create", "update")]
+    if add_aps and not ledger_update(ctx, add=add_aps):
+        for i in writes:
+            results[i] = _done(items[i], "failed", "ledger_update_failed")
+        writes = []
 
     def _run_batch(batch_specs):
         # batch_specs: list of (idx, st_obj, item_obj, desired_map)
@@ -1368,6 +1567,11 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
                 continue
             if i not in w1_indices or w1_res[i].get("status") != "applied":
                 uncovered_mv |= g_mv
+            elif "written" in w1_res[i]:
+                written_m = w1_res[i]["written"] or {}
+                for pair in g_mv:
+                    if pair[1] not in (written_m.get(pair[0]) or ()):
+                        uncovered_mv.add(pair)
         covered_in_w1 = moved_pairs - uncovered_mv
         wave2_specs = []
         for i in wave2_indices:
@@ -1399,6 +1603,9 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
                   _desired_for(items[i]["attachment"], desired, per_attachment)) for i in writes]
         for i, r in _run_batch(specs).items():
             results[i] = r
+    for r in results:
+        if isinstance(r, dict):
+            r.pop("written", None)
     statuses = [r["status"] for r in results]
     missing = sorted({p for r in results for p in (r.get("missing") or ())})
     gone_points, lifted = [], {}
@@ -1643,9 +1850,9 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
 
     from . import deny_capacity
     dropped_exc: list[str] = []
-    attempt = 0
+    rate_limit_tries = 0
+    non_rl_tries = 0
     while True:
-        attempt += 1
         if want_svcs:
             # This policy denies everybody but its exceptions: read the protected list again right before writing it.
             from . import protection
@@ -1693,25 +1900,22 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
         if gone is not None and len(dropped_exc) < MAX_MISSING_PRINCIPALS:
             dropped_exc.append(gone)
             want_exc = want_exc - {gone}
-            attempt -= 1
             continue
-        msg_l = message.lower()
-        rate_limited = (
-            status_code == 429
-            or rpc_code == 8
-            or (kind == "unavailable" and ("429" in msg_l or "quota" in msg_l or "rate" in msg_l
-                                           or "resource_exhausted" in msg_l or "too many" in msg_l))
-        )
-        max_attempts = deny_capacity.RATE_LIMIT_ATTEMPTS if rate_limited else WRITE_ATTEMPTS
         retryable = (kind in RETRY_KINDS or kind in TRANSIENT_KINDS
                      or (kind == "not_found" and op != "create")
                      or (kind == "conflict" and op == "create"))
-        if attempt >= max_attempts or not retryable:
+        if not retryable:
             return dict(base, status="failed", error=kind)
-        if rate_limited:
-            client.sleep(min(60, 6 * attempt))
+        if _is_rate_limited(kind, message, status_code, rpc_code):
+            rate_limit_tries += 1
+            if rate_limit_tries >= deny_capacity.RATE_LIMIT_ATTEMPTS:
+                return dict(base, status="failed", error=kind)
+            client.sleep(min(60, 6 * rate_limit_tries))
         else:
-            wait = WRITE_BACKOFF_SECONDS[min(attempt - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
+            non_rl_tries += 1
+            if non_rl_tries >= WRITE_ATTEMPTS:
+                return dict(base, status="failed", error=kind)
+            wait = WRITE_BACKOFF_SECONDS[min(non_rl_tries - 1, len(WRITE_BACKOFF_SECONDS) - 1)]
             client.sleep(wait + random.uniform(0, wait / 2))
         st = _read_project_cap_one(client, ap, fresh=True)
 
@@ -1727,13 +1931,13 @@ BATCH_STATE_DOC = "batch_permission"
 def read_every_policy(ctx, *, client: DenyPolicyClient | None = None) -> tuple[DenyState, dict, int]:
     """Every managed deny policy (user policies, shards, project caps) as it is now: (user state, {project: project cap
     state}, number of policies that could not be read). An old copy served because of a 429 counts as not read."""
-    client = client or DenyPolicyClient(ctx, read_only=True)
+    client = client or DenyPolicyClient(ctx, read_only=True, allow_stale_reuse=False)
     state = extend_state_loose(ctx, read_state(ctx, client=client, fresh=True),
                                reconcile_points(ctx, for_enforcement=True), client=client, fresh=True)
     unreadable = len(state.skipped) + sum(1 for st in state.attachments if st.error is not None or st.foreign)
     unreadable += sum(1 for host in (state.physical or {}).values() if host.error or host.foreign)
     from . import spend_caps
-    caps_doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC)
+    caps_doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=True)
     projects = sorted(set(caps_doc.get("projects") or {}) | set(caps_doc.get("active_deny_projects") or ()))
     project_caps = read_project_cap_state(ctx, projects, client=client, fresh=True)
     unreadable += sum(1 for st in project_caps.values() if st.error is not None or st.foreign)

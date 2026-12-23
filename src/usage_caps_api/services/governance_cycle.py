@@ -32,6 +32,10 @@ def _step(name: str, fn) -> dict:
                                                           "failed", "result", "period")}
             if "violations" in out:
                 keep["violations"] = len(out["violations"])
+            if "failed" not in keep and isinstance(out.get("results"), list):
+                failed_n = sum(1 for r in out["results"] if isinstance(r, dict) and r.get("status") == "failed")
+                if failed_n:
+                    keep["failed"] = failed_n
             return dict(keep, ok=True)
         return {"ok": True}
     except Exception as err:  # pylint: disable=broad-except
@@ -63,12 +67,13 @@ def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
     last = parse_rfc3339(doc.get("last_reconcile")) if doc.get("last_reconcile") else None
     now = dt.datetime.now(dt.timezone.utc)
     if last is None or now - last >= RECONCILE_INTERVAL:
-        out["model_access_reconcile"] = _step("model_access_reconcile", lambda: model_access.reconcile(ctx))
-
-        def mark(d):
-            d["last_reconcile"] = now_iso()
-            return d
-        ctx.store.mutate(STATE_DOC, mark)
+        rec_res = _step("model_access_reconcile", lambda: model_access.reconcile(ctx))
+        out["model_access_reconcile"] = rec_res
+        if rec_res.get("ok") and not rec_res.get("failed"):
+            def mark(d):
+                d["last_reconcile"] = now_iso()
+                return d
+            ctx.store.mutate(STATE_DOC, mark)
     return out
 
 

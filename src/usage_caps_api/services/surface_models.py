@@ -217,7 +217,8 @@ def get_app_models(ctx) -> dict:
 
 
 def merge_models(current: dict, updates: dict) -> dict:
-    merged = {k: v for k, v in (current or {}).items() if isinstance(k, str) and v in MODEL_STATE_OUT}
+    # Preserve unknown future enum values instead of dropping them on read-merge-write.
+    merged = {k: v for k, v in (current or {}).items() if isinstance(k, str) and isinstance(v, str) and v}
     for key, value in updates.items():
         if value == "default":
             merged.pop(key, None)
@@ -246,7 +247,7 @@ def _clean_updates(raw) -> dict[str, str]:
 def apply_app_models(ctx, project: str, location: str, engine_id: str, updates: dict, *, dry_run: bool) -> dict:
     engine = _read_engine(ctx, project, location, engine_id)
     before_raw = engine.get("modelConfigs") if isinstance(engine.get("modelConfigs"), dict) else {}
-    before = {k: v for k, v in before_raw.items() if v in MODEL_STATE_OUT}
+    before = {k: v for k, v in before_raw.items() if isinstance(k, str) and isinstance(v, str) and v}
     after = merge_models(before_raw, updates)
     result = {
         "object": "gemini_enterprise_model_change",

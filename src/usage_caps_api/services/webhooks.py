@@ -9,6 +9,7 @@ Deliveries are signed with HMAC-SHA256:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import http.client
 import hmac
@@ -24,6 +25,7 @@ import urllib.request
 
 from .. import config
 from ..httpkit import ApiError, now_iso
+from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.webhooks")
 
@@ -56,10 +58,17 @@ SUPPORTED_EVENTS = (
     "usage.unmetered_requests",
     "protected_service_account.registered",
     "protected_service_account.removed",
+    "cap_request.created",
+    "cap_request.decided",
+    "enforcement.external_change",
 )
 SUPPORTED_EVENTS_SET = frozenset(SUPPORTED_EVENTS)
 MAX_WEBHOOKS = 50
 DELIVERY_TIMEOUT_SECONDS = 5
+MAX_DISPATCH_WORKERS = 10
+MAX_PINNED_ADDRS = 4
+MAX_NOTIFIED = 5000
+NOTIFIED_PRUNE_BATCH = 1000
 
 
 def sign_payload(secret: str, timestamp: str, body: bytes) -> str:
@@ -211,44 +220,107 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
         sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
 
 
-def _default_sender(url: str, body: bytes, headers: dict) -> int:
+class PinnedHTTPSResponse:
+    """Context-managed HTTPS response backed by a DNS-pinned connection."""
+
+    def __init__(self, conn: _PinnedHTTPSConnection, resp: http.client.HTTPResponse):
+        self._conn = conn
+        self._resp = resp
+        self.status = int(resp.status)
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def close(self) -> None:
+        try:
+            self._resp.close()
+        finally:
+            self._conn.close()
+
+    def __enter__(self) -> "PinnedHTTPSResponse":
+        return self
+
+    def __exit__(self, *args) -> bool:
+        self.close()
+        return False
+
+
+def open_pinned_https(url: str, *, method: str = "GET", body: bytes | None = None, headers: dict | None = None,
+                      timeout: float = DELIVERY_TIMEOUT_SECONDS, check_status: bool = True) -> PinnedHTTPSResponse:
+    """Opens a public HTTPS URL without DNS rebinding TOCTOU or HTTP redirects.
+
+    Resolves the hostname once, verifies every returned address is public, connects directly to a verified address
+    (falling back across returned addresses, e.g. IPv6 -> IPv4, on connect-time OSError), verifies TLS against the
+    original hostname, and refuses all 3xx redirects.
+    """
     if not config.valid_https_url(url, check_dns=False):
         raise ValueError("webhook URL failed public IP check")
     parsed = urllib.parse.urlparse(url)
     addrs, why = config.resolve_public_ips(parsed.hostname or "")
     if not addrs:
         raise ValueError("webhook URL failed public IP check (%s)" % why)
-    conn = _PinnedHTTPSConnection(parsed.hostname, addrs[0], port=parsed.port or 443,
-                                  timeout=DELIVERY_TIMEOUT_SECONDS)
+    candidates = addrs[:MAX_PINNED_ADDRS]
+    total_timeout = max(0.2, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    conn: _PinnedHTTPSConnection | None = None
+    last_err: Exception | None = None
+    for idx, addr in enumerate(candidates):
+        remaining = max(0.2, deadline - time.monotonic())
+        left = len(candidates) - idx
+        per_addr = total_timeout if len(candidates) == 1 else max(0.2, remaining / left)
+        cand = _PinnedHTTPSConnection(parsed.hostname, addr, port=parsed.port or 443, timeout=per_addr)
+        try:
+            cand.connect()
+            conn = cand
+            break
+        except OSError as err:
+            last_err = err
+            try:
+                cand.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+    if conn is None:
+        assert last_err is not None
+        raise last_err
     try:
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.2, deadline - time.monotonic()))
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        conn.request("POST", path, body=body, headers=headers)
+        conn.request(method.upper(), path, body=body, headers=dict(headers or {}))
         resp = conn.getresponse()
         status = int(resp.status)
         if 300 <= status < 400:
-            # Redirects are never followed (a registered endpoint must not bounce us to an internal address).
+            # Redirects are never followed (an outbound endpoint must not bounce us to an internal address).
+            resp.close()
             raise ValueError("webhook redirect blocked (HTTP %s)" % status)
-        if status >= 400:
-            raise urllib.error.HTTPError(url, status, resp.reason, resp.headers, None)
-        return status
-    finally:
+        if check_status and status >= 400:
+            reason, resp_headers = resp.reason, resp.headers
+            resp.close()
+            raise urllib.error.HTTPError(url, status, reason, resp_headers, None)
+        return PinnedHTTPSResponse(conn, resp)
+    except Exception:
         conn.close()
+        raise
 
 
-def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[dict]:
-    """Delivers an event to every enabled webhook subscribed to `event_type`. Never raises."""
-    if getattr(ctx, "simulation", False):
-        return []
-    if event_type not in SUPPORTED_EVENTS_SET:
-        return []
-    doc, _ = ctx.store.load(WEBHOOKS_DOC)
-    hooks = [w for w in (doc.get("webhooks") or [])
-             if isinstance(w, dict) and w.get("enabled") is not False and event_type in (w.get("events") or ())]
+def _default_sender(url: str, body: bytes, headers: dict) -> int:
+    with open_pinned_https(url, method="POST", body=body, headers=headers,
+                           timeout=DELIVERY_TIMEOUT_SECONDS) as resp:
+        return resp.status
+
+
+def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, sender=None) -> list[dict]:
     if not hooks:
         return []
     ts = str(int(time.time()))
@@ -260,8 +332,8 @@ def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[
     }
     raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     deliver = sender or getattr(ctx.app, "webhook_sender", None) or _default_sender
-    results = []
-    for hook in hooks:
+
+    def _send_one(hook: dict) -> dict:
         sig = sign_payload(str(hook.get("secret") or ""), ts, raw)
         headers = {
             "Content-Type": "application/json; charset=utf-8",
@@ -274,43 +346,111 @@ def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[
         try:
             status = deliver(hook["url"], raw, headers)
             ok = 200 <= int(status) < 300
-            results.append({"webhook_id": hook["id"], "status": status, "delivered": ok})
+            return {"webhook_id": hook["id"], "status": status, "delivered": ok}
         except Exception as err:  # pylint: disable=broad-except
             LOG.warning("webhook delivery failed id=%s event=%s error=%s", hook.get("id"), event_type, type(err).__name__)
-            results.append({"webhook_id": hook["id"], "status": None, "delivered": False, "error": type(err).__name__})
-    return results
+            return {"webhook_id": hook["id"], "status": None, "delivered": False, "error": type(err).__name__}
+
+    if len(hooks) == 1:
+        return [_send_one(hooks[0])]
+    workers = min(MAX_DISPATCH_WORKERS, len(hooks))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-wh") as pool:
+        return list(pool.map(_send_one, hooks))
+
+
+def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[dict]:
+    """Delivers an event to every enabled webhook subscribed to `event_type`. Never raises."""
+    if getattr(ctx, "simulation", False):
+        return []
+    if event_type not in SUPPORTED_EVENTS_SET:
+        return []
+    doc, _ = ctx.store.load(WEBHOOKS_DOC)
+    hooks = [w for w in (doc.get("webhooks") or [])
+             if isinstance(w, dict) and w.get("enabled") is not False and event_type in (w.get("events") or ())]
+    return _deliver_hooks(ctx, hooks, event_type, payload, sender=sender)
+
+
+def _hook_notified_key(key: str, webhook_id: str) -> str:
+    return "%s|wh:%s" % (key, webhook_id)
+
+
+def _notified_sort_key(item: tuple[str, object]) -> tuple[float, str]:
+    k, v = item
+    parsed = parse_rfc3339(v) if isinstance(v, str) else None
+    ts = parsed.timestamp() if parsed is not None else float("-inf")
+    return (ts, str(k))
+
+
+def _prune_notified(sent: dict) -> None:
+    if len(sent) > MAX_NOTIFIED:
+        drop_count = max(NOTIFIED_PRUNE_BATCH, len(sent) - MAX_NOTIFIED)
+        for k, _ in sorted(sent.items(), key=_notified_sort_key)[:drop_count]:
+            sent.pop(k, None)
 
 
 def _dispatch_once(ctx, key: str, event_type: str, payload: dict) -> bool:
-    """Dispatches `event_type` at most once per `key`. Records `key` only when there are no subscribed webhooks or
-    at least one delivery succeeded; total failure leaves `key` unrecorded so the next cycle retries."""
+    """Dispatches `event_type` at most once per `(key, webhook)`.
+
+    Reads `notified` fresh to reduce cross-instance duplicate delivery. When multiple webhooks subscribe and only
+    a subset succeeds, records per-webhook delivery keys for the winners while leaving `key` unrecorded so failed
+    webhooks retry without duplicating deliveries to already-notified endpoints. Once all subscribed webhooks have
+    succeeded (or none subscribe), stamps `key` itself and removes temporary per-webhook markers.
+    """
+    if getattr(ctx, "simulation", False) or event_type not in SUPPORTED_EVENTS_SET:
+        return False
     try:
-        doc, _ = ctx.store.load(WEBHOOKS_DOC)
+        doc, _ = ctx.store.load(WEBHOOKS_DOC, fresh=True)
     except Exception:  # pylint: disable=broad-except
         return False
-    if key in (doc.get("notified") or {}):
+    sent_snap = doc.get("notified") if isinstance(doc.get("notified"), dict) else {}
+    if key in sent_snap:
         return False
-    results = dispatch_event(ctx, event_type, payload)
-    if results and not any(r.get("delivered") for r in results):
-        return False
+    hooks = [w for w in (doc.get("webhooks") or [])
+             if isinstance(w, dict) and w.get("enabled") is not False and event_type in (w.get("events") or ())
+             and w.get("id")]
+    pending_hooks = [h for h in hooks if _hook_notified_key(key, str(h["id"])) not in sent_snap]
+    if pending_hooks:
+        results = _deliver_hooks(ctx, pending_hooks, event_type, payload)
+        succeeded_ids = [str(r["webhook_id"]) for r in results if r.get("delivered") and r.get("webhook_id")]
+        all_pending_delivered = len(succeeded_ids) == len(pending_hooks)
+        if not succeeded_ids:
+            return False
+    else:
+        succeeded_ids = []
+        all_pending_delivered = True
+
+    all_hook_ids = [str(h["id"]) for h in hooks]
+    ts_now = now_iso()
 
     def mark(cur):
         sent = dict(cur.get("notified") or {})
         if key in sent:
             return False
-        # Prune oldest keys to keep doc bounded.
-        if len(sent) > 5000:
-            for k in list(sent.keys())[:1000]:
-                del sent[k]
-        sent[key] = now_iso()
+        for wid in succeeded_ids:
+            sent[_hook_notified_key(key, wid)] = ts_now
+        cur_hooks = [
+            str(w["id"]) for w in (cur.get("webhooks") or [])
+            if isinstance(w, dict) and w.get("enabled") is not False
+            and event_type in (w.get("events") or ()) and w.get("id")
+        ]
+        if all_pending_delivered and all(_hook_notified_key(key, wid) in sent for wid in cur_hooks):
+            for wid in set(all_hook_ids) | set(cur_hooks):
+                sent.pop(_hook_notified_key(key, wid), None)
+            sent[key] = ts_now
+            completed = True
+        elif not cur_hooks and not hooks:
+            sent[key] = ts_now
+            completed = True
+        else:
+            completed = False
+        _prune_notified(sent)
         cur["notified"] = sent
-        return True
+        return completed
 
     try:
-        ctx.store.mutate(WEBHOOKS_DOC, mark)
+        return bool(ctx.store.mutate(WEBHOOKS_DOC, mark))
     except Exception:  # pylint: disable=broad-except
         return False
-    return True
 
 
 def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: int,

@@ -84,7 +84,20 @@ DOCS = {
 _VPCSC_RE = re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|prohibited by organization",
                        re.I)
 _DISABLED_RE = re.compile(r"SERVICE_DISABLED|has not been used in project|it is disabled|API has not been used", re.I)
-_SERVICE_NAME_RE = re.compile(r"([a-z0-9-]+\.googleapis\.com)")
+_SERVICE_NAME_RE = re.compile(r"(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*\.googleapis\.com)(?![a-z0-9.-])", re.I)
+_NON_SERVICE_HOSTS = frozenset({
+    "type.googleapis.com",
+    "console.developers.google.com",
+    "developers.google.com",
+    "googleapis.com",
+    "www.googleapis.com",
+    "oauth2.googleapis.com",
+})
+_ERRORINFO_SERVICE_RE = re.compile(
+    r"(?:['\"]?service['\"]?\s*:\s*['\"]?)([a-z0-9][a-z0-9-]*\.googleapis\.com)(?:['\"]?)", re.I
+)
+_ACTIVATION_URL_API_RE = re.compile(r"apis/api/([a-z0-9][a-z0-9-]*\.googleapis\.com)\b", re.I)
+_AT_TYPE_RE = re.compile(r"['\"]?@type['\"]?\s*:\s*['\"]?[^\s'\",}]+", re.I)
 # The consumer project named by a SERVICE_DISABLED message. Live (2026-12): "... API has not been used in project
 # my-project-id before or it is disabled. Enable it by visiting https://...?project=my-project-id" - the project ID,
 # not the number (older messages used the number), so both forms are accepted.
@@ -173,8 +186,17 @@ def disabled_service(err) -> str:
     text = "%s %s" % (getattr(err, "message", "") or "", getattr(err, "reason", "") or "")
     if not _DISABLED_RE.search(text):
         return ""
-    m = _SERVICE_NAME_RE.search(text)
-    return m.group(1) if m else "a required API"
+    for rx in (_ERRORINFO_SERVICE_RE, _ACTIVATION_URL_API_RE):
+        for m in rx.finditer(text):
+            svc = m.group(1).lower()
+            if svc not in _NON_SERVICE_HOSTS:
+                return svc
+    cleaned = _AT_TYPE_RE.sub(" ", text)
+    for m in _SERVICE_NAME_RE.finditer(cleaned):
+        svc = m.group(1).lower()
+        if svc not in _NON_SERVICE_HOSTS:
+            return svc
+    return "a required API"
 
 
 def is_service_disabled(err) -> bool:
@@ -222,10 +244,11 @@ def crm_disabled_skip(run, pid: str, cid: str, category: str, title_ko: str, tit
 def normalize_policy(payload) -> dict:
     """Normalizes an Org Policy v2 (effective) policy.
 
-    Returns {'set', 'allowed', 'denied', 'all' ('ALLOW'|'DENY'|''), 'enforced', 'conditional',
-    'inherit_from_parent', 'reset', 'raw_allowed', 'raw_denied'}."""
+    Returns {'set', 'allowed', 'denied', 'all' ('ALLOW'|'DENY'|''), 'enforced', 'conditional', 'conditional_rules',
+    'inherit_from_parent', 'reset', 'raw_allowed', 'raw_denied'}. Conditional rules (CEL `condition`) are NOT
+    merged into the unconditional fields so callers never silently treat them as unconditional."""
     out = {"set": False, "allowed": [], "denied": [], "all": "", "enforced": False, "conditional": False,
-           "inherit_from_parent": False, "reset": False, "raw_allowed": [], "raw_denied": []}
+           "conditional_rules": [], "inherit_from_parent": False, "reset": False, "raw_allowed": [], "raw_denied": []}
     if not isinstance(payload, dict):
         return out
     spec = payload.get("spec") if isinstance(payload.get("spec"), dict) else {}
@@ -235,9 +258,19 @@ def normalize_policy(payload) -> dict:
         if not isinstance(rule, dict):
             continue
         out["set"] = True
+        values = rule.get("values") if isinstance(rule.get("values"), dict) else {}
         if rule.get("condition"):
             out["conditional"] = True
-        values = rule.get("values") if isinstance(rule.get("values"), dict) else {}
+            cond = rule.get("condition") if isinstance(rule.get("condition"), dict) else {}
+            out["conditional_rules"].append({
+                "expression": str(cond.get("expression") or ""),
+                "title": str(cond.get("title") or ""),
+                "allowed": [str(v) for v in values.get("allowedValues") or []],
+                "denied": [str(v) for v in values.get("deniedValues") or []],
+                "all": "DENY" if rule.get("denyAll") else ("ALLOW" if rule.get("allowAll") else ""),
+                "enforced": rule.get("enforce") is True,
+            })
+            continue
         for v in values.get("allowedValues") or []:
             out["raw_allowed"].append(str(v))
             out["allowed"].append(str(v).lower())
@@ -253,33 +286,53 @@ def normalize_policy(payload) -> dict:
     return out
 
 
-GROUPS = {"asia": {"asia"}, "europe": {"eu", "europe"}, "us": {"us", "northamerica"},
+# GCP European Union regions covered by `in:eu-locations` (excludes non-EU europe-west2 London & europe-west6 Zurich).
+EU_REGIONS = frozenset({
+    "europe-central2", "europe-north1", "europe-north2", "europe-southwest1",
+    "europe-west1", "europe-west3", "europe-west4", "europe-west8",
+    "europe-west9", "europe-west10", "europe-west12",
+})
+GROUPS = {"asia": {"asia"}, "europe": {"europe"}, "us": {"us", "northamerica"},
           "northamerica": {"northamerica"}, "southamerica": {"southamerica"}, "australia": {"australia"},
           "me": {"me"}, "africa": {"africa"}}
-KNOWN_GROUPS = set().union(*GROUPS.values())
+KNOWN_GROUPS = set().union(*GROUPS.values()) | {"eu"}
 MULTI_REGION_GROUP = {"us": "us", "eu": "eu"}
+_CONCRETE_REGION_RE = re.compile(r"^[a-z]+-[a-z]+\d+$")
 
 
 def loc_match(loc: str, value: str):
     """True / False, or None for a value group this check cannot resolve.
 
     Effective policies list expanded members (us-west3-locations, us-west3-b, us, nam3, ...), so any concrete
-    location that is not ours is False."""
-    loc = (loc or "").lower()
-    value = (value or "").lower()
+    location that is not ours is False. A region or zone matches an enclosing group, never the reverse (e.g.
+    multi-region 'us' does NOT match 'in:us-central1-locations')."""
+    loc = (loc or "").lower().strip()
+    value = (value or "").lower().strip()
+    if not loc or not value:
+        return False
     name = value[3:] if value.startswith("in:") else value
     if name.startswith("under:"):
         return None
-    cont = loc.split("-")[0]
-    if name in (loc, loc + "-locations") or name.startswith(loc + "-"):
+    if name in (loc, loc + "-locations"):
         return True
+    parts = loc.split("-")
+    cont = parts[0]
+    region = "-".join(parts[:2]) if len(parts) >= 2 and _CONCRETE_REGION_RE.match("-".join(parts[:2])) else ""
     if name.endswith("-locations"):
         group = name[:-len("-locations")]
-        if group in GROUPS.get(cont, set()) or group == loc:
+        if group == loc:
+            return True
+        if _CONCRETE_REGION_RE.match(group) and loc.startswith(group + "-"):
+            return True
+        if group == "eu":
+            return loc == "eu" or region in EU_REGIONS
+        if loc == "eu" and group == "europe":
+            return True
+        if group in GROUPS.get(cont, set()):
             return True
         if loc in MULTI_REGION_GROUP and group == MULTI_REGION_GROUP[loc]:
             return True
-        if group in KNOWN_GROUPS or re.match(r"^[a-z]+-[a-z]+\d+$", group) or re.match(r"^[a-z]+\d*$", group) is None:
+        if group in KNOWN_GROUPS or _CONCRETE_REGION_RE.match(group) or re.match(r"^[a-z]+\d*$", group) is None:
             return False
         return None if len(group) == 2 else False
     return False
@@ -288,14 +341,15 @@ def loc_match(loc: str, value: str):
 def loc_verdict(loc: str, policy: dict):
     """True (allowed), False (denied) or None (cannot be decided) for `loc` under a normalized policy."""
     allowed, denied, allv = policy.get("allowed") or [], policy.get("denied") or [], policy.get("all") or ""
+    conditional = bool(policy.get("conditional"))
     if allv == "DENY" or any(loc_match(loc, v) is True for v in denied):
         return False
     if not allowed or allv == "ALLOW":
-        return True
+        return None if conditional else True
     hits = [loc_match(loc, v) for v in allowed]
     if any(h is True for h in hits):
-        return True
-    return None if any(h is None for h in hits) else False
+        return None if conditional else True
+    return None if (conditional or any(h is None for h in hits)) else False
 
 
 SUGGESTED_REGIONS = ("asia-northeast3", "asia-northeast1", "asia-southeast1", "us-central1", "us-east1",
@@ -386,6 +440,7 @@ class Run:
         self.deny_attachment = caps.get("deny_attachment") or "projects"
         self.enforcement_backend = caps.get("enforcement_backend") or "iam_deny"
         self.usage_source = caps.get("usage_source") or "auto"
+        self.use_bigquery = self.usage_source != "logging"
         self.realtime = bool(caps.get("usage_events_subscription") or hub.get("usage_events_topic"))
         self.projects = list(projects)
         self.categories = set(categories)
@@ -426,6 +481,18 @@ class Run:
     def adapt(self, key: str, value):
         with self._lock:
             self.adaptations[key] = value
+
+    def adaptation(self, key: str, default=None):
+        with self._lock:
+            return self.adaptations.get(key, default)
+
+    def adaptations_copy(self) -> dict:
+        with self._lock:
+            return dict(self.adaptations)
+
+    def vpcsc_denials_copy(self) -> list[dict]:
+        with self._lock:
+            return list(self.vpcsc_denials)
 
     def note_vpcsc(self, project: str, service: str, what: str):
         with self._lock:

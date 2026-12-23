@@ -98,14 +98,18 @@ def _mode(ctx, _reads) -> dict:
     return _item("default_caps_on_service_accounts", "ok", "1.8.x would not block a service account by itself.")
 
 
-def _project_caps(ctx, _reads) -> dict:
+def _project_caps(ctx, reads: _Reads) -> dict:
     from . import spend_caps
     doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=True)
     stored = {pid: spend_caps.decode_cap(cap) for pid, cap in (doc.get("projects") or {}).items()}
     exempt = {pid for pid, cap in stored.items() if spend_caps.exempts_service_accounts(cap)}
-    live = enforcers.read_project_cap_state(
-        ctx, sorted((set(stored) | set(doc.get("active_deny_projects") or ())) & set(ctx.all_projects)), fresh=True,
-        client=enforcers.DenyPolicyClient(ctx, read_only=True))
+    _state, all_live, _unreadable = reads.get()
+    wanted = sorted((set(stored) | set(doc.get("active_deny_projects") or ())) & set(ctx.all_projects))
+    live = {pid: all_live[pid] for pid in wanted if pid in all_live}
+    missing = [pid for pid in wanted if pid not in all_live]
+    if missing:
+        live.update(enforcers.read_project_cap_state(
+            ctx, missing, fresh=True, client=enforcers.DenyPolicyClient(ctx, read_only=True, allow_stale_reuse=False)))
     exempt |= {pid for pid, st in live.items() if any(enforcers.is_account_set(x) for x in st.exceptions)}
     unread = {pid for pid, st in live.items() if st.error is not None or st.foreign}
     if exempt:
@@ -132,15 +136,43 @@ def _open_rules(ctx, _reads) -> dict:
     return _item("rules_that_stop_blocking", "ok", "1.8.x understands every stored limit that can block.")
 
 
+def _pending_cap_request_restores(ctx, _reads) -> dict | None:
+    from . import cap_requests
+    affected = cap_requests.pending_previous_rule_restores(ctx)
+    if not affected:
+        return None
+    return _item("pending_cap_request_restores", "unsafe",
+                 "Approved temporary (period_end) cap requests have saved previous user rules waiting to be restored "
+                 "after reset. 1.8.x/1.9.0 does not run cap-request restoration and will drop those users to "
+                 "global/group policy when `until` expires.",
+                 action="Wait for the next reset (or re-save each affected user's rule via PUT /v1/caps/users/{email}) "
+                        "before rolling back.", affected=affected)
+
+
+def _strictest_group_resolution(ctx, _reads) -> dict | None:
+    from . import caps
+    policy = caps.effective_policy(ctx)
+    if caps.group_resolution(policy) != "strictest":
+        return None
+    return _item("group_resolution_strictest", "unsafe",
+                 "group_resolution is 'strictest'. 1.8.x/1.9.0 ignores this field and resolves multi-group membership "
+                 "by 'priority', which can raise limits or allow a group 'allow' rule to lift another group's limit.",
+                 action="PUT /v1/caps/policy {\"group_resolution\": \"priority\"}, then repeat this check.")
+
+
 def rollback_check(ctx) -> dict:
     """GET /v1/caps/rollback-check"""
     items, reads = [], _Reads(ctx)
     for item_id, step in (("batch_permission", _batch), ("deleted_account_entries", _deleted),
                           ("protected_account_records", _dormant),
                           ("default_caps_on_service_accounts", _mode), ("project_caps_with_exempt", _project_caps),
-                          ("rules_that_stop_blocking", _open_rules)):
+                          ("rules_that_stop_blocking", _open_rules),
+                          ("pending_cap_request_restores", _pending_cap_request_restores),
+                          ("group_resolution_strictest", _strictest_group_resolution)):
         try:
-            items.append(step(ctx, reads))
+            res = step(ctx, reads)
+            if res is not None:
+                items.append(res)
         except Exception as err:  # pylint: disable=broad-except
             LOG.warning("rollback check %s failed: %s", item_id, type(err).__name__)
             items.append(_item(item_id, "unknown", "This point could not be checked (%s)." % type(err).__name__,

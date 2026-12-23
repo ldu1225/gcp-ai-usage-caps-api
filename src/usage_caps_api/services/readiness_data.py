@@ -138,6 +138,12 @@ def _table_meta(run, pid: str, dataset: str, table: str):
 # ---------------------------------------------------------------------------
 
 def bigquery_checks(run, pid: str) -> list[dict]:
+    if not getattr(run, "use_bigquery", True):
+        return [check("bq.mode", "bigquery", "info", "BigQuery 미사용 (logging 모드)",
+                      "BigQuery disabled (logging mode)",
+                      "usage_source=logging: BigQuery dataset, tables, and Log Router sinks are not required; "
+                      "usage logs are read directly from Cloud Logging.",
+                      data={"usage_source": "logging", "not_needed": True})]
     out = []
     hosts_dataset = pid in dataset_projects(run)
     if hosts_dataset:
@@ -250,6 +256,8 @@ def _freshness(run, pid: str, dataset: str, tables: dict) -> list[dict]:
 
 def location_consistency_check(run) -> dict | None:
     """bq.dataset.location_consistency (cross-project)."""
+    if not getattr(run, "use_bigquery", True):
+        return None
     locs = {}
     for pid in dataset_projects(run):
         loc = run.fact(pid, "dataset_location")
@@ -272,15 +280,199 @@ def location_consistency_check(run) -> dict | None:
 # logging category (per project)
 # ---------------------------------------------------------------------------
 
-def _covers(sink: dict, log_id: str) -> bool:
-    flt = str(sink.get("filter") or "")
-    if any((not ex.get("disabled")) and (log_id in str(ex.get("filter") or "") or
-                                         log_id.replace("/", "%2F") in str(ex.get("filter") or ""))
-           for ex in sink.get("exclusions") or []):
+_LOG_REQUIRED_SERVICE = {
+    "cloudaudit.googleapis.com/data_access": "aiplatform.googleapis.com",
+}
+_SERVICE_NAME_CLAUSE_RE = re.compile(
+    r"(?i)(?:(?P<not_kw>\bNOT\s+)|(?P<minus>(?<![A-Za-z0-9_.\-])-))?"
+    r"(?:protoPayload\.)?serviceName\s*(?P<op>!=|=|:)\s*['\"]?(?P<val>[A-Za-z0-9_.\-]+)['\"]?"
+)
+_DIRECT_NEG_LOG_RE = re.compile(
+    r"(?i)(?:\bNOT\s+(?:log_id\s*\(|logName\s*(?:=|:)\s*)?|"
+    r"(?<![A-Za-z0-9_.\-])-(?:log_id\s*\(|logName\s*(?:=|:)\s*)?|"
+    r"logName\s*!=\s*)(?:['\"]?(?:projects/[^/\s'\"]+/logs/)?)?$"
+)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth, quote, esc, wraps = 0, "", False, True
+        for i, ch in enumerate(s):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and quote:
+                esc = True
+                continue
+            if quote:
+                if ch == quote:
+                    quote = ""
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    wraps = False
+                    break
+        if wraps and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_or(expr: str) -> list[str]:
+    """Splits a Cloud Logging filter on top-level OR operators (respecting parentheses and quotes)."""
+    parts, buf, depth, quote, esc = [], [], 0, "", False
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and quote:
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and expr[i:i + 2].upper() == "OR":
+            before_ok = (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] in "_.-"))
+            after_ok = (i + 2 == n or not (expr[i + 2].isalnum() or expr[i + 2] in "_.-"))
+            if before_ok and after_ok:
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
+def _negated_paren_spans(expr: str) -> list[tuple[int, int]]:
+    """Returns (start, end) character spans of parenthesized groups preceded by NOT or '-'."""
+    spans, stack, quote, esc = [], [], "", False
+    for i, ch in enumerate(expr):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and quote:
+            esc = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            prefix = expr[:i]
+            neg = bool(re.search(r"(?i)(?:\bNOT\s+|(?<![A-Za-z0-9_.\-])-)\s*$", prefix))
+            stack.append((i, neg))
+        elif ch == ")" and stack:
+            start, neg = stack.pop()
+            if neg:
+                spans.append((start, i))
+    return spans
+
+
+def _branch_covers(branch: str, log_id: str) -> bool:
+    s = _strip_outer_parens(branch)
+    if not s:
         return False
+    # If outer parens wrapped an OR expression, recurse on its OR branches.
+    sub = _split_top_level_or(s)
+    if len(sub) > 1:
+        return any(_branch_covers(p, log_id) for p in sub)
+    enc = log_id.replace("/", "%2F")
+    rx = re.compile(r"(?<![A-Za-z0-9_.\-])(?:%s|%s)(?![A-Za-z0-9_.\-/])" % (re.escape(log_id), re.escape(enc)))
+    neg_spans = _negated_paren_spans(s)
+
+    def in_neg_span(pos: int) -> bool:
+        return any(a <= pos <= b for a, b in neg_spans)
+
+    pos_hit, neg_hit = False, False
+    for m in rx.finditer(s):
+        start = m.start()
+        if in_neg_span(start):
+            neg_hit = True
+            continue
+        prefix = s[:start]
+        if _DIRECT_NEG_LOG_RE.search(prefix):
+            neg_hit = True
+            continue
+        pos_hit = True
+    if not pos_hit or neg_hit:
+        return False
+    expected_svc = _LOG_REQUIRED_SERVICE.get(log_id) or (log_id.split("/", 1)[0] if "/" in log_id else "")
+    if not expected_svc:
+        return True
+    pos_svcs, neg_svcs = set(), set()
+    for m in _SERVICE_NAME_CLAUSE_RE.finditer(s):
+        val = m.group("val").lower()
+        direct_neg = bool(m.group("not_kw") or m.group("minus") or m.group("op") == "!=")
+        if direct_neg:
+            neg_svcs.add(val)
+        elif in_neg_span(m.start()):
+            # Only treat serviceName inside a negated group as negating expected_svc when the group contains no log_id.
+            span_text = next((s[a:b + 1] for a, b in neg_spans if a <= m.start() <= b), "")
+            if "log_id" not in span_text.lower() and "logname" not in span_text.lower():
+                neg_svcs.add(val)
+        else:
+            pos_svcs.add(val)
+    if expected_svc.lower() in neg_svcs:
+        return False
+    if pos_svcs and expected_svc.lower() not in pos_svcs:
+        return False
+    return True
+
+
+def _filter_covers(flt: str, log_id: str) -> bool:
     if not flt.strip():
         return True
-    return log_id in flt or log_id.replace("/", "%2F") in flt
+    return any(_branch_covers(b, log_id) for b in _split_top_level_or(flt))
+
+
+def _covers(sink: dict, log_id: str) -> bool:
+    flt = str(sink.get("filter") or "")
+    for ex in sink.get("exclusions") or []:
+        if ex.get("disabled"):
+            continue
+        ex_flt = str(ex.get("filter") or "")
+        if _filter_covers(ex_flt, log_id):
+            return False
+    return _filter_covers(flt, log_id)
 
 
 def _dest_kind(dest: str) -> str:
@@ -336,6 +528,7 @@ def logging_checks(run, pid: str) -> list[dict]:
     try:
         sinks = _project_sinks(run, pid)
     except Exception as err:  # pylint: disable=broad-except
+        run.set_fact(pid, "sinks_unreadable", True)
         out.append(skipped("logging.sinks", "logging", "Log Router 싱크", "Log Router sinks", err,
                            what="Log Router sinks of %s (logging.sinks.list)" % pid))
         sinks = None
@@ -374,7 +567,9 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
         dest = str(s.get("destination") or "")
         kind = _dest_kind(dest)
         if s.get("disabled"):
-            if any(_covers(s, lid) for ids in NEEDED_LOGS.values() for lid in ids):
+            if (getattr(run, "use_bigquery", True) or kind != "bigquery") and any(
+                _covers(s, lid) for ids in NEEDED_LOGS.values() for lid in ids
+            ):
                 disabled.append(s)
             continue
         if kind == "bigquery":
@@ -420,7 +615,11 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
     else:
         fix_cmd = ("gcloud logging sinks create %s %s --project=%s --log-filter=%s --use-partitioned-tables" %
                    (sink_name(run), expected, pid, q(AI_LOG_FILTER)))
-    if not missing and not adopt:
+    if not getattr(run, "use_bigquery", True):
+        out.append(check("logging.sink.bigquery", "logging", "info", *title,
+                         "usage_source=logging: BigQuery Log Router sink is not required.",
+                         data={"usage_source": "logging", "not_needed": True}))
+    elif not missing and not adopt:
         out.append(check("logging.sink.bigquery", "logging", "pass", *title,
                          "Every needed AI log is routed to %s." % expected, data=data))
     elif not missing:
@@ -441,7 +640,7 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
                                                sink_name(run), expected)
         out.append(check("logging.sink.bigquery", "logging", "warn", *title, detail, impact=["usage"] + missing,
                          commands=[fix_cmd], auto_fixable=True, data=data, docs_url=DOCS["sinks"]))
-    if adopt:
+    if adopt and getattr(run, "use_bigquery", True):
         run.set_fact(pid, "adopt_sinks", adopt)
 
     ps_title = ("실시간 Pub/Sub 싱크", "Real-time Pub/Sub sink")
@@ -478,7 +677,24 @@ def _sink_checks(run, pid: str, sinks: list[dict], aggregated: list[dict]) -> li
                              str(s.get("name")) for s in disabled[:5]), impact=["usage"],
                          commands=["gcloud logging sinks update %s --no-disabled --project=%s" % (s.get("name"), pid)
                                    for s in disabled[:5] if s["_scope"].startswith("projects/")]))
-    out.extend(_writer_access(run, pid, [s for lst in bq_cover.values() for s in lst], ps_cover))
+    covered_bq_sinks = [s for lst in bq_cover.values() for s in lst] if getattr(run, "use_bigquery", True) else []
+    target_projects = {run.hub, run.dataset_project}
+    discovered_writers = []
+    for s in covered_bq_sinks + ps_cover + [
+        s for s in all_sinks if not s.get("disabled") and s.get("name") in (ours, usage_sink)
+    ]:
+        w = str(s.get("writerIdentity") or "").strip()
+        if not w:
+            continue
+        dest = str(s.get("destination") or "")
+        dproj, _ = _dest_parts(dest)
+        dk = _dest_kind(dest)
+        if (dk == "bigquery" and dproj in target_projects) or (dk == "pubsub" and dproj == run.hub):
+            norm_w = w if ":" in w else "serviceAccount:" + w
+            if norm_w not in discovered_writers:
+                discovered_writers.append(norm_w)
+    run.set_fact(pid, "sink_writers", discovered_writers)
+    out.extend(_writer_access(run, pid, covered_bq_sinks, ps_cover))
     return out
 
 
@@ -491,6 +707,20 @@ def dataset_writer_grant_cmd(writer: str, project: str, dataset: str, location: 
     loc = " --location=%s" % location if location and re.match(r"^[A-Za-z0-9-]{2,40}$", str(location)) else ""
     return ("bq query --project_id=%s%s --nouse_legacy_sql 'GRANT `roles/bigquery.dataEditor` ON SCHEMA `%s.%s` "
             "TO \"%s\"'" % (project, loc, project, dataset, writer))
+
+
+def _access_matches_writer(entry: dict, email: str) -> bool:
+    if not email or not isinstance(entry, dict) or entry.get("role") not in WRITER_DATASET_ROLES:
+        return False
+    ube = str(entry.get("userByEmail") or "").strip().lower()
+    if ube and ube == email:
+        return True
+    member = str(entry.get("iamMember") or "").strip().lower()
+    if member:
+        if member.startswith("serviceaccount:"):
+            member = member.split(":", 1)[1]
+        return member == email
+    return False
 
 
 def _writer_access(run, pid: str, bq_sinks: list[dict], ps_sinks: list[dict]) -> list[dict]:
@@ -506,9 +736,9 @@ def _writer_access(run, pid: str, bq_sinks: list[dict], ps_sinks: list[dict]) ->
         dest = str(s.get("destination") or "")
         if not writer:
             continue
-        email = writer.split(":", 1)[-1].lower()
+        email = writer.split(":", 1)[-1].strip().lower()
         proj, target = _dest_parts(dest)
-        if not proj:
+        if not proj or not email:
             continue
         checked += 1
         if _dest_kind(dest) == "bigquery":
@@ -516,8 +746,7 @@ def _writer_access(run, pid: str, bq_sinks: list[dict], ps_sinks: list[dict]) ->
             if err is not None:
                 unreadable += 1
                 continue
-            ok = any(str(a.get("userByEmail") or a.get("iamMember", "")).lower().endswith(email) and
-                     a.get("role") in WRITER_DATASET_ROLES for a in (meta or {}).get("access") or [])
+            ok = any(_access_matches_writer(a, email) for a in (meta or {}).get("access") or [])
             if not ok:
                 pol, perr = run.iam_policy(proj)
                 if perr is None:

@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.10.0] - 2026-12-23
+*모두 같은 시각에 초기화되는 주간 한도 · Google이 기록한 금액으로 비용 계산 · 여러 그룹 중 가장 엄격한 한도 · 한도 증액 요청 · BigQuery 없는 설치 / One shared weekly reset, cost taken from the amount Google logged, strictest limit across groups, cap increase requests, and an install without BigQuery*
+
+**업그레이드 전에 읽을 것**
+
+- **금액과 요청 수가 달라질 수 있습니다.** 지역 할증이 붙는 위치의 Antigravity 사용은 금액이 늘 수 있고(실측 1.10배), 할인 기간에는 줄 수 있습니다. 실패한 호출은 이제 세지 않습니다. 한도를 새로 넘는 사람이 나올 수 있으므로 `enforcement_mode=manual`로 올리거나, 올린 직후 `POST /v1/caps/policy/preview`로 확인하세요.
+- **`period: wtu_cycle`을 쓰면 첫 실행에서 초기화 시각이 바뀔 수 있습니다.** 보조 윈도를 따라 어긋나 있던 시각이 주 윈도로 돌아옵니다.
+- 새 정책 필드를 쓰지 않으면 한도 판정 방식은 1.9.0과 같습니다.
+- **1.9.0으로 되돌리기 전에** `GET /v1/caps/rollback-check`를 실행하세요. `strictest`와 아직 끝나지 않은 임시 증액을 알려 줍니다.
+
+**고침**
+
+- WTU 풀에 함께 게시되는 아주 작은 보조 윈도가 모든 사람의 한도 초기화 시각을 몇 시간에서 하루 넘게 밀던 문제. 이제 실제 사용량이 쌓인 주 윈도만 따르고, 창이 뒤로 가거나 겹치지 않습니다. 기준 풀도 다음 주기부터만 바뀝니다.
+- Antigravity 비용이 Google이 로그에 기록한 금액과 다르던 문제. 로그 행에 `estimatedPaygCostUsd`가 있으면 그 금액을 씁니다. 계약 단가가 있으면 계약 단가가 우선합니다. 없는 행은 지금처럼 SKU 목록가입니다.
+- 실패한 Antigravity 호출(`status=ERROR`)을 요청 수에 넣던 문제. `failed_requests`로 따로 보여 줍니다.
+- 전체 코드 감사에서 찾은 결함: 설치와 업그레이드, 인증, 집행, 집계, 청구 분배, Webhook, Terraform에 걸친 수정과 회귀 테스트(`tests/unit/test_v191_*.py`).
+
+**추가**
+
+- `group_resolution`: `priority`(기본) 또는 `strictest`. `strictest`는 여러 그룹에 속한 사람에게 항목마다 가장 낮은 한도를 적용합니다.
+- `user_warning_thresholds`: 본인 사용 현황의 경고 단계를 정책 API로 설정합니다.
+- 한도 증액 요청: `/v1/cap-requests`의 신청, 목록, 승인, 거절, 취소. 이번 주기만 적용하면 초기화 후 이전 규칙으로 돌아갑니다. Webhook `cap_request.created`, `cap_request.decided`.
+- BigQuery 없는 설치: `--usage-source logging`(환경변수 `USAGE_SOURCE`, Terraform `usage_source`). Gemini Enterprise 요청 수는 볼 수 없고, 조회 기간은 로그 보존 기간까지이며, 프로젝트 15개까지 권장합니다.
+- 사용량 응답의 `provider_metering`(Google이 기록한 WTU와 USD), `cost_basis=server_reported`, WTU 풀의 `clock_anchor`.
+- 허브 두 개가 같은 프로젝트를 같은 정책 ID로 관리하면 서로의 차단을 지웁니다. 집행 때 이런 외부 변경을 찾아 경고(`deny_policy_changed_outside`), Webhook `enforcement.external_change`, 준비 상태 점검으로 알립니다. 집행 방식은 바뀌지 않습니다. 프로젝트 하나는 허브 하나로 관리하세요.
+- 설치 스크립트: 조직 역할이 이미 있으면 "차단이 꺼져 있음" 안내를 내지 않습니다. 업그레이드로 모델 규칙 차단이 알림으로 바뀔 때는 유지하는 방법을 알려 줍니다.
+- `docs/operations-runbook.md` 12절: 운영 비용이 드는 리소스와 계산식.
+
 ## [1.9.0] - 2026-12-22
 *서비스 계정은 확인한 것만 차단 · 한도별 동작과 서비스별 한도 · 저장 전 미리보기 · 배치 예측 차단 / Service accounts are blocked only when named and confirmed, per-limit actions, a preview before saving, and a batch prediction block*
 

@@ -27,7 +27,7 @@ class _Ctx:
         self.config = {"caps": {"usage_source": "auto", "bq_settle_seconds": settle}}
         self.sources = []
 
-    def audit_source(self, kind, optional=False):
+    def audit_source(self, kind, optional=False, fresh=False):
         return _Src() if kind == usage.VERTEX_INFERENCE_SINK else None
 
     def run(self, tasks):

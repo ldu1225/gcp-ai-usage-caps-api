@@ -82,7 +82,8 @@ _QUOTA_VALUE_RE = re.compile(r"^[A-Z0-9_]{1,64}\Z")
 # Counter schema shared by every bucket (user / model / surface / project / unattributed).
 PUBLIC_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
                    "thoughts_tokens", "total_tokens")
-LONG_COUNTERS = ("long_requests", "long_input_tokens", "long_output_tokens", "long_cached_tokens")
+LONG_COUNTERS = ("long_requests", "long_input_tokens", "long_output_tokens", "long_cached_tokens",
+                 "long_cache_write_tokens")
 COUNTERS = PUBLIC_COUNTERS + LONG_COUNTERS
 TRAFFIC_COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens",
                     "total_tokens")
@@ -93,6 +94,7 @@ ATTRIBUTION_KINDS = ("log_identity", "header_label", "audit_correlated", "unattr
 MODALITIES = ("text", "image", "audio", "video", "document")
 EXTRA_COUNTERS = tuple("%s_%s_tokens" % (m, d) for m in MODALITIES for d in ("input", "output")) + (
     "cache_write_5m_tokens", "cache_write_1h_tokens", "latency_ms_sum", "latency_samples")
+_LATENCY_EXTRA_KEYS = frozenset(("latency_ms_sum", "latency_samples"))
 _DURATION_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)s\s*\Z")
 
 
@@ -183,8 +185,52 @@ def agy_fields(src, alias: str = "t") -> dict:
         "cached": tok("cachedContentTokenCount"),
         "thoughts": tok("thoughtsTokenCount"),
         "tool_prompt": tok("toolUsePromptTokenCount"),
+        "wtu": tok("quotaUnitsConsumedWtu"),
+        "cost_usd": expr(alias, s, *payload_paths(s, "metadata.estimatedPaygCostUsd"), cast="FLOAT64"),
+        "status": expr(alias, s, *payload_paths(s, "metadata.status"), cast="STRING"),
         "ts": "%s.%s" % (alias, quote_ident(src.time_column())),
     }
+
+
+def agy_outcome_sql(f: dict) -> tuple[str, str, str]:
+    """(nano USD, WTU, failed) BigQuery expressions of one Antigravity row, same rules as `parse_agy_entry`."""
+    usd = f.get("cost_usd")
+    nano = ("(CASE WHEN %s > 0 AND NOT IS_INF(%s) THEN CAST(ROUND(%s * 1e9) AS INT64) ELSE 0 END)" % (usd, usd, usd)
+            if usd else "0")
+    wtu = "GREATEST(IFNULL(%s, 0), 0)" % f["wtu"] if f.get("wtu") else "0"
+    if not f.get("status"):
+        return nano, wtu, "FALSE"
+    failed = "(IFNULL(NULLIF(UPPER(TRIM(%s)), ''), 'OK') != 'OK' AND %s = 0 AND %s = 0)" % (f["status"], nano, wtu)
+    return nano, wtu, failed
+
+
+def agy_row_counts(row: dict, *, included: bool) -> dict:
+    """Counters of one aggregated Antigravity BigQuery row (`failed` / `metered` rows are grouped separately)."""
+    if row.get("failed") is True:
+        return failed_counts(to_int(row.get("requests")))
+    p_tok = to_int(row.get("prompt_tokens"))
+    total = to_int(row.get("tokens"))
+    if row.get("output_tokens") is not None:
+        total = max(total, p_tok + to_int(row.get("output_tokens")))
+    counts = token_counts(prompt=p_tok, cand=to_int(row.get("candidate_tokens")), cached=to_int(row.get("cached_tokens")),
+                          total=total, thoughts=to_int(row.get("thoughts_tokens")), requests=to_int(row.get("requests")),
+                          long={k: to_int(row.get(k)) for k in LONG_COUNTERS},
+                          traffic=INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
+    return _with_metering(counts, to_int(row.get("cost_nano")), to_int(row.get("wtu")), included)
+
+
+def failed_counts(requests: int = 1) -> dict:
+    """Failed Antigravity calls: visible as `failed_requests`, never counted as requests, tokens or cost."""
+    counts = token_counts(prompt=0, cand=0, cached=0, total=0, requests=0)
+    counts["extra"] = {pricing_svc.FAILED_REQUESTS: int(requests)} if requests > 0 else {}
+    return counts
+
+
+def _with_metering(counts: dict, cost_nano: int, wtu: int, included: bool) -> dict:
+    extra = pricing_svc.metered_extra(counts, cost_nano, wtu)
+    if extra:
+        _attach_extra(counts, extra, INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
+    return counts
 
 
 def _caps_cfg(ctx) -> dict:
@@ -304,38 +350,68 @@ def is_included_quota_entry(entry: dict, values: tuple | None = None) -> bool:
     return _has_marker(entry.get("labels"), wanted)
 
 
+def subject_sql(col: str, *, include_service_accounts: bool = False) -> str:
+    """BigQuery boolean matching human principals (emails, Google subject URIs, and Workforce Identity Federation
+    principals), and optionally service accounts when `include_service_accounts` is True."""
+    low = "LOWER(%s)" % col
+    wif = "%s LIKE '%s%%/subject/%%'" % (low, identity.WORKFORCE_PREFIX)
+    gsubj = "(STARTS_WITH(%s, '%s') AND %s LIKE '%%@%%' AND NOT ENDS_WITH(%s, '.gserviceaccount.com'))" % (
+        low, identity.GOOGLE_SUBJECT_PREFIX, low, low)
+    if include_service_accounts:
+        sa_uri = "(STARTS_WITH(%s, '%s') AND %s LIKE '%%@%%')" % (
+            low, identity.SA_PRINCIPAL_PREFIX.lower(), low)
+        email = "(%s LIKE '%%@%%' AND NOT STARTS_WITH(%s, 'principal://'))" % (low, low)
+        return "(%s OR %s OR %s OR %s)" % (email, sa_uri, gsubj, wif)
+    return "(%s OR %s OR %s)" % (human_sql(low), gsubj, wif)
+
+
 def included_quota_sql(schema, alias: str = "t", values: tuple | None = None) -> str:
-    """BigQuery boolean: the Antigravity sink row's quotaType (or a label) is an included-quota value."""
+    """BigQuery boolean: the Antigravity sink row's quotaType (or a label) is an included-quota value.
+
+    Matches `is_included_quota_entry`: when `quotaType`/`quota_type` is present (non-NULL), its value decides without
+    falling back to labels; label fallback matches JSON string values only (never keys like `"regular_quota"`)."""
     vals = [v for v in (values if values is not None else DEFAULT_AGY_INCLUDED_QUOTA_VALUES) if _QUOTA_VALUE_RE.match(v)]
     if not vals or schema is None:
         return "FALSE"
     quoted = ", ".join("'%s'" % v for v in vals)
-    parts = []
     cands = []
     for name in AGY_QUOTA_FIELDS:
         cands.extend(payload_paths(schema, "metadata.%s" % name))
         cands.extend(payload_paths(schema, name))
-    col = expr(alias, schema, *cands, cast="STRING")
-    if col:
-        parts.append("IFNULL(UPPER(TRIM(%s)) IN (%s), FALSE)" % (col, quoted))
+    cols = []
+    for cand in cands:
+        c = expr(alias, schema, cand, cast="STRING")
+        if c and c not in cols:
+            cols.append(c)
+    col = ("COALESCE(%s)" % ", ".join(cols)) if len(cols) > 1 else (cols[0] if cols else None)
+    label_check = None
     if "labels" in (schema.tree or {}):
-        parts.append("IFNULL(REGEXP_CONTAINS(UPPER(TO_JSON_STRING(%s.%s)), r'\"(%s)\"'), FALSE)"
-                     % (alias, quote_ident(schema.tree["labels"].name), "|".join(vals)))
-    return "(%s)" % " OR ".join(parts) if parts else "FALSE"
+        label_check = (
+            "IFNULL(REGEXP_CONTAINS(UPPER(TO_JSON_STRING(%s.%s)), r':\\s*\"\\s*(%s)\\s*\"\\s*[,}]'), FALSE)"
+            % (alias, quote_ident(schema.tree["labels"].name), "|".join(vals))
+        )
+    if col and label_check:
+        return "(CASE WHEN %s IS NOT NULL THEN UPPER(TRIM(%s)) IN (%s) ELSE %s END)" % (
+            col, col, quoted, label_check)
+    if col:
+        return "IFNULL(UPPER(TRIM(%s)) IN (%s), FALSE)" % (col, quoted)
+    return label_check or "FALSE"
 
 
 def merge_surface(current: str | None, new: str | None) -> str | None:
     """Surface label of a per-model bucket fed by several surfaces, independent of arrival order.
 
     Gemini Enterprise rows carry no tokens (per-seat licence), so they never relabel a token-bearing surface;
-    otherwise the first surface is kept (unchanged behaviour for Antigravity + Gemini Platform on one model)."""
+    among token-bearing surfaces (e.g. Antigravity + Gemini Platform), pick lexicographically smallest."""
     if not current:
         return new
     if not new or new == current:
         return current
     if current == "gemini_enterprise":
         return new
-    return current
+    if new == "gemini_enterprise":
+        return current
+    return min(current, new)
 
 
 def _new_counters() -> dict:
@@ -350,6 +426,15 @@ def _add(dst: dict, src: dict):
         cur = dst.setdefault("by_traffic", {}).setdefault(t, {k: 0 for k in TRAFFIC_COUNTERS})
         for k in TRAFFIC_COUNTERS:
             cur[k] += int(tr.get(k) or 0)
+        for k in LONG_COUNTERS:
+            v = int(tr.get(k) or 0)
+            if v:
+                cur[k] = int(cur.get(k) or 0) + v
+        for k, v in (tr.get("extra") or {}).items():
+            iv = int(v or 0)
+            if iv:
+                tex = cur.setdefault("extra", {})
+                tex[k] = int(tex.get(k) or 0) + iv
     for k, v in (src.get("extra") or {}).items():
         if v:
             ex = dst.setdefault("extra", {})
@@ -372,8 +457,18 @@ def split_int(total: int, weights: list[float]) -> list[int]:
     return parts
 
 
+def _attach_extra(counts: dict, extra: dict | None, traffic: str | None = None) -> None:
+    clean = {k: int(v) for k, v in (extra or {}).items() if int(v or 0)}
+    counts["extra"] = clean
+    if traffic:
+        tr_ex = {k: v for k, v in clean.items() if k not in _LATENCY_EXTRA_KEYS}
+        if tr_ex:
+            counts.setdefault("by_traffic", {}).setdefault(traffic, {k: 0 for k in TRAFFIC_COUNTERS})["extra"] = tr_ex
+
+
 def token_counts(*, prompt: int, cand: int, cached: int, total: int, thoughts: int = 0, cache_write: int = 0,
-                 requests: int = 1, long: dict | None = None, traffic: str | None = None) -> dict:
+                 requests: int = 1, long: dict | None = None, traffic: str | None = None,
+                 extra: dict | None = None) -> dict:
     """Builds a normalized counter dict. Input = all prompt tokens (cached + cache-write included);
     output = candidates + thinking tokens (thinking is billed at the output rate)."""
     inp = max(0, int(prompt or 0))
@@ -384,10 +479,22 @@ def token_counts(*, prompt: int, cand: int, cached: int, total: int, thoughts: i
     tot = max(int(total or 0), inp + out)
     rec = {"requests": max(0, int(requests or 0)), "input_tokens": inp, "output_tokens": out, "cached_tokens": c_tok,
            "cache_write_tokens": cw, "thoughts_tokens": min(th, out), "total_tokens": tot}
-    for k in LONG_COUNTERS:
-        rec[k] = max(0, int((long or {}).get(k) or 0))
+    ld = long or {}
+    rec["long_requests"] = min(max(0, int(ld.get("long_requests") or 0)), rec["requests"])
+    rec["long_input_tokens"] = min(max(0, int(ld.get("long_input_tokens") or 0)), inp)
+    rec["long_output_tokens"] = min(max(0, int(ld.get("long_output_tokens") or 0)), out)
+    rec["long_cached_tokens"] = min(max(0, int(ld.get("long_cached_tokens") or 0)), c_tok, rec["long_input_tokens"])
+    rec["long_cache_write_tokens"] = min(
+        max(0, int(ld.get("long_cache_write_tokens") or 0)), cw,
+        max(0, rec["long_input_tokens"] - rec["long_cached_tokens"]))
     if traffic:
-        rec["by_traffic"] = {traffic: {k: rec[k] for k in TRAFFIC_COUNTERS}}
+        tb = {k: rec[k] for k in TRAFFIC_COUNTERS}
+        for k in LONG_COUNTERS:
+            if rec[k]:
+                tb[k] = rec[k]
+        rec["by_traffic"] = {traffic: tb}
+    if extra is not None:
+        _attach_extra(rec, extra, traffic)
     return rec
 
 
@@ -672,6 +779,15 @@ def _skip_logging_fanout(ctx) -> bool:
     return False
 
 
+def warn_logging_scale(ctx) -> None:
+    """`usage_source=logging` reads every project one by one (60 reads per minute quota): say so above 15 projects."""
+    count = len(getattr(ctx, "projects", None) or ())
+    if count > MAX_LOGGING_TAIL_PROJECTS:
+        ctx.warn("api:logging.entries", "logging_mode_scale_limit",
+                 "usage_source=logging reads %d projects one by one and can exceed the Cloud Logging read quota "
+                 "(recommended up to %d). Use the BigQuery log sink for this scope." % (count, MAX_LOGGING_TAIL_PROJECTS))
+
+
 def bq_settle_cutoff(ctx, start: dt.datetime, end: dt.datetime, now: dt.datetime | None = None) -> dt.datetime:
     """Settled horizon for fresh reads: BigQuery is used for log timestamps < cutoff, Cloud Logging for >= cutoff.
 
@@ -709,30 +825,36 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null
     prompt_sql = "IFNULL(%s, 0) + IFNULL(%s, 0)" % (f["prompt"] or "0", f["tool_prompt"] or "0")
     included_sql = included_quota_sql(src.schema, "t", agy_included_quota_values(ctx))
+    nano_sql, wtu_sql, failed_sql = agy_outcome_sql(f)
     base = (
         "WITH %s,\nu AS (SELECT %s AS ts, %s AS email, %s AS principal, %s AS model, "
         "IFNULL(%s, 0) AS total, %s AS prompt, IFNULL(%s, 0) AS cand, IFNULL(%s, 0) AS cached, "
-        "IFNULL(%s, 0) AS thoughts, %s AS project, %s AS included FROM s t WHERE %s)"
+        "IFNULL(%s, 0) AS thoughts, %s AS project, %s AS included, %s AS cost_nano, %s AS wtu, %s AS failed "
+        "FROM s t WHERE %s)"
         % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["user"], f["principal"] or null,
            f["model"] or null, f["total"] or "0", prompt_sql, f["candidates"] or "0",
-           f["cached"] or "0", f["thoughts"] or "0", proj_sql, included_sql, where)
+           f["cached"] or "0", f["thoughts"] or "0", proj_sql, included_sql, nano_sql, wtu_sql, failed_sql, where)
     )
+    row_out = "GREATEST(COALESCE(total, 0) - prompt, cand + thoughts, 0)"
     main_sql = (
-        base + "\nSELECT email, model, project, included, COUNT(*) AS requests, SUM(total) AS tokens, "
+        base + "\nSELECT email, model, project, included, failed, cost_nano > 0 AS metered, COUNT(*) AS requests, "
+        "SUM(cost_nano) AS cost_nano, SUM(wtu) AS wtu, "
+        "SUM(prompt + %s) AS tokens, "
         "SUM(prompt) AS prompt_tokens, SUM(cand) AS candidate_tokens, SUM(cached) AS cached_tokens, "
-        "SUM(thoughts) AS thoughts_tokens, COUNTIF(prompt > @long_ctx AND NOT included) AS long_requests, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, prompt, 0)) AS long_input_tokens, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, GREATEST(total - prompt, cand + thoughts, 0), 0)) "
-        "AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx AND NOT included, cached, 0)) AS long_cached_tokens, "
+        "SUM(thoughts) AS thoughts_tokens, SUM(%s) AS output_tokens, "
+        "COUNTIF(prompt > @long_ctx) AS long_requests, "
+        "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
+        "SUM(IF(prompt > @long_ctx, %s, 0)) AS long_output_tokens, "
+        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, "
         "ANY_VALUE(principal) AS principal, MIN(ts) AS first_ts, MAX(ts) AS last_ts\n"
-        "FROM u GROUP BY email, model, project, included"
+        "FROM u GROUP BY email, model, project, included, failed, metered" % (row_out, row_out, row_out)
     )
     tasks = {"main": lambda: ctx.query(main_sql, params, "usage")}
     if rng is not None:
         from .base import bucket_sql
         b_params = dict(params, tz=rng.tz_name, start_date=rng.start, bucket_days=rng.bucket_days)
-        b_sql = base + "\nSELECT %s AS bucket, email, COUNT(*) AS requests, SUM(total) AS tokens FROM u GROUP BY bucket, email" % bucket_sql("ts")
+        b_sql = (base + "\nSELECT %s AS bucket, email, COUNT(*) AS requests, "
+                 "SUM(prompt + %s) AS tokens FROM u WHERE NOT failed GROUP BY bucket, email" % (bucket_sql("ts"), row_out))
         tasks["bucket"] = lambda: ctx.query(b_sql, b_params, "usage")
     res = ctx.run(tasks)
     if not res["main"][0]:
@@ -742,7 +864,7 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
         if not row.get("email"):
             continue
         req = to_int(row.get("requests"))
-        usage.records += req
+        usage.records += 0 if row.get("failed") is True else req
         rp, rl = row.get("project"), row.get("last_ts")
         if isinstance(rp, str) and isinstance(rl, dt.datetime):
             if rp not in usage.project_last or rl > usage.project_last[rp]:
@@ -751,16 +873,10 @@ def _bq_antigravity_one(ctx, src, start: dt.datetime, end: dt.datetime, *, email
         if person is None:
             continue
         pub, model = clean_model(row.get("model"))
-        usage.add_record(
-            person, surface="antigravity", project=rp if isinstance(rp, str) else src.project,
-            model=model or "unspecified", publisher=pub, requests=req,
-            total=to_int(row.get("tokens")), prompt=to_int(row.get("prompt_tokens")),
-            cand=to_int(row.get("candidate_tokens")), cached=to_int(row.get("cached_tokens")),
-            thoughts=to_int(row.get("thoughts_tokens")),
-            long={k: to_int(row.get(k)) for k in LONG_COUNTERS},
-            ts=rl, raw_principal=row.get("principal"),
-            traffic=INCLUDED_QUOTA_TRAFFIC if row.get("included") is True else OVERAGE_TRAFFIC,
-        )
+        usage.add_counts(
+            person, agy_row_counts(row, included=row.get("included") is True), surface="antigravity",
+            project=rp if isinstance(rp, str) else src.project, model=model or "unspecified", publisher=pub,
+            ts=rl, raw_principal=row.get("principal"))
         if model and isinstance(row.get("first_ts"), dt.datetime):
             usage._see_model(model, pub, "antigravity", rp, person, 0, 0, row["first_ts"])  # pylint: disable=protected-access
     if rng is not None and res.get("bucket", (False, None))[0]:
@@ -876,14 +992,21 @@ def parse_agy_entry(entry: dict, long_ctx: int, included_values: tuple | None = 
     total = to_int(meta.get("totalTokenCount"))
     cached = to_int(meta.get("cachedContentTokenCount"))
     included = is_included_quota_entry(entry, included_values)
-    is_long = prompt > long_ctx and not included
+    cost_nano = pricing_svc.reported_cost_nano(meta.get("estimatedPaygCostUsd"))
+    wtu = max(0, to_int(meta.get("quotaUnitsConsumedWtu")))
+    # A failed call (status ERROR: no quota bucket, no tokens) is not usage and Google does not charge it. A row that
+    # still reports consumed quota or cost was metered and stays counted whatever its status says.
+    status = str(meta.get("status") or "").strip().upper()
+    failed = status not in ("", "OK") and not cost_nano and not wtu
+    is_long = prompt > long_ctx
     pub, model = clean_model(labels.get("model_id") or labels.get("model"))
     counts = token_counts(prompt=prompt, cand=cand, cached=cached, total=total, thoughts=thoughts, long={
         "long_requests": 1 if is_long else 0, "long_input_tokens": prompt if is_long else 0,
         "long_output_tokens": max(total - prompt, cand + thoughts, 0) if is_long else 0,
         "long_cached_tokens": cached if is_long else 0},
         traffic=INCLUDED_QUOTA_TRAFFIC if included else OVERAGE_TRAFFIC)
-    return {"raw_principal": raw_principal, "person": identity.person_key(raw_principal), "publisher": pub,
+    counts = failed_counts() if failed else _with_metering(counts, cost_nano, wtu, included)
+    return {"failed": failed, "raw_principal": raw_principal, "person": identity.person_key(raw_principal), "publisher": pub,
             "model": model or "unspecified", "counts": counts, "included_quota": included,
             "ts": timeutil.parse_rfc3339(entry.get("timestamp")),
             "project": entry_project(entry.get("logName"))}
@@ -893,6 +1016,7 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
                          rng=None, ranges: dict | None = None) -> UsageResult:
     log_id = _agy_log_id(ctx)
     projects = list(ctx.projects)
+    is_tail = ranges is not None
     if ranges is not None:
         projects = [p for p in projects if p in ranges]
     else:
@@ -904,26 +1028,33 @@ def _logging_antigravity(ctx, start: dt.datetime, end: dt.datetime, *, email: st
     tasks = {p: (lambda pr=p: _logging_project(ctx, pr, log_id, ranges[pr][0], ranges[pr][1], email=email))
              for p in projects}
     res = ctx.run(tasks)
+    hub_err = None
+    any_ok = False
     for p in projects:
         ok, val = res.get(p, (False, None))
         if not ok:
-            if p == ctx.project:
-                raise val
             ctx.warn_error("api:logging.entries:%s" % p, val, "Antigravity Cloud Logging usage")
+            usage.degraded.add("api:logging.entries:%s" % p)
+            if p == ctx.project:
+                hub_err = val
             continue
+        any_ok = True
         entries, truncated = val
         usage.truncated = usage.truncated or truncated
         for entry in entries:
             item = parse_agy_entry(entry, long_ctx, included_values)
             if item is None:
                 continue
-            usage.records += 1
+            usage.records += 0 if item["failed"] else 1
             if item["person"] is None:
                 continue
             usage.add_counts(item["person"], item["counts"], surface="antigravity", project=item["project"] or p,
                              model=item["model"], publisher=item["publisher"], ts=item["ts"],
                              raw_principal=item["raw_principal"])
-            _add_daily_ts(usage, item["person"], item["ts"], rng, tz, 1, item["counts"]["total_tokens"])
+            if not item["failed"]:
+                _add_daily_ts(usage, item["person"], item["ts"], rng, tz, 1, item["counts"]["total_tokens"])
+    if hub_err is not None and (not is_tail or not any_ok):
+        raise hub_err
     usage.token_sources["antigravity"] = "logs"
     usage.ok = True
     return usage
@@ -934,7 +1065,7 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
     """Reads Antigravity usage from BigQuery sink (with fresh Cloud Logging tail) or Cloud Logging."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     skip_log = _skip_logging_fanout(ctx)
-    src = ctx.audit_source(AGY_SINK, optional=True) if mode in ("auto", "bigquery") else None
+    src = ctx.audit_source(AGY_SINK, optional=True, fresh=fresh) if mode in ("auto", "bigquery") else None
     if src is not None:
         try:
             # fresh: BigQuery up to the settled horizon only; Cloud Logging covers [cutoff, end) exactly once
@@ -957,14 +1088,17 @@ def antigravity_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str |
                         extra = _logging_antigravity(ctx, start, end, email=email, rng=rng, ranges=tail_ranges)
                         usage.merge(extra)
                         ctx.add_source("api:logging.entries")
-                    except GcpError:
-                        pass
+                    except GcpError as err:
+                        ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage")
+                        usage.degraded.add("api:logging.entries")
             return usage
         except GcpError as err:
             if mode == "bigquery" or skip_log:
                 ctx.warn_error(src.label, err, "Antigravity BigQuery usage")
                 return UsageResult("unavailable")
     if mode == "logging" or (mode == "auto" and not skip_log):
+        if mode == "logging":
+            warn_logging_scale(ctx)
         try:
             usage = _logging_antigravity(ctx, start, end, email=email, rng=rng)
             ctx.add_source("api:logging.entries")
@@ -1059,32 +1193,44 @@ def parse_vertex_entry(entry: dict, *, header_label: str, long_ctx: int, agy_ids
         total = prompt + cand
     else:
         return None
+    is_long = prompt > long_ctx
     extra: dict = {}
     if gmeta:
         extra.update(modality_tokens(gmeta.get("promptTokensDetails"), "input"))
         extra.update(modality_tokens(gmeta.get("candidatesTokensDetails"), "output"))
+        for mk, mv in modality_tokens(gmeta.get("cacheTokensDetails"), "input").items():
+            if mv:
+                extra["cached_" + mk] = extra.get("cached_" + mk, 0) + mv
     elif cmeta:
         cc = cmeta.get("cache_creation") if isinstance(cmeta.get("cache_creation"), dict) else {}
-        extra["cache_write_5m_tokens"] = to_int(cc.get("ephemeral_5m_input_tokens"))
-        extra["cache_write_1h_tokens"] = to_int(cc.get("ephemeral_1h_input_tokens"))
+        cw5m = to_int(cc.get("ephemeral_5m_input_tokens"))
+        cw1h = to_int(cc.get("ephemeral_1h_input_tokens"))
+        extra["cache_write_5m_tokens"] = cw5m
+        extra["cache_write_1h_tokens"] = cw1h
+        if is_long:
+            if cw5m > 0:
+                extra["long_cache_write_5m_tokens"] = cw5m
+            if cw1h > 0:
+                extra["long_cache_write_1h_tokens"] = cw1h
     lat = duration_ms(payload.get("requestDuration"))
     if lat:
         extra.update(latency_ms_sum=lat, latency_samples=1)
-    is_long = prompt > long_ctx
     traffic = normalize_traffic(payload.get("trafficType"))
     counts = token_counts(prompt=prompt, cand=cand, cached=cached, total=total, thoughts=thoughts,
-                          cache_write=cache_write, traffic=traffic, long={
+                          cache_write=cache_write, traffic=traffic, extra=extra, long={
                               "long_requests": 1 if is_long else 0, "long_input_tokens": prompt if is_long else 0,
                               "long_output_tokens": max(total - prompt, cand + thoughts, 0) if is_long else 0,
-                              "long_cached_tokens": cached if is_long else 0})
+                              "long_cached_tokens": cached if is_long else 0,
+                              "long_cache_write_tokens": cache_write if is_long else 0})
     headers = payload.get("httpHeaders") if isinstance(payload.get("httpHeaders"), dict) else {}
     user_vals = _header_values(headers, HEADER_LABEL_PREFIX + header_label)
     principal = payload.get("principal")
     if isinstance(principal, dict):
         principal = (principal.get("id") or principal.get("email") or principal.get("principalEmail")
                      or principal.get("serviceAccount"))
-    ts = timeutil.parse_rfc3339(payload.get("requestStartTime")) or timeutil.parse_rfc3339(entry.get("timestamp"))
-    counts["extra"] = {k: v for k, v in extra.items() if v}
+    entry_ts = timeutil.parse_rfc3339(entry.get("timestamp"))
+    ts = timeutil.parse_rfc3339(payload.get("requestStartTime")) or entry_ts
+    log_ts = entry_ts or ts
     labels = entry.get("labels") if isinstance(entry.get("labels"), dict) else {}
     return {"project": project, "publisher": pub, "model": model, "counts": counts, "traffic": traffic,
             "user_label": user_vals[0] if user_vals else None,
@@ -1092,7 +1238,7 @@ def parse_vertex_entry(entry: dict, *, header_label: str, long_ctx: int, agy_ids
             "location": str(res_labels.get("location") or "").strip().lower() or None,
             "app": str(labels.get("app") or "").strip()[:120] or None,
             "agy_origin": is_agy_origin(labels, agy_ids),
-            "ts": ts, "key": str(entry.get("insertId") or "")}
+            "ts": ts, "log_ts": log_ts, "key": str(entry.get("insertId") or "")}
 
 
 def _minute(ts) -> dt.datetime | None:
@@ -1120,6 +1266,9 @@ def _vertex_fields(src) -> dict:
         "traffic": p("trafficType", cast="STRING"),
         "severity": expr("t", s, "severity", cast="STRING"),
         "error": p("error.code", cast="STRING"),
+        "error_msg": p("error.message", cast="STRING"),
+        "error_status": p("error.status", cast="STRING"),
+        "client_label": expr("t", s, "labels.client", cast="STRING"),
         "g_prompt": p("generateContentDetails.usageMetadata.promptTokenCount"),
         "g_tool": p("generateContentDetails.usageMetadata.toolUsePromptTokenCount"),
         "g_cand": p("generateContentDetails.usageMetadata.candidatesTokenCount"),
@@ -1140,6 +1289,7 @@ def _vertex_fields(src) -> dict:
         "c_cw1h": p("rawPredictDetails.usageMetadata.cache_creation.ephemeral_1h_input_tokens"),
         "mod_in": _repeated_path(s, "generateContentDetails.usageMetadata.promptTokensDetails"),
         "mod_out": _repeated_path(s, "generateContentDetails.usageMetadata.candidatesTokensDetails"),
+        "mod_cached": _repeated_path(s, "generateContentDetails.usageMetadata.cacheTokensDetails"),
         "header_tpl": hdr,
         "ts": "t.%s" % quote_ident(src.time_column()),
         "log": expr("t", s, "logName", cast="STRING"),
@@ -1209,10 +1359,12 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
     agy_ids = agy_origin_ids(ctx)
     origin_sql = agy_origin_sql(src.schema, "t", agy_ids)
     # Cloud Logging BigQuery sinks infer schema incrementally from the first observed row (e.g. a 404 error or
-    # Gemini-only call before Claude/header rows arrive). Refresh live when token, header or origin-label columns are
-    # missing (the Antigravity origin labels only appear once such a request has been logged).
-    if (not f["g_prompt"] and not f["g_total"]) or (not f["c_in"] and not f["c_out"]) or not user_sql \
-            or not origin_sql:
+    # Gemini-only call before Claude/header/error/modality rows arrive). Refresh live when evolving columns are
+    # missing so schema drift never silently drops errors, cache/modality/traffic fields, or origin labels.
+    _refresh_cols = ("g_prompt", "g_cand", "g_total", "g_thoughts", "g_cached", "g_tool",
+                     "c_in", "c_out", "c_cr", "c_cw", "c_cw5m", "c_cw1h",
+                     "mod_in", "mod_out", "traffic", "error", "error_msg", "error_status", "client_label")
+    if not all(f.get(k) for k in _refresh_cols) or not user_sql or not origin_sql:
         if _refresh_vertex_schema(ctx, src):
             f = _vertex_fields(src)
             if not f["model"]:
@@ -1231,13 +1383,26 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
     total = "GREATEST(%s, %s + %s + %s)" % (z(f["g_total"]), prompt, cand, thoughts)
     ok = []
     if f["severity"]:
-        ok.append("IFNULL(%s, '') != 'ERROR'" % f["severity"])
-    if f["error"]:
-        ok.append("%s IS NULL" % f["error"])
+        ok.append("UPPER(IFNULL(%s, '')) != 'ERROR'" % f["severity"])
+    for err_col in (f["error"], f["error_msg"], f["error_status"]):
+        if err_col:
+            ok.append("NULLIF(TRIM(%s), '') IS NULL" % err_col)
+    meta_cols = [c for c in (f["g_prompt"], f["g_cand"], f["g_total"], f["g_tool"], f["g_cached"], f["g_thoughts"],
+                             f["c_in"], f["c_out"], f["c_cr"], f["c_cw"]) if c]
+    if meta_cols:
+        ok.append("(%s)" % " OR ".join("%s IS NOT NULL" % c for c in meta_cols))
+    else:
+        ok.append("FALSE")
     where = " AND ".join(ok) if ok else "TRUE"
     start_ts = "IFNULL(%s, %s)" % (f["start"], f["ts"]) if f["start"] else f["ts"]
     extra_cols = [("%s_%s_tokens" % (m, d), _modality_sum_sql(f["mod_in" if d == "input" else "mod_out"], m))
                   for m in MODALITIES for d in ("input", "output")]
+    cached_mod_keys: list[str] = []
+    if f.get("mod_cached"):
+        for m in MODALITIES:
+            ck = "cached_%s_input_tokens" % m
+            cached_mod_keys.append(ck)
+            extra_cols.append((ck, _modality_sum_sql(f["mod_cached"], m)))
     extra_cols += [("cache_write_5m_tokens", z(f["c_cw5m"])), ("cache_write_1h_tokens", z(f["c_cw1h"]))]
     lat_sql = ("IFNULL(SAFE_CAST(REGEXP_EXTRACT(%s, r'^([0-9.]+)s$') AS FLOAT64) * 1000, 0)" % f["duration"]
                if f["duration"] else "0")
@@ -1249,16 +1414,21 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
         "%s AS thoughts, %s AS cached, %s AS cwrite, %s AS total, LOWER(%s) AS location, %s AS app, "
         "%s AS agy_origin, %s "
         "FROM s t WHERE %s AND %s IS NOT NULL)\n"
-        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, project, log_project, publisher, model, user_label, principal, "
+        "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, TIMESTAMP_TRUNC(raw_ts, HOUR) AS log_hour, "
+        "project, log_project, publisher, model, user_label, principal, "
         "traffic, location, app, agy_origin, COUNT(*) AS requests, SUM(prompt) AS prompt_tokens, "
         "SUM(cand) AS candidate_tokens, "
         "SUM(thoughts) AS thoughts_tokens, SUM(cached) AS cached_tokens, SUM(cwrite) AS cache_write_tokens, "
         "SUM(total) AS tokens, COUNTIF(prompt > @long_ctx) AS long_requests, "
         "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
         "SUM(IF(prompt > @long_ctx, GREATEST(total - prompt, cand + thoughts, 0), 0)) AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, %s, MAX(ts) AS last_ts, MAX(raw_ts) AS max_log_ts\n"
-        "FROM v GROUP BY minute, project, log_project, publisher, model, user_label, principal, traffic, location, app, "
-        "agy_origin"
+        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, "
+        "SUM(IF(prompt > @long_ctx, cwrite, 0)) AS long_cache_write_tokens, "
+        "SUM(IF(prompt > @long_ctx, x_cache_write_5m_tokens, 0)) AS long_cache_write_5m_tokens, "
+        "SUM(IF(prompt > @long_ctx, x_cache_write_1h_tokens, 0)) AS long_cache_write_1h_tokens, "
+        "%s, MAX(ts) AS last_ts, MAX(raw_ts) AS max_log_ts\n"
+        "FROM v GROUP BY minute, log_hour, project, log_project, publisher, model, user_label, principal, traffic, "
+        "location, app, agy_origin"
         % (src.cte("s", start="w_start", end="w_end"), start_ts, f["ts"], proj, log_proj, f["publisher"] or null, f["model"],
            user_sql or null, f["principal"] or null, f["traffic"] or "CAST(NULL AS STRING)", prompt, cand, thoughts,
            cached, cwrite, total, f["location"] or null, f["app"] or null, origin_sql or "FALSE",
@@ -1267,21 +1437,23 @@ def _bq_vertex_inference_one(ctx, src, start: dt.datetime, end: dt.datetime) -> 
     )
     rows = ctx.query(sql, dict(_window_params(start, end), long_ctx=_long_threshold(ctx)), "usage")
     out = []
+    extra_keys = EXTRA_COUNTERS + tuple(cached_mod_keys) + ("long_cache_write_5m_tokens", "long_cache_write_1h_tokens")
     for r in rows:
         pub, model = clean_model(r.get("model"), r.get("publisher"))
         if not model:
             continue
         traffic = normalize_traffic(r.get("traffic"))
+        extra = {k: to_int(r.get(k)) for k in extra_keys if to_int(r.get(k))}
         counts = token_counts(prompt=to_int(r.get("prompt_tokens")), cand=to_int(r.get("candidate_tokens")),
                               cached=to_int(r.get("cached_tokens")), total=to_int(r.get("tokens")),
                               thoughts=to_int(r.get("thoughts_tokens")), cache_write=to_int(r.get("cache_write_tokens")),
-                              requests=to_int(r.get("requests")), traffic=traffic,
+                              requests=to_int(r.get("requests")), traffic=traffic, extra=extra,
                               long={k: to_int(r.get(k)) for k in LONG_COUNTERS})
         minute = r.get("minute")
         proj_id = _norm_project(r.get("project"), _norm_project(r.get("log_project"), src.project))
         log_ts = r.get("max_log_ts") if isinstance(r.get("max_log_ts"), dt.datetime) else (
-            r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute)
-        counts["extra"] = {k: to_int(r.get(k)) for k in EXTRA_COUNTERS if to_int(r.get(k))}
+            r.get("log_hour") if isinstance(r.get("log_hour"), dt.datetime) else (
+                r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute))
         out.append({"project": proj_id, "publisher": pub, "model": model, "counts": counts,
                     "traffic": traffic, "user_label": r.get("user_label"), "principal": r.get("principal"),
                     "location": (str(r.get("location") or "").strip().lower() or None),
@@ -1324,38 +1496,63 @@ def _bq_vertex_audit_one(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> lis
         return None
     subject = expr("t", s, "protopayload_auditlog.authenticationInfo.principalSubject", cast="STRING")
     if subject:
-        # An agent identity has no email in this log, only a subject.
-        principal = "COALESCE(NULLIF(%s, ''), IF(STARTS_WITH(LOWER(%s), '%s'), %s, NULL))" % (
-            principal, subject, AGENT_SUBJECT_PREFIX, subject)
+        # Agent identities and Workforce Identity Federation principals may appear only in principalSubject.
+        s_low = "LOWER(%s)" % subject
+        subj_ok = "(STARTS_WITH(%s, '%s') OR STARTS_WITH(%s, '%s') OR STARTS_WITH(%s, '%s'))" % (
+            s_low, AGENT_SUBJECT_PREFIX, s_low, identity.WORKFORCE_PREFIX, s_low, identity.GOOGLE_SUBJECT_PREFIX)
+        principal = "COALESCE(NULLIF(%s, ''), IF(%s, %s, NULL))" % (principal, subj_ok, subject)
     op_id = expr("t", s, "operation.id", cast="STRING")
     op_first = expr("t", s, "operation.first", cast="BOOL")
     code = expr("t", s, "protopayload_auditlog.status.code", cast="INT64")
-    # A streaming call writes two entries with one operation id (`first`, `last`): count the first only.
-    once = "NOT (%s IS NOT NULL AND NOT IFNULL(%s, FALSE))" % (op_id, op_first) if (op_id and op_first) else "TRUE"
     model_sql = "REGEXP_EXTRACT(%s, r'models/([^/:@]+)')" % resource if resource else "CAST(NULL AS STRING)"
     pub_sql = "REGEXP_EXTRACT(%s, r'publishers/([^/]+)/')" % resource if resource else "CAST(NULL AS STRING)"
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else "CAST(NULL AS STRING)"
+    row_failed = "IFNULL(%s, 0) != 0" % (code or "CAST(NULL AS INT64)")
+    base_filter = "%s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s')" % (
+        service, method, MODEL_CALL_METHODS)
+    if op_id:
+        # Streaming calls emit multiple entries per operation.id (first/last). Deduplicate by (operation.id, project)
+        # even when operation.first is absent from the inferred schema, and propagate failure from any chunk.
+        op_key = "NULLIF(%s, '')" % op_id
+        order_by = ("IF(IFNULL(%s, FALSE), 0, 1), %s ASC" % (op_first, ts)) if op_first else ("%s ASC" % ts)
+        part_by = "%s, IFNULL(%s, '')" % (op_key, proj_sql)
+        v_cte = (
+            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
+            "REGEXP_EXTRACT(%s, r'%s') AS method_kind, "
+            "IF(%s IS NOT NULL, LOGICAL_OR(%s) OVER (PARTITION BY %s), %s) AS failed "
+            "FROM da_src t WHERE %s "
+            "QUALIFY %s IS NULL OR ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) = 1)"
+            % (ts, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE,
+               op_key, row_failed, part_by, row_failed, base_filter, op_key, part_by, order_by)
+        )
+    else:
+        v_cte = (
+            "v AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
+            "REGEXP_EXTRACT(%s, r'%s') AS method_kind, %s AS failed "
+            "FROM da_src t WHERE %s)"
+            % (ts, principal, model_sql, pub_sql, proj_sql, method, _UNMETERED_RE, row_failed, base_filter)
+        )
     sql = (
-        "WITH %s,\nv AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS publisher, %s AS project, "
-        "REGEXP_EXTRACT(%s, r'%s') AS method_kind, IFNULL(%s, 0) != 0 AS failed "
-        "FROM da_src t WHERE %s = 'aiplatform.googleapis.com' AND REGEXP_CONTAINS(%s, r'%s') AND %s)\n"
+        "WITH %s,\n%s\n"
         "SELECT TIMESTAMP_TRUNC(ts, MINUTE) AS minute, email, model, publisher, project, method_kind, failed, "
         "COUNT(*) AS requests, MAX(ts) AS last_ts FROM v WHERE email IS NOT NULL AND %s "
         "GROUP BY minute, email, model, publisher, project, method_kind, failed"
-        % (dsrc.cte("da_src", start="w_start", end="w_end"), ts, principal, model_sql, pub_sql, proj_sql,
-           method, _UNMETERED_RE, code or "CAST(NULL AS INT64)", service, method, MODEL_CALL_METHODS, once,
-           "(%s OR STARTS_WITH(email, '%s'))" % (
-               "email LIKE '%@%'" if identity.service_account_subjects() else human_sql("email"), AGENT_SUBJECT_PREFIX))
+        % (dsrc.cte("da_src", start="w_start", end="w_end"), v_cte,
+           "(%s OR STARTS_WITH(LOWER(email), '%s'))" % (
+               subject_sql("email", include_service_accounts=identity.service_account_subjects()),
+               AGENT_SUBJECT_PREFIX))
     )
     rows = ctx.query(sql, _window_params(start, end), "usage")
     out = []
     for r in rows:
         pub, model = clean_model(r.get("model"), r.get("publisher"))
         minute = r.get("minute") if isinstance(r.get("minute"), dt.datetime) else r.get("last_ts")
+        failed = bool(r.get("failed"))
         out.append({"email": r.get("email"), "project": r.get("project") or dsrc.project, "model": model,
                     "publisher": pub, "requests": to_int(r.get("requests")), "minute": _minute(minute),
                     "ts": r.get("last_ts") if isinstance(r.get("last_ts"), dt.datetime) else minute,
-                    "unmetered": None if r.get("failed") else UNMETERED_METHODS.get(str(r.get("method_kind") or ""))})
+                    "failed": failed,
+                    "unmetered": None if failed else UNMETERED_METHODS.get(str(r.get("method_kind") or ""))})
     return out
 
 
@@ -1381,7 +1578,7 @@ def _bq_vertex_audit(ctx, dsrc, start: dt.datetime, end: dt.datetime) -> list[di
     return out
 
 
-def parse_audit_entry(entry: dict) -> dict | None:
+def parse_audit_entry(entry: dict, *, include_continuation: bool = False) -> dict | None:
     proto = entry.get("protoPayload") if isinstance(entry.get("protoPayload"), dict) else {}
     if proto.get("serviceName") != "aiplatform.googleapis.com":
         return None
@@ -1389,18 +1586,64 @@ def parse_audit_entry(entry: dict) -> dict | None:
     if not re.search(MODEL_CALL_METHODS, method):
         return None
     operation = entry.get("operation") if isinstance(entry.get("operation"), dict) else {}
-    if operation.get("id") and not operation.get("first"):
+    op_id = str(operation.get("id") or "")
+    op_first = bool(operation.get("first"))
+    if op_id and not op_first and not include_continuation:
         return None     # second entry of a streaming call (same operation id)
     status = proto.get("status") if isinstance(proto.get("status"), dict) else {}
     auth_info = proto.get("authenticationInfo") if isinstance(proto.get("authenticationInfo"), dict) else {}
     email = auth_info.get("principalEmail") or ""
-    if not email and str(auth_info.get("principalSubject") or "").lower().startswith(AGENT_SUBJECT_PREFIX):
-        email = auth_info["principalSubject"]       # an agent identity has no email here
+    if not email:
+        subj = str(auth_info.get("principalSubject") or "")
+        subj_low = subj.lower()
+        if subj_low.startswith((AGENT_SUBJECT_PREFIX, identity.WORKFORCE_PREFIX, identity.GOOGLE_SUBJECT_PREFIX)):
+            email = subj
     pub, model = clean_model(proto.get("resourceName"))
     ts = timeutil.parse_rfc3339(entry.get("timestamp"))
-    return {"email": str(email).lower(), "project": entry_project(entry.get("logName")), "model": model,
-            "publisher": pub, "requests": 1, "minute": _minute(ts), "ts": ts,
-            "unmetered": None if status.get("code") else UNMETERED_METHODS.get(method.rpartition(".")[2])}
+    failed = bool(status.get("code"))
+    out = {"email": str(email).lower(), "project": entry_project(entry.get("logName")), "model": model,
+           "publisher": pub, "requests": 1, "minute": _minute(ts), "ts": ts, "failed": failed,
+           "unmetered": None if failed else UNMETERED_METHODS.get(method.rpartition(".")[2])}
+    if include_continuation:
+        out["_op_id"] = op_id
+        out["_op_first"] = op_first
+        out["_op_last"] = bool(operation.get("last"))
+    return out
+
+
+def _dedup_audit_items(items: list[dict]) -> list[dict]:
+    """Deduplicates streaming audit entries by (project, operation.id), keeping the first/earliest entry while
+    propagating failure status from any chunk (e.g. a non-zero status on `operation.last`)."""
+    out: list[dict] = []
+    groups: dict[tuple, list[dict]] = {}
+    group_order: list[tuple] = []
+    for it in items:
+        op_id = it.pop("_op_id", "")
+        op_first = it.pop("_op_first", False)
+        op_last = it.pop("_op_last", False)
+        if not op_id:
+            out.append(it)
+            continue
+        key = (it.get("project") or "", op_id)
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append({"item": it, "first": op_first, "last": op_last})
+    max_ts = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+    for key in group_order:
+        grp = groups[key]
+        firsts = [g for g in grp if g["first"]]
+        if firsts:
+            winner = min(firsts, key=lambda g: g["item"].get("ts") or max_ts)["item"]
+        elif all(g["last"] for g in grp):
+            continue    # only continuation/last chunk visible in this window; first chunk is in an earlier window
+        else:
+            winner = min(grp, key=lambda g: g["item"].get("ts") or max_ts)["item"]
+        if any(g["item"].get("failed") for g in grp):
+            winner["failed"] = True
+            winner["unmetered"] = None
+        out.append(winner)
+    return out
 
 
 def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
@@ -1413,6 +1656,7 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
     long_ctx = _long_threshold(ctx)
     agy_ids = agy_origin_ids(ctx)
     projects = list(ctx.projects)
+    is_tail = ranges is not None
     if ranges is not None:
         projects = [p for p in projects if p in ranges]
     else:
@@ -1427,7 +1671,8 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
             tasks[("aud", p)] = (lambda pr=p, a=lo, b=hi: _logging_project(
                 ctx, pr, AUDIT_DATA_ACCESS_LOG, a, b, extra_filter=da_filter))
     res = ctx.run(tasks)
-    inf, aud, truncated, any_ok = [], [], False, False
+    inf, raw_aud, truncated, any_ok = [], [], False, False
+    hub_err = None
     for p in projects:
         ok, val = res.get(("inf", p), (False, None))
         if ok:
@@ -1442,23 +1687,25 @@ def _logging_vertex(ctx, start: dt.datetime, end: dt.datetime, *,
                     item["project"] = item["project"] or p
                     item["minute"] = _minute(item["ts"])
                     inf.append(item)
-        elif p == ctx.project and isinstance(val, GcpError):
-            raise val
-        elif not ok:
+        else:
             ctx.warn_error("api:logging.entries:%s" % p, val, "Gemini Platform inference request logs")
+            if p == ctx.project and isinstance(val, GcpError):
+                hub_err = val
         if need_audit:
             ok, val = res.get(("aud", p), (False, None))
             if ok:
                 entries, trunc = val
                 truncated = truncated or trunc
                 for e in entries:
-                    item = parse_audit_entry(e)
+                    item = parse_audit_entry(e, include_continuation=True)
                     if item:
                         item["project"] = item["project"] or p
-                        aud.append(item)
+                        raw_aud.append(item)
+    if hub_err is not None and (not is_tail or not any_ok):
+        raise hub_err
     if not any_ok:
         raise GcpError("unavailable", message="inference_request log unreadable")
-    return inf, aud, truncated
+    return inf, _dedup_audit_items(raw_aud), truncated
 
 
 def _unattributed_reason(principal) -> str:
@@ -1475,34 +1722,266 @@ def _names_service_account(principal) -> bool:
     return principal.strip().lower().endswith(".gserviceaccount.com")
 
 
+def _split_capped(total: int, weights: list[float], caps: list[int]) -> list[int]:
+    """Splits `total` across indices weighted by `weights`, never exceeding `caps[i]`."""
+    n = len(weights)
+    out = [0] * n
+    rem = min(max(0, int(total)), sum(max(0, c) for c in caps))
+    while rem > 0:
+        active = [weights[i] if (caps[i] - out[i]) > 0 else 0.0 for i in range(n)]
+        if sum(active) <= 0:
+            active = [1.0 if (caps[i] - out[i]) > 0 else 0.0 for i in range(n)]
+        parts = split_int(rem, active)
+        added = 0
+        for i, p in enumerate(parts):
+            take = min(p, max(0, caps[i] - out[i]))
+            out[i] += take
+            added += take
+        rem -= added
+        if added == 0:
+            break
+    return out
+
+
+def _split_tier_bucket(tr: dict, w: list[float]) -> list[dict]:
+    """Splits one traffic bucket (including non-zero `long_*`) by disjoint components so cross-counter invariants
+    (`cached + cache_write <= input`, `input + output == total`, `long_* <= total_*`) hold on every share."""
+    n = len(w)
+    req = max(0, int(tr.get("requests") or 0))
+    inp = max(0, int(tr.get("input_tokens") or 0))
+    out = max(0, int(tr.get("output_tokens") or 0))
+    cached = min(max(0, int(tr.get("cached_tokens") or 0)), inp)
+    cw = min(max(0, int(tr.get("cache_write_tokens") or 0)), inp - cached)
+    unc = inp - cached - cw
+
+    l_req = min(max(0, int(tr.get("long_requests") or 0)), req)
+    l_inp = min(max(0, int(tr.get("long_input_tokens") or 0)), inp)
+    l_out = min(max(0, int(tr.get("long_output_tokens") or 0)), out)
+    l_cached = min(max(0, int(tr.get("long_cached_tokens") or 0)), cached, l_inp)
+    l_cw = min(max(0, int(tr.get("long_cache_write_tokens") or 0)), cw, l_inp - l_cached)
+    l_unc = min(max(0, l_inp - l_cached - l_cw), unc)
+
+    parts = {
+        "l_req": split_int(l_req, w), "s_req": split_int(req - l_req, w),
+        "l_unc": split_int(l_unc, w), "s_unc": split_int(unc - l_unc, w),
+        "l_cached": split_int(l_cached, w), "s_cached": split_int(cached - l_cached, w),
+        "l_cw": split_int(l_cw, w), "s_cw": split_int(cw - l_cw, w),
+        "l_out": split_int(l_out, w), "s_out": split_int(out - l_out, w),
+    }
+    res = []
+    for i in range(n):
+        lr, sr = parts["l_req"][i], parts["s_req"][i]
+        lc, sc = parts["l_cached"][i], parts["s_cached"][i]
+        lw, sw = parts["l_cw"][i], parts["s_cw"][i]
+        lu, su = parts["l_unc"][i], parts["s_unc"][i]
+        lo, so = parts["l_out"][i], parts["s_out"][i]
+        li = lu + lc + lw
+        bi = li + su + sc + sw
+        bo = lo + so
+        b: dict = {
+            "requests": lr + sr,
+            "input_tokens": bi,
+            "output_tokens": bo,
+            "cached_tokens": lc + sc,
+            "cache_write_tokens": lw + sw,
+            "total_tokens": bi + bo,
+        }
+        for k, val in (("long_requests", lr), ("long_input_tokens", li), ("long_output_tokens", lo),
+                       ("long_cached_tokens", lc), ("long_cache_write_tokens", lw)):
+            if val:
+                b[k] = val
+        res.append(b)
+    return res
+
+
+def _split_tier_extra(tr_ex: dict, share_buckets: list[dict], w: list[float]) -> None:
+    if not tr_ex:
+        return
+    n = len(share_buckets)
+    lcw_caps = [int(b.get("long_cache_write_tokens") or 0) for b in share_buckets]
+    cw_caps = [int(b.get("cache_write_tokens") or 0) for b in share_buckets]
+    lcw5 = _split_capped(int(tr_ex.get("long_cache_write_5m_tokens") or 0), w, lcw_caps)
+    lcw1 = _split_capped(int(tr_ex.get("long_cache_write_1h_tokens") or 0), w,
+                         [max(0, lcw_caps[i] - lcw5[i]) for i in range(n)])
+    scw_caps = [max(0, cw_caps[i] - lcw5[i] - lcw1[i]) for i in range(n)]
+    scw5 = _split_capped(max(0, int(tr_ex.get("cache_write_5m_tokens") or 0) - sum(lcw5)), w, scw_caps)
+    scw1 = _split_capped(max(0, int(tr_ex.get("cache_write_1h_tokens") or 0) - sum(lcw1)), w,
+                         [max(0, scw_caps[i] - scw5[i]) for i in range(n)])
+    for key, vals in (
+        ("long_cache_write_5m_tokens", lcw5),
+        ("long_cache_write_1h_tokens", lcw1),
+        ("cache_write_5m_tokens", [lcw5[i] + scw5[i] for i in range(n)]),
+        ("cache_write_1h_tokens", [lcw1[i] + scw1[i] for i in range(n)]),
+    ):
+        for i, v in enumerate(vals):
+            if v:
+                share_buckets[i].setdefault("extra", {})[key] = v
+    cw_keys = frozenset(("cache_write_5m_tokens", "cache_write_1h_tokens",
+                         "long_cache_write_5m_tokens", "long_cache_write_1h_tokens"))
+    in_rem = [int(b.get("input_tokens") or 0) for b in share_buckets]
+    out_rem = [int(b.get("output_tokens") or 0) for b in share_buckets]
+    cin_rem = [int(b.get("cached_tokens") or 0) for b in share_buckets]
+    for k in sorted(tr_ex):
+        if k in cw_keys or k in _LATENCY_EXTRA_KEYS:
+            continue
+        v = int(tr_ex.get(k) or 0)
+        if v <= 0:
+            continue
+        if k.startswith("cached_") and k.endswith("_input_tokens"):
+            parts = _split_capped(v, w, cin_rem)
+            cin_rem = [max(0, cin_rem[i] - parts[i]) for i in range(n)]
+        elif k.endswith("_input_tokens"):
+            parts = _split_capped(v, w, in_rem)
+            in_rem = [max(0, in_rem[i] - parts[i]) for i in range(n)]
+        elif k.endswith("_output_tokens"):
+            parts = _split_capped(v, w, out_rem)
+            out_rem = [max(0, out_rem[i] - parts[i]) for i in range(n)]
+        else:
+            parts = split_int(v, w)
+        for i, p in enumerate(parts):
+            if p:
+                share_buckets[i].setdefault("extra", {})[k] = p
+
+
+def _split_counts(counts: dict, w: list[float]) -> list[dict]:
+    """Splits a counter dict coherently across recipients weighted by `w`."""
+    n = len(w)
+    shares = [dict(_new_counters(), by_traffic={}) for _ in range(n)]
+    by_traffic = counts.get("by_traffic") or {}
+    used_top = {k: 0 for k in ("requests", "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")}
+    used_long = {k: 0 for k in LONG_COUNTERS}
+    used_extra: dict[str, int] = {}
+    for t in sorted(by_traffic):
+        tr = by_traffic[t] or {}
+        sb = _split_tier_bucket(tr, w)
+        _split_tier_extra(tr.get("extra") or {}, sb, w)
+        for i, b in enumerate(sb):
+            shares[i]["by_traffic"][t] = b
+            for k in TRAFFIC_COUNTERS:
+                shares[i][k] += b[k]
+            for k in LONG_COUNTERS:
+                if b.get(k):
+                    shares[i][k] += b[k]
+            for k, v in (b.get("extra") or {}).items():
+                ex = shares[i].setdefault("extra", {})
+                ex[k] = ex.get(k, 0) + v
+        for k in used_top:
+            used_top[k] += int(tr.get(k) or 0)
+        for k in LONG_COUNTERS:
+            used_long[k] += int(tr.get(k) or 0)
+        for k, v in (tr.get("extra") or {}).items():
+            used_extra[k] = used_extra.get(k, 0) + int(v or 0)
+    # Unbucketed remainder (e.g. records without by_traffic, or legacy records with top-level long_* only).
+    rem_bucket = {k: max(0, int(counts.get(k) or 0) - used_top[k]) for k in used_top}
+    for k in LONG_COUNTERS:
+        rem_bucket[k] = max(0, int(counts.get(k) or 0) - used_long[k])
+    if any(rem_bucket[k] for k in used_top):
+        rb = _split_tier_bucket(rem_bucket, w)
+        for i, b in enumerate(rb):
+            for k in TRAFFIC_COUNTERS:
+                shares[i][k] += b[k]
+            for k in LONG_COUNTERS:
+                if b.get(k):
+                    shares[i][k] += b[k]
+                    rem_bucket[k] = max(0, rem_bucket[k] - b[k])
+    # Any remaining top-level long_* not represented inside by_traffic (legacy synthetic dicts).
+    if any(rem_bucket[k] for k in LONG_COUNTERS):
+        pair_map = (("long_requests", "requests"), ("long_input_tokens", "input_tokens"),
+                    ("long_output_tokens", "output_tokens"), ("long_cached_tokens", "cached_tokens"),
+                    ("long_cache_write_tokens", "cache_write_tokens"))
+        for lk, bk in pair_map:
+            rv = rem_bucket[lk]
+            if rv > 0:
+                caps = [max(0, shares[i][bk] - shares[i][lk]) for i in range(n)]
+                for i, p in enumerate(_split_capped(rv, w, caps)):
+                    shares[i][lk] += p
+        for s in shares:
+            s["long_cached_tokens"] = min(s["long_cached_tokens"], s["long_input_tokens"])
+            s["long_cache_write_tokens"] = min(
+                s["long_cache_write_tokens"], max(0, s["long_input_tokens"] - s["long_cached_tokens"]))
+    # Split thoughts_tokens disjointly within each share's output_tokens.
+    th = int(counts.get("thoughts_tokens") or 0)
+    if th > 0:
+        out_caps = [shares[i]["output_tokens"] for i in range(n)]
+        for i, p in enumerate(_split_capped(th, w, out_caps)):
+            shares[i]["thoughts_tokens"] = p
+    # Reconcile top-level total_tokens = input_tokens + output_tokens.
+    for s in shares:
+        s["total_tokens"] = s["input_tokens"] + s["output_tokens"]
+    # Split remaining top-level extra (including latency, gating latency_ms_sum to recipients with latency_samples > 0).
+    top_ex = counts.get("extra") or {}
+    rem_ex = {k: max(0, int(top_ex.get(k) or 0) - used_extra.get(k, 0)) for k in top_ex}
+    lat_samples = split_int(rem_ex.pop("latency_samples", 0), w)
+    for i, ls in enumerate(lat_samples):
+        if ls:
+            shares[i].setdefault("extra", {})["latency_samples"] = ls
+    lat_ms_tot = rem_ex.pop("latency_ms_sum", 0)
+    if lat_ms_tot > 0 and sum(lat_samples) > 0:
+        for i, lm in enumerate(split_int(lat_ms_tot, [float(ls) for ls in lat_samples])):
+            if lm:
+                shares[i].setdefault("extra", {})["latency_ms_sum"] = lm
+    rem_other = {k: v for k, v in rem_ex.items() if v > 0}
+    if rem_other:
+        for k, v in sorted(rem_other.items()):
+            for i, p in enumerate(split_int(v, w)):
+                if p:
+                    ex = shares[i].setdefault("extra", {})
+                    ex[k] = ex.get(k, 0) + p
+    return shares
+
+
 def attribute_vertex(inf_rows: list[dict], audit_rows: list[dict], directory: dict):
     """Yields (person|None, attribution, row, counts). Splits unlabelled rows across same-minute audit callers.
 
     A row whose logged principal is a service account belongs to that service account (unattributed while service
     accounts are not subjects). It is never spread over the people who happened to call the same model in the same
     minute: they did not make that call. For the same reason a service account takes no share of the rows without a
-    logged principal: its own calls name it, so those rows are calls of people."""
+    logged principal: its own calls name it, so those rows are calls of people. Failed and unmetered audit entries are
+    excluded from attribution weights, and requests already attributed via header_label are subtracted before splitting
+    unlabelled rows."""
     index: dict[tuple, dict[str, int]] = {}
     for a in audit_rows or []:
+        if a.get("failed") or a.get("unmetered"):
+            continue
         person = identity.person_key(a.get("email"))
-        if not person and str(a.get("email") or "").startswith(AGENT_SUBJECT_PREFIX):
+        if not person and str(a.get("email") or "").lower().startswith(AGENT_SUBJECT_PREFIX):
             person = ""     # an agent identity called: its share belongs to nobody, not to the people of that minute
         if person is None or identity.is_service_account(person) or not a.get("minute") or not a.get("model"):
             continue
         key = (a.get("project"), a["model"], a["minute"])
         bucket = index.setdefault(key, {})
         bucket[person] = bucket.get(person, 0) + int(a.get("requests") or 0)
+    # First pass: resolve direct attributions and subtract header_label counts from a mutable per-call copy of index.
+    resolved: list[tuple] = []
     for row in inf_rows or []:
         person = resolve_user_label(row.get("user_label"), directory)
         if person:
-            yield person, "header_label", row, row["counts"]
+            resolved.append(("header_label", person, row))
+            rem = int((row.get("counts") or {}).get("requests") or 0)
+            m = row.get("minute")
+            if m is not None and rem > 0:
+                for delta in (0, -1, 1):
+                    if rem <= 0:
+                        break
+                    bucket = index.get((row.get("project"), row["model"], m + dt.timedelta(minutes=delta)))
+                    if bucket and bucket.get(person, 0) > 0:
+                        take = min(rem, bucket[person])
+                        bucket[person] -= take
+                        rem -= take
+                        if bucket[person] <= 0:
+                            del bucket[person]
             continue
         if _names_service_account(row.get("principal")):
             sa = identity.person_key(row.get("principal"))
-            yield sa, "log_identity" if sa else "unattributed", row, row["counts"]
+            resolved.append(("log_identity" if sa else "unattributed", sa, row))
             continue
         if identity.principal_type(row.get("principal")) == identity.AGENT:
-            yield None, "unattributed", row, row["counts"]
+            resolved.append(("unattributed", None, row))
+            continue
+        resolved.append(("pending", None, row))
+    for kind, who, row in resolved:
+        if kind != "pending":
+            yield who, kind, row, row["counts"]
             continue
         weights: dict[str, int] = {}
         m = row.get("minute")
@@ -1517,18 +1996,7 @@ def attribute_vertex(inf_rows: list[dict], audit_rows: list[dict], directory: di
             continue
         people = sorted(weights)
         w = [weights[pp] for pp in people]
-        shares = [dict(by_traffic={}) for _ in people]
-        for k in COUNTERS:
-            for i, part in enumerate(split_int(int(row["counts"].get(k) or 0), w)):
-                shares[i][k] = part
-        for t, tr in (row["counts"].get("by_traffic") or {}).items():
-            for k in TRAFFIC_COUNTERS:
-                for i, part in enumerate(split_int(int(tr.get(k) or 0), w)):
-                    shares[i]["by_traffic"].setdefault(t, {kk: 0 for kk in TRAFFIC_COUNTERS})[k] = part
-        for k, v in (row["counts"].get("extra") or {}).items():
-            for i, part in enumerate(split_int(int(v or 0), w)):
-                if part:
-                    shares[i].setdefault("extra", {})[k] = part
+        shares = _split_counts(row["counts"], w)
         for pp, share in zip(people, shares):
             yield (pp, "audit_correlated", row, share) if pp else (None, "unattributed", row, share)
 
@@ -1585,6 +2053,8 @@ def _vertex_audit_only(ctx, audit_rows: list[dict], *, email: str | None, rng) -
     usage = UsageResult("audit_only")
     tz = timeutil.get_zone(ctx.tz_name)
     for r in audit_rows:
+        if r.get("failed"):
+            continue
         person = identity.person_key(r.get("email"))
         if not person or (email and person != email):
             continue
@@ -1613,8 +2083,8 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
     # (skipped at org/central multi-project scale to avoid crushing the 60 QPM Cloud Logging Read quota).
     bq_end = bq_settle_cutoff(ctx, start, end) if (fresh and mode == "auto" and not skip_log) else end
     if mode in ("auto", "bigquery"):
-        src = ctx.audit_source(VERTEX_INFERENCE_SINK, optional=True)
-        dsrc = ctx.audit_source(AUDIT_DATA_ACCESS, optional=True)
+        src = ctx.audit_source(VERTEX_INFERENCE_SINK, optional=True, fresh=fresh)
+        dsrc = ctx.audit_source(AUDIT_DATA_ACCESS, optional=True, fresh=fresh)
         tasks = {}
         if src is not None:
             tasks["inf"] = lambda: _bq_vertex_inference(ctx, src, start, bq_end)
@@ -1668,8 +2138,8 @@ def _fetch_vertex_raw(ctx, start: dt.datetime, end: dt.datetime, *,
                 if tail_aud:
                     audit_rows = (audit_rows or []) + tail_aud
                 truncated = truncated or tail_trunc
-            except GcpError:
-                pass
+            except GcpError as err:
+                ctx.warn_error("api:logging.entries", err, "Gemini Platform inference request logs")
     return inf_rows, audit_rows, truncated
 
 
@@ -1790,7 +2260,9 @@ def vertex_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | None
                  fresh: bool = False, directory: dict | None = None) -> UsageResult:
     """Gemini Platform usage with tokens from inference request logs and per-user attribution (see module docstring)."""
     inf_rows, audit_rows, truncated = _fetch_vertex_raw(ctx, start, end, fresh=fresh)
-    return _build_vertex_usage(ctx, inf_rows, audit_rows, truncated, email=email, rng=rng, directory=directory)
+    out = _build_vertex_usage(ctx, inf_rows, audit_rows, truncated, email=email, rng=rng, directory=directory)
+    out.degraded |= set(getattr(ctx, "degraded", ()) or ())
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1798,7 +2270,7 @@ def vertex_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | None
 # ---------------------------------------------------------------------------
 
 def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime, *,
-               email: str | None = None, rng=None) -> UsageResult:
+               email: str | None = None, rng=None, exclude_projects=None) -> UsageResult:
     s = src.schema
     user_col = (expr("t", s, "jsonPayload.useriamprincipal", "jsonPayload.userIamPrincipal", cast="STRING")
                 if is_activity else expr("t", s, "jsonPayload.user", cast="STRING"))
@@ -1809,11 +2281,16 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
     lname = expr("t", s, "logName", cast="STRING")
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else "CAST(NULL AS STRING)"
     ts = "t.%s" % quote_ident(src.time_column())
-    where = "email IS NOT NULL AND %s" % human_sql("email")
+    where = "email IS NOT NULL AND %s" % subject_sql("email")
     params: dict = _window_params(start, end)
     if email:
         where += " AND email = @email"
         params["email"] = email.lower()
+    excl = frozenset(str(p).strip().lower() for p in (exclude_projects or ()) if p)
+    if excl and lname:
+        clean_excl = sorted(p for p in excl if config.valid_project(p))
+        if clean_excl:
+            where += " AND IFNULL(project, '') NOT IN (%s)" % ", ".join("'%s'" % p for p in clean_excl)
     base = (
         "WITH %s,\ng AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS project FROM ge_src t)"
         % (src.cte("ge_src", start="w_start", end="w_end"), ts, user_col, model_col or "CAST(NULL AS STRING)",
@@ -1823,6 +2300,9 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
     usage = UsageResult("bigquery")
     rows = ctx.query(sql, params, "usage")
     for r in rows:
+        proj = r.get("project") or src.project
+        if excl and str(proj or "").strip().lower() in excl:
+            continue
         person = identity.person_key(r.get("email"))
         if not person:
             continue
@@ -1830,15 +2310,19 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
         usage.records += req
         pub, model = clean_model(r.get("model"))
         usage.add_record(
-            person, surface="gemini_enterprise", project=r.get("project") or src.project,
+            person, surface="gemini_enterprise", project=proj,
             model=model, publisher=pub, requests=req, total=0, prompt=0, cand=0, cached=0, ts=r.get("last_ts"),
         )
     if rng is not None:
         from .base import bucket_sql
         b_params = dict(params, tz=rng.tz_name, start_date=rng.start, bucket_days=rng.bucket_days)
-        b_sql = base + "\nSELECT %s AS bucket, email, COUNT(*) AS requests FROM g WHERE %s GROUP BY bucket, email" % (bucket_sql("ts"), where)
+        b_sql = (base + "\nSELECT %s AS bucket, email, project, COUNT(*) AS requests FROM g WHERE %s "
+                 "GROUP BY bucket, email, project" % (bucket_sql("ts"), where))
         try:
             for r in ctx.query(b_sql, b_params, "usage"):
+                proj = r.get("project") or src.project
+                if excl and str(proj or "").strip().lower() in excl:
+                    continue
                 person = identity.person_key(r.get("email"))
                 b = r.get("bucket")
                 if isinstance(b, dt.datetime):
@@ -1852,47 +2336,79 @@ def _bq_ge_one(ctx, src, is_activity: bool, start: dt.datetime, end: dt.datetime
     return usage
 
 
-def _gemini_enterprise_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | None = None, rng=None) -> UsageResult:
+def _gemini_enterprise_usage(ctx, start: dt.datetime, end: dt.datetime, *, email: str | None = None,
+                             rng=None, fresh: bool = False) -> UsageResult:
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     if mode == "logging":
         return UsageResult("unavailable")
-    asrc = ctx.audit_source(GE_ACTIVITY, optional=True)
-    msrc = ctx.audit_source(GE_MESSAGE, optional=True)
-    # Prefer GE_ACTIVITY per project; fall back to GE_MESSAGE for projects that only have message logs.
-    chosen: list[tuple] = []
-    seen_projects: set[str] = set()
-    for one in _sources_of(asrc):
-        chosen.append((one, True))
-        seen_projects.add(one.project)
-    for one in _sources_of(msrc):
-        if one.project not in seen_projects:
-            chosen.append((one, False))
-            seen_projects.add(one.project)
-    if not chosen:
+    asrc = ctx.audit_source(GE_ACTIVITY, optional=True, fresh=fresh)
+    msrc = ctx.audit_source(GE_MESSAGE, optional=True, fresh=fresh)
+    act_sources = _sources_of(asrc)
+    msg_sources = _sources_of(msrc)
+    is_central = bool(getattr(ctx, "central_audit_project", None))
+    if not is_central:
+        # Per-project datasets: prefer GE_ACTIVITY per dataset project; skip GE_MESSAGE for that same project.
+        seen_src = {one.project for one in act_sources}
+        msg_sources = [one for one in msg_sources if one.project not in seen_src]
+    if not act_sources and not msg_sources:
         return UsageResult("unavailable")
-    if len(chosen) == 1:
-        one, is_act = chosen[0]
-        try:
-            res = _bq_ge_one(ctx, one, is_act, start, end, email=email, rng=rng)
-            if res.ok:
-                ctx.add_source(one.label)
-            return res
-        except GcpError as err:
-            ctx.warn_error(one.label, err, "Gemini Enterprise activity logs")
-            return UsageResult("bigquery")
-    tasks = {one.label: (lambda s=one, a=is_act: _bq_ge_one(ctx, s, a, start, end, email=email, rng=rng))
-             for one, is_act in chosen}
-    res_map = ctx.run(tasks)
     merged = UsageResult("bigquery")
     any_ok = False
-    for one, _ in chosen:
-        ok, val = res_map.get(one.label, (False, None))
-        if ok and isinstance(val, UsageResult) and val.ok:
-            any_ok = True
-            merged.merge(val)
-            ctx.add_source(one.label)
-        elif not ok:
-            ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
+    act_projects: set[str] = set()
+
+    def _run_batch(sources, is_act: bool, excl=None):
+        nonlocal any_ok
+        if not sources:
+            return
+        if len(sources) == 1:
+            one = sources[0]
+            try:
+                val = _bq_ge_one(ctx, one, is_act, start, end, email=email, rng=rng, exclude_projects=excl)
+                if val.ok:
+                    any_ok = True
+                    if is_act and is_central:
+                        for urec in val.users.values():
+                            act_projects.update((urec.get("by_project") or {}).keys())
+                    merged.merge(val)
+                    ctx.add_source(one.label)
+            except GcpError as err:
+                ctx.warn_error(one.label, err, "Gemini Enterprise activity logs")
+            return
+        tasks = {one.label: (lambda s=one: _bq_ge_one(ctx, s, is_act, start, end, email=email, rng=rng,
+                                                      exclude_projects=excl)) for one in sources}
+        res_map = ctx.run(tasks)
+        for one in sources:
+            ok, val = res_map.get(one.label, (False, None))
+            if ok and isinstance(val, UsageResult) and val.ok:
+                any_ok = True
+                if is_act and is_central:
+                    for urec in val.users.values():
+                        act_projects.update((urec.get("by_project") or {}).keys())
+                merged.merge(val)
+                ctx.add_source(one.label)
+            elif not ok:
+                ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
+
+    if is_central:
+        # Central audit table: track actual row projects from GE_ACTIVITY and skip only those in GE_MESSAGE.
+        _run_batch(act_sources, True)
+        _run_batch(msg_sources, False, excl=act_projects if act_projects else None)
+    elif len(act_sources) + len(msg_sources) == 1:
+        _run_batch(act_sources, True)
+        _run_batch(msg_sources, False)
+    else:
+        chosen = [(one, True) for one in act_sources] + [(one, False) for one in msg_sources]
+        tasks = {one.label: (lambda s=one, a=is_act: _bq_ge_one(ctx, s, a, start, end, email=email, rng=rng))
+                 for one, is_act in chosen}
+        res_map = ctx.run(tasks)
+        for one, _ in chosen:
+            ok, val = res_map.get(one.label, (False, None))
+            if ok and isinstance(val, UsageResult) and val.ok:
+                any_ok = True
+                merged.merge(val)
+                ctx.add_source(one.label)
+            elif not ok:
+                ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
     if any_ok:
         merged.token_sources["gemini_enterprise"] = "requests_only"
         merged.ok = True
@@ -1914,7 +2430,7 @@ def _collect_usage_uncached(ctx, start: dt.datetime, end: dt.datetime, *, email:
     if "antigravity" in wanted:
         tasks["antigravity"] = lambda: antigravity_usage(ctx, start, end, email=email, rng=rng, fresh=fresh)
     if "gemini_enterprise" in wanted:
-        tasks["gemini_enterprise"] = lambda: _gemini_enterprise_usage(ctx, start, end, email=email, rng=rng)
+        tasks["gemini_enterprise"] = lambda: _gemini_enterprise_usage(ctx, start, end, email=email, rng=rng, fresh=fresh)
     if "gemini_platform" in wanted:
         tasks["gemini_platform"] = lambda: _fetch_vertex_raw(ctx, start, end, fresh=fresh)
     res = ctx.run(tasks)
@@ -2028,6 +2544,17 @@ def _public_counts(rec: dict) -> dict:
     return {k: int(rec.get(k) or 0) for k in PUBLIC_COUNTERS}
 
 
+def _failed(rec: dict) -> int:
+    return int(((rec or {}).get("extra") or {}).get(pricing_svc.FAILED_REQUESTS) or 0)
+
+
+def only_failed(rec: dict) -> bool:
+    """A record that holds nothing but failed calls (no request, no token, no reported cost)."""
+    ex = (rec or {}).get("extra") or {}
+    return bool(_failed(rec) and not rec.get("requests") and not rec.get("total_tokens")
+                and not ex.get(pricing_svc.METERED_COST))
+
+
 def traffic_view(rec: dict) -> dict:
     return {t: {k: int(v.get(k) or 0) for k in TRAFFIC_COUNTERS} for t, v in sorted((rec.get("by_traffic") or {}).items())}
 
@@ -2066,9 +2593,10 @@ def model_rows(by_model, pricing: pricing_svc.Pricing) -> list[dict]:
     items = by_model if isinstance(by_model, list) else sorted((by_model or {}).items())
     for model_id, mrec in items:
         m_cost, m_partial = pricing_svc.estimate_cost({"by_model": {model_id: mrec}}, pricing)
-        row = {"model": model_id, "publisher": mrec.get("publisher"), "surface": mrec.get("surface") or "antigravity"}
+        row = {"model": model_id, "publisher": mrec.get("publisher"), "surface": mrec.get("surface") or None}
         row.update(_public_counts(mrec))
         row.update(estimated_cost=m_cost, cost_partial=m_partial, by_traffic=traffic_view(mrec),
+                   failed_requests=_failed(mrec), provider_metering=pricing_svc.provider_metering(mrec),
                    cost_basis=pricing_svc.cost_basis(model_id, mrec, pricing))
         out.append(row)
     out.sort(key=lambda r: (-(r["estimated_cost"] or -1.0), -r["total_tokens"], -r["requests"], r["model"]))
@@ -2100,6 +2628,8 @@ def _format_user_row(email: str, rec: dict, pricing: pricing_svc.Pricing) -> dic
         "cost_partial": partial,
         "currency": pricing.currency if est_cost is not None else None,
         "quota_breakdown": pricing_svc.quota_breakdown(rec, pricing),
+        "failed_requests": _failed(rec),
+        "provider_metering": pricing_svc.provider_metering(rec),
         "by_model": model_rows(_surface_model_split(rec), pricing),
         "by_surface": {s: _public_counts(v) for s, v in sorted((rec.get("by_surface") or {}).items())},
         "by_project": by_project_list,
@@ -2133,6 +2663,33 @@ def usage_meta(usage: UsageResult) -> dict:
     }
 
 
+def _slice_model(rec: dict, model_f: str) -> dict | None:
+    """The part of one user's usage record for a single `model_f`, preserving per-project surface slices."""
+    out = _new_counters()
+    out.update(by_model={}, by_surface={}, by_project={}, last_active=rec.get("last_active"))
+    for proj, prec in (rec.get("by_project") or {}).items():
+        for surf, srec in (prec.get("by_surface") or {}).items():
+            mrec = (srec.get("by_model") or {}).get(model_f)
+            if not mrec:
+                continue
+            dst = out["by_project"].setdefault(proj, dict(_new_counters(), by_model={}))
+            _add(out, mrec)
+            _add(dst, mrec)
+            _add(out["by_surface"].setdefault(surf, _new_counters()), mrec)
+            _add(_model_bucket(out["by_model"], model_f, surf, mrec.get("publisher")), mrec)
+            _add(_model_bucket(dst["by_model"], model_f, surf, mrec.get("publisher")), mrec)
+            _add_surface_slice(dst, surf, model_f, mrec.get("publisher"), mrec)
+    if not out["by_model"]:
+        mrec = (rec.get("by_model") or {}).get(model_f)
+        if not mrec:
+            return None
+        _add(out, mrec)
+        _add(_model_bucket(out["by_model"], model_f, mrec.get("surface"), mrec.get("publisher")), mrec)
+        if mrec.get("surface"):
+            _add(out["by_surface"].setdefault(mrec["surface"], _new_counters()), mrec)
+    return out
+
+
 def list_user_usage(ctx) -> dict:
     """GET /v1/usage/users"""
     rng = ctx.range or timeutil.parse_range(ctx.params, ctx.tz_name, ctx.ws.get("default_range_days", 14))
@@ -2149,9 +2706,14 @@ def list_user_usage(ctx) -> dict:
     pricing = pricing_svc.resolve_pricing(ctx, policy)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     usage = collect_usage(ctx, rng.start_ts(), rng.end_ts(), email=email_f or None, surface=surface or None, fresh=fresh)
-    rows = [_format_user_row(mail, rec, pricing) for mail, rec in usage.users.items()]
     if model_f:
-        rows = [r for r in rows if any(m["model"] == model_f for m in r["by_model"])]
+        rows = []
+        for mail, rec in usage.users.items():
+            sliced = _slice_model(rec, model_f)
+            if sliced is not None:
+                rows.append(_format_user_row(mail, sliced, pricing))
+    else:
+        rows = [_format_user_row(mail, rec, pricing) for mail, rec in usage.users.items()]
     from ..httpkit import validate_enum_param
     validate_enum_param(ctx.params, "include", ("groups",), multi=True)
     include = {p.strip().lower() for p in str(ctx.params.get("include") or "").split(",") if p.strip()}
@@ -2166,12 +2728,21 @@ def list_user_usage(ctx) -> dict:
                              -r["total_tokens"], -r["requests"], r["email"]))
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=1000)
     total_cost = [r["estimated_cost"] for r in rows if r["estimated_cost"] is not None]
-    un_cost = [pricing_svc.estimate_cost(p, pricing)[0] for p in usage.unattributed.values()]
+    unattr_items = list(usage.unattributed.values())
+    if model_f:
+        unattr_items = [
+            dict({"by_model": {model_f: m}}, **{k: int(m.get(k) or 0) for k in PUBLIC_COUNTERS})
+            for p in unattr_items
+            for m in ((p.get("by_model") or {}).get(model_f),)
+            if m
+        ]
+    un_cost = [pricing_svc.estimate_cost(p, pricing)[0] for p in unattr_items]
     page["range"] = rng.meta()
     page["currency"] = pricing.currency if total_cost else policy.get("currency", "USD")
     page["pricing_source"] = pricing_svc.source_summary(pricing)
     page["summary"] = {
-        "active_users": len(rows),
+        # People whose calls all failed stay listed, but they used nothing.
+        "active_users": sum(1 for r in rows if r["requests"] or r["total_tokens"]),
         "multi_project_users": sum(1 for r in rows if r["multi_project"]),
         "total_requests": sum(r["requests"] for r in rows),
         "total_tokens": sum(r["total_tokens"] for r in rows),
@@ -2179,8 +2750,8 @@ def list_user_usage(ctx) -> dict:
         "quota_breakdown": pricing_svc.merge_quota_breakdowns(
             [r["quota_breakdown"] for r in rows], exclude_included_quota=bool(pricing.exclude_included_quota),
         ),
-        "unattributed_requests": sum(int(p.get("requests") or 0) for p in usage.unattributed.values()),
-        "unattributed_tokens": sum(int(p.get("total_tokens") or 0) for p in usage.unattributed.values()),
+        "unattributed_requests": sum(int(p.get("requests") or 0) for p in unattr_items),
+        "unattributed_tokens": sum(int(p.get("total_tokens") or 0) for p in unattr_items),
         "unattributed_estimated_cost": round(sum(c for c in un_cost if c), 6) if any(un_cost) else None,
     }
     page["telemetry"] = usage_meta(usage)
@@ -2295,7 +2866,9 @@ def get_user_projects(ctx) -> dict:
         row.update(_public_counts(prec))
         row.update(estimated_cost=cost, cost_partial=partial,
                    quota_breakdown=pricing_svc.quota_breakdown(prec, pricing),
-                   models=model_rows(prec.get("by_model"), pricing))
+                   models=model_rows(
+                       _surface_model_split({"by_model": prec.get("by_model"), "by_project": {proj: prec}}),
+                       pricing))
         if proj in iam:
             row["iam"] = iam[proj]
         if proj in proj_status:

@@ -33,6 +33,9 @@ ERROR_STATUS = {
     "console_required": 409,
     "not_applicable": 409,
     "quota_request_pending": 409,
+    "cap_request_open": 409,
+    "cap_request_already_decided": 409,
+    "user_block_rule_active": 409,
     "protected_principal": 409,
     "protected_builtin": 409,
     "policy_revision_mismatch": 409,
@@ -66,6 +69,9 @@ ERROR_TYPE = {
 MAX_BODY_BYTES = 256 * 1024
 MAX_QUERY_FIELDS = 64
 ALLOWED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+BOOL_TRUE_VALUES = frozenset(("1", "true", "yes", "on"))
+BOOL_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
+BOOL_SPELLINGS = frozenset(("",)) | BOOL_TRUE_VALUES | BOOL_FALSE_VALUES
 _PARAM_SEGMENT_RE = re.compile(r"^\{([a-zA-Z_][a-zA-Z0-9_]*)\}\Z")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -217,6 +223,23 @@ def decode_cursor(cursor: str | None) -> int:
         raise ApiError("bad_request", "Parameter 'cursor' is invalid.")
 
 
+def parse_bool_param(params: dict | None, name: str, *, default: bool = False) -> bool:
+    """Parses a boolean query parameter consistently across 1/0, true/false, yes/no, on/off."""
+    raw = (params or {}).get(name)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text == "":
+        return default
+    if text in BOOL_TRUE_VALUES:
+        return True
+    if text in BOOL_FALSE_VALUES:
+        return False
+    raise ApiError("bad_request", "Parameter '%s' must be true or false." % name)
+
+
 def parse_limit(raw, default: int = 100, maximum: int = 500) -> int:
     if raw is None or raw == "":
         return default
@@ -316,19 +339,28 @@ class Router:
         exact = self._exact.get((method, path))
         if exact is not None:
             return exact[0], exact[1], {}
-        raw_segments = [p for p in path.strip("/").split("/") if p]
-        for rt in self._dynamic:
-            if rt.method != method:
-                continue
-            params = rt.match(raw_segments)
-            if params is not None:
-                return rt.fn, rt.opts, params
+        # Reject trailing slashes and empty segments consistently for both exact and dynamic routes.
+        raw_segments: list[str] | None = None
+        if path == "/":
+            raw_segments = []
+        elif path.startswith("/") and not path.endswith("/"):
+            parts = path[1:].split("/")
+            if all(parts):
+                raw_segments = parts
+        if raw_segments is not None:
+            for rt in self._dynamic:
+                if rt.method != method:
+                    continue
+                params = rt.match(raw_segments)
+                if params is not None:
+                    return rt.fn, rt.opts, params
         # Check whether another method matches this path to return 405 with accurate Allow header.
-        allowed = sorted({m for (m, p) in self._exact if p == path} |
-                         {rt.method for rt in self._dynamic if rt.match(raw_segments) is not None})
+        allowed = {m for (m, p) in self._exact if p == path}
+        if raw_segments is not None:
+            allowed |= {rt.method for rt in self._dynamic if rt.match(raw_segments) is not None}
         if allowed:
             raise ApiError("method_not_allowed", "Method '%s' is not allowed for this endpoint." % method,
-                           status=405, headers=[("Allow", ", ".join(allowed))])
+                           status=405, headers=[("Allow", ", ".join(sorted(allowed)))])
         raise ApiError("not_found", "Endpoint not found.")
 
     def routes(self) -> list[tuple[str, str]]:
@@ -405,7 +437,11 @@ class BaseHandler(BaseHTTPRequestHandler):
         rightmost position of X-Forwarded-For; earlier comma-separated entries are attacker-controlled."""
         env = os.environ if environ is None else environ
         if env.get("K_SERVICE"):
-            raw = self.headers.get("X-Forwarded-For") or ""
+            get_all = getattr(self.headers, "get_all", None)
+            if callable(get_all):
+                raw = ",".join(str(v) for v in (get_all("X-Forwarded-For") or ()) if v)
+            else:
+                raw = self.headers.get("X-Forwarded-For") or ""
             parts = [p.strip() for p in raw.split(",") if p.strip()]
             if parts:
                 return parts[-1]

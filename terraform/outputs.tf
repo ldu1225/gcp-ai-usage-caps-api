@@ -52,9 +52,14 @@ output "managed_projects" {
   description = "Managed (spoke) projects governed by the hub."
 }
 
+output "usage_source" {
+  value       = var.usage_source
+  description = "Configured usage log source (auto, bigquery, or logging)."
+}
+
 output "audit_dataset" {
-  value       = local.central ? "${local.audit_project}:${local.dataset_id}" : "<project>:${local.dataset_id}"
-  description = "Central audit dataset (or the per-project dataset pattern)."
+  value       = local.use_bigquery ? (local.central ? "${local.audit_project}:${local.dataset_id}" : "<project>:${local.dataset_id}") : ""
+  description = "Central audit dataset (or the per-project dataset pattern; empty when usage_source=logging)."
 }
 
 output "ai_log_sink_writers" {

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.9.0" src="https://img.shields.io/badge/API-1.9.0-1A73E8">
+  <img alt="API 1.10.0" src="https://img.shields.io/badge/API-1.10.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -548,7 +548,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
+CAPS_API_REF=v1.10.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.10.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -665,7 +665,7 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.9.0, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.10.0, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
@@ -687,6 +687,10 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.9
 | Cap policy | GET, PUT | `/v1/caps/policy` | `caps:read` / `caps:write` |
 | Policy preview | POST | `/v1/caps/policy/preview` | `caps:read` / `caps:write` |
 | Rollback check | GET | `/v1/caps/rollback-check` | `caps:read` |
+| Cap increase requests | POST, GET | `/v1/cap-requests` | `users:write` or `caps:write` / `caps:read` |
+| Cap increase requests | GET | `/v1/cap-requests/{request_id}` | `caps:read` |
+| Cap increase requests | POST | `/v1/cap-requests/{request_id}/approve`, `/reject` | `caps:write` |
+| Cap increase requests | POST | `/v1/cap-requests/{request_id}/cancel` | `users:write` or `caps:write` |
 | Protected service accounts | GET | `/v1/caps/protected-service-accounts` | `caps:read` |
 | Protected service accounts | PUT, DELETE | `/v1/caps/protected-service-accounts/{email}` | `caps:write` + `users:write` |
 | User caps | GET | `/v1/caps/users` | `caps:read` |

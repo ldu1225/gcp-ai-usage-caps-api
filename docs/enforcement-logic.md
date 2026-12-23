@@ -54,13 +54,13 @@ flowchart LR
 | 서비스(`services`) | 거부 권한(deniedPermissions) |
 |---|---|
 | `antigravity` | `businessaicode.googleapis.com/locations.generateContent` |
-| `gemini_platform` (구 별칭 `vertex_ai`도 허용) | `aiplatform.googleapis.com/endpoints.predict` |
+| `gemini_platform` (구 별칭 `vertex_ai`도 허용) | `aiplatform.googleapis.com/endpoints.predict` (`block_batch_prediction=true`이면 `aiplatform.googleapis.com/batchPredictionJobs.create` 포함) |
 | `gemini_enterprise` | `discoveryengine.googleapis.com/assistants.assist` |
 
 * **주체(principal)**: Google 계정은 `principal://goog/subject/{email}`, Workforce Identity는 `principal://iam.googleapis.com/locations/global/workforcePools/...` 형식으로 변환합니다. 그룹·도메인·상속 역할로 받은 권한도 Deny가 우선하므로 **우회가 불가능**합니다(G5).
 * **동시성**: 정책 `etag` 기반 낙관적 잠금 + 충돌 시 재읽기·재시도. 알 수 없는(외부) 정책은 절대 덮어쓰지 않습니다.
 * **반영 지연**: IAM Deny는 결과적 일관성(eventually consistent)으로 **보통 1–2분** 후 적용됩니다. 진행 중인 요청은 끝까지 처리됩니다. (기존 AI 벤더 Admin API의 키 폐기 “즉시 반영”과의 가장 큰 차이)
-* **용량 (1.8.0)**: 실측 결과 Deny 정책 1개는 약 487~845명에서 `The size of the policy is too large`로 거부되고, 리소스 1개의 모든 Deny 정책 합계는 2,500명(`DenyPolicyMembersCountPerProject`, 고정)입니다(정책 안에서는 한 사람을 1번, 정책끼리는 따로 셉니다). 엔진(`services/deny_capacity.py`, `services/deny_layout.py`)은 다음처럼 동작합니다.
+* **용량 (1.8.0+)**: 실측 결과 Deny 정책 1개는 약 487~845명에서 `The size of the policy is too large`로 거부되고, 리소스 1개의 모든 Deny 정책 합계는 **2,500명**(`DenyPolicyMembersCountPerProject`, 고정), **약 300 KiB**(실측 ~307,200 B, 사전 예산 `280,000 B`), **500개 규칙** 한도를 공유합니다(정책 안에서는 한 사람을 1번, 정책끼리는 따로 셉니다). 엔진(`services/deny_capacity.py`, `services/deny_layout.py`)은 다음처럼 동작합니다.
   * 부착점마다 정책을 샤드(`gcp-ai-caps-managed`, `-s1`, `-s2` ...)로 나눕니다. 한 사람의 규칙은 모두 같은 샤드에 둡니다. 크기 초과 오류를 받으면 샤드 크기를 낮춰 즉시 다시 배치합니다.
   * 한 리소스가 2,500명에 차면 넘친 인원을 가장 가까운 상위 폴더, 없으면 조직에 넣고 `denialCondition: resource.matchTag('<org>/gcp-ai-caps', '<project>')`를 달아 그 프로젝트에서만 차단합니다(여러 프로젝트에서 넘친 같은 사람은 OR 조건 규칙 하나, 슬롯 1개). 프로젝트 태그는 엔진이 자동으로 만들고 붙입니다.
   * 조직이나 폴더가 논리 부착점일 때(`DENY_ATTACHMENT=auto`의 조직 부착, `scope`)는 그 위에 받아 줄 계층이 없으므로, 넘친 인원을 **그 아래 계층**에 둡니다. 아래 폴더에는 프로젝트 태그 조건으로, 남은 프로젝트(조직 바로 아래 프로젝트 포함)는 그 프로젝트 리소스 자체에 조건 없는 규칙으로 넣어, 관리 대상 프로젝트 전체에서 차단이 유지됩니다. 용량은 조직 2,500 + 조직에서 각 관리 프로젝트까지의 경로 중 가장 약한 경로(폴더마다 2,500, 프로젝트 2,500)입니다. 예: 모든 프로젝트가 폴더 아래면 7,500명, 조직 바로 아래 프로젝트가 있으면 5,000명.
@@ -104,7 +104,7 @@ flowchart TD
 | `blocked_projects` | `{project_id: [서비스]}` — 프로젝트 한정 거부 |
 | `projects[]` | 프로젝트별 `status`, `over_cap`, `utilization_pct`, `limit{…, source: user_project_cap \| project_default \| per_project_scope}`, `usage`, `remaining`, `blocked_services` |
 | `multi_project` | 2개 이상 프로젝트에서 사용 |
-| `rule_source` | 적용 중인 캡 규칙의 출처: `user`(사용자 규칙) · `policy`(전역 정책) · `group:<id>`(그룹 규칙) |
+| `rule_source` | 적용 중인 캡 규칙의 출처: `user`(사용자 규칙) · `policy`(전역 정책) · `group:<id>`(단일 그룹 규칙) · `group:<id1>+group:<id2>`(`group_resolution: strictest`에서 승리 값을 제공한 복수 그룹) |
 | `groups` | 이 사용자가 유효 멤버인 그룹 ID 목록(우선순위 순) |
 | `group_pools` | 이 사용자가 속한 공유 풀(shared pool) 그룹 캡 |
 | `block_source` | 차단의 출처: `manual`(수동) · `group:<id>`(그룹 차단 또는 그룹 차단 규칙) · `rule`(사용자 차단 규칙) · `auto_cap`(캡 초과 자동 정지) |
@@ -117,7 +117,8 @@ flowchart TD
 | **사용량 기반 복구** | 캡 상향 등으로 더 이상 초과가 아니고 G3(텔레메트리 건전) 통과 시 복구. G3 경고면 보류(`plan.withheld_restores`) |
 | **만료(`until`)** | 수동 차단·모델 규칙 차단은 만료 후 다음 집행 사이클에서 제거 |
 | `POST /unblock {"projects":["team-b-prod"]}` | 그 프로젝트의 Deny 항목만 제거. 전역 차단/정지는 “모든 관리 프로젝트 − 대상”으로 **좁혀서** 유지 |
-| `POST /unblock {"services":["gemini_platform"]}` | 해당 서비스만 제거, 나머지 서비스 차단 유지 |
+| `POST /unblock {"services":["gemini_platform"]}` | 해당 서비스만 제거, 나머지 서비스 차단/정지 유지 (`blocks`, `type=block` 규칙, `suspensions` 모두 좁힘) |
+| `POST /unblock {"projects":["team-b-prod"], "services":["gemini_platform"]}` | 지정 프로젝트에서 지정 서비스만 제거하고 나머지 프로젝트·서비스 차단/정지는 유지 |
 | `POST /unblock {}` | 수동 차단·차단 규칙·자동 정지 모두 제거, 모든 부착점에서 제거 |
 | 캡 규칙 `type=allow` | 수동 차단이 없으면 모든 부착점에서 제거(알림만) |
 | `notify_only` 백엔드 | 새 Deny 항목은 추가하지 않지만, 해제(break-glass)는 기존 항목을 제거 |
@@ -141,12 +142,12 @@ IAM Deny 항목 제거도 최종 일관성이라 실제 접근 복구는 보통 
 | 게이트 | 내용 | 실패 시 |
 |---|---|---|
 | **G1** 정책 판독 | 모든 부착점(프로젝트 한정 항목용 부착점 포함)의 관리형 Deny 정책을 읽을 수 있고 외부 정책 충돌이 없음 | **집행 중단** |
-| **G2** 판정 가능 | 최소 1명 이상 판정 가능한 사용량 데이터 존재 | **집행 중단** |
+| **G2** 판정 가능 | 최소 1명 이상 판정 가능한 상태 존재 (공개 `status`는 `active \| over_cap \| suspended \| blocked`를 유지하되, `status="unknown"`이거나 차단·정지·`allow`가 아닌 캡 적용 사용자의 `over_cap`이 `null`이면 판정 불가로 계산) | **집행 중단** |
 | **G3** 텔레메트리 건전성 | 로그가 비어있거나 잘리지 않음 | 경고 — 사용량 기반 **복구만 보류**(기간 리셋 복구는 진행) |
-| **G4** 변경 예산 | 1회 신규 차단 수 ≤ max(`change_budget_min`, 비율×모집단) | 초과분 다음 회차로 연기 (심각도 순) |
+| **G4** 변경 예산 | 1회 신규 차단 수 ≤ max(`change_budget_min`, 비율×모집단). `change_budget_ratio: 0.0`은 그대로 0으로 적용 | 초과분 다음 회차로 연기 (심각도 순) |
 | **G5** 비사용자 권한 | 그룹·도메인 상속 권한도 Deny로 커버됨을 보증 | (항상 통과 — 설계로 보장) |
-| **G6** Deny 용량 | 논리 부착점의 용량 = 자기 리소스 2,500 + 넘침을 받을 상위 계층마다 2,500 (조직·태그 키 없으면 2,500). 조직·폴더 부착점은 아래 계층(폴더·프로젝트 리소스)의 가장 약한 경로만큼 추가 | 80%부터 경고, 용량 초과분만 보류 |
-| **G7** 급증 방지(Surge Guard) | 한 번에 `surge_guard_min`명 이상 & 모집단의 `surge_guard_ratio` 이상 자동 정지 시 | 자동 정지를 **검토 대기**로 전환 (단가표·텔레메트리 오류로 인한 대량 차단 방지) |
+| **G6** Deny 용량 | 논리 부착점의 용량 = 자기 리소스(2,500명 · 약 300 KiB · 500규칙, 사전 바이트 예산 280,000 B) + 넘침을 받을 상위 계층 (조직·태그 키 없으면 자기 리소스만). 조직·폴더 부착점은 아래 계층(폴더·프로젝트 리소스)의 가장 약한 경로만큼 추가 | 80%부터 경고, 용량 초과분만 보류 |
+| **G7** 급증 방지(Surge Guard) | 한 번에 `surge_guard_min`명 이상 & 모집단의 `surge_guard_ratio` 이상 자동 정지 시. `surge_guard_ratio: 0.0`은 그대로 0으로 적용 | 자동 정지를 **검토 대기**로 전환 (단가표·텔레메트리 오류로 인한 대량 차단 방지) |
 
 ## 5. 감지 경로 3종
 
@@ -157,8 +158,10 @@ IAM Deny 항목 제거도 최종 일관성이라 실제 접근 복구는 보통 
 ## 6. 기간 리셋 & 자동 복구
 
 * 캡 기간: `daily|weekly|monthly|custom|all`, `calendar|rolling`, 리셋 요일/일/시각·타임존 지정 (`GET/PUT /v1/caps/policy`).
+* 경고 임계치: `user_warning_thresholds`(1–5개 정수, 1–100, 정렬·중복 제거; `null` 또는 `[]`이면 설정 기본값 `[75, 90]`)는 `GET /v1/users/{email}/quota-status`의 상태 단계(`ok` / `warning` / `critical` / `exhausted`)에 반영됩니다. 단일 임계치(예: `[70]`)에서는 해당 구간이 `critical`이 아니라 `warning`으로 표시됩니다.
 * 자동 정지된 사용자는 **다음 리셋 시각**에 자동 복구됩니다(`restore_at`). 프로젝트 한정 정지도 같은 시각에 복구됩니다.
 * 만료 시각(`until`)이 있는 차단(수동 차단, 모델 규칙 차단)은 만료 후 다음 집행 사이클에서 Deny 정책에서 제거됩니다.
+* **한도 상향 요청 (`POST /v1/cap-requests`)**: 승인(`POST /v1/cap-requests/{id}/approve`)은 기존 `PUT /v1/caps/users/{email}` 경로를 그대로 재사용하여 모든 유효성 검사, 서비스 계정 확인(`409`), 보호 계정 검사, 감사 로그, 초과 정지 해제를 적용하고 기존 사용자 규칙의 다른 필드를 모두 보존합니다. 승인 금액이 현재 유효 캡보다 낮으면 `400`으로 거부되며, 대상 사용자에게 활성 `type: "block"` 규칙이 있으면 차단이 임의로 해제되지 않도록 `409 user_block_rule_active`로 거부합니다(먼저 차단을 해제·제거해야 승인 가능). `duration: "period_end"`(기본)로 승인된 한시 상향은 다음 기간 리셋 이후 집행 사이클(`prepare_cycle`)이 **이전 사용자 규칙**(없었으면 임시 규칙 삭제)을 자동 복원합니다. 그사이 관리자가 해당 사용자의 규칙을 수정·삭제했다면 덮어쓰지 않고 `restore_status: "skipped_admin_modified"`로 기록합니다.
 
 ## 7. 사용자별 모델 규칙 위반 → 차단 (요구사항: **차단 우선, 알림 필수**)
 
@@ -204,15 +207,33 @@ costsManager만으로는 일반 예산은 만들 수 있지만 spendCap 예산�
 
 그룹은 사용자와 **동일한 기능**(지출 캡, 차단, 모델 규칙, 예외, 사용량)을 갖는 정책 주체입니다. 그룹의 유효 멤버는 명시적 `members` + (선택) Google Group에서 동기화된 멤버 − `excluded`(예외)입니다. 그룹도 위의 IAM Deny v2 엔진, 부착점별 desired state, 안전 게이트 G1–G7을 **그대로** 사용합니다.
 
-### 9.1 규칙 해석 순서 (가장 구체적인 규칙 우선)
+### 9.1 규칙 해석 순서 (`group_resolution`: `priority` vs `strictest`)
 
 ```mermaid
 flowchart LR
-    U["사용자 규칙 (user)"] --> G["그룹 규칙 (priority 가장 낮은 값 우선, 동률이면 group id 순)"] --> D["전역 정책 / 기본 규칙 (policy, default)"]
+    U["사용자 규칙 (user)"] --> G["그룹 규칙 (priority 또는 strictest 합성)"] --> D["전역 정책 / 기본 규칙 (policy, default)"]
 ```
 
-* 사용자 규칙이 있으면 그 규칙만 적용됩니다. 없으면 사용자가 속한 그룹 중 `priority`가 가장 낮은(동률이면 group id 사전순) 그룹의 규칙을 상속하고, 그것도 없으면 전역 정책을 따릅니다.
-* 사용자 수준 `allow` 규칙은 그룹 차단보다도 우선합니다.
+전역 정책(`GET/PUT /v1/caps/policy`)의 `group_resolution` 필드로 다중 그룹 소속 사용자의 규칙 해석 방식을 선택합니다.
+
+| 값 | 동작 |
+|---|---|
+| `priority` (기본) | 기존 동작과 완전히 동일. 사용자가 속한 그룹 중 `priority`가 가장 낮은(동률이면 group id 사전순) 그룹의 규칙 1개를 상속합니다. |
+| `strictest` | 사용자가 속한 **모든** 그룹 규칙을 차원별로 합성하여 가장 엄격한 한도를 적용합니다. |
+
+`strictest` 모드 세부 규칙:
+
+* **차원별 최소 양수 한도**: `cost_cap`, `token_cap`, `request_cap` 및 `service_caps`·`project_caps` 내부 차원까지 각 차원마다 소속 그룹 규칙의 **양수 값 중 최솟값**을 취합니다. `0` 또는 미설정은 "해당 그룹이 그 차원에 한도를 두지 않음"으로 간주합니다.
+* **그룹 차단 우선**: 어느 한 그룹의 차단(`group_blocks` 또는 `type: block` 그룹 규칙)이 있으면 다른 그룹의 한도(`limit`)나 `allow`보다 항상 우선합니다. 복수 그룹 차단이 겹치면 어느 쪽의 차단 대상 서비스·프로젝트·기간도 약화되지 않도록 병합됩니다.
+* **그룹 `allow`의 제한**: 한 그룹의 `allow` 규칙은 다른 그룹의 한도·차단·공유 풀을 해제하지 않습니다(사용자 수준 `allow`만 그룹 정책을 우선합니다).
+* **사용자 규칙·보호 계정·공유 풀 불변**: 사용자 자신의 규칙(캡, 명시적 `0`, `allow`, `block`)은 모든 그룹보다 우선하며, 보호 서비스 계정은 계속 보호되고, 공유 풀(`pool: shared`)은 계속 가산 평가됩니다.
+* **최대 심각도 `on_limit` 및 서비스 계정 확인**: 승리한 값을 제공한 그룹들 가운데 가장 강한 `on_limit`(`block` > `review` > `notify`)가 적용됩니다. 단, 서비스 계정에 대한 기존 확인 규칙(`confirm_service_account_impact`, 미확인 서비스 계정 비차단)은 그대로 유지됩니다. 통화(`currency`)는 전역 정책 기준입니다.
+* **`rule_source` 및 안전 게이트 연동**: `rule_source`에 승리 값을 제공한 그룹 ID(`group:<id>` 또는 `group:<id1>+group:<id2>`)가 기록됩니다. `priority`에서 `strictest`로 전환하면 새로 정지되는 사용자가 생길 수 있으므로 정책 미리보기(`POST /v1/caps/policy/preview`), 서비스 계정 노출 확인(`asks_first` 409), `policy_revision`, 안전 게이트(G4·G7) 모두 이를 반영합니다. 상태 조회·집행 계획·실시간 푸시(`POST /v1/internal/usage-event`)·미리보기·`quota-status`·노출 계산이 모두 동일한 결과를 반환합니다.
+
+공통 불변 규칙:
+
+* **사용자 수동 차단(`blocks[email]`)은 사용자 `allow` 규칙보다 우선합니다** (보호 서비스 계정이 최우선).
+* 사용자 수준 `allow` 규칙은 수동 차단이 없을 때 그룹 규칙·그룹 차단·공유 풀보다 우선합니다.
 * 그룹 정책은 **사용자별 레코드에 기록되지 않습니다**. `expand_state`가 평가 시점마다 멤버별 유효 상태를 즉석에서 계산하므로, 멤버 제거·예외 추가·그룹 규칙 삭제는 **즉시 반영되고 완전히 되돌릴 수 있습니다**.
 
 ### 9.2 그룹 지출 캡: `per_member` vs `shared` (`PUT /v1/caps/groups/{id}`)

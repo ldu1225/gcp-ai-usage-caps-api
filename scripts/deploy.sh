@@ -42,16 +42,18 @@ parse_common_args "$@"
 finalize_args
 check_local_env deploy
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
-run_preflight
-check_build_path
-# Upgrade / re-run: keep the managed projects, mode, spend caps, time zone, VPC egress, ... of the running service.
+# Upgrade / re-run: keep the managed projects, mode, spend caps, time zone, VPC egress, ... of the running service
+# BEFORE preflight so readiness checks evaluate the effective deployment configuration.
 load_current_service_env
 inherit_service_settings
+run_preflight
+check_build_path
 if [[ -z "$WORKSPACE_TIMEZONE" && "${WORKSPACE_TIMEZONE_EXPLICIT:-0}" != "1" ]]; then
   WORKSPACE_TIMEZONE="$(default_timezone_for_region "$REGION")"
   info "using default time zone ${WORKSPACE_TIMEZONE} for region ${REGION} (pass --timezone to override)"
 fi
 load_project_arrays
+warn_logging_usage_source
 guide_ctx managed_projects "$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 detect_org_id
 adapt_no_org
@@ -91,21 +93,33 @@ ENFORCER_MEMBER="serviceAccount:${ENFORCER_SA}"
 
 # Least-privilege role sets.
 # Viewer roles let GET /v1/admin/readiness check the subnet/router, Pub/Sub, Scheduler and Cloud Run it depends on.
-API_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
-ENFORCER_HUB_ROLES="roles/browser roles/bigquery.dataViewer roles/bigquery.jobUser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/cloudquotas.viewer roles/monitoring.viewer"
+API_HUB_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
+ENFORCER_HUB_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/cloudquotas.viewer roles/monitoring.viewer"
 API_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/serviceusage.serviceUsageConsumer"
 ENFORCER_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/cloudquotas.viewer roles/monitoring.viewer"
-if [[ "$DATASET_MODE" == "per_project" ]]; then
-  API_MANAGED_ROLES="${API_MANAGED_ROLES} roles/bigquery.dataViewer"
-  ENFORCER_MANAGED_ROLES="${ENFORCER_MANAGED_ROLES} roles/bigquery.dataViewer"
+if [[ "$USAGE_SOURCE" != "logging" ]]; then
+  API_HUB_ROLES="${API_HUB_ROLES} roles/bigquery.dataViewer roles/bigquery.jobUser"
+  ENFORCER_HUB_ROLES="${ENFORCER_HUB_ROLES} roles/bigquery.dataViewer roles/bigquery.jobUser"
+  if [[ "$DATASET_MODE" == "per_project" ]]; then
+    API_MANAGED_ROLES="${API_MANAGED_ROLES} roles/bigquery.dataViewer"
+    ENFORCER_MANAGED_ROLES="${ENFORCER_MANAGED_ROLES} roles/bigquery.dataViewer"
+  fi
 fi
 
 log "1/9 Enabling hub APIs (${HUB})"
-HUB_REQUIRED="run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com secretmanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com cloudresourcemanager.googleapis.com serviceusage.googleapis.com logging.googleapis.com bigquery.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com monitoring.googleapis.com aiplatform.googleapis.com cloudidentity.googleapis.com"
-HUB_OPTIONAL="cloudbuild.googleapis.com cloudscheduler.googleapis.com cloudbilling.googleapis.com accesscontextmanager.googleapis.com"
+HUB_REQUIRED="run.googleapis.com artifactregistry.googleapis.com storage.googleapis.com secretmanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com cloudresourcemanager.googleapis.com serviceusage.googleapis.com logging.googleapis.com bigquery.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com monitoring.googleapis.com aiplatform.googleapis.com"
+HUB_REQUIRED_EFFECTIVE="$HUB_REQUIRED"
+if [[ "$USAGE_SOURCE" == "logging" ]]; then
+  HUB_REQUIRED_EFFECTIVE=""
+  for _api in $HUB_REQUIRED; do
+    [[ "$_api" == "bigquery.googleapis.com" ]] && continue
+    HUB_REQUIRED_EFFECTIVE="${HUB_REQUIRED_EFFECTIVE:+${HUB_REQUIRED_EFFECTIVE} }${_api}"
+  done
+fi
+HUB_OPTIONAL="cloudbuild.googleapis.com cloudscheduler.googleapis.com cloudbilling.googleapis.com accesscontextmanager.googleapis.com cloudidentity.googleapis.com"
 [[ "$REALTIME" == "1" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} pubsub.googleapis.com"
 [[ "$SPEND_CAPS" == "true" ]] && HUB_OPTIONAL="${HUB_OPTIONAL} billingbudgets.googleapis.com"
-enable_apis "$HUB" "$HUB_REQUIRED" "$HUB_OPTIONAL"
+enable_apis "$HUB" "$HUB_REQUIRED_EFFECTIVE" "$HUB_OPTIONAL"
 confirm_region_live
 use_hub_quota_project
 ensure_cmek
@@ -120,7 +134,7 @@ wait_for_sa "$ENFORCER_SA" "$HUB"
 for role in $API_HUB_ROLES; do grant_project_role "$HUB" "$API_MEMBER" "$role"; done
 for role in $ENFORCER_HUB_ROLES; do grant_project_role "$HUB" "$ENFORCER_MEMBER" "$role"; done
 ensure_vertex_reader_role "$HUB" "$API_MEMBER"
-if [[ "$DATASET_MODE" == "central" && "$AUDIT_PROJECT" != "$HUB" ]]; then
+if [[ "$USAGE_SOURCE" != "logging" && "$DATASET_MODE" == "central" && "$AUDIT_PROJECT" != "$HUB" ]]; then
   grant_project_role "$AUDIT_PROJECT" "$API_MEMBER" "roles/bigquery.dataViewer"
   grant_project_role "$AUDIT_PROJECT" "$ENFORCER_MEMBER" "roles/bigquery.dataViewer"
 fi
@@ -175,6 +189,8 @@ elif [[ "$DRY_RUN" == "1" && -z "$ORG_ID" && -z "${PREFLIGHT_OVERALL:-}" ]]; the
 elif [[ -z "$ORG_ID" ]]; then
   info "skipped: ${HUB} has no organization, so Deny Admin / Deny Reviewer / Organization Policy Administrator cannot be"
   info "granted anywhere (enforcement backend: ${ENFORCEMENT_BACKEND})."
+elif [[ "$DRY_RUN" != "1" ]] && org_roles_already_granted "$ORG_ID" "${ORG_ROLE_PAIRS[@]}"; then
+  info "Deny Admin / Deny Reviewer / Organization Policy Administrator are already granted on organization ${ORG_ID}; nothing to do. [한국어] 차단에 필요한 조직 역할이 이미 있습니다."
 else
   ORG_ROLES_PENDING=1
   info "Deny Admin / Deny Reviewer / Organization Policy Administrator can only be granted on an organization."
@@ -324,12 +340,18 @@ else
   info "image ${IMAGE}"
 fi
 
+PUBSUB_AVAILABLE=1
+if [[ "${DRY_RUN:-0}" != "1" && " ${FAILED_OPTIONAL_APIS:-} " == *" ${HUB}:pubsub.googleapis.com "* ]]; then
+  PUBSUB_AVAILABLE=0
+fi
+
 # Env vars use a custom delimiter (^|^) because SCAN_PROJECTS / SCOPE_IDS contain commas.
 ENV_PAIRS=(
   "PROJECT_ID=${HUB}" "HUB_REGION=${REGION}" "SERVICE_NAME=${SERVICE_NAME}"
-  "AUDIT_DATASET_ID=${DATASET}" "SETTINGS_BUCKET=${STATE_BUCKET}" "PUBLIC_BASE_URL=${RUN_URL}"
+  "AUDIT_DATASET_ID=${DATASET}" "DATASET_MODE=${DATASET_MODE}" "SETTINGS_BUCKET=${STATE_BUCKET}" "PUBLIC_BASE_URL=${RUN_URL}"
   "RUNTIME_SERVICE_ACCOUNT=${API_SA}" "ENFORCER_SERVICE_ACCOUNT=${ENFORCER_SA}"
   "ENFORCEMENT_BACKEND=${ENFORCEMENT_BACKEND}" "ENFORCEMENT_MODE=${MODE}" "ENFORCEMENT_JOB=${ENFORCER_JOB_REF}"
+  "USAGE_SOURCE=${USAGE_SOURCE}"
   "DENY_ATTACHMENT=${DENY_ATTACHMENT}" "SPEND_CAPS_ENABLED=${SPEND_CAPS}"
   "MODEL_VIOLATION_ACTION=${MODEL_VIOLATION_ACTION}" "SCAN_ALL_PROJECTS=${SCAN_ALL_PROJECTS:-true}"
 )
@@ -339,9 +361,14 @@ MANAGED_CSV="$(IFS=,; echo "${MANAGED_ARR[*]+"${MANAGED_ARR[*]}"}")"
 [[ -n "$AUDIT_PROJECT" ]] && ENV_PAIRS+=("AUDIT_PROJECT_ID=${AUDIT_PROJECT}")
 [[ -n "$ORG_ID" ]] && ENV_PAIRS+=("ORG_ID=${ORG_ID}")
 [[ -n "$VPC_NETWORK" ]] && ENV_PAIRS+=("VPC_NETWORK=${VPC_NETWORK}" "VPC_SUBNET=${VPC_SUBNET}" "VPC_EGRESS=${VPC_EGRESS:-all-traffic}")
-[[ "$REALTIME" == "1" ]] && ENV_PAIRS+=("USAGE_EVENTS_TOPIC=${TOPIC}" "USAGE_EVENTS_SUBSCRIPTION=${SUB_REF}")
+if [[ "$REALTIME" == "1" && "$PUBSUB_AVAILABLE" == "1" ]]; then
+  ENV_PAIRS+=("USAGE_EVENTS_TOPIC=${TOPIC}" "USAGE_EVENTS_SUBSCRIPTION=${SUB_REF}")
+elif [[ "$REALTIME" != "1" ]]; then
+  ENV_PAIRS+=("REALTIME=false")
+fi
 [[ -n "$QUOTA_CONTACT_EMAIL" ]] && ENV_PAIRS+=("QUOTA_CONTACT_EMAIL=${QUOTA_CONTACT_EMAIL}")
-[[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && ENV_PAIRS+=("BIGQUERY_KMS_KEY=${DATASET_KMS_KEY_EFFECTIVE}")
+[[ -n "${REGION_KMS_KEY:-}" ]] && ENV_PAIRS+=("KMS_KEY=${REGION_KMS_KEY}")
+[[ "$USAGE_SOURCE" != "logging" && -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && ENV_PAIRS+=("BIGQUERY_KMS_KEY=${DATASET_KMS_KEY_EFFECTIVE}")
 [[ -n "$BILLING_ACCOUNT" ]] && ENV_PAIRS+=("BILLING_ACCOUNT_ID=${BILLING_ACCOUNT}")
 # A re-run without --timezone keeps the time zone the running service already has (inherit_service_settings);
 # fresh installs (or legacy services without WORKSPACE_TIMEZONE) infer a default via default_timezone_for_region.
@@ -353,7 +380,21 @@ for var in CAP_SCOPE VERTEX_USER_HEADER_LABEL METERED_SURFACES MODEL_VIOLATION_B
            DENY_RESOURCE_BYTES DENY_CAPACITY_RESERVE; do
   if [[ -n "${!var:-}" ]]; then ENV_PAIRS+=("${var}=${!var// /}"); fi
 done
+for _ep in ${EXTRA_ENV_PAIRS[@]+"${EXTRA_ENV_PAIRS[@]}"}; do
+  ENV_PAIRS+=("$_ep")
+done
+for _ep in "${ENV_PAIRS[@]}"; do
+  validate_env_pair "$_ep"
+done
 ENV_VARS="^|^$(IFS='|'; echo "${ENV_PAIRS[*]}")"
+SECRETS_SPEC="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest"
+if [[ -n "${CURRENT_SERVICE_SECRETS:-}" ]]; then
+  while IFS= read -r _sline; do
+    [[ -n "$_sline" && "${_sline%%=*}" != "BOOTSTRAP_ADMIN_KEY" ]] || continue
+    [[ "$_sline" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_/-]+:[A-Za-z0-9_]+$ ]] || continue
+    SECRETS_SPEC="${SECRETS_SPEC},${_sline}"
+  done <<<"$CURRENT_SERVICE_SECRETS"
+fi
 
 # Edge access adapted to organization policies.
 RUN_FLAGS=()
@@ -387,7 +428,7 @@ _deploy_caps_service() {
     --project="$HUB" --region="$REGION" --image="$IMAGE" \
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
-    --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
+    --set-secrets="$SECRETS_SPEC" \
     --cpu=1 --memory=512Mi --max-instances=5 --quiet
 }
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
@@ -395,7 +436,7 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
     --project="$HUB" --region="$REGION" --image="$IMAGE" \
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
-    --set-secrets="BOOTSTRAP_ADMIN_KEY=${BOOT_SECRET}:latest" \
+    --set-secrets="$SECRETS_SPEC" \
     --cpu=1 --memory=512Mi --max-instances=5 --quiet
 else
   _deploy_err="$(mktemp "${TMPDIR:-/tmp}/caps-deploy.XXXXXX")"
@@ -420,7 +461,7 @@ else
         continue
       fi
       rm -f "$_deploy_err"
-      die "Cloud Run deploy failed preparing network interface. If using VPC-SC Ingress exceptions (no VPC egress), re-run with --vpc-network none (or CAPS_VPCSC_AUTO_NETWORK=false)."
+      die "Cloud Run deploy failed preparing network interface. If using VPC-SC Ingress exceptions (no VPC egress), re-run with --vpc-network none."
     fi
     if [[ $_deploy_attempt -lt $_deploy_max ]] && _is_api_propagation_err "$_deploy_err"; then
       warn "transient API propagation error (SERVICE_DISABLED) on 'gcloud run deploy' (attempt ${_deploy_attempt}/${_deploy_max}); retrying in $((_deploy_attempt * _deploy_delay))s..."
@@ -442,14 +483,19 @@ if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticate
   if ! gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
        --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
     info "allUsers run.invoker was refused (domain restricted sharing?); disabling the Cloud Run invoker IAM check instead"
-    run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
-      || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
+    if check_gcloud_run_flag --no-invoker-iam-check "services update" warn; then
+      run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \
+        || die "the service is not reachable: allUsers run.invoker was refused and --no-invoker-iam-check failed.
   Ask an administrator for an exception to iam.allowedPolicyMemberDomains on ${HUB}, or for run.services.update."
+    else
+      warn "allUsers run.invoker was refused on ${SERVICE_NAME}, and this gcloud does not support --no-invoker-iam-check. Update gcloud and run: gcloud run services update ${SERVICE_NAME} --project=${HUB} --region=${REGION} --no-invoker-iam-check (or request an iam.allowedPolicyMemberDomains exception)."
+    fi
   fi
 fi
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
   ACTUAL_URL="$(gcloud run services describe "$SERVICE_NAME" --project="$HUB" --region="$REGION" --format='value(status.url)' 2>/dev/null || true)"
   if [[ -n "$ACTUAL_URL" && "${ACTUAL_URL%/}" != "${RUN_URL%/}" ]]; then
+    validate_env_pair "PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}"
     info "Cloud Run reports secondary URL ${ACTUAL_URL}; allowing both in PUBLIC_BASE_URL for OIDC audience checks"
     run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
       --update-env-vars="^|^PUBLIC_BASE_URL=${RUN_URL},${ACTUAL_URL}" --quiet
@@ -509,10 +555,15 @@ retry_transient gcloud scheduler jobs "$PRICING_VERB" http "$PRICING_JOB" \
   || warn "pricing sync scheduler not ${PRICING_VERB}d; run it on demand: POST ${PRICING_URI} with an admin API key"
 
 log "9/9 Real-time pipeline: ONE hub topic, a Pub/Sub sink in every project"
-if [[ "$REALTIME" == "1" ]]; then
+if [[ "$REALTIME" == "1" && "$PUBSUB_AVAILABLE" != "1" ]]; then
+  warn "skipping real-time Pub/Sub pipeline: pubsub.googleapis.com could not be enabled on ${HUB} (falling back to the 5-minute scheduler)"
+elif [[ "$REALTIME" == "1" ]]; then
   probe gcloud pubsub topics describe "$TOPIC" --project="$HUB" || run gcloud pubsub topics create "$TOPIC" --project="$HUB" \
     ${CMEK_TOPIC_FLAGS[@]+"${CMEK_TOPIC_FLAGS[@]}"}
-  for pid in "${ALL_ARR[@]}"; do
+  if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" && ${#MANAGED_ARR[@]} -gt ${#PREP_MANAGED_ARR[@]} ]]; then
+    info "aggregated ${SCOPE_TYPE} sink mode: skipping Pub/Sub sink creation on $(( ${#MANAGED_ARR[@]} - ${#PREP_MANAGED_ARR[@]} )) auto-discovered scope project(s); touching hub ${HUB} + explicit --managed-projects only"
+  fi
+  for pid in "${PREP_ALL_ARR[@]}"; do
     ensure_pubsub_sink "$pid"
   done
   # Only needed for projects created before 2021-04-08; the agent may not exist yet in a brand-new project.

@@ -233,22 +233,24 @@ def calendar_start(period: str, local_now: dt.datetime, weekday: int = 0, at: st
                    day: int = 1, cycle_days: int = CYCLE_DAYS_DEFAULT, cycle_start: str = "") -> dt.datetime:
     hour, minute = reset_hour_minute(at)
     tz = local_now.tzinfo or UTC
+    # Compare instants in UTC so PEP 495 same-zone comparisons do not ignore `fold` across DST fall-back.
+    now_utc = local_now.astimezone(UTC) if local_now.tzinfo is not None else local_now.replace(tzinfo=UTC)
     if period == "daily":
         anchor = dt.datetime.combine(local_now.date(), dt.time(hour, minute), tzinfo=tz)
-        if local_now < anchor:
+        if now_utc < anchor.astimezone(UTC):
             anchor = dt.datetime.combine(local_now.date() - dt.timedelta(days=1), dt.time(hour, minute), tzinfo=tz)
         return anchor
     if period == "weekly":
         wd = reset_weekday(weekday)
         delta = (local_now.weekday() - wd) % 7
         anchor = dt.datetime.combine(local_now.date() - dt.timedelta(days=delta), dt.time(hour, minute), tzinfo=tz)
-        if local_now < anchor:
+        if now_utc < anchor.astimezone(UTC):
             anchor = dt.datetime.combine(anchor.date() - dt.timedelta(days=7), dt.time(hour, minute), tzinfo=tz)
         return anchor
     if period == "monthly":
         d = reset_day_of_month(day)
         anchor = _month_anchor(local_now.year, local_now.month, d, hour, minute, tz)
-        if local_now < anchor:
+        if now_utc < anchor.astimezone(UTC):
             py, pm = _prev_month(local_now.year, local_now.month)
             anchor = _month_anchor(py, pm, d, hour, minute, tz)
         return anchor
@@ -259,7 +261,7 @@ def calendar_start(period: str, local_now: dt.datetime, weekday: int = 0, at: st
         steps = diff // length
         anchor_day = origin + dt.timedelta(days=steps * length)
         anchor = dt.datetime.combine(anchor_day, dt.time(hour, minute), tzinfo=tz)
-        if local_now < anchor:
+        if now_utc < anchor.astimezone(UTC):
             anchor = dt.datetime.combine(anchor_day - dt.timedelta(days=length), dt.time(hour, minute), tzinfo=tz)
         return anchor
     return dt.datetime(2020, 1, 1, 0, 0, tzinfo=UTC)

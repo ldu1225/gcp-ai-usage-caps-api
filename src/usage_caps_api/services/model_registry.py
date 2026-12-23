@@ -22,6 +22,7 @@ import datetime as dt
 import fnmatch
 import logging
 import re
+import threading
 
 from .. import config
 from ..gcp import GcpError
@@ -48,6 +49,7 @@ LAUNCH_STAGES = {
 }
 
 # Publisher hints learned from the last loaded catalog (Model Garden + logs); never from name patterns.
+_HINTS_LOCK = threading.Lock()
 _PUBLISHER_HINTS: dict[str, str] = {}
 
 
@@ -70,10 +72,12 @@ def guess_publisher(model_id: str, catalog: dict | None = None) -> str | None:
             entry = next((e for e in catalog.values() if model_key(e["id"]) == key), None)
         if entry and entry.get("publisher"):
             return entry["publisher"]
-    if mid in _PUBLISHER_HINTS:
-        return _PUBLISHER_HINTS[mid]
+    with _HINTS_LOCK:
+        if mid in _PUBLISHER_HINTS:
+            return _PUBLISHER_HINTS[mid]
+        hints_items = list(_PUBLISHER_HINTS.items())
     key = model_key(mid)
-    return next((p for m, p in _PUBLISHER_HINTS.items() if model_key(m) == key), None)
+    return next((p for m, p in hints_items if model_key(m) == key), None)
 
 
 def parse_model_ref(value: str) -> tuple[str | None, str, str | None]:
@@ -224,6 +228,8 @@ def discover(ctx) -> dict:
     changes = {"added": [], "delisted": []}
 
     def save(doc):
+        changes["added"].clear()
+        changes["delisted"].clear()
         prev = doc.get("models") or {}
         merged = {}
         for mid, entry in models.items():
@@ -289,9 +295,12 @@ def record_observed(ctx, usage) -> list[str]:
     if not need:
         return []
     new_models: list[dict] = []
+    is_baseline = [baseline]
     now = now_iso()
 
     def save(d):
+        new_models.clear()
+        is_baseline[0] = d.get("observed") is None
         obs = dict(d.get("observed") or {})
         garden = d.get("models") or {}
         for model, m in seen.items():
@@ -320,7 +329,7 @@ def record_observed(ctx, usage) -> list[str]:
         return d
 
     ctx.store.mutate(CATALOG_DOC, save)
-    if new_models and baseline:
+    if new_models and is_baseline[0]:
         from . import audit
         audit.write_audit(ctx, "model.observed_baseline", target="catalog",
                           details={"models": sorted(nm["model"] for nm in new_models)[:500]})
@@ -354,7 +363,7 @@ def load_catalog(ctx, *, refresh: bool = False, allow_discovery: bool = True) ->
     """Returns {model_id: entry} = Model Garden (live) U models observed in logs U config lifecycle overrides."""
     doc, _ = ctx.store.load(CATALOG_DOC)
     ttl = int((ctx.config.get("models") or {}).get("catalog_ttl_seconds") or 3600)
-    if allow_discovery and (refresh or (_stale(doc, ttl) and not (doc.get("errors") and doc.get("models")))):
+    if allow_discovery and (refresh or _stale(doc, ttl)):
         try:
             discover(ctx)
             doc, _ = ctx.store.load(CATALOG_DOC)
@@ -387,11 +396,15 @@ def load_catalog(ctx, *, refresh: bool = False, allow_discovery: bool = True) ->
             for k in ("deprecation_date", "shutdown_date", "replacement", "launch_stage"):
                 if ov.get(k):
                     out[ov["model"]][k] = ov[k]
+    new_hints: dict[str, str] = {}
     for mid, entry in out.items():
         surfaces = set(entry.get("available_surfaces") or ()) | set((entry.get("observed") or {}).get("surfaces") or ())
         entry["surfaces"] = sorted(surfaces)
         if entry.get("publisher"):
-            _PUBLISHER_HINTS[mid] = entry["publisher"]
+            new_hints[mid] = entry["publisher"]
+    if new_hints:
+        with _HINTS_LOCK:
+            _PUBLISHER_HINTS.update(new_hints)
     return out
 
 
@@ -703,9 +716,14 @@ def usage_by_model(ctx) -> dict:
         g = m["groups"].setdefault(gkey, dict(usage_svc._new_counters(), key=gkey))  # pylint: disable=protected-access
         usage_svc._add(g, mrec)  # pylint: disable=protected-access
 
+    def project_model_slices(prec: dict):
+        return usage_svc._surface_model_split(  # pylint: disable=protected-access
+            {"by_model": prec.get("by_model") or {}, "by_project": {"_": prec}}
+        )
+
     for email, rec in res.users.items():
         for proj, prec in (rec.get("by_project") or {}).items():
-            for model, mrec in (prec.get("by_model") or {}).items():
+            for model, mrec in project_model_slices(prec):
                 m = bucket(model, mrec)
                 usage_svc._add(m, mrec)  # pylint: disable=protected-access
                 m["users"].add(email)
@@ -716,7 +734,7 @@ def usage_by_model(ctx) -> dict:
                 elif group_by:
                     add_group(m, {"user": email, "project": proj, "surface": mrec.get("surface") or "antigravity"}[group_by], mrec)
     for proj, prec in res.unattributed.items():
-        for model, mrec in (prec.get("by_model") or {}).items():
+        for model, mrec in project_model_slices(prec):
             m = bucket(model, mrec)
             usage_svc._add(m, mrec)  # pylint: disable=protected-access
             m["projects"].add(proj)

@@ -62,9 +62,17 @@ def _csv(raw) -> list[str]:
     return [x.strip() for x in str(raw or "").split(",") if x.strip()]
 
 
+class _PreflightArgumentParser(argparse.ArgumentParser):
+    """Exits 3 (matching docstring: could not run / invalid arguments) instead of 2 (blocked)."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(3, "%s: error: %s\n" % (self.prog, install_guide.mask(message)))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python3 -m usage_caps_api.preflight",
-                                description="Environment readiness preflight for the GCP AI Usage Caps API.")
+    p = _PreflightArgumentParser(prog="python3 -m usage_caps_api.preflight",
+                                 description="Environment readiness preflight for the GCP AI Usage Caps API.")
     p.add_argument("--project", required=True, help="hub (main) project id")
     p.add_argument("--managed-projects", "--link-projects", dest="managed", default="",
                    help="comma-separated managed (spoke) project ids")
@@ -92,6 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--deny-overflow", choices=("true", "false"), default=None)
     p.add_argument("--deny-overflow-tag-key", default=None)
     p.add_argument("--enforcement-backend", choices=config.ENFORCEMENT_BACKENDS, default=None)
+    p.add_argument("--usage-source", choices=config.USAGE_SOURCES, default=None,
+                   help="usage log source: auto (default), bigquery, or logging (no BigQuery dataset/sinks/roles)")
     p.add_argument("--discovery-locations", default="", help="extra Discovery Engine locations (comma-separated)")
     p.add_argument("--config", default=None, help="optional YAML config file merged over the defaults")
     p.add_argument("--categories", default="", help="comma-separated subset of: %s" % ",".join(CATEGORIES))
@@ -120,6 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
 def build_config(args) -> dict:
     cfg = copy.deepcopy(config.DEFAULTS)
     if args.config:
+        if not os.path.isfile(args.config):
+            raise FileNotFoundError("config file not found: %s" % args.config)
         layer = config._load_yaml_file(args.config)  # pylint: disable=protected-access
         cfg = config.deep_merge(cfg, layer)
     ws, hub, caps = cfg["workspace"], cfg["hub"], cfg["caps"]
@@ -166,6 +178,9 @@ def build_config(args) -> dict:
         caps["deny_overflow_tag_key"] = deny_tkey
     if args.enforcement_backend:
         caps["enforcement_backend"] = args.enforcement_backend
+    usage_src = getattr(args, "usage_source", None) or os.environ.get("USAGE_SOURCE")
+    if usage_src in config.USAGE_SOURCES:
+        caps["usage_source"] = usage_src
     if getattr(args, "spend_caps", False):
         caps["spend_caps_enabled"] = True
     acct = (getattr(args, "billing_account", None) or "").strip().upper()
@@ -272,16 +287,20 @@ def _title(c: dict, lang: str) -> str:
 
 def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose: bool = False,
                 install_mode: bool = False) -> str:
+    report = install_guide.mask_obj(report)
     ko = lang == "ko"
     out = []
     hub = report.get("hub") or {}
     out.append("=" * 78)
     out.append(("GCP AI Usage Caps API - 환경 사전 점검 (Preflight)" if ko else
                 "GCP AI Usage Caps API - Environment readiness preflight"))
+    ds_label = (
+        "logging (BigQuery 미사용)" if ko else "logging (No BigQuery)"
+    ) if hub.get("usage_source") == "logging" else "%s (%s)" % (hub.get("audit_dataset"), hub.get("dataset_mode"))
     out.append("%s: %s (%s)   %s: %s   %s: %s" % (
         "허브" if ko else "Hub", hub.get("project_id"), hub.get("region"),
         "관리 프로젝트" if ko else "Managed projects", hub.get("managed_project_count"),
-        "데이터세트" if ko else "Dataset", "%s (%s)" % (hub.get("audit_dataset"), hub.get("dataset_mode"))))
+        "수집 소스" if hub.get("usage_source") == "logging" else ("데이터세트" if ko else "Dataset"), ds_label))
     out.append("=" * 78)
     for proj in report.get("projects") or []:
         out.append("")
@@ -387,7 +406,7 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
         if len(unknown) > 25:
             out.append("  ... +%d" % (len(unknown) - 25))
     out.append("")
-    return "\n".join(out)
+    return install_guide.mask("\n".join(out))
 
 
 def unverified_items(report: dict) -> list:
@@ -447,6 +466,7 @@ def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool =
 
 
 def format_markdown(report: dict, lang: str = "ko") -> str:
+    report = install_guide.mask_obj(report)
     ko = lang == "ko"
     s = report.get("summary") or {}
     label = OVERALL_TEXT.get(report.get("overall"), ("?", "?"))
@@ -472,7 +492,7 @@ def format_markdown(report: dict, lang: str = "ko") -> str:
         out += table(report["cross_project"], with_project=True) + [""]
     out += ["## %s" % ("조치 스크립트" if ko else "Remediation script"), "", "```bash",
             report.get("remediation_script", "").rstrip(), "```", ""]
-    return "\n".join(out)
+    return install_guide.mask("\n".join(out))
 
 
 def env_lines(report: dict) -> list[str]:
@@ -535,7 +555,7 @@ def env_lines(report: dict) -> list[str]:
     values["PREFLIGHT_VERTEX_LOGGING_ENABLED"] = ",".join(dict.fromkeys(vertex["on"]))
     values["PREFLIGHT_VERTEX_LOGGING_UNKNOWN"] = ",".join(dict.fromkeys(vertex["unknown"]))
     values["PREFLIGHT_VERTEX_LOGGING_NA"] = ",".join(dict.fromkeys(vertex["na"]))
-    return ["%s=%s" % (k, _SAFE_ENV_RE.sub("", str(v))) for k, v in values.items()]
+    return ["%s=%s" % (k, _SAFE_ENV_RE.sub("", install_guide.mask(str(v)))) for k, v in values.items()]
 
 
 def exit_code(report: dict, *, strict: bool, install_mode: bool) -> int:
@@ -562,7 +582,11 @@ def exit_code(report: dict, *, strict: bool, install_mode: bool) -> int:
 
 def main(argv=None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 3
+        return 0 if code == 0 else 3
     if not config.valid_project(args.project.strip().lower()):
         print("error: invalid --project", file=sys.stderr)
         return 3
@@ -572,8 +596,8 @@ def main(argv=None) -> int:
         return 3
     try:
         cfg = build_config(args)
-    except ValueError as err:
-        print("error: %s" % err, file=sys.stderr)
+    except (ValueError, OSError) as err:
+        print("error: %s" % install_guide.mask(err), file=sys.stderr)
         return 3
     hub_project = cfg["workspace"]["project_id"]
     prev_core_project = os.environ.get("CLOUDSDK_CORE_PROJECT")
@@ -603,12 +627,14 @@ def main(argv=None) -> int:
                 os.environ["CAPS_API_DEPLOYER_MEMBER"] = member
         if args.format == "text" and os.environ.get("CAPS_API_DEPLOYER_MEMBER"):
             sys.stdout.write("%s: %s\n" % ("점검 계정(설치 실행 계정)" if args.lang == "ko" else
-                                            "Checking as (installer identity)", os.environ["CAPS_API_DEPLOYER_MEMBER"]))
+                                            "Checking as (installer identity)",
+                                            install_guide.mask(os.environ["CAPS_API_DEPLOYER_MEMBER"])))
         ctx = Ctx(PreflightApp(cfg, gcp), cfg, None)
         try:
             report = run_readiness(ctx, categories=categories)
         except Exception as err:  # pylint: disable=broad-except
-            print("error: preflight failed: %s" % getattr(err, "message", type(err).__name__), file=sys.stderr)
+            print("error: preflight failed: %s" % install_guide.mask(getattr(err, "message", type(err).__name__)),
+                  file=sys.stderr)
             return 3
     finally:
         if prev_core_project is None:
@@ -620,15 +646,17 @@ def main(argv=None) -> int:
         else:
             os.environ["CAPS_API_PROBE_ORG_ROLES"] = prev_probe_org
     report["client"] = label
+    safe_report = install_guide.mask_obj(report)
+    _json_default = lambda obj: install_guide.mask(str(obj))  # noqa: E731
     strict = bool((cfg.get("readiness") or {}).get("strict", True)) if args.strict is None else args.strict
     if args.format == "json":
-        text = json.dumps(report, ensure_ascii=False, indent=2, default=str)
+        text = json.dumps(safe_report, ensure_ascii=False, indent=2, default=_json_default)
     elif args.format == "markdown":
-        text = format_markdown(report, args.lang)
+        text = format_markdown(safe_report, args.lang)
     elif args.format == "env":
-        text = "\n".join(env_lines(report)) + "\n"
+        text = "\n".join(env_lines(safe_report)) + "\n"
     else:
-        text = format_text(report, args.lang, script=not args.no_script, verbose=args.verbose,
+        text = format_text(safe_report, args.lang, script=not args.no_script, verbose=args.verbose,
                            install_mode=args.install_mode)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
@@ -637,12 +665,12 @@ def main(argv=None) -> int:
         sys.stdout.write(text)
     if args.env_file:
         with open(args.env_file, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(env_lines(report)) + "\n")
+            fh.write("\n".join(env_lines(safe_report)) + "\n")
         os.chmod(args.env_file, 0o600)
     if args.json_output:
-        doc = dict(report, _install_mode=bool(args.install_mode))
+        doc = dict(safe_report, _install_mode=bool(args.install_mode))
         with open(args.json_output, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, ensure_ascii=False, default=str)
+            json.dump(doc, fh, ensure_ascii=False, default=_json_default)
         os.chmod(args.json_output, 0o600)
     return exit_code(report, strict=strict, install_mode=args.install_mode)
 

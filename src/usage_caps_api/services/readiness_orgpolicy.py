@@ -122,6 +122,30 @@ def _cid(constraint: str) -> str:
     return "orgpolicy.%s" % constraint
 
 
+def _policy_summary(p: dict) -> str:
+    parts = []
+    if p.get("all"):
+        parts.append("all=%s" % p["all"])
+    if p.get("raw_allowed") or p.get("allowed"):
+        parts.append("allowed: %s" % ", ".join((p.get("raw_allowed") or p.get("allowed"))[:5]))
+    if p.get("raw_denied") or p.get("denied"):
+        parts.append("denied: %s" % ", ".join((p.get("raw_denied") or p.get("denied"))[:5]))
+    return "; ".join(parts) or "-"
+
+
+def _with_conditional(item: dict, p: dict | None, name: str, *, downgrade_pass: bool = True) -> dict:
+    if not (p and p.get("conditional")):
+        return item
+    if downgrade_pass and item.get("status") == "pass":
+        item["status"] = "warn"
+    note = (" Note: %s contains conditional rule(s) (CEL) that cannot be evaluated statically; "
+            "verify the effective policy on this project." % name)
+    if note.strip() not in item.get("detail", ""):
+        item["detail"] = (item.get("detail", "") + note)[:2000]
+    item.setdefault("data", {})["conditional"] = True
+    return item
+
+
 def _fetch(run, pid: str, constraints) -> dict:
     """{constraint: (normalized|None, raw|None, err|None)} read in parallel."""
     resource = "projects/%s" % pid
@@ -159,7 +183,8 @@ def orgpolicy_checks(run, pid: str) -> list[dict]:
         norm, raw, err = res.get(name, (None, None, None))
         if err is not None and not _unsupported(err):
             return None, err
-        return norm or {"set": False, "allowed": [], "denied": [], "all": "", "enforced": False}, None
+        return norm or {"set": False, "allowed": [], "denied": [], "all": "", "enforced": False,
+                        "conditional": False, "conditional_rules": [], "raw_allowed": [], "raw_denied": []}, None
 
     out: list[dict] = []
     out.extend(_resource_locations(run, pid, pol))
@@ -190,7 +215,7 @@ def _resource_locations(run, pid, pol) -> list[dict]:
     ds_loc = _dataset_location(run, pid)
     if run.is_hub(pid):
         checks.append(("Cloud Run/GCS/Secret Manager/Artifact Registry region", run.region, "--region <allowed region>"))
-    if ds_loc and (run.is_hub(pid) and run.dataset_project == pid or (not run.central and not run.is_hub(pid))):
+    if getattr(run, "use_bigquery", True) and ds_loc and (run.is_hub(pid) and run.dataset_project == pid or (not run.central and not run.is_hub(pid))):
         checks.append(("BigQuery audit dataset location", ds_loc, "--dataset-location <allowed location>"))
     if not p["set"] or not checks:
         detail = "No location restriction." if not p["set"] else "No regional resources are created in this project."
@@ -214,15 +239,18 @@ def _resource_locations(run, pid, pol) -> list[dict]:
             allowed_txt, ("; usable e.g. " + ", ".join(sugg)) if sugg else "", " and ".join(f for _, _, f in blocked))
         detail += " [안내] 허용되지 않는 위치입니다. 허용된 리전으로 다시 실행하거나 조직 정책 관리자에게 이 프로젝트 예외를 요청하세요."
         data = dict(data, region=blocked[0][1], suggest_region=sugg[0] if sugg else "")
-        return [check(cid, "orgpolicy", "fail", *title, detail, impact=["deployment", "usage"], data=data,
-                      docs_url=DOCS["orgpolicy"])]
+        return [_with_conditional(check(cid, "orgpolicy", "fail", *title, detail, impact=["deployment", "usage"],
+                                        data=data, docs_url=DOCS["orgpolicy"]), p, "gcp.resourceLocations",
+                                  downgrade_pass=False)]
     if unsure:
         detail = "; ".join("%s '%s' cannot be confirmed" % (w, l) for w, l, _ in unsure)
         detail += " (allowed: %s). If creation fails, re-run with %s." % (allowed_txt,
                                                                            " / ".join(f for _, _, f in unsure))
-        return [check(cid, "orgpolicy", "warn", *title, detail, impact=["deployment"], data=data)]
-    return [check(cid, "orgpolicy", "pass", *title,
-                  "Allowed: " + ", ".join("%s %s" % (w, l) for w, l in okay) + ".", data=data)]
+        return [_with_conditional(check(cid, "orgpolicy", "warn", *title, detail, impact=["deployment"], data=data),
+                                  p, "gcp.resourceLocations", downgrade_pass=False)]
+    return [_with_conditional(check(cid, "orgpolicy", "pass", *title,
+                                    "Allowed: " + ", ".join("%s %s" % (w, l) for w, l in okay) + ".", data=data),
+                              p, "gcp.resourceLocations")]
 
 
 def _dataset_location(run, pid) -> str:
@@ -247,8 +275,10 @@ def _drs(run, pid, pol) -> list[dict]:
         return [skipped(cid, "orgpolicy", *title, err1, what="constraints/iam.allowedPolicyMemberDomains")]
     on_legacy = bool(legacy and (legacy["allowed"] or legacy["all"] == "DENY"))
     on_managed = bool(managed and managed["enforced"])
+    cond_pol = legacy if (legacy and legacy.get("conditional")) else (managed if (managed and managed.get("conditional")) else None)
     if not (on_legacy or on_managed):
-        return [check(cid, "orgpolicy", "pass", *title, "Domain restricted sharing is not enforced.")]
+        return [_with_conditional(check(cid, "orgpolicy", "pass", *title, "Domain restricted sharing is not enforced."),
+                                  cond_pol, "iam.allowedPolicyMemberDomains")]
     run.set_fact(pid, "drs", True)
     which = ", ".join(n for n, on in (("iam.allowedPolicyMemberDomains", on_legacy),
                                       ("iam.managed.allowedPolicyMembers", on_managed)) if on)
@@ -304,7 +334,8 @@ def _cloud_run(run, pid, pol) -> list[dict]:
                              impact=["deployment"], data={"adapt": {"invoker_iam_required": True,
                                                                     "allow_unauthenticated": True}}))
     else:
-        out.append(check(cid, "orgpolicy", "pass", *title, "Not enforced."))
+        out.append(_with_conditional(check(cid, "orgpolicy", "pass", *title, "Not enforced."),
+                                     inv, "run.managed.requireInvokerIam"))
 
     # 4. ingress
     ing, err = pol("run.allowedIngress")
@@ -314,24 +345,30 @@ def _cloud_run(run, pid, pol) -> list[dict]:
         out.append(skipped(cid, "orgpolicy", *title, err, what="constraints/run.allowedIngress"))
     else:
         allowed, denied, allv = ing["allowed"], ing["denied"], ing["all"]
-        restricted = (allowed and "all" not in allowed) or "all" in denied or allv == "DENY"
+        restricted = (bool(allowed) and allv != "ALLOW" and "all" not in allowed) or "all" in denied or allv == "DENY"
         if not restricted:
-            out.append(check(cid, "orgpolicy", "pass", *title, "External ingress (all) is allowed."))
+            item = check(cid, "orgpolicy", "pass", *title, "External ingress (all) is allowed.")
         else:
-            options = [v for v in ("internal-and-cloud-load-balancing", "internal") if v in allowed and v not in denied]
+            if allv == "DENY":
+                options = []
+            elif allowed and allv != "ALLOW":
+                options = [v for v in ("internal-and-cloud-load-balancing", "internal") if v in allowed and v not in denied]
+            else:
+                options = [v for v in ("internal-and-cloud-load-balancing", "internal") if v not in denied]
             if allv == "DENY" or not options:
-                out.append(check(cid, "orgpolicy", "fail", *title,
-                                 "run.allowedIngress allows no usable ingress (%s): the API cannot receive requests. Ask "
-                                 "the organization admin for an exception on the hub project." % (", ".join(allowed) or "-"),
-                                 impact=["deployment", "external_access"], docs_url=DOCS["run_ingress"]))
+                item = check(cid, "orgpolicy", "fail", *title,
+                             "run.allowedIngress allows no usable ingress (%s): the API cannot receive requests. Ask "
+                             "the organization admin for an exception on the hub project." % _policy_summary(ing),
+                             impact=["deployment", "external_access"], docs_url=DOCS["run_ingress"])
             else:
                 run.adapt("ingress", options[0])
-                out.append(check(cid, "orgpolicy", "warn", *title,
-                                 "External ingress is not allowed; the installer deploys with --ingress=%s. External "
-                                 "portals must call through an external Application Load Balancer (internal-and-cloud-"
-                                 "load-balancing) or from inside the VPC; Pub/Sub push and Cloud Scheduler from the hub "
-                                 "project keep working." % options[0], impact=["external_access"],
-                                 data={"adapt": {"ingress": options[0]}}, docs_url=DOCS["run_ingress"]))
+                item = check(cid, "orgpolicy", "warn", *title,
+                             "External ingress is not allowed; the installer deploys with --ingress=%s. External "
+                             "portals must call through an external Application Load Balancer (internal-and-cloud-"
+                             "load-balancing) or from inside the VPC; Pub/Sub push and Cloud Scheduler from the hub "
+                             "project keep working." % options[0], impact=["external_access"],
+                             data={"adapt": {"ingress": options[0]}}, docs_url=DOCS["run_ingress"])
+        out.append(_with_conditional(item, ing, "run.allowedIngress"))
 
     # 5. VPC egress
     eg, err = pol("run.allowedVPCEgress")
@@ -339,24 +376,49 @@ def _cloud_run(run, pid, pol) -> list[dict]:
     cid = _cid("run.allowedVPCEgress")
     if err is not None:
         out.append(skipped(cid, "orgpolicy", *title, err, what="constraints/run.allowedVPCEgress"))
-    elif eg["allowed"] and "private-ranges-only" not in eg["allowed"]:
-        run.adapt("vpc_egress_required", True)
-        run.set_fact(pid, "vpc_egress_required", True)
-        if run.vpc_network and run.vpc_subnet:
-            out.append(check(cid, "orgpolicy", "warn", *title,
-                             "run.allowedVPCEgress=%s: the installer routes all egress through %s/%s (--vpc-egress="
-                             "all-traffic). The subnet needs Private Google Access, and outbound webhooks need Cloud "
-                             "NAT (see network.* checks)." % (",".join(eg["allowed"]), run.vpc_network, run.vpc_subnet),
-                             impact=["webhooks"], data={"adapt": {"vpc_egress": "all-traffic"}},
-                             docs_url=DOCS["run_egress"]))
+    else:
+        eg_allowed, eg_denied, eg_all = eg["allowed"], eg["denied"], eg["all"]
+        if eg_all == "DENY":
+            usable_eg = []
+        elif eg_allowed and eg_all != "ALLOW":
+            usable_eg = [v for v in ("all-traffic", "private-ranges-only") if v in eg_allowed and v not in eg_denied]
         else:
-            out.append(check(cid, "orgpolicy", "fail", *title,
-                             "run.allowedVPCEgress=%s: Cloud Run must send all egress through a VPC, but no "
+            usable_eg = [v for v in ("all-traffic", "private-ranges-only") if v not in eg_denied]
+        if eg_all == "DENY" or not usable_eg:
+            item = check(cid, "orgpolicy", "fail", *title,
+                         "run.allowedVPCEgress denies all VPC egress settings (%s): Cloud Run cannot attach VPC "
+                         "egress. Ask the organization admin for an exception on the hub project."
+                         % _policy_summary(eg), impact=["deployment"], docs_url=DOCS["run_egress"])
+        elif "private-ranges-only" not in usable_eg:
+            run.adapt("vpc_egress_required", True)
+            run.set_fact(pid, "vpc_egress_required", True)
+            if run.vpc_network and run.vpc_subnet:
+                item = check(cid, "orgpolicy", "warn", *title,
+                             "run.allowedVPCEgress (%s): the installer routes all egress through %s/%s (--vpc-egress="
+                             "all-traffic). The subnet needs Private Google Access, and outbound webhooks need Cloud "
+                             "NAT (see network.* checks)." % (_policy_summary(eg), run.vpc_network, run.vpc_subnet),
+                             impact=["webhooks"], data={"adapt": {"vpc_egress": "all-traffic"}},
+                             docs_url=DOCS["run_egress"])
+            else:
+                item = check(cid, "orgpolicy", "fail", *title,
+                             "run.allowedVPCEgress (%s): Cloud Run must send all egress through a VPC, but no "
                              "hub.vpc_network / hub.vpc_subnet is configured. Re-run with --vpc-network NETWORK "
                              "--vpc-subnet SUBNET (subnet with Private Google Access and Cloud NAT)."
-                             % ",".join(eg["allowed"]), impact=["deployment"], docs_url=DOCS["run_egress"]))
-    else:
-        out.append(check(cid, "orgpolicy", "pass", *title, "No VPC egress requirement."))
+                             % _policy_summary(eg), impact=["deployment"], docs_url=DOCS["run_egress"])
+        elif "all-traffic" not in usable_eg:
+            if run.vpc_egress == "all-traffic":
+                item = check(cid, "orgpolicy", "fail", *title,
+                             "run.allowedVPCEgress (%s) denies all-traffic, which conflicts with the configured "
+                             "--vpc-egress=all-traffic." % _policy_summary(eg),
+                             impact=["deployment"], docs_url=DOCS["run_egress"])
+            else:
+                item = check(cid, "orgpolicy", "warn", *title,
+                             "run.allowedVPCEgress (%s) denies all-traffic; Direct VPC egress all-traffic (needed "
+                             "inside a VPC-SC perimeter) is not permitted." % _policy_summary(eg),
+                             impact=["deployment"], docs_url=DOCS["run_egress"])
+        else:
+            item = check(cid, "orgpolicy", "pass", *title, "No VPC egress requirement.")
+        out.append(_with_conditional(item, eg, "run.allowedVPCEgress"))
 
     # 6. Binary Authorization
     ba, err = pol("run.allowedBinaryAuthorizationPolicies")
@@ -364,16 +426,31 @@ def _cloud_run(run, pid, pol) -> list[dict]:
     cid = _cid("run.allowedBinaryAuthorizationPolicies")
     if err is not None:
         out.append(skipped(cid, "orgpolicy", *title, err, what="constraints/run.allowedBinaryAuthorizationPolicies"))
-    elif ba["allowed"]:
-        policy = (ba.get("raw_allowed") or ["default"])[0]
-        run.adapt("binary_authorization", policy)
-        out.append(check(cid, "orgpolicy", "warn", *title,
+    else:
+        ba_denied = set(ba["denied"])
+        raw_allowed = list(ba.get("raw_allowed") or [])
+        usable_ba = [raw for raw in raw_allowed if raw.lower() not in ba_denied]
+        if ba["all"] == "DENY" or (ba["allowed"] and not usable_ba):
+            item = check(cid, "orgpolicy", "fail", *title,
+                         "run.allowedBinaryAuthorizationPolicies allows no usable policy (%s): Cloud Run revisions "
+                         "cannot be deployed until the organization admin allows a policy." % _policy_summary(ba),
+                         impact=["deployment"], docs_url=DOCS["binauthz"])
+        elif usable_ba:
+            policy = usable_ba[0]
+            run.adapt("binary_authorization", policy)
+            item = check(cid, "orgpolicy", "warn", *title,
                          "Cloud Run revisions must name a Binary Authorization policy; the installer deploys with "
                          "--binary-authorization=%s. If that policy does not admit the image, request an attestation "
                          "or exception from the security team." % policy, impact=["deployment"],
-                         data={"adapt": {"binary_authorization": policy}}, docs_url=DOCS["binauthz"]))
-    else:
-        out.append(check(cid, "orgpolicy", "pass", *title, "Not required."))
+                         data={"adapt": {"binary_authorization": policy}}, docs_url=DOCS["binauthz"])
+        elif ba["denied"]:
+            item = check(cid, "orgpolicy", "warn", *title,
+                         "run.allowedBinaryAuthorizationPolicies denies specific policy values (%s); verify the "
+                         "chosen Binary Authorization policy is permitted." % _policy_summary(ba),
+                         impact=["deployment"], docs_url=DOCS["binauthz"])
+        else:
+            item = check(cid, "orgpolicy", "pass", *title, "Not required.")
+        out.append(_with_conditional(item, ba, "run.allowedBinaryAuthorizationPolicies"))
     return out
 
 
@@ -383,14 +460,32 @@ def _cloudbuild(run, pid, pol) -> list[dict]:
     cid = _cid("cloudbuild.allowedWorkerPools")
     if err is not None:
         return [skipped(cid, "orgpolicy", *title, err, what="constraints/cloudbuild.allowedWorkerPools")]
-    if wp["allowed"] or wp["all"] == "DENY":
+    wp_denied = set(wp["denied"])
+    usable_wp = [raw for raw in (wp.get("raw_allowed") or []) if raw.lower() not in wp_denied]
+    default_denied = any(d == "default" or d.endswith("/default") or d == "*" for d in wp_denied)
+    if wp["all"] == "DENY" or wp["allowed"] or default_denied:
         run.adapt("docker_build", True)
-        return [check(cid, "orgpolicy", "warn", *title,
-                      "The default Cloud Build pool is not allowed (%s). The installer builds with local Docker "
-                      "(Cloud Shell has it), or pass --worker-pool projects/P/locations/R/workerPools/POOL, or a "
-                      "prebuilt --image." % (", ".join(wp.get("raw_allowed", [])[:3]) or "deny all"),
-                      impact=["deployment"], data={"adapt": {"docker_build": True}})]
-    return [check(cid, "orgpolicy", "pass", *title, "Default Cloud Build pool allowed.")]
+        if wp["all"] == "DENY":
+            reason = "deny all"
+        elif wp["allowed"] and not usable_wp:
+            reason = "all allowed pools denied (%s)" % _policy_summary(wp)
+        elif usable_wp:
+            reason = ", ".join(usable_wp[:3])
+        else:
+            reason = _policy_summary(wp)
+        item = check(cid, "orgpolicy", "warn", *title,
+                     "The default Cloud Build pool is not allowed (%s). The installer builds with local Docker "
+                     "(Cloud Shell has it), or pass --worker-pool projects/P/locations/R/workerPools/POOL, or a "
+                     "prebuilt --image." % reason,
+                     impact=["deployment"], data={"adapt": {"docker_build": True}})
+    elif wp["denied"]:
+        item = check(cid, "orgpolicy", "warn", *title,
+                     "cloudbuild.allowedWorkerPools denies specific worker pools (%s); ensure any --worker-pool "
+                     "you pass is not excluded." % _policy_summary(wp),
+                     impact=["deployment"])
+    else:
+        item = check(cid, "orgpolicy", "pass", *title, "Default Cloud Build pool allowed.")
+    return [_with_conditional(item, wp, "cloudbuild.allowedWorkerPools")]
 
 
 def _satisfied(run, pid, pol) -> list[dict]:
@@ -432,7 +527,8 @@ def _sa_creation(run, pid, pol) -> list[dict]:
     which = [n for n, p in ((name, legacy), ("iam.managed.disableServiceAccountCreation", managed))
              if p and p["enforced"]]
     if not which:
-        return [check(cid, "orgpolicy", "pass", *title, "Not enforced.")]
+        cond_pol = legacy if (legacy and legacy.get("conditional")) else (managed if (managed and managed.get("conditional")) else None)
+        return [_with_conditional(check(cid, "orgpolicy", "pass", *title, "Not enforced."), cond_pol, name)]
     domain = run.runtime_sa.split("@", 1)[1] if "@" in run.runtime_sa else "%s.iam.gserviceaccount.com" % pid
     build_sa = "%s@%s" % (BUILD_SA_ID, domain)
     state = {email: _sa_exists(run, pid, email) for email in (run.runtime_sa, run.enforcer_sa, build_sa)}
@@ -488,7 +584,18 @@ def _key_project_match(run, key_project: str, value: str):
     kind = kind.lower()
     known = key_project in run.projects
     if kind == "projects":
-        return rid.lower() in {key_project, str(run.fact(key_project, "number") or "\x00")}
+        rid_low = rid.lower()
+        kp_low = key_project.lower()
+        if rid_low == kp_low:
+            return True
+        if rid_low.isdigit():
+            num = str(run.fact(key_project, "number") or "")
+            if not num and hasattr(run, "project_number"):
+                num = str(run.project_number(key_project) or "")
+            if num:
+                return rid_low == num
+            return None if not kp_low.isdigit() else False
+        return False
     if not known:
         return None
     anc = run.ancestry(key_project)
@@ -509,6 +616,9 @@ def _cmek_key_projects(run, pid, pol) -> list[dict]:
         return [skipped(cid, "orgpolicy", *title, err, what="constraints/%s" % name,
                         commands=["gcloud org-policies describe %s --project %s --effective" % (name, pid)])]
     if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
+        if p.get("conditional"):
+            return [_with_conditional(check(cid, "orgpolicy", "pass", *title, "No unconditional CMEK key project restriction."),
+                                      p, name)]
         return [check(cid, "orgpolicy", "pass", *title, "No CMEK key project restriction.")]
     raw_allowed = list(p.get("raw_allowed") or [])[:20]
     if not run.kms_key:
@@ -528,8 +638,8 @@ def _cmek_key_projects(run, pid, pol) -> list[dict]:
     else:
         verdict = None if any(h is None for h in allowed_hits) else False
     if verdict is True:
-        return [check(cid, "orgpolicy", "pass", *title,
-                      "The CMEK key project %s is allowed." % key_project, data=data)]
+        return [_with_conditional(check(cid, "orgpolicy", "pass", *title,
+                                        "The CMEK key project %s is allowed." % key_project, data=data), p, name)]
     if verdict is False:
         return [check(cid, "orgpolicy", "fail", *title,
                       "CMEK keys may only come from %s, but --kms-key%s uses a key of project %s: resources encrypted "
@@ -561,11 +671,19 @@ def vpc_peering_check(run):
                        commands=["gcloud org-policies describe %s --project %s --effective" % (name, run.hub)])
         item["project"] = run.hub
         return item
+    restricted = run.adaptation("vpcsc_restricted") if hasattr(run, "adaptation") else run.adaptations.get("vpcsc_restricted")
     if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
-        return None
+        if not p.get("conditional"):
+            return None
+        status = "warn" if restricted else "info"
+        item = _with_conditional(check(cid, "orgpolicy", status, *title,
+                                       "No unconditional VPC peering restriction.",
+                                       data={"constraint": "constraints/" + name}),
+                                 p, name, downgrade_pass=False)
+        item["project"] = run.hub
+        return item
     allowed = list(p.get("raw_allowed") or [])[:10]
     data = {"allowed": allowed, "constraint": "constraints/" + name}
-    restricted = run.adaptations.get("vpcsc_restricted")
     if restricted:
         item = check(cid, "orgpolicy", "warn", *title,
                      "VPC peering is restricted (allowed: %s) and the hub is inside a VPC-SC perimeter restricting %s: "
@@ -598,6 +716,8 @@ def _cmek(run, pid, pol) -> list[dict]:
         relevant = set(CMEK_SERVICES_DATASET)
     else:
         relevant = set()
+    if not getattr(run, "use_bigquery", True):
+        relevant.discard("bigquery.googleapis.com")
     need = sorted(relevant if p["all"] == "DENY" else (set(p["denied"]) & relevant))
     if need:
         run.adapt("cmek_required", need)
@@ -618,14 +738,19 @@ def _cmek(run, pid, pol) -> list[dict]:
                       "roles/cloudkms.admin on the key)." % (", ".join(need), run.region, run.region),
                       impact=["deployment"], docs_url=DOCS["cmek"], data={"services": need})]
     if p["set"]:
-        return [check(cid, "orgpolicy", "info", *title, "Set, but does not cover services this product creates here.")]
-    return [check(cid, "orgpolicy", "pass", *title, "Not enforced.")]
+        return [_with_conditional(check(cid, "orgpolicy", "info", *title,
+                                        "Set, but does not cover services this product creates here."),
+                                  p, "gcp.restrictNonCmekServices", downgrade_pass=False)]
+    return [_with_conditional(check(cid, "orgpolicy", "pass", *title, "Not enforced."),
+                              p, "gcp.restrictNonCmekServices")]
 
 
 # -- 8. restricted services ----------------------------------------------------------------------
 
 def _service_usage(run, pid, pol) -> list[dict]:
     expected = HUB_APIS if run.is_hub(pid) else managed_apis(run)
+    if not getattr(run, "use_bigquery", True):
+        expected = tuple(item for item in expected if item[0] != "bigquery.googleapis.com")
     required = {s for s, lvl, _, _ in expected if lvl == "required"}
     other = {s: what for s, lvl, _, what in expected if lvl != "required"}
     out = []
@@ -637,7 +762,7 @@ def _service_usage(run, pid, pol) -> list[dict]:
             out.append(skipped(cid, "orgpolicy", *title, err, what="constraints/%s" % name))
             continue
         if not (p["allowed"] or p["denied"] or p["all"] == "DENY"):
-            out.append(check(cid, "orgpolicy", "pass", *title, "No service restriction."))
+            out.append(_with_conditional(check(cid, "orgpolicy", "pass", *title, "No service restriction."), p, name))
             continue
         blocked = set(p["denied"])
         if p["all"] == "DENY":
@@ -657,7 +782,8 @@ def _service_usage(run, pid, pol) -> list[dict]:
                              % (name, ", ".join(opt), "; ".join(other[o] for o in opt)),
                              data={"denied_optional": opt}))
         else:
-            out.append(check(cid, "orgpolicy", "pass", *title, "Restricted, but every API this product uses is allowed."))
+            out.append(_with_conditional(check(cid, "orgpolicy", "pass", *title,
+                                               "Restricted, but every API this product uses is allowed."), p, name))
     return out
 
 
@@ -693,8 +819,9 @@ def _allowed_models(run, pid, pol) -> list[dict]:
     else:
         detail = ("Project-level policy present (%d allowed, %d denied, inheritFromParent=%s)." %
                   (len(data["effective"]["allowed"]), len(data["effective"]["denied"]), data["inherit_from_parent"]))
-    return [check(cid, "orgpolicy", "info", *title, detail, impact=["model_governance"], data=data,
-                  docs_url=DOCS["vertex_models"])]
+    return [_with_conditional(check(cid, "orgpolicy", "info", *title, detail, impact=["model_governance"],
+                                    data=data, docs_url=DOCS["vertex_models"]),
+                              p, "vertexai.allowedModels", downgrade_pass=False)]
 
 
 # -- organization custom constraints (cross-project) -----------------------------------------------

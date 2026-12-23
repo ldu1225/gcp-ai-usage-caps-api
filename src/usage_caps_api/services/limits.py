@@ -214,21 +214,28 @@ def build_checks(eff: dict, projects, project_defaults: dict, *, mode: str, mete
     out: list[Check] = []
 
     def add(scope: str, entry: dict, detail: dict, *, service: str | None = None):
-        for dim in DIMENSIONS:
-            limit = float(entry.get(dim) or 0)
-            if limit <= 0:
-                continue
-            d = detail.get(dim) or {}
+        extra_map = entry.get("extra_checks") or {}
+
+        def emit(dim: str, lim_val: float, d: dict):
             denies, action = frozenset([service]) if service else frozenset(d.get("services") or fallback), d.get("on_limit")
             if d.get("allowed_services") is not None and denies & frozenset(d["allowed_services"]):
                 denies &= frozenset(d["allowed_services"])
             elif d.get("allowed_services") is not None:
                 action = weaker(action, "notify")       # nothing of it was confirmed for this account
             out.append(Check(
-                scope=scope, dimension=dim, limit=limit if dim == "cost_cap" else int(limit),
+                scope=scope, dimension=dim, limit=lim_val if dim == "cost_cap" else int(lim_val),
                 action=effective_action(action, mode), source=d.get("source") or "policy",
                 metered=frozenset([service]) if service else frozenset(d.get("metered") or metered),
                 services=denies, service=service))
+
+        for dim in DIMENSIONS:
+            limit = float(entry.get(dim) or 0)
+            if limit <= 0:
+                continue
+            emit(dim, limit, detail.get(dim) or {})
+            for extra in extra_map.get(dim) or ():
+                if isinstance(extra, dict) and float(extra.get("limit") or 0) > 0:
+                    emit(dim, float(extra["limit"]), extra.get("detail") or {})
 
     pcaps = eff.get("project_caps") or {}
     per_project = eff.get("scope") == "per_project"
@@ -360,11 +367,12 @@ def scope_projects(holds: dict) -> list[str] | None:
 class Layout:
     """Where holds live: scope attachment points carry "*", project attachment points their project."""
 
-    def __init__(self, scope_points, project_of, project_point, managed=()):
+    def __init__(self, scope_points, project_of, project_point, managed=(), *, hierarchy=None):
         self.scope_points = frozenset(scope_points)
         self.project_of = project_of            # attachment point -> project id | None
         self.project_point = project_point      # project id -> attachment point | None
         self.managed = tuple(dict.fromkeys(managed))
+        self.hierarchy = dict(hierarchy or {})  # optional {project: [ancestor attachments]} for multi-folder scope
 
     def services_at(self, holds: dict, point: str) -> frozenset:
         out = frozenset(holds.get(ALL) or ()) if point in self.scope_points else frozenset()
@@ -388,16 +396,33 @@ class Layout:
             return frozenset()
         return frozenset.intersection(*(frozenset(live.get(ap) or ()) for ap in self.scope_points))
 
-    def _above(self, live: dict) -> frozenset:
-        """Services denied for every project by folder / organization points (none in per-project attachment)."""
+    def _above(self, live: dict, project: str | None = None, *, any_upper: bool = False) -> frozenset:
+        """Services denied for a project by folder / organization points (none in per-project attachment).
+
+        With 2+ non-project scope points (e.g. multiple folders in `scope` mode), intersects only when ancestry is
+        unknown and `any_upper=False` (conservative for `new_denials` so no project misses a block). When `hierarchy`
+        names `project`'s ancestors, returns the union across the matching ancestor scope points. When ancestry is
+        unknown and `any_upper=True` (used by `only_lifts`), returns the union so existing holds are not dropped."""
         upper = [ap for ap in self.scope_points if self.project_of(ap) is None]
         if not upper:
             return frozenset()
+        if len(upper) == 1:
+            return frozenset(live.get(upper[0]) or ())
+        if project is not None and project in self.hierarchy:
+            ancs = set(self.hierarchy.get(project) or ())
+            matching = [ap for ap in upper if ap in ancs]
+            if matching:
+                return frozenset.union(*(frozenset(live.get(ap) or ()) for ap in matching))
+            # If no configured folder is in the project's ancestry, check any org-level scope point only.
+            orgs = [ap for ap in upper if "/organizations/" in ap]
+            return frozenset.union(*(frozenset(live.get(ap) or ()) for ap in orgs)) if orgs else frozenset()
+        if any_upper:
+            return frozenset.union(*(frozenset(live.get(ap) or ()) for ap in upper))
         return frozenset.intersection(*(frozenset(live.get(ap) or ()) for ap in upper))
 
-    def covered(self, live: dict, project: str) -> frozenset:
+    def covered(self, live: dict, project: str, *, any_upper: bool = False) -> frozenset:
         """Services an identity is denied in one project now."""
-        return frozenset(live.get(self.project_point(project)) or ()) | self._above(live)
+        return frozenset(live.get(self.project_point(project)) or ()) | self._above(live, project, any_upper=any_upper)
 
     def new_denials(self, live: dict, total: dict) -> bool:
         """True when `total` denies something, somewhere, that is not denied now."""
@@ -413,10 +438,10 @@ class Layout:
         kept = star & self._everywhere(live)
         add_hold(out, ALL, kept)
         for p in self.managed:
-            add_hold(out, p, (star - kept) & self.covered(live, p))
+            add_hold(out, p, (star - kept) & self.covered(live, p, any_upper=True))
         for scope, svcs in total.items():
             if scope != ALL:
-                add_hold(out, scope, frozenset(svcs) & self.covered(live, scope))
+                add_hold(out, scope, frozenset(svcs) & self.covered(live, scope, any_upper=True))
         return normalize(out)
 
     def retained(self, live: dict, holdable: dict) -> dict[str, frozenset]:
@@ -531,11 +556,360 @@ def merge_chain(chain, *, defaults: dict, default_action: str | None, default_sc
     return out
 
 
+def source_groups(source: str | None) -> list[str]:
+    """Extracts group ids from a source string ('group:a' -> ['a'], 'group:a+group:b' -> ['a', 'b'])."""
+    if not isinstance(source, str):
+        return []
+    out: list[str] = []
+    for tok in source.split("+"):
+        if tok.startswith("group:") and tok[6:] and tok[6:] not in out:
+            out.append(tok[6:])
+    return out
+
+
+def format_group_source(gids) -> str:
+    """Formats one or more group ids into a canonical rule/detail source ('group:a' or 'group:a+group:b')."""
+    uniq: list[str] = []
+    for g in gids or ():
+        if g and g not in uniq:
+            uniq.append(g)
+    return "+".join("group:" + g for g in uniq)
+
+
+def merge_strictest(user_rule: dict | None, group_rules: list[tuple[str, dict]], *,
+                    defaults: dict, default_action: str | None, default_scope: str,
+                    project_defaults: dict, mode: str = "manual",
+                    default_services=None, metered_surfaces=None) -> dict:
+    """Effective limits with multi-group `strictest` resolution.
+
+    - `user_rule` (if present, type='limit') still wins over all groups for every field it sets (including explicit 0).
+    - Across `group_rules` ([(source, rule)] ordered by (priority, id)), each limit dimension (cost/token/request,
+      including inside `service_caps` and `project_caps`) takes the LOWEST positive value; 0/None means "this group
+      sets no limit" and does not override another group's positive limit or the policy default.
+    - Among the group(s) that supply the winning lowest value, the most severe effective `on_limit` applies (respecting
+      service account `_max_action` and `_confirmed_services` so an unconfirmed service account is never blocked).
+    - `contributing_groups` lists every group id that supplied at least one winning limit value."""
+    def own_services(rule: dict | None) -> list | None:
+        if not isinstance(rule, dict) or rule.get("services") is None or rule.get("_max_action") == "notify":
+            return None
+        confirmed = rule.get("_confirmed_services")
+        return [s for s in rule["services"] if confirmed is None or s in confirmed] or None
+
+    user_services = own_services(user_rule)
+    def_svcs_list = list(default_services or config.VALID_SERVICES)
+    def_met_list = list(metered_surfaces or config.VALID_SERVICES)
+
+    def detail_of(source: str, rule: dict, *entries, service: str | None = None,
+                  fallback_services=None) -> dict:
+        action = next((e.get("on_limit") for e in entries if e.get("on_limit")), None) or rule.get("on_limit")
+        confirmed = rule.get("_confirmed_services")
+        services = rule.get("services") or rule.get("metered_services") or fallback_services
+        if confirmed is not None and services is not None:
+            services = [s for s in services if s in confirmed]
+        on_limit = weaker(action, rule.get("_max_action"))
+        if service is not None and confirmed is not None and service not in confirmed:
+            on_limit = weaker(on_limit, "notify")
+        if service is None and confirmed is not None and services == []:
+            on_limit = weaker(on_limit, "notify")
+        return {"on_limit": on_limit, "source": source,
+                "metered": rule.get("metered_services"), "services": services,
+                "allowed_services": confirmed}
+
+    default_detail = {d: {"on_limit": default_action, "source": "policy", "metered": None, "services": user_services}
+                      for d in DIMENSIONS}
+    project_default_detail = {d: dict(default_detail[d], source="project_default") for d in DIMENSIONS}
+    out: dict = {"detail": {}, "default_detail": project_default_detail, "project_caps": {}, "service_caps": {},
+                 "scope": None}
+
+    def take_user(target: dict, rule: dict, entry: dict, *parents, service: str | None = None):
+        for dim in DIMENSIONS:
+            if target.get(dim) is not None or entry.get(dim) is None:
+                continue
+            det = detail_of("user", rule, entry, *parents, service=service, fallback_services=user_services)
+            target[dim] = float(entry[dim]) if dim == "cost_cap" else int(entry[dim])
+            target.setdefault("detail", {})[dim] = det
+
+    # 1. User's own rule wins first (including explicit 0 = unlimited).
+    if isinstance(user_rule, dict):
+        take_user(out, user_rule, user_rule)
+        if user_rule.get("scope") is not None:
+            out["scope"] = user_rule["scope"]
+        for svc, entry in (user_rule.get("service_caps") or {}).items():
+            if isinstance(entry, dict):
+                take_user(out["service_caps"].setdefault(svc, {}), user_rule, entry, service=svc)
+        for p, entry in (user_rule.get("project_caps") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            pcap = out["project_caps"].setdefault(p, {"origin": "user", "detail": {}, "service_caps": {}})
+            take_user(pcap, user_rule, entry)
+            for svc, sentry in (entry.get("service_caps") or {}).items():
+                if isinstance(sentry, dict):
+                    take_user(pcap["service_caps"].setdefault(svc, {}), user_rule, sentry, entry, service=svc)
+
+    # 2. Group rules: lowest positive value per dimension across all groups; 0/None = sets no limit.
+    # Preserves every non-dominated stratum across distinct (metered_services, effective_action, denied_services) so a
+    # lower `notify` or narrower-surface group cap never drops a higher `block` or other-surface group cap.
+    def take_strictest_groups(target: dict, candidates: list[tuple[str, dict, dict, tuple]], *,
+                              service: str | None = None) -> bool:
+        added_any = False
+        for dim in DIMENSIONS:
+            if target.get(dim) is not None:
+                continue
+            pos = [(src, r, e, ps) for src, r, e, ps in candidates
+                   if e.get(dim) is not None and float(e[dim]) > 0]
+            if not pos:
+                continue
+            val_of = (lambda e: float(e[dim])) if dim == "cost_cap" else (lambda e: int(e[dim]))
+
+            # Build normalized candidate strata and merge exact-signature ties on (val, eff_met, eff_act, eff_svcs).
+            buckets: dict[tuple, list[tuple]] = {}
+            bucket_order: list[tuple] = []
+            for src, r, e, ps in pos:
+                val = val_of(e)
+                det = detail_of(src, r, e, *ps, service=service)
+                eff_act = effective_action(det["on_limit"], mode)
+                eff_met = (frozenset([service]) if service is not None
+                           else frozenset(det["metered"] if det["metered"] is not None else def_met_list))
+                if eff_act != "block":
+                    eff_svcs = frozenset()
+                elif service is not None:
+                    eff_svcs = (frozenset([service])
+                                if det["allowed_services"] is None or service in det["allowed_services"]
+                                else frozenset())
+                else:
+                    raw_svcs = det["services"] if det["services"] is not None else def_svcs_list
+                    eff_svcs = frozenset(s for s in raw_svcs
+                                         if det["allowed_services"] is None or s in det["allowed_services"])
+                sig_val = float(val) if dim == "cost_cap" else int(val)
+                sig = (sig_val, eff_met, eff_act, eff_svcs)
+                if sig not in buckets:
+                    buckets[sig] = []
+                    bucket_order.append(sig)
+                buckets[sig].append((src, val, det))
+
+            strata: list[dict] = []
+            for sig in bucket_order:
+                group_items = buckets[sig]
+                sig_val, eff_met, eff_act, eff_svcs = sig
+                val = group_items[0][1]
+                gids = [g for src, _, _ in group_items for g in source_groups(src)]
+                combined_source = format_group_source(gids)
+                rep = max(group_items, key=lambda item: (1 if item[2]["on_limit"] in ACTIONS else 0))
+                if len(group_items) == 1:
+                    det = dict(group_items[0][2], source=combined_source)
+                else:
+                    if all(item[2]["allowed_services"] is None for item in group_items):
+                        comb_allowed = None
+                    else:
+                        allowed_set = {s for item in group_items for s in (item[2]["allowed_services"] or ())}
+                        comb_allowed = [s for s in config.VALID_SERVICES if s in allowed_set]
+                    comb_met = (None if all(item[2]["metered"] is None for item in group_items)
+                                else [s for s in config.VALID_SERVICES if s in eff_met])
+                    comb_svcs = (None if (service is not None or (
+                        all(item[2]["services"] is None for item in group_items) and comb_allowed is None))
+                        else ([s for s in config.VALID_SERVICES if s in eff_svcs] or None))
+                    det = {"on_limit": rep[2]["on_limit"], "source": combined_source, "metered": comb_met,
+                           "services": comb_svcs, "allowed_services": comb_allowed}
+                strata.append({
+                    "val": val,
+                    "sig_val": sig_val,
+                    "det": det,
+                    "eff_met": eff_met,
+                    "eff_act": eff_act,
+                    "rank": _RANK[eff_act],
+                    "eff_svcs": eff_svcs,
+                    "source": combined_source,
+                })
+
+            # Keep only Pareto non-dominated strata: A dominates B iff A fires at <= limit on >= metered surfaces
+            # with >= action severity and (when B blocks) denies >= services. Comparing exact `sig_val` matches the
+            # bucket key so dominance is a strict partial order and `surviving` is guaranteed non-empty.
+            def dominates(a: dict, b: dict) -> bool:
+                if a["sig_val"] > b["sig_val"]:
+                    return False
+                if not (a["eff_met"] >= b["eff_met"]):
+                    return False
+                if a["rank"] < b["rank"]:
+                    return False
+                if b["eff_act"] == "block" and not (a["eff_svcs"] >= b["eff_svcs"]):
+                    return False
+                return True
+
+            surviving = [b for i, b in enumerate(strata)
+                         if not any(i != j and dominates(a, b) for j, a in enumerate(strata))]
+            surviving.sort(key=lambda s: (float(s["val"]), -s["rank"], s["source"]))
+
+            headline = surviving[0]
+            target[dim] = headline["val"]
+            target.setdefault("detail", {})[dim] = headline["det"]
+            if len(surviving) > 1:
+                target.setdefault("extra_checks", {})[dim] = [
+                    {"limit": s["val"], "detail": s["det"]} for s in surviving[1:]
+                ]
+            added_any = True
+        return added_any
+
+    if group_rules:
+        take_strictest_groups(out, [(src, r, r, ()) for src, r in group_rules])
+        all_svcs: list[str] = []
+        for _, r in group_rules:
+            for svc in (r.get("service_caps") or {}):
+                if svc not in all_svcs:
+                    all_svcs.append(svc)
+        for svc in all_svcs:
+            cands = [(src, r, r["service_caps"][svc], ())
+                     for src, r in group_rules if isinstance((r.get("service_caps") or {}).get(svc), dict)]
+            slot = out["service_caps"].get(svc)
+            created = slot is None
+            if created:
+                slot = {}
+            added = take_strictest_groups(slot, cands, service=svc)
+            if created and added:
+                out["service_caps"][svc] = slot
+
+        all_projs: list[str] = list(out["project_caps"].keys())
+        for _, r in group_rules:
+            for p in (r.get("project_caps") or {}):
+                if p not in all_projs:
+                    all_projs.append(p)
+        for p in all_projs:
+            p_cands = [(src, r, r["project_caps"][p], ())
+                       for src, r in group_rules if isinstance((r.get("project_caps") or {}).get(p), dict)]
+            slot = out["project_caps"].get(p)
+            created = slot is None
+            if created:
+                slot = {"origin": "", "detail": {}, "service_caps": {}}
+            added = take_strictest_groups(slot, p_cands)
+            psvcs: list[str] = list(slot["service_caps"].keys())
+            for _, r in group_rules:
+                pe = (r.get("project_caps") or {}).get(p)
+                if isinstance(pe, dict):
+                    for svc in (pe.get("service_caps") or {}):
+                        if svc not in psvcs:
+                            psvcs.append(svc)
+            for svc in psvcs:
+                scands = []
+                for src, r in group_rules:
+                    pe = (r.get("project_caps") or {}).get(p)
+                    if isinstance(pe, dict) and isinstance((pe.get("service_caps") or {}).get(svc), dict):
+                        scands.append((src, r, pe["service_caps"][svc], (pe,)))
+                sslot = slot["service_caps"].get(svc)
+                screated = sslot is None
+                if screated:
+                    sslot = {}
+                sadded = take_strictest_groups(sslot, scands, service=svc)
+                if screated and sadded:
+                    slot["service_caps"][svc] = sslot
+                    added = True
+            if created and added:
+                # Origin names the group(s) that supplied this project's caps (headline and surviving strata).
+                pgids = []
+                p_dets = list((slot.get("detail") or {}).values())
+                for exs in (slot.get("extra_checks") or {}).values():
+                    p_dets.extend(ex["detail"] for ex in exs if isinstance(ex, dict) and isinstance(ex.get("detail"), dict))
+                for se in (slot.get("service_caps") or {}).values():
+                    p_dets.extend((se.get("detail") or {}).values())
+                    for exs in (se.get("extra_checks") or {}).values():
+                        p_dets.extend(ex["detail"] for ex in exs if isinstance(ex, dict) and isinstance(ex.get("detail"), dict))
+                for det in p_dets:
+                    for g in source_groups(det.get("source")):
+                        if g not in pgids:
+                            pgids.append(g)
+                slot["origin"] = format_group_source(pgids) if pgids else "group"
+                out["project_caps"][p] = slot
+
+    # 3. Policy defaults for any remaining unset dimension.
+    for dim in DIMENSIONS:
+        if out.get(dim) is None:
+            out[dim] = defaults.get(dim) or 0
+            out["detail"][dim] = default_detail[dim]
+    for p, pcap in out["project_caps"].items():
+        fallback = project_defaults.get(p) if isinstance(project_defaults.get(p), dict) else {}
+        for dim in DIMENSIONS:
+            if pcap.get(dim) is None:
+                pcap[dim] = (float if dim == "cost_cap" else int)(fallback.get(dim) or 0)
+                pcap["detail"][dim] = project_default_detail[dim]
+
+    if out["scope"] is None:
+        if group_rules:
+            eff_scopes = [r.get("scope") or default_scope for _, r in group_rules]
+            out["scope"] = "total" if "total" in eff_scopes else "per_project"
+        else:
+            out["scope"] = default_scope
+
+    # Collect contributing group ids in the person's (priority, id) group order.
+    group_order = [g for src, _ in group_rules for g in source_groups(src)]
+    seen_groups: set[str] = set()
+    active_details: list[dict] = []
+
+    def collect(entry: dict):
+        det_map = entry.get("detail") or {}
+        extra_map = entry.get("extra_checks") or {}
+        for dim in DIMENSIONS:
+            if float(entry.get(dim) or 0) > 0:
+                det = det_map.get(dim) or {}
+                active_details.append(det)
+                seen_groups.update(source_groups(det.get("source")))
+                for ex in extra_map.get(dim) or ():
+                    if isinstance(ex, dict) and float(ex.get("limit") or 0) > 0:
+                        edet = ex.get("detail") or {}
+                        active_details.append(edet)
+                        seen_groups.update(source_groups(edet.get("source")))
+
+    collect(out)
+    for sentry in (out.get("service_caps") or {}).values():
+        collect(sentry)
+    for pcap in (out.get("project_caps") or {}).values():
+        collect(pcap)
+        for sentry in (pcap.get("service_caps") or {}).values():
+            collect(sentry)
+
+    contributing = [g for g in group_order if g in seen_groups]
+    for g in sorted(seen_groups):
+        if g not in contributing:
+            contributing.append(g)
+
+    # Summary services / metered_services for non-exact fallback paths and status display.
+    if user_rule is not None:
+        out["services"] = user_services if user_services is not None else (
+            list(user_rule["metered_services"]) if user_rule.get("metered_services") is not None else None)
+        out["metered_services"] = (list(user_rule["metered_services"])
+                                   if user_rule.get("metered_services") is not None else None)
+    else:
+        group_dets = [d for d in active_details if source_groups(d.get("source"))]
+        if group_dets and any(d.get("metered") is not None for d in group_dets):
+            met_union = {s for d in group_dets
+                         for s in (d["metered"] if d.get("metered") is not None else def_met_list)}
+            out["metered_services"] = [s for s in config.VALID_SERVICES if s in met_union]
+        else:
+            out["metered_services"] = None
+        if group_dets and any(d.get("services") is not None for d in group_dets):
+            svc_union = {s for d in group_dets
+                         for s in (d["services"] if d.get("services") is not None else def_svcs_list)
+                         if d.get("allowed_services") is None or s in d["allowed_services"]}
+            out["services"] = [s for s in config.VALID_SERVICES if s in svc_union] or None
+        else:
+            out["services"] = None
+
+    out["is_limit"] = bool(user_rule is not None or contributing)
+    out["contributing_groups"] = contributing
+    out["strictest"] = True
+    return out
+
+
 def needs_exact(eff: dict) -> bool:
     """True when some new field shapes these limits, so the pre-1.9 evaluation cannot express them."""
+    if eff.get("extra_checks"):
+        return True
     details = list((eff.get("detail") or {}).values())
     for pcap in (eff.get("project_caps") or {}).values():
         details += list((pcap.get("detail") or {}).values())
-        if pcap.get("service_caps"):
+        if pcap.get("service_caps") or pcap.get("extra_checks"):
             return True
-    return bool(eff.get("service_caps")) or any(d.get("on_limit") or d.get("metered") is not None for d in details)
+    if eff.get("service_caps"):
+        return True
+    if any(d.get("on_limit") or d.get("metered") is not None for d in details):
+        return True
+    if eff.get("strictest") and eff.get("contributing_groups"):
+        return True
+    return False

@@ -239,6 +239,7 @@ class DocStore:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[dict, int, float]] = {}
         self._gens: dict[str, tuple[int, float]] = {}
+        self._key_locks: dict[str, threading.Lock] = {}
 
     @property
     def kind(self) -> str:
@@ -252,12 +253,24 @@ class DocStore:
     def location(self) -> str:
         return self.backend.location
 
+    def _key_lock(self, name: str) -> threading.Lock:
+        with self._lock:
+            lk = self._key_locks.get(name)
+            if lk is None:
+                if len(self._key_locks) > 512:
+                    self._key_locks = {k: v for k, v in self._key_locks.items() if v.locked()}
+                lk = threading.Lock()
+                self._key_locks[name] = lk
+            return lk
+
     def clear_cache(self, name: str | None = None):
         with self._lock:
             if name is None:
                 self._cache.clear()
+                self._gens.clear()
             else:
                 self._cache.pop(name, None)
+                self._gens.pop(name, None)
 
     def generation(self, name: str, max_age: float = GENERATION_TTL_SECONDS) -> int | None:
         """Current generation of `name` across all instances (cheap probe, reused for `max_age` seconds; a write in
@@ -281,17 +294,24 @@ class DocStore:
     def load(self, name: str, fresh: bool = False) -> tuple[dict, int]:
         if not NAME_RE.match(name):
             raise ValueError("invalid document name: %s" % name)
-        now = time.monotonic()
         if not fresh and self.kind != "memory":
+            now = time.monotonic()
             with self._lock:
                 hit = self._cache.get(name)
             if hit and now - hit[2] < self.read_ttl:
                 return copy.deepcopy(hit[0]), hit[1]
-        doc, gen = self.backend.load(name)
-        with self._lock:
-            self._cache[name] = (copy.deepcopy(doc), gen, now)
-            self._gens[name] = (gen, now)
-        return copy.deepcopy(doc), gen
+        with self._key_lock(name):
+            now = time.monotonic()
+            if not fresh and self.kind != "memory":
+                with self._lock:
+                    hit = self._cache.get(name)
+                if hit and now - hit[2] < self.read_ttl:
+                    return copy.deepcopy(hit[0]), hit[1]
+            doc, gen = self.backend.load(name)
+            with self._lock:
+                self._cache[name] = (copy.deepcopy(doc), gen, now)
+                self._gens[name] = (gen, now)
+            return copy.deepcopy(doc), gen
 
     def mutate(self, name: str, fn, attempts: int = 8):
         """Loads fresh doc, calls fn(doc), and saves with optimistic concurrency retry and jittered backoff."""

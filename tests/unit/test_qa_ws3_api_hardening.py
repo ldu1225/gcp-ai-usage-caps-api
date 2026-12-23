@@ -155,7 +155,7 @@ class SpecConsistencyTests(unittest.TestCase):
         body = self.spec["paths"]["/v1/admin/webhooks"]["post"]["requestBody"]["content"]["application/json"]
         enum = body["schema"]["properties"]["events"]["items"]["enum"]
         self.assertEqual(sorted(enum), sorted(webhooks.SUPPORTED_EVENTS))
-        self.assertEqual(len(enum), 26)
+        self.assertEqual(len(enum), 29)
 
     def test_default_model_rule_may_be_null(self):                                      # WS3-01
         schema = self.spec["paths"]["/v1/model-rules/default"]["get"]["responses"]["200"]["content"][

@@ -59,6 +59,7 @@ caps:
   exclude_included_quota: false
   vertex_logging_endpoint: "https://aiplatform.googleapis.com/v1beta1"
   cap_scope: "total"              # total (one cap across all projects) | per_project (cap applies in each project)
+  group_resolution: "priority"    # priority (lowest priority wins) | strictest (lowest positive cap across groups)
   project_defaults: {}            # {project_id: {cost_cap, token_cap, request_cap}} per-user cap inside one project
   metered_surfaces: ["antigravity", "gemini_platform", "gemini_enterprise"]
   audit_log_name: "gcp-ai-usage-caps-audit"
@@ -108,6 +109,7 @@ pricing:
   model_overrides: []
   model_aliases: []
   catalog_services:
+    - "Gemini Platform"
     - "Vertex AI"
     - "Agent Platform"
     - "Gemini API"

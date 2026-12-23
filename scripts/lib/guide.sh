@@ -54,12 +54,26 @@ guide__emit() {
 guide__scan_flags() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --report-format) [[ $# -ge 2 ]] && INSTALL_GUIDE_FORMAT="$2"; shift ;;
-      --report-format=*) INSTALL_GUIDE_FORMAT="${1#*=}" ;;
-      --lang) [[ $# -ge 2 ]] && INSTALL_GUIDE_LANG="$2"; shift ;;
-      --lang=*) INSTALL_GUIDE_LANG="${1#*=}" ;;
+      --report-format)
+        if [[ $# -ge 2 && "${2:0:2}" != "--" ]]; then
+          INSTALL_GUIDE_FORMAT="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --report-format=*) INSTALL_GUIDE_FORMAT="${1#*=}"; shift ;;
+      --lang)
+        if [[ $# -ge 2 && "${2:0:2}" != "--" ]]; then
+          INSTALL_GUIDE_LANG="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --lang=*) INSTALL_GUIDE_LANG="${1#*=}"; shift ;;
+      *) shift ;;
     esac
-    shift
   done
   case "${INSTALL_GUIDE_FORMAT:-md}" in md|json) ;; *) INSTALL_GUIDE_FORMAT="md" ;; esac
   case "${INSTALL_GUIDE_LANG:-ko}" in ko|en) ;; *) INSTALL_GUIDE_LANG="ko" ;; esac
@@ -80,6 +94,7 @@ guide_init() {
     export INSTALL_GUIDE_STATE
     export INSTALL_GUIDE_OWNER_PID="$$"
     export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
+    export INSTALL_GUIDE_TEE_FDS=0
     : >"${INSTALL_GUIDE_STATE}/events.tsv"
     guide__emit meta product "$product"
     guide__emit meta entry "$entry"
@@ -95,7 +110,14 @@ guide_init() {
   if [[ "$GUIDE_OWNER" == "1" && "${INSTALL_GUIDE_TEE:-1}" != "0" && -z "${INSTALL_GUIDE_TEE_ACTIVE:-}" ]] \
       && command -v tee >/dev/null 2>&1; then
     export INSTALL_GUIDE_TEE_ACTIVE=1
-    exec > >(tee -a "${INSTALL_GUIDE_STATE}/run.log") 2> >(tee -a "${INSTALL_GUIDE_STATE}/run.log" >&2)
+    if exec 8>&1 9>&2; then
+      export INSTALL_GUIDE_TEE_FDS=1
+      exec > >(exec 1>&8 8>&- 9>&-; tee -a "${INSTALL_GUIDE_STATE}/run.log" || true; : >"${INSTALL_GUIDE_STATE}/out.done" 2>/dev/null || true) \
+           2> >(exec 1>&9 8>&- 9>&-; tee -a "${INSTALL_GUIDE_STATE}/run.log" || true; : >"${INSTALL_GUIDE_STATE}/err.done" 2>/dev/null || true)
+    else
+      export INSTALL_GUIDE_TEE_FDS=0
+      exec > >(tee -a "${INSTALL_GUIDE_STATE}/run.log") 2> >(tee -a "${INSTALL_GUIDE_STATE}/run.log" >&2)
+    fi
   fi
   return 0
 }
@@ -149,12 +171,27 @@ guide__err() {
   guide__emit cmd "$rc" "$line" "${cmd:0:400}"
 }
 
+guide__flush_tee() {
+  [[ "$GUIDE_OWNER" == "1" && "${INSTALL_GUIDE_TEE_ACTIVE:-}" == "1" ]] || return 0
+  INSTALL_GUIDE_TEE_ACTIVE=0
+  if [[ "${INSTALL_GUIDE_TEE_FDS:-0}" == "1" ]]; then
+    INSTALL_GUIDE_TEE_FDS=0
+    exec 1>&8 2>&9 8>&- 9>&- || true
+    local _i=0
+    while [[ $_i -lt 50 ]] && { [[ ! -f "${INSTALL_GUIDE_STATE}/out.done" ]] || [[ ! -f "${INSTALL_GUIDE_STATE}/err.done" ]]; }; do
+      sleep 0.05 2>/dev/null || sleep 1
+      _i=$((_i + 1))
+    done
+  else
+    sleep 0.3 2>/dev/null || true
+  fi
+}
+
 guide_report() {
   local rc="${1:-0}"
   guide__on || return 0
   [[ -n "$GUIDE_PY" ]] || return 0
-  # Give the log capture a moment to drain so the last lines of an error are in run.log.
-  [[ "$rc" == "0" || -z "${INSTALL_GUIDE_TEE_ACTIVE:-}" ]] || sleep 0.3 2>/dev/null || true
+  guide__flush_tee
   python3 "$GUIDE_PY" report --state "$INSTALL_GUIDE_STATE" --exit-code "$rc" \
     --format "${INSTALL_GUIDE_FORMAT:-md}" --lang "${INSTALL_GUIDE_LANG:-ko}" \
     --out-dir "${INSTALL_GUIDE_REPORT_DIR:-}" || true
@@ -166,8 +203,11 @@ guide__exit() {
   trap - ERR
   # GUIDE_SKIP_REPORT=1: the run only printed the help or rejected an unknown option. That is not an install, so no
   # report is written (live finding: `prepare.sh --help` used to end with "설치 결과: 완료" and a report file).
-  if [[ "$GUIDE_OWNER" == "1" && "${GUIDE_SKIP_REPORT:-0}" != "1" ]] && guide__on; then
-    guide_report "$rc"
+  if [[ "$GUIDE_OWNER" == "1" ]] && guide__on; then
+    guide__flush_tee
+    if [[ "${GUIDE_SKIP_REPORT:-0}" != "1" ]]; then
+      guide_report "$rc"
+    fi
   fi
   local c
   for c in ${GUIDE_CLEANUPS[@]+"${GUIDE_CLEANUPS[@]}"}; do

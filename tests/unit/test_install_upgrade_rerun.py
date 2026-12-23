@@ -65,6 +65,7 @@ class UpgradeRerunTests(unittest.TestCase):
             res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "deploy.sh"), "--project", HUB, "--dry-run"]
                                  + args, capture_output=True, text=True, env=env, timeout=120, cwd=ROOT)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.stderr = res.stderr
         return res.stdout
 
     @staticmethod
@@ -84,8 +85,25 @@ class UpgradeRerunTests(unittest.TestCase):
         self.assertNotIn("MODEL_VIOLATION_ACTION=block_service", line)
         self.assertIn("MODEL_VIOLATION_ACTION=notify", line)
         self.assertIn("keeping the settings of the running service", out)
+        self.assertIn("--model-violation-action block_service", self.stderr)       # ... and the run says how to keep blocking
         # Managed projects kept: their role grants are re-applied as well.
         self.assertRegex(out, r"add-iam-policy-binding spoke-a .*roles/cloudquotas\.admin")
+
+    def test_org_roles_already_granted_is_exact(self):
+        pairs = ["serviceAccount:e@x.iam.gserviceaccount.com|roles/iam.denyAdmin",
+                 "serviceAccount:a@x.iam.gserviceaccount.com|roles/iam.denyReviewer"]
+        full = [{"role": p.split("|")[1], "members": [p.split("|")[0]]} for p in pairs]
+        cases = ((full, 0), (full[:1], 1), ([full[0], dict(full[1], condition={"expression": "false"})], 1), (None, 1))
+        for bindings, want in cases:
+            with self.subTest(bindings=bindings), tempfile.TemporaryDirectory() as tmp:
+                body = "exit 1" if bindings is None else "echo '%s'" % json.dumps({"bindings": bindings})
+                with open(os.path.join(tmp, "gcloud"), "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\n%s\n" % body)
+                os.chmod(os.path.join(tmp, "gcloud"), 0o755)
+                res = subprocess.run(["bash", "-c", 'source "$0"; org_roles_already_granted 123 "$@"',
+                                      os.path.join(ROOT, "scripts", "lib", "common.sh")] + pairs, capture_output=True,
+                                     text=True, env=dict(os.environ, PATH=tmp + ":" + os.environ["PATH"]), timeout=60)
+                self.assertEqual(res.returncode, want, res.stderr)
 
     def test_flags_win_over_the_running_service(self):
         out = self._deploy(["--mode", "manual", "--managed-projects", "spoke-c", "--timezone", "UTC"], {

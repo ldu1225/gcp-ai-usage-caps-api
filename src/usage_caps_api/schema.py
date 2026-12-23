@@ -155,9 +155,10 @@ def build_expr(alias: str, schema: TableSchema | None, candidate: str):
     repeated = any(n.mode == "REPEATED" or ix is not None for _, ix, n in resolved)
     if not repeated:
         return "%s.%s" % (alias, ".".join(quote_ident(n) for n, _, _ in resolved)), leaf.type
-    root_name = resolved[0][0]
+    root_name, root_ix, root_nd = resolved[0]
+    root_sel = "[%d]" % (root_ix if root_ix is not None else 0) if (root_ix is not None or root_nd.mode == "REPEATED") else ""
     inner = [(n, 0 if (ix is None and nd.mode == "REPEATED") else ix) for n, ix, nd in resolved[1:]]
-    path = "$" + "".join((".%s%s" % (n, "[%d]" % ix if ix is not None else "")) for n, ix in inner)
+    path = "$" + root_sel + "".join((".%s%s" % (n, "[%d]" % ix if ix is not None else "")) for n, ix in inner)
     return "JSON_VALUE(TO_JSON_STRING(%s.%s), '%s')" % (alias, quote_ident(root_name), path), "STRING"
 
 
@@ -349,6 +350,8 @@ class SchemaRegistry:
 
     def list_tables(self, project: str, dataset: str, *, quota_project: str, max_bytes: int,
                     fresh: bool = False) -> dict:
+        if not valid_project(project) or not valid_dataset(dataset):
+            raise ValueError("invalid table reference")
         key = ("tables", project, dataset)
         def load():
             sql = ("SELECT table_name, creation_time FROM `%s.%s.INFORMATION_SCHEMA.TABLES`"
@@ -383,6 +386,7 @@ class SchemaRegistry:
 
     def get_schema_and_location(self, project: str, dataset: str, table: str, *,
                                 quota_project: str, fresh: bool = False) -> tuple[TableSchema, str | None]:
+        table_ref(project, dataset, table)
         key = ("schema_loc", project, dataset, table)
         def load():
             client = self.gcp.bq_client(quota_project)

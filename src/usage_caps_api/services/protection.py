@@ -144,13 +144,24 @@ def filter_desired(ctx, state, desired: dict, per_attachment: dict | None) -> tu
         per = None if per_attachment is None else {ap: clean(m, {}) for ap, m in per_attachment.items()}
         return clean(desired, {}), per, info
     # Unreadable list: what already is denied differs per attachment point, so every point gets its own map.
+    # Include existing org-level denials when evaluating project-scoped points so an org->project move does not drop
+    # an existing denial while the protected list is unreadable (project-to-project widening stays blocked).
+    org_have: dict[str, set] = {}
+    for st in state.attachments:
+        if "/organizations/" in st.attachment and st.error is None and not st.foreign:
+            for uri, svcs in (st.by_principal or {}).items():
+                org_have.setdefault(uri, set()).update(svcs or ())
     per = {}
     for st in state.attachments:
         want = per_attachment[st.attachment] if (per_attachment is not None and st.attachment in per_attachment) \
             else (desired or {})
-        per[st.attachment] = clean(want, st.by_principal or {})
+        have = dict(st.by_principal or {})
+        if org_have and "/projects/" in st.attachment:
+            for uri, svcs in org_have.items():
+                have[uri] = frozenset(have.get(uri) or ()) | svcs
+        per[st.attachment] = clean(want, have)
     for ap, m in (per_attachment or {}).items():
-        per.setdefault(ap, clean(m, {}))
+        per.setdefault(ap, clean(m, org_have if "/projects/" in ap else {}))
     return clean(desired, {}), per, info
 
 
@@ -158,12 +169,16 @@ def guard_policy(client, ap: str, policy_id: str, policy: dict) -> tuple[dict, s
     """Last check before a managed user deny policy is sent: (policy without protected identities, URIs removed).
 
     `filter_desired` already cleaned the plan; this covers what happens in between (an account registered while the run
-    is writing, a protected entry another writer left in a policy that is being rebased)."""
+    is writing, a protected entry another writer left in a policy that is being rebased). When the protected list is
+    unreadable, existing non-protected service account denials are preserved per-permission (so toggling
+    `block_batch_prediction` keeps existing `endpoints.predict` denials) and across live shard/attachment coverage
+    supplied via `client.known_sa_coverage` (so MBB/shard moves never silently drop an existing denial)."""
     rules = policy.get("rules") or []
     if not any(_is_sa(p) for r in rules for p in ((r.get("denyRule") or {}).get("deniedPrincipals") or ())):
         return policy, set()
     snap = _load_for_write(client.ctx)
     live_pairs: set = set()
+    known = getattr(client, "known_sa_coverage", None) if snap is None else None
     if snap is None:
         live = client.get(ap, policy_id, fresh=True) or {}
         for rule in live.get("rules") or []:
@@ -177,17 +192,32 @@ def guard_policy(client, ap: str, policy_id: str, policy: dict) -> tuple[dict, s
     for rule in rules:
         deny = rule.get("denyRule") or {}
         cond = (deny.get("denialCondition") or {}).get("expression")
-        keep = []
+        perms = list(deny.get("deniedPermissions") or ())
+        full_perms = tuple(perms)
+        grouped: dict[tuple[str, ...], list[str]] = {}
         for uri in deny.get("deniedPrincipals") or ():
-            ok = not _is_sa(uri) or not (snap or BUILTIN_ONLY).reason(uri)
-            if ok and _is_sa(uri) and snap is None:
-                ok = all((uri, perm, cond) in live_pairs for perm in deny.get("deniedPermissions") or ())
-            if ok:
-                keep.append(uri)
-            else:
+            if not _is_sa(uri):
+                grouped.setdefault(full_perms, []).append(uri)
+                continue
+            if (snap or BUILTIN_ONLY).reason(uri):
                 removed.add(uri)
-        if keep:
-            out_rules.append(dict(rule, denyRule=dict(deny, deniedPrincipals=keep)))
+                continue
+            if snap is not None:
+                grouped.setdefault(full_perms, []).append(uri)
+                continue
+            allowed = tuple(p for p in perms if (uri, p, cond) in live_pairs
+                            or (callable(known) and known(uri, p, ap, cond)))
+            if allowed:
+                grouped.setdefault(allowed, []).append(uri)
+            if len(allowed) < len(full_perms):
+                removed.add(uri)
+        for p_tuple, keep in grouped.items():
+            if not p_tuple and full_perms:
+                continue
+            new_deny = dict(deny, deniedPrincipals=keep)
+            if p_tuple != full_perms:
+                new_deny["deniedPermissions"] = list(p_tuple)
+            out_rules.append(dict(rule, denyRule=new_deny))
     if not removed:
         return policy, removed
     LOG.warning("%d service account(s) removed from a deny policy write: protected, or the list is unreadable",

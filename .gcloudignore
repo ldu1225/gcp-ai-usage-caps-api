@@ -1,8 +1,17 @@
-# Exclude local configs, secrets, Terraform state, VCS history, and tests from Cloud Build source uploads.
-.git/
-.gitignore
-.github/
-.venv/
+# Files uploaded by `gcloud builds submit` (scripts/deploy.sh) and `gcloud run deploy --source`.
+# Every git-ignored file is excluded first; then an allowlist uploads only what Dockerfile copies
+# (Dockerfile, .dockerignore, requirements.txt, config.yaml, openapi.yaml and src/). Local configs,
+# reports, secrets, keys, tests, docs and Terraform stay on this computer.
+#!include:.gitignore
+/*
+!/Dockerfile
+!/.dockerignore
+!/requirements.txt
+!/config.yaml
+!/openapi.yaml
+!/src/
+
+# Defense-in-depth: never upload bytecode caches, local configs, secrets or artifacts even inside src/.
 **/__pycache__/
 **/*.py[cod]
 **/.DS_Store
@@ -14,9 +23,10 @@ terraform/
 *.tfstate
 *.tfstate.*
 *.tfvars
+client_secret*.json
+*oauth-client*.json
+*.pem
+*.key
+install-report-*
 e2e-report-*.md
-tests/
-docs/
-examples/
-data/
-~/
+*.log

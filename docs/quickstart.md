@@ -11,7 +11,7 @@
 
 **꼭 넣을 값은 허브 프로젝트 ID 하나입니다.** [3.1](#31-내-값-한-번에-저장하기)에서 한 번 저장하면 그 뒤의 명령은 고치지 않고
 Cloud Shell에 그대로 붙여 넣으면 됩니다. 조직 ID는 설치가 허브 프로젝트에서 자동으로 찾고, 결제 계정은 넣을 필요가 없습니다.
-아래 명령에는 검증된 릴리스 버전(`v1.9.0`)이 이미 고정되어 있어 그대로 붙여 넣으면 됩니다.
+아래 명령에는 검증된 릴리스 버전(`v1.10.0`)이 이미 고정되어 있어 그대로 붙여 넣으면 됩니다.
 
 ---
 
@@ -187,7 +187,7 @@ gcloud projects get-iam-policy "$HUB" --flatten="bindings[].members" \
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
+CAPS_API_REF=v1.10.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.10.0/scripts/install.sh) \
   --preflight-only --project "$HUB" --region "$REGION" ${SPOKES:+--managed-projects "$SPOKES"}
 ```
 
@@ -207,7 +207,7 @@ CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
+CAPS_API_REF=v1.10.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.10.0/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles \
   ${SPOKES:+--managed-projects "$SPOKES"} ${ADMIN_EMAIL:+--quota-contact-email "$ADMIN_EMAIL"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
@@ -217,13 +217,14 @@ CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 
 ```bash
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
+CAPS_API_REF=v1.10.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.10.0/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles \
   --scope-type folder --scope-ids "$FOLDER_ID" --aggregated-sink ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
 
 - 조직 관리자 권한이 없으면 `--grant-org-roles`를 빼고 설치합니다. 사용량·비용·한도·알림은 바로 동작하고, 차단은 조직 관리자가 출력된 명령을 실행한 뒤부터 동작합니다.
 - BigQuery 위치를 리전과 다르게 하려면 `--dataset-location US`처럼 붙입니다.
+- BigQuery를 쓰지 않으려면 `--usage-source logging`을 붙입니다. Gemini Enterprise 요청 수를 볼 수 없고, 조회 기간은 로그 보존 기간까지이며, 프로젝트 15개까지 권장합니다([운영 가이드 12.3](operations-runbook.md)).
 - `v1.7.2`부터 신규 설치 시 `--timezone`을 생략해도 `--region`에 맞는 기본 시간대(`asia-northeast3` -> `Asia/Seoul`, `asia-northeast1/2` -> `Asia/Tokyo`, 미매핑 `UTC`)가 API 서비스와 Enforcer Job 모두에 자동 설정됩니다. 명시적으로 `--timezone UTC` 등을 주거나 기존 서비스에 설정된 시간대는 그대로 유지되며, 설치 후에도 `PUT /v1/caps/policy`의 `workspace_timezone`으로 재배포 없이 바꿀 수 있습니다.
 - 허브·스포크 프로젝트에 `aiplatform.googleapis.com`이 꺼져 있으면 설치 5단계에서 자동으로 API를 활성화(무료)하고 Gemini Platform 추론 요청 메타데이터 로깅(`inference_request`)을 켭니다. 원치 않으면 `--skip-vertex-logging`을 붙이세요. 권한 부족 등으로 실패하면 설치 결과 리포트 경고에 조치 명령이 기록됩니다.
 - 조직 ID는 허브 프로젝트에서 자동으로 찾습니다. 설치 버전은 검증된 릴리스로 고정되어 있습니다.
@@ -237,7 +238,7 @@ source ~/caps-quickstart.env
 BASE=$(gcloud run services describe gcp-ai-usage-caps-api --region "$REGION" --project "$HUB" --format 'value(status.url)')
 echo "export BASE=\"$BASE\"" >> ~/caps-quickstart.env && echo "$BASE"
 
-curl -s "$BASE/v1/health"; echo                # {"status":"ok","version":"1.9.0", ...}
+curl -s "$BASE/v1/health"; echo                # {"status":"ok","version":"1.10.0", ...}
 
 ADMIN=$(gcloud secrets versions access latest --secret=gcp-ai-usage-caps-api-bootstrap-key --project="$HUB")
 curl -s "$BASE/v1/admin/readiness?refresh=true" -H "Authorization: Bearer $ADMIN" \
@@ -294,7 +295,7 @@ Model Armor, FinOps까지 보는 **운영자용 통합 콘솔**입니다. 사람
 
 ```bash
 source ~/caps-quickstart.env
-bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
+ACP_REF=v2.11.0 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/v2.11.0/scripts/install.sh) \
   --project "$HUB" --region "$REGION" \
   --caps-api-url "$BASE" --caps-api-project "$HUB" \
   ${ADMIN_EMAIL:+--admins "$ADMIN_EMAIL"} ${SPOKES:+--link-projects "$SPOKES"} \
@@ -459,7 +460,7 @@ unset ADMIN H
 ```bash
 sed -i.bak 's/^export SPOKES=.*/export SPOKES="team-a-prod,team-b-dev,team-new"/' ~/caps-quickstart.env
 source ~/caps-quickstart.env
-CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.9.0/scripts/install.sh) \
+CAPS_API_REF=v1.10.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.10.0/scripts/install.sh) \
   --project "$HUB" --region "$REGION" --timezone Asia/Seoul --grant-org-roles ${SPOKES:+--managed-projects "$SPOKES"} \
   ${WORKER_POOL:+--worker-pool "$WORKER_POOL"}
 ```
@@ -478,7 +479,7 @@ CAPS_API_REF=v1.9.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-ca
 
 ### 11.3 버전 올리기
 
-2단계 설치 명령의 `v1.9.0`(두 군데)을 새 릴리스 번호로 바꿔 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
+2단계 설치 명령의 `v1.10.0`(두 군데)을 새 릴리스 번호로 바꿔 다시 실행합니다. 정책, 키, 기록은 그대로 남습니다.
 릴리스 노트: [CHANGELOG.md](../CHANGELOG.md).
 
 ### 11.4 삭제

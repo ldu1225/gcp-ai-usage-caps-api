@@ -78,12 +78,19 @@ class Cd03BlockAuthorityTests(unittest.TestCase):
         rule = {"mode": "deny_list", "models": ["claude-*"], "on_violation": "block_service"}
         with LiveTestServer(self.app) as srv:
             self.assertEqual(srv.request("PUT", "/v1/model-rules/default", token=ADMIN, body=rule)[0], 200)
+            # DEF-B-20: widening a blocking deny_list requires users:write.
             st, body, _ = srv.request("PUT", "/v1/model-rules/default", token=self.models,
+                                      body=dict(rule, models=["claude-*", "mistral-*"], note="wider"))
+            self.assertForbidden(st, body)
+            st, body, _ = srv.request("PUT", "/v1/model-rules/default", token=self.models_users,
                                       body=dict(rule, models=["claude-*", "mistral-*"], note="wider"))
             self.assertEqual(st, 200, body)
             self.assertEqual(body["rule"]["on_violation"], "block_service")
             self.assertEqual(body["rule"]["models"], ["claude-*", "mistral-*"])
-            # Reading, relaxing and deleting are untouched.
+            # Keeping / narrowing the blocking rule, relaxing to notify, and deleting stay allowed with models:write.
+            st, body, _ = srv.request("PUT", "/v1/model-rules/default", token=self.models,
+                                      body=dict(rule, models=["claude-*"], note="narrower"))
+            self.assertEqual(st, 200, body)
             st, body, _ = srv.request("PUT", "/v1/model-rules/default", token=self.models,
                                       body=dict(rule, on_violation="notify"))
             self.assertEqual(st, 200, body)
@@ -130,8 +137,16 @@ class Cd03BlockAuthorityTests(unittest.TestCase):
             self.assertForbidden(st, body)
             st, body, _ = srv.request("PUT", "/v1/groups/team-a/model-rules", token=self.models_users, body=rule)
             self.assertEqual(st, 200, body)
+            # DEF-B-20: adding an uncovered model pattern to a blocking deny_list requires users:write.
             st, body, _ = srv.request("PUT", "/v1/groups/team-a/model-rules", token=self.models,
                                       body=dict(rule, models=["mistral-*"]))
+            self.assertForbidden(st, body)
+            st, body, _ = srv.request("PUT", "/v1/groups/team-a/model-rules", token=self.models_users,
+                                      body=dict(rule, models=["mistral-*"]))
+            self.assertEqual(st, 200, body)
+            # Non-widening note update stays allowed with models:write.
+            st, body, _ = srv.request("PUT", "/v1/groups/team-a/model-rules", token=self.models,
+                                      body=dict(rule, models=["mistral-*"], note="same-scope"))
             self.assertEqual(st, 200, body)
 
 
@@ -247,12 +262,13 @@ class Cd06FxSanityTests(unittest.TestCase):
 
         opened = []
 
-        def fake_open(req, timeout=10):
-            opened.append(req.full_url)
+        def fake_open(url, headers=None, timeout=10, **_kw):
+            del headers, timeout, _kw
+            opened.append(url)
             return Resp(json.dumps({"rates": {"KRW": served_rate}}).encode("utf-8"))
 
         with mock.patch.object(config, "valid_https_url", return_value=True), \
-                mock.patch.object(webhooks._NO_REDIRECT_OPENER, "open", side_effect=fake_open), \
+                mock.patch.object(webhooks, "open_pinned_https", side_effect=fake_open), \
                 LiveTestServer(app) as srv:
             st, pol, _ = srv.request("PUT", "/v1/caps/policy", token=ADMIN, body={"currency": "KRW"})
             self.assertEqual(st, 200, pol)

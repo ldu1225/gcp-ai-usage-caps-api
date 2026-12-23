@@ -316,20 +316,66 @@ def plan_layout(inp: PlanInput) -> PlanResult:
         project_host_aps[pap] = proj
         subtree.setdefault(pap, set()).add(proj)
     cur_host_of: dict = {}
+    live_by_principal: dict = {}
     for hap, host in inp.current.items():
+        if host is None or host.error or host.foreign:
+            continue
         for p, svcs, cond in host.entries():
+            live_by_principal.setdefault(p, []).append((hap, frozenset(svcs), cond))
             if cond is not None or hap in project_host_aps:
                 cur_host_of.setdefault(p, set()).add(hap)
     tagged_set = set(inp.tagged or ())
 
+    def _pin_live_fallback(p: str, svcs: frozenset, uncovered: set, origins: list) -> set:
+        """Fail-closed: if `p` is already denied live for some of `(svcs, uncovered)` and could not be placed
+        elsewhere after capacity/rule/byte shrinkage, pin the already-live subset back on its existing host."""
+        rem = set(uncovered)
+        for hap, c_svcs, c_cond in live_by_principal.get(p) or ():
+            keep_svcs = frozenset(svcs) & c_svcs
+            if not keep_svcs:
+                continue
+            hap_pid = hap.split("/projects/", 1)[1] if "/projects/" in hap else None
+            if c_cond is None or c_cond[0] == "tagkey":
+                if not rem and hap in origins:
+                    put(hap, keep_svcs, c_cond, p)
+                    continue
+                if hap_pid is not None:
+                    hit = {hap_pid} & rem
+                elif hap in origins:
+                    hit = set(rem)
+                else:
+                    hit = rem & subtree.get(hap, set())
+                if hit:
+                    put(hap, keep_svcs, c_cond, p)
+                    if keep_svcs == frozenset(svcs):
+                        rem -= hit
+            elif c_cond[0] == "projects":
+                hit = rem & set(c_cond[1])
+                if hit:
+                    pin_cond = c_cond if hit == set(c_cond[1]) else ("projects", frozenset(hit))
+                    put(hap, keep_svcs, pin_cond, p)
+                    if keep_svcs == frozenset(svcs):
+                        rem -= hit
+        return rem
+
     def _overflow_sort_key(kv):
         (p, svcs), _projs = kv
-        return (0 if p in cur_host_of else 1, p, sorted(svcs))
+        return (0 if p in live_by_principal else 1, 0 if p in cur_host_of else 1, p, sorted(svcs))
 
     for (p, svcs), projects in sorted(overflow.items(), key=_overflow_sort_key):
         uncovered = set(projects)
+        origins = origin[(p, svcs)]
         if not uncovered:
-            held.append((p, origin[(p, svcs)][0], []))
+            # Scope point with unresolved empty targets: still pin already-live unconditional entries.
+            pinned_empty = False
+            for hap, c_svcs, c_cond in live_by_principal.get(p) or ():
+                keep_svcs = frozenset(svcs) & c_svcs
+                if keep_svcs and hap in origins and (c_cond is None or c_cond[0] == "tagkey"):
+                    put(hap, keep_svcs, c_cond, p)
+                    if keep_svcs == frozenset(svcs):
+                        pinned_empty = True
+            if not pinned_empty:
+                held.append((p, origins[0], []))
             continue
         while uncovered:
             cands = set()
@@ -371,7 +417,9 @@ def plan_layout(inp: PlanInput) -> PlanResult:
                 if best is None or score > best[0]:
                     best = (score, anc, cover, conds)
             if best is None:
-                held.append((p, origin[(p, svcs)][0], sorted(uncovered)))
+                rem = _pin_live_fallback(p, svcs, uncovered, origins)
+                if rem:
+                    held.append((p, origins[0], sorted(rem)))
                 break
             _, anc, cover, conds = best
             for cond in conds:
@@ -445,22 +493,28 @@ def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str
             out[pid][key].add(principal)
         load[pid][0].add(principal)
 
+    cur_live_keys: dict[str, dict[str, set]] = {}
+    for pid, sh in sorted(cur_shards.items()):
+        for rk, rps in (sh.rules or {}).items():
+            for principal in rps:
+                cur_live_keys.setdefault(principal, {}).setdefault(pid, set()).add(rk)
+
     pending = []
     for principal in sorted(by_person):
         keys = by_person[principal]
-        home = None
-        for pid, sh in sorted(cur_shards.items()):
-            if principal in sh.principals():
-                home = pid
-                break
+        homes = sorted(cur_live_keys.get(principal) or ())
+        home = homes[0] if homes else None
         if home is not None and fits(home, principal, keys):
             place(home, principal, keys)
         else:
             pending.append(principal)
 
-    # Group pending people by their exact rule signature so identical (svcs, cond) rules land in the same shard.
+    # Prioritize already-live (sticky) users ahead of brand-new additions so shrinkage never lets a new user displace
+    # an existing blocked user. Within each group, sort by exact rule signature to minimize rule duplication.
     def _sig(principal):
-        return (tuple(sorted((tuple(sorted(k[0])), repr(k[1])) for k in by_person[principal])), principal)
+        return (0 if principal in cur_live_keys else 1,
+                tuple(sorted((tuple(sorted(k[0])), repr(k[1])) for k in by_person[principal])),
+                principal)
 
     ids = shard_ids(base_id, MAX_SHARDS_PER_HOST)
     id_rank = {pid: idx for idx, pid in enumerate(ids)}
@@ -485,8 +539,34 @@ def pack_host(desired: dict, current: Host | None, base_id: str, *, tag_key: str
                         target = pid
                         break
         if target is None:
+            # Fail-closed: keep already-blocked sticky users pinned on their existing live shard(s) and hold only
+            # unplaced new additions (or newly added services/conditions).
+            remaining_keys = set(keys)
+            live_map = cur_live_keys.get(principal) or {}
+            if live_map:
+                pinned_exact: set = set()
+                for pid, live_k in sorted(live_map.items()):
+                    exact_hit = remaining_keys & live_k
+                    if exact_hit:
+                        place(pid, principal, exact_hit)
+                        pinned_exact |= exact_hit
+                remaining_keys -= pinned_exact
+                if remaining_keys:
+                    for pid, live_k in sorted(live_map.items()):
+                        for k in list(remaining_keys):
+                            for lk in sorted(live_k, key=lambda x: (sorted(x[0]), repr(x[1]))):
+                                if k[1] == lk[1] and (frozenset(k[0]) & frozenset(lk[0])):
+                                    overlap = (frozenset(k[0]) & frozenset(lk[0]), lk[1])
+                                    place(pid, principal, {overlap})
+                                    leftover = frozenset(k[0]) - frozenset(lk[0])
+                                    remaining_keys.discard(k)
+                                    if leftover:
+                                        remaining_keys.add((leftover, k[1]))
+                                    break
+                if not remaining_keys:
+                    continue
             if unpacked is not None:
-                unpacked.append((principal, sorted(keys, key=lambda k: (sorted(k[0]), repr(k[1])))))
+                unpacked.append((principal, sorted(remaining_keys, key=lambda k: (sorted(k[0]), repr(k[1])))))
                 continue
             raise ValueError("deny layout exceeds %d shards or rule/byte budget per resource" % MAX_SHARDS_PER_HOST)
         place(target, principal, keys)

@@ -630,15 +630,26 @@ _SECRET_RES = [
     (re.compile(r"gcpai_[A-Za-z0-9_\-]{6,}"), "gcpai_****"),
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "AIza****"),
     (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.****"),
+    (re.compile(r"GOCSPX-[A-Za-z0-9_\-]{8,}"), "GOCSPX-****"),
+    (re.compile(r"\b(gh[pousr]_)[A-Za-z0-9_]{10,}"), r"\1****"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1****"),
-    (re.compile(r"(?i)((?:api[_-]?key|password|passwd|client[_-]?secret|secret[_-]?value|access[_-]?token)"
-                r"[\"']?\s*[=:]\s*[\"']?)[^\s\"',;]{4,}"), r"\1****"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "<private key removed>"),
+    (re.compile(r"(?i)((?:api[_-]?key|password|passwd|client[_-]?secret|secret[_-]?value|access[_-]?token|"
+                r"refresh[_-]?token|id[_-]?token|admin[_-]?key|bootstrap[_-]?key)"
+                r"(?:\\[\"']|[\"'])?\s*[=:]\s*(?:\\[\"']|[\"'])?)[^\s\"',;\\}&]{4,}"), r"\1****"),
+    (re.compile(r"(?i)(--(?:admin-key|bootstrap-key|kms-secret)(?:\s+|=)['\"]?)"
+                r"(?![$<])[^\s'\",;\\}]{4,}"), r"\1****"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
+     "<private key removed>"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n\"']*"
+                r"(?:\r?\n[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|$))*(?:\r?\n[ \t]*-+END[^\r\n]*)?"),
+     "<private key removed>"),
     (re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1****:****@"),
 ]
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_SECRET_FLAG_RE = re.compile(r"^--?(?!.*kms)[a-z0-9-]*(password|passwd|secret|token|api-key|apikey)[a-z0-9-]*$", re.I)
-_SECRET_SWITCHES = {"--rotate-caps-api-key"}
+_SECRET_FLAG_RE = re.compile(
+    r"^--?[a-z0-9-]*(password|passwd|secret|token|api-key|apikey|admin-key|bootstrap-key)[a-z0-9-]*$", re.I
+)
+_SECRET_SWITCHES = {"--rotate-caps-api-key", "--kms-key", "--dataset-kms-key"}
 
 
 def mask(text) -> str:
@@ -646,6 +657,19 @@ def mask(text) -> str:
     for rx, repl in _SECRET_RES:
         out = rx.sub(repl, out)
     return out
+
+
+def mask_obj(obj):
+    """Recursively masks secrets in string keys/values before JSON serialization so escaping stays valid."""
+    if isinstance(obj, str):
+        return mask(obj)
+    if isinstance(obj, list):
+        return [mask_obj(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(mask_obj(x) for x in obj)
+    if isinstance(obj, dict):
+        return {(mask(k) if isinstance(k, str) else k): mask_obj(v) for k, v in obj.items()}
+    return obj
 
 
 def mask_args(args) -> list:
@@ -658,10 +682,10 @@ def mask_args(args) -> list:
             continue
         if a.startswith("-") and "=" in a:
             flag, _, _ = a.partition("=")
-            if _SECRET_FLAG_RE.match(flag) and flag not in _SECRET_SWITCHES:
+            if _SECRET_FLAG_RE.match(flag) and flag.lower() not in _SECRET_SWITCHES:
                 out.append(flag + "=****")
                 continue
-        elif _SECRET_FLAG_RE.match(a) and a not in _SECRET_SWITCHES:
+        elif _SECRET_FLAG_RE.match(a) and a.lower() not in _SECRET_SWITCHES:
             out.append(a)
             hide_next = True
             continue
@@ -863,8 +887,11 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
             st["blocks"].append({"id": gid, "detail": "%s @%s (%s) - %s" % (title, pid, cid, c.get("detail") or ""),
                                  "params": params,
                                  "commands": list((c.get("remediation") or {}).get("commands") or [])})
-        elif status == "warn":
-            w = "%s (@%s): %s" % (title, pid, _trim_detail(c.get("detail") or "", 500))
+        elif status in ("warn", "fail"):
+            # Keep non-blocking fail checks (blocking=False) as warnings instead of dropping them silently.
+            scope_suffix = (" (@%s)" % pid) if pid else ""
+            prefix = "[비차단 실패] " if status == "fail" else ""
+            w = "%s%s%s: %s" % (prefix, title, scope_suffix, _trim_detail(c.get("detail") or "", 500))
             if w not in st["warn"]:
                 st["warn"].append(w)
     if not post_install:
@@ -907,7 +934,8 @@ RULES = [
     ("caps_api_key_rejected", re.compile(r"Caps API refused the key|invalid_api_key", re.I)),
     ("caps_api_unhealthy", re.compile(r"Caps API .*(not reachable|not healthy|reports status)|CAPS_API_BASE_URL is required", re.I)),
     ("vpcsc_perimeter", re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|"
-                                   r"SecurityPolicyViolated|prohibited by organization", re.I)),
+                                   r"SecurityPolicyViolated|NO_MATCHING_ACCESS_LEVEL|"
+                                   r"RESOURCES_NOT_IN_SAME_SERVICE_PERIMETER", re.I)),
     ("resource_location_denied", re.compile(r"gcp\.resourceLocations|location[_ ]restriction|"
                                             r"Location .* is not (allowed|permitted)|violates constraint.*location", re.I)),
     ("cmek_required", re.compile(r"restrictNonCmekServices|requires? (a )?(CMEK|customer[- ]managed)", re.I)),
@@ -924,7 +952,7 @@ RULES = [
     ("tool_missing", re.compile(r"required tool|필수 도구|python3 (is required|3\.[0-9]+ or newer)|bq CLI is required|"
                                 r"gcloud CLI is required|does not support --no-invoker-iam-check", re.I)),
     ("org_policy_denied", re.compile(r"violates? (the )?(organization policy )?constraint|constraints/[a-z]+\.[A-Za-z.]+|"
-                                     r"Organization Policy|orgpolicy:", re.I)),
+                                     r"Organization Policy|orgpolicy:|prohibited by organization['’]s? policy", re.I)),
     ("billing_disabled", re.compile(r"Cloud Billing is not enabled|Billing must be enabled|billing (is )?(not enabled|disabled)|BILLING_DISABLED|"
                                     r"billing to be enabled|billing account .* (closed|disabled)", re.I)),
     ("quota_exceeded", re.compile(r"RESOURCE_EXHAUSTED|Quota exceeded|QUOTA_EXCEEDED|quota .*exceeded|rateLimitExceeded|"
@@ -1014,7 +1042,15 @@ def classify_lines(lines):
     """Classifies the error lines of a log (the last one that matches a rule wins; within the same block, a
     specific root cause beats a generic wrapper like permission_denied or cloud_build_failed): informational
     lines that merely mention a constraint or a service (preflight [OK] lines, hints) never decide the class."""
-    err = [ln for ln in lines if _ERRLINE_RE.search(ln) and not re.match(r"^\s*(\[OK\]|\[자동\]|warning:)", ln)]
+    err = [
+        ln for ln in lines
+        if _ERRLINE_RE.search(ln)
+        and not re.match(
+            r"^\s*(\[OK\]|\[WARN\]|\[INFO\]|\[SKIP\]|\[AUTO\]|\[UNVERIFIED\]|"
+            r"\[정상\]|\[주의\]|\[정보\]|\[건너뜀\]|\[확인 불가\]|\[자동(?:\s*처리\s*예정)?\]|warning:)",
+            ln, re.I,
+        )
+    ]
     block_text = "\n".join(lines)
     fallback = None
     for ln in reversed(err[-15:]):
@@ -1227,8 +1263,8 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
         items.append({
             "id": b["id"],
             "title": entry["title"][li],
-            "cause": fill(entry["cause"][li], values),
-            "impact": fill(entry["impact"][li], values),
+            "cause": mask(fill(entry["cause"][li], values)),
+            "impact": mask(fill(entry["impact"][li], values)),
             "owner": owner,
             "owner_label": owner_label(owner, lang),
             "actions": [mask(a) for a in actions],
@@ -1739,7 +1775,11 @@ def write_report(state_dir: str, exit_code: int, fmt: str = "md", lang: str = "k
         if os.path.isdir(d) and os.access(d, os.W_OK):
             path = report_path(d, fmt)
             break
-    text = (mask(json.dumps(model, ensure_ascii=False, indent=2)) + "\n") if fmt == "json" else render_markdown(model, lang)
+    if fmt == "json":
+        model = mask_obj(model)
+        text = json.dumps(model, ensure_ascii=False, indent=2) + "\n"
+    else:
+        text = render_markdown(model, lang)
     if path:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -1767,7 +1807,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "classify":
         gid, params = classify(sys.stdin.read())
-        print(json.dumps({"id": gid, "params": params}, ensure_ascii=False))
+        print(json.dumps(mask_obj({"id": gid, "params": params}), ensure_ascii=False))
         return 0
     if a.cmd == "ingest-preflight":
         with open(os.path.join(a.state, "events.tsv"), "a", encoding="utf-8") as fh:

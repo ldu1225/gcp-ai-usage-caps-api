@@ -30,40 +30,26 @@ HELP
 init_defaults
 parse_common_args "$@"
 finalize_args
+inherit_usage_source_if_unset
 check_local_env install
 [[ "$DRY_RUN" == "1" ]] && guide_mode dry-run
 
 run_preflight
 load_project_arrays
+warn_logging_usage_source
 
 # Under --aggregated-sink with folder/org scope, never mutate every auto-discovered org/folder project:
-# touch only $HUB plus projects explicitly passed via --managed-projects.
-PREP_MANAGED_ARR=()
-if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" ]]; then
-  if [[ -n "$MANAGED_PROJECTS" ]]; then
-    _prep_seen=" ${HUB} "
-    while IFS= read -r _p; do
-      _p="$(printf '%s' "$_p" | tr '[:upper:]' '[:lower:]')"
-      [[ "$_p" =~ ^[a-z][a-z0-9.:-]{4,99}$ ]] || continue
-      if [[ "$_prep_seen" != *" ${_p} "* ]]; then
-        _prep_seen="${_prep_seen}${_p} "
-        PREP_MANAGED_ARR+=("$_p")
-      fi
-    done < <(split_csv "$MANAGED_PROJECTS")
-  fi
-  if [[ ${#MANAGED_ARR[@]} -gt ${#PREP_MANAGED_ARR[@]} ]]; then
-    info "aggregated ${SCOPE_TYPE} sink mode: skipping per-project API/logging mutations on $(( ${#MANAGED_ARR[@]} - ${#PREP_MANAGED_ARR[@]} )) auto-discovered scope project(s); touching hub ${HUB} + explicit --managed-projects only"
-  fi
-else
-  PREP_MANAGED_ARR=(${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"})
+# touch only $HUB plus projects explicitly passed via --managed-projects (PREP_* materialized by load_project_arrays).
+if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" && ${#MANAGED_ARR[@]} -gt ${#PREP_MANAGED_ARR[@]} ]]; then
+  info "aggregated ${SCOPE_TYPE} sink mode: skipping per-project API/logging mutations on $(( ${#MANAGED_ARR[@]} - ${#PREP_MANAGED_ARR[@]} )) auto-discovered scope project(s); touching hub ${HUB} + explicit --managed-projects only"
 fi
-PREP_ALL_ARR=("$HUB" ${PREP_MANAGED_ARR[@]+"${PREP_MANAGED_ARR[@]}"})
 
-HUB_PREP_REQUIRED="serviceusage.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com logging.googleapis.com bigquery.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com monitoring.googleapis.com aiplatform.googleapis.com"
+HUB_PREP_REQUIRED="serviceusage.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com logging.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com monitoring.googleapis.com aiplatform.googleapis.com"
+[[ "$USAGE_SOURCE" != "logging" ]] && HUB_PREP_REQUIRED="${HUB_PREP_REQUIRED} bigquery.googleapis.com"
 HUB_PREP_OPTIONAL="accesscontextmanager.googleapis.com cloudbilling.googleapis.com"
 MANAGED_REQUIRED="serviceusage.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com logging.googleapis.com orgpolicy.googleapis.com cloudquotas.googleapis.com"
 MANAGED_OPTIONAL="monitoring.googleapis.com"
-[[ "$DATASET_MODE" == "per_project" ]] && MANAGED_REQUIRED="${MANAGED_REQUIRED} bigquery.googleapis.com"
+[[ "$USAGE_SOURCE" != "logging" && "$DATASET_MODE" == "per_project" ]] && MANAGED_REQUIRED="${MANAGED_REQUIRED} bigquery.googleapis.com"
 
 log "1. Enabling APIs (hub ${HUB} + managed projects)"
 enable_apis "$HUB" "$HUB_PREP_REQUIRED" "$HUB_PREP_OPTIONAL"
@@ -74,7 +60,9 @@ done
 ensure_cmek
 
 log "2. Audit dataset (${DATASET_MODE})"
-if [[ "$DATASET_MODE" == "central" ]]; then
+if [[ "$USAGE_SOURCE" == "logging" ]]; then
+  info "skipped (--usage-source logging: no BigQuery dataset is created or required)"
+elif [[ "$DATASET_MODE" == "central" ]]; then
   if [[ -n "$REUSE_DATASET" ]]; then
     info "adopting existing dataset ${AUDIT_PROJECT}:${DATASET} (--reuse-dataset); nothing is created"
     if [[ "$DRY_RUN" != "1" ]] && ! probe bq --project_id="$AUDIT_PROJECT" show --dataset "${AUDIT_PROJECT}:${DATASET}"; then
@@ -90,11 +78,18 @@ else
 fi
 
 log "3. Log Router sinks -> BigQuery"
-if [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" && "$DATASET_MODE" == "central" ]]; then
+if [[ "$USAGE_SOURCE" == "logging" ]]; then
+  info "skipped (--usage-source logging: no BigQuery Log Router sinks are created)"
+elif [[ "$AGGREGATED_SINK" == "1" && "$SCOPE_TYPE" != "projects" && "$DATASET_MODE" == "central" ]]; then
   for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
     ensure_aggregated_bq_sink "$SCOPE_TYPE" "$sid" "$AUDIT_PROJECT" "$DATASET"
   done
-  info "skipping duplicate per-project sink on hub ${HUB} (already captured by ${SCOPE_TYPE} aggregated sink --include-children)"
+  if hub_in_aggregated_scope; then
+    info "skipping duplicate per-project sink on hub ${HUB} (already captured by ${SCOPE_TYPE} aggregated sink --include-children)"
+  else
+    info "hub ${HUB} is outside (or not confirmed inside) ${SCOPE_TYPE} scope ${SCOPE_IDS}; creating per-project sink on hub ${HUB} so hub logs are not missed"
+    ensure_bq_sink "$HUB" "$AUDIT_PROJECT" "$DATASET"
+  fi
 else
   for pid in "${ALL_ARR[@]}"; do
     if [[ "$DATASET_MODE" == "central" ]]; then
@@ -158,7 +153,9 @@ fi
 
 echo ""
 echo "==> Preparation complete."
-if [[ "$DATASET_MODE" == "central" ]]; then
+if [[ "$USAGE_SOURCE" == "logging" ]]; then
+  echo "    Usage source: logging (No BigQuery dataset or sinks created)"
+elif [[ "$DATASET_MODE" == "central" ]]; then
   echo "    Central dataset: ${AUDIT_PROJECT}:${DATASET}  (deploy with AUDIT_PROJECT_ID=${AUDIT_PROJECT})"
 else
   echo "    Per-project datasets: <project>:${DATASET}"

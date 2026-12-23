@@ -97,7 +97,7 @@ class StaticTokenGcp:
                 headers=None, timeout: int = 30, expect_json: bool = True, allow_not_found: bool = False):
         """Same contract as gcp.Gcp.request: returns (payload, headers) or raises GcpError."""
         del allow_not_found  # tokengcp already logs upstream errors at DEBUG level
-        check_api_url(url)
+        check_api_url(url, self._env)
         if params:
             query = urllib.parse.urlencode(params, doseq=True)
             url = url + ("&" if "?" in url else "?") + query

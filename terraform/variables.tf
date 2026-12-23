@@ -115,6 +115,16 @@ variable "create_audit_sink" {
   default = true
 }
 
+variable "usage_source" {
+  type        = string
+  default     = "auto"
+  description = "Usage log source: auto (BigQuery + Cloud Logging tail), bigquery, or logging (No-BigQuery mode; skips BigQuery API, dataset, sinks and roles; caveats: Gemini Enterprise per-user counts unavailable, history limited to Cloud Logging retention, >15 projects unsupported)."
+  validation {
+    condition     = contains(["auto", "bigquery", "logging"], var.usage_source)
+    error_message = "usage_source must be one of: auto, bigquery, logging."
+  }
+}
+
 variable "quota_project_id" {
   type    = string
   default = ""
@@ -175,6 +185,12 @@ variable "allow_unauthenticated_edge" {
 variable "ingress" {
   type    = string
   default = "INGRESS_TRAFFIC_ALL"
+}
+
+variable "deletion_protection" {
+  type        = bool
+  default     = false
+  description = "Prevent Terraform from destroying the Cloud Run API service and Enforcer Job. Defaults to false so terraform destroy succeeds."
 }
 
 variable "min_instances" {
@@ -395,10 +411,10 @@ variable "enable_vertex_inference_logging" {
 variable "vertex_logging_endpoint" {
   type        = string
   default     = "https://aiplatform.googleapis.com/v1beta1"
-  description = "v1beta1 Gemini Platform (formerly Gemini Platform) endpoint used to enable inference request metadata logging (e.g. a Private Service Connect endpoint under VPC Service Controls)."
+  description = "v1beta1 Gemini Platform endpoint used to enable inference request metadata logging (https://[REGION-]aiplatform.googleapis.com/v1beta1 or a Private Service Connect aiplatform-*.p.googleapis.com endpoint)."
   validation {
-    condition     = can(regex("^https://[A-Za-z0-9.-]+(:[0-9]+)?/v1beta1$", var.vertex_logging_endpoint))
-    error_message = "vertex_logging_endpoint must look like https://HOST/v1beta1."
+    condition     = can(regex("^https://([a-z0-9]+(-[a-z0-9]+)*-)?aiplatform(-[a-z0-9]+(-[a-z0-9]+)*\\.p)?\\.googleapis\\.com(:443)?/v1beta1$", var.vertex_logging_endpoint))
+    error_message = "vertex_logging_endpoint must be https://[REGION-]aiplatform.googleapis.com/v1beta1 (or a Private Service Connect aiplatform-*.p.googleapis.com endpoint, optional :443)."
   }
 }
 

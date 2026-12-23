@@ -19,7 +19,7 @@ from .. import config, identity
 from ..cache import TTLCache
 from ..gcp import GcpError
 from ..httpkit import ApiError
-from . import caps, enforcers, groups, limits, protection, sa_exposure, sa_impact, spend_caps, user_model_rules
+from . import caps, deny_capacity, enforcers, groups, limits, protection, sa_exposure, sa_impact, spend_caps, user_model_rules
 from .base import Ctx
 
 MAX_ROWS = 500
@@ -117,7 +117,8 @@ class DenyReads:
         if cache is None or (ttl is not None and float(ttl) <= 0):
             return None
         marks = [ctx.store.generation(name, max_age=0)
-                 for name in (caps.USER_CAPS_DOC, spend_caps.PROJECT_CAPS_DOC, enforcers.LEDGER_DOC)]
+                 for name in (caps.USER_CAPS_DOC, spend_caps.PROJECT_CAPS_DOC, enforcers.LEDGER_DOC,
+                              deny_capacity.LAYOUT_DOC)]
         return None if None in marks else cls(cache, marks)
 
     def get(self, client, ap: str, pid: str, read) -> dict | None:
@@ -315,7 +316,27 @@ def _telemetry_reasons(internal: dict, users: list[dict]) -> list[str]:
     parts = [(usage, sorted(metering.metered))]
     if metering.extra is not None:
         parts.append((metering.extra, sorted(metering.extra_services)))
-    counts_requests = any(d == "request_cap" for u in users for d in (u.get("limit_actions") or {}))
+    def _rule_has_req(rule) -> bool:
+        return isinstance(rule, dict) and any(int(e.get("request_cap") or 0) > 0 for e in limits.rule_entries(rule))
+
+    active_pool_ids = {g for u in users for g in (u.get("group_pools") or ())}
+    counts_requests = (
+        any(
+            d == "request_cap" for u in users for d in (u.get("limit_actions") or {})
+        )
+        or any(
+            any(int((p.get("limit") or {}).get("request_cap") or 0) > 0 for p in (u.get("projects") or ()))
+            or any(int((s.get("limit") or {}).get("request_cap") or 0) > 0 for s in (u.get("service_caps") or ()))
+            or any(c.dimension == "request_cap" for c in (u.get("_checks") or ()))
+            or _rule_has_req(u.get("rule"))
+            for u in users
+        )
+        or any(
+            int((pool.get("limit") or {}).get("request_cap") or 0) > 0 or _rule_has_req(pool.get("rule"))
+            for gid, pool in (internal.get("group_pools") or {}).items()
+            if isinstance(pool, dict) and (gid in active_pool_ids or bool(pool.get("members")))
+        )
+    )
     for res, services in parts:
         if not res.ok:
             out.append("telemetry_unavailable")

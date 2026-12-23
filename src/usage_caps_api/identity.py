@@ -187,11 +187,15 @@ def cleanup_key(value) -> str | None:
 
 
 def principal_type(value) -> str:
-    """`user` | `workforce` | `service_account` (or `agent_identity`, never a subject) for reports."""
+    """`user` | `workforce` | `service_account` | `agent_identity` | `other` for reports."""
     found = parse(value)
-    if found is not None and found.kind in (WORKFORCE, SERVICE_ACCOUNT, AGENT):
+    if found is None:
+        return OTHER
+    if found.kind == GOOGLE_USER:
+        return "user"
+    if found.kind in (WORKFORCE, SERVICE_ACCOUNT, AGENT):
         return found.kind
-    return "user"
+    return OTHER
 
 
 def builtin_protection(value) -> str | None:
@@ -212,10 +216,8 @@ def google_agent_suspected(value) -> bool:
 
 
 def is_human(principal) -> bool:
-    if not isinstance(principal, str) or "@" not in principal:
-        return False
-    low = principal.lower()
-    return not low.endswith(".gserviceaccount.com") and not low.startswith("principal://")
+    found = parse(principal)
+    return found is not None and found.kind == GOOGLE_USER
 
 
 def _workforce_uri(found: Principal) -> str:

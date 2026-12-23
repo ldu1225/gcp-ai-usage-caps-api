@@ -55,8 +55,8 @@ jobs:
       - name: No credentials in history
         run: |
           set -euo pipefail
-          # GitHub tokens, private keys, Google API keys and real (long, non-placeholder) Caps API keys.
-          pattern='ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|gho_[A-Za-z0-9]{36}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|gcpai_[0-9a-f]{12}_[A-Za-z0-9_-]{43}'
+          # GitHub tokens, private keys, Google API/OAuth/access tokens and real (long, non-placeholder) Caps API keys.
+          pattern='ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|gho_[A-Za-z0-9]{36}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|gcpai_[0-9a-f]{12}_[A-Za-z0-9_-]{43}|gcpai_e2e_[A-Za-z0-9_-]{12,}'
           if git log -p --all --no-color | grep -nE -- "$pattern"; then
             echo "::error::credential-like string found in git history"; exit 1
           fi

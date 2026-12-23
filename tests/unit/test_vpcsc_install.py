@@ -254,8 +254,15 @@ class HubOrgEgressTests(unittest.TestCase):
 
     def test_existing_egress_rule_passes(self):
         from tests.unit.test_readiness import ENFORCER, RUNTIME
+        partial = [{"egressFrom": {"identities": ["serviceAccount:%s" % RUNTIME, "serviceAccount:%s" % ENFORCER]},
+                    "egressTo": {"resources": ["*"], "operations": [{"serviceName": "orgpolicy.googleapis.com"}]}}]
+        self.assertEqual(one(readiness.run_readiness(make_ctx(self._cloud(partial))), "vpcsc.hub_org_egress")["status"], "warn")
         rule = [{"egressFrom": {"identities": ["serviceAccount:%s" % RUNTIME, "serviceAccount:%s" % ENFORCER]},
-                 "egressTo": {"resources": ["*"], "operations": [{"serviceName": "orgpolicy.googleapis.com"}]}}]
+                 "egressTo": {"resources": ["*"], "operations": [
+                     {"serviceName": "orgpolicy.googleapis.com"},
+                     {"serviceName": "logging.googleapis.com"},
+                     {"serviceName": "iam.googleapis.com"},
+                 ]}}]
         report = readiness.run_readiness(make_ctx(self._cloud(rule)))
         self.assertEqual(one(report, "vpcsc.hub_org_egress")["status"], "pass")
 
