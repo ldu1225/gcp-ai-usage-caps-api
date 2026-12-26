@@ -291,7 +291,14 @@ if args[:3] == ["iam", "policies", "list"]:
             print(v)
     sys.exit(0)
 if args[:3] == ["iam", "roles", "describe"]:
-    sys.exit(0 if os.environ.get("FAKE_ROLES_EXIST") == "1" else 1)
+    if os.environ.get("FAKE_ROLES_EXIST") != "1":
+        sys.exit(1)
+    fmt = flag_val("--format")
+    if "includedPermissions" in fmt:
+        perms = os.environ.get("FAKE_ROLE_PERMS", "")
+        if perms:
+            print(perms)
+    sys.exit(0)
 if args[:3] == ["iam", "service-accounts", "describe"]:
     sys.exit(0 if os.environ.get("FAKE_SAS_EXIST") == "1" else 1)
 if "describe" in args:
@@ -368,11 +375,23 @@ class InvokerIamAndSupplyChainTests(unittest.TestCase):
             # Lifecycle rule on new state bucket
             self.assertIn("--lifecycle-file=", r.stdout)
 
-            # 2) Invoker IAM enforced (no allUsers, no --no-invoker-iam-check) -> CLOUD_RUN_INVOKER_IAM=true
+            # 2a) Invoker IAM enforced WITHOUT external --invoker-members -> CLOUD_RUN_INVOKER_IAM=true
             env_inv = _base_env(
                 tmp, bin_dir, FAKE_LOG=log,
                 PREFLIGHT_ALLOW_UNAUTHENTICATED="0", PREFLIGHT_NO_INVOKER_IAM_CHECK="0",
             )
+            r2a = subprocess.run(
+                ["bash", str(ROOT / "scripts/deploy.sh"), "--project", HUB, "--dry-run", "--skip-preflight"],
+                capture_output=True, text=True, env=env_inv, cwd=ROOT, timeout=60,
+            )
+            self.assertEqual(r2a.returncode, 0, r2a.stderr + r2a.stdout)
+            deploy_line2a = next(l for l in r2a.stdout.splitlines() if "gcloud run deploy gcp-ai-usage-caps-api" in l)
+            self.assertIn("CLOUD_RUN_INVOKER_IAM=true", deploy_line2a)
+            self.assertIn("--no-allow-unauthenticated", deploy_line2a)
+
+            # 2b) External --invoker-members granted roles/run.invoker under private Invoker IAM ->
+            # keeps CLOUD_RUN_INVOKER_IAM=true so Pub/Sub push & Pricing Sync OIDC keep working (G2-P1-04;
+            # auth.py blocks dual-header X-Serverless-Authorization spoofing fail-closed).
             r2 = subprocess.run(
                 ["bash", str(ROOT / "scripts/deploy.sh"), "--project", HUB, "--dry-run", "--skip-preflight",
                  "--invoker-members", "serviceAccount:portal@ext.iam.gserviceaccount.com, user:ops@example.com,serviceAccount:portal@ext.iam.gserviceaccount.com"],
@@ -443,6 +462,45 @@ class InvokerIamAndSupplyChainTests(unittest.TestCase):
             self.assertGreaterEqual(calls.count("gcloud run deploy "), 2)
             # Temp lifecycle file cleaned up
             self.assertEqual([p for p in os.listdir(tmp) if p.startswith("caps-state-lifecycle.")], [])
+
+    def test_deploy_fresh_private_install_and_named_invoker_do_not_downgrade_invoker_iam(self):
+        """G2-P1-02 + G2-P1-04 + G2-P1-03:
+        1) Empty get-iam-policy on fresh private deploy MUST NOT falsely downgrade CLOUD_RUN_INVOKER_IAM=false.
+        2) Named external invoker member in roles/run.invoker MUST NOT downgrade CLOUD_RUN_INVOKER_IAM=false.
+        3) Existing gcpAiCapsDiscoveryEngineConfig missing discoveryengine.devToolsConfigs.get triggers gcloud iam roles update."""
+        img = "asia-northeast3-docker.pkg.dev/hub-proj/ai-usage-caps/gcp-ai-usage-caps-api:1.10.4"
+        for label, iam_members, expect_downgrade in (
+            ("fresh_empty", "", False),
+            ("named_invoker", "serviceAccount:portal@ext.iam.gserviceaccount.com", False),
+            ("stale_all_auth", "allAuthenticatedUsers", True),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = os.path.join(tmp, "bin")
+                log = os.path.join(tmp, "calls.log")
+                _make_stub_bins(bin_dir)
+                env = _base_env(
+                    tmp, bin_dir, FAKE_LOG=log,
+                    FAKE_RUN_IAM_MEMBERS=iam_members,
+                    FAKE_ROLES_EXIST="1",
+                    FAKE_ROLE_PERMS="discoveryengine.engines.get;discoveryengine.engines.list;discoveryengine.engines.update",
+                    PREFLIGHT_ALLOW_UNAUTHENTICATED="0",
+                    PREFLIGHT_NO_INVOKER_IAM_CHECK="0",
+                )
+                r = subprocess.run(
+                    ["bash", str(ROOT / "scripts/deploy.sh"), "--project", HUB, "--skip-preflight",
+                     "--image", img, "--usage-source", "logging"],
+                    capture_output=True, text=True, env=env, cwd=ROOT, timeout=60,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                calls = _rt(log)
+                self.assertIn("--filter=bindings.role=roles/run.invoker", calls)
+                if expect_downgrade:
+                    self.assertIn("CLOUD_RUN_INVOKER_IAM=false", calls)
+                else:
+                    self.assertNotIn("CLOUD_RUN_INVOKER_IAM=false", calls)
+                # G2-P1-03: existing custom role missing devToolsConfigs.get gets updated on upgrade
+                self.assertIn("gcloud iam roles update gcpAiCapsDiscoveryEngineConfig", calls)
+                self.assertIn("discoveryengine.devToolsConfigs.get", calls)
 
     def test_deploy_allusers_and_no_invoker_failure_mentions_both_constraints(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1048,7 +1106,13 @@ class TerraformAndHygieneTests(unittest.TestCase):
         main_tf = _rt(ROOT / "terraform/main.tf")
         vars_tf = _rt(ROOT / "terraform/variables.tf")
 
-        self.assertIn('CLOUD_RUN_INVOKER_IAM          = local.invoker_iam_enforced ? "true" : "false"', main_tf)
+        self.assertIn('CLOUD_RUN_INVOKER_IAM          = local.cloud_run_invoker_iam_trust ? "true" : "false"', main_tf)
+        self.assertIn("cloud_run_invoker_iam_trust = local.invoker_iam_enforced", main_tf)
+        self.assertNotIn("length(var.invoker_members) == 0", main_tf)
+        self.assertRegex(vars_tf, r'variable "grant_org_policy_admin"[^}]*default\s*=\s*false')
+        self.assertRegex(vars_tf, r'variable "enable_quota_writes"[^}]*default\s*=\s*false')
+        self.assertNotIn("roles/discoveryengine.editor", main_tf)
+        self.assertIn('"discoveryengine.devToolsConfigs.get"', main_tf)
         self.assertNotIn('${local.primary_base_url}/v1/internal/usage-event', main_tf)
         self.assertNotIn('${local.primary_base_url}/v1/internal/pricing/sync', main_tf)
         self.assertGreaterEqual(main_tf.count("audience              = local.primary_base_url"), 2)
@@ -1079,11 +1143,13 @@ class TerraformAndHygieneTests(unittest.TestCase):
             shutil.copy(ROOT / "terraform/variables.tf", os.path.join(tmp, "variables.tf"))
             pathlib.Path(tmp, "check.tf").write_text(
                 'locals {\n'
-                '  invoker_iam_enforced = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check\n'
-                '  kms_key_in_hub       = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/"))\n'
-                '  manage_kms_iam       = var.manage_kms_iam && var.kms_key != ""\n'
+                '  invoker_iam_enforced        = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check\n'
+                '  cloud_run_invoker_iam_trust = local.invoker_iam_enforced\n'
+                '  kms_key_in_hub              = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/"))\n'
+                '  manage_kms_iam              = var.manage_kms_iam && var.kms_key != ""\n'
                 '}\n'
                 'output "inv" { value = local.invoker_iam_enforced ? "true" : "false" }\n'
+                'output "trust" { value = local.cloud_run_invoker_iam_trust ? "true" : "false" }\n'
                 'output "in_hub" { value = local.kms_key_in_hub }\n'
                 'output "mgr" { value = local.manage_kms_iam }\n',
                 encoding="utf-8",
@@ -1106,8 +1172,18 @@ class TerraformAndHygieneTests(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(subprocess.run([tf, "output", "-raw", "inv"], cwd=tmp, capture_output=True, text=True, check=True).stdout, "true")
+            self.assertEqual(subprocess.run([tf, "output", "-raw", "trust"], cwd=tmp, capture_output=True, text=True, check=True).stdout, "true")
             self.assertEqual(subprocess.run([tf, "output", "-raw", "in_hub"], cwd=tmp, capture_output=True, text=True, check=True).stdout, "false")
             self.assertEqual(subprocess.run([tf, "output", "-raw", "mgr"], cwd=tmp, capture_output=True, text=True, check=True).stdout, "true")
+            ok_public = subprocess.run(
+                [tf, "apply", "-auto-approve", "-input=false",
+                 "-var=project_id=demo-proj-1", "-var=container_image=img:1",
+                 "-var=allow_unauthenticated_edge=true", "-var=no_invoker_iam_check=false",
+                 "-var=invoker_members=[]"],
+                cwd=tmp, capture_output=True, text=True,
+            )
+            self.assertEqual(ok_public.returncode, 0, ok_public.stderr)
+            self.assertEqual(subprocess.run([tf, "output", "-raw", "trust"], cwd=tmp, capture_output=True, text=True, check=True).stdout, "false")
 
     def test_bash32_and_zero_emojis_in_owned_files(self):
         bash4_re = re.compile(r"\b(declare\s+-A|mapfile|readarray|local\s+-n)\b|\$\{[A-Za-z_][A-Za-z0-9_]*(\^\^|,,|\^|,)\}")

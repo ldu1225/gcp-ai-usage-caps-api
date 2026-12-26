@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.10.4] - 2026-12-26
+*엔드투엔드 보안·고객 알림·복합(중첩) 한도 우선순위 전수 감사 및 실환경 검증 하드닝 / End-to-end security, customer notification completeness, and compound multi-layer precedence hardening*
+
+**보안 및 최소권한(PoLP) 강화**
+
+- **Cloud Run 이중 헤더(`X-Serverless-Authorization` + `Authorization`) OIDC 신뢰 혼동 차단 (`auth.py`, `terraform/main.tf`, `scripts/deploy.sh`)**: `X-Serverless-Authorization` 또는 `x-goog-iap-jwt-assertion` 헤더가 함께 전달될 때 `SIGNATURE_REMOVED_BY_GOOGLE` 서명 제거 토큰을 fail-closed로 즉시 거부(HTTP 401)하고, `exp`/`iat`/`nbf` 유한수 검사 및 `https://` audience 검증을 강화했습니다. `scripts/deploy.sh`의 `roles/run.invoker` 사후 검사에서 `bindings.role=roles/run.invoker` 필터·빈 출력 가드·리터럴 매칭(`grep -Fqx`)을 적용해 신규 설치 오탐을 제거했습니다.
+- **상태 문서 손상 방어 전면 확대 (`store.py` 외 21개 서비스)**: `dict_field`/`list_field` 타입 안전 로더를 전체 상태 저장/조회 경로(`auth`, `groups`, `webhooks`, `spend_caps`, `cap_requests`, `user_model_rules`, `quotas`, `model_registry`, `audit`, `operations`, `readiness`, `deny_capacity`, `enforcers`, `wtu`, `usage_events`, `pricing*`, `chargeback`, `caps`, `rollback`, `sa_exposure`, `protection`)에 적용해 손상된 중첩 JSON으로 인한 런타임 크래시를 원천 차단했습니다.
+- **최소권한(PoLP) 및 입력·시크릿 위생 (`terraform/`, `scripts/`, `readiness_iam.py`, `httpkit.py`, `config.py`)**: `roles/orgpolicy.policyAdmin`을 옵트인(`grant_org_policy_admin=false` / `--grant-org-policy-admin`)으로 전환하고, `roles/cloudquotas.admin`을 `enable_quota_writes=false` 기본 `roles/cloudquotas.viewer`로 축소했으며, `roles/discoveryengine.editor`를 4개 최소 권한(`engines.get/list/update`, `devToolsConfigs.get`) 커스텀 역할(`gcpAiCapsDiscoveryEngineConfig`)로 교체하고 업그레이드 권한 동기화 및 `readiness_iam` 인식을 추가했습니다. `request_is_https()` 프록시 신뢰 가드, `usage_events.decode_push()` `NaN`/`Infinity` 거부, `DOMAIN_PROJECT_RE` 엄격화, `scripts/prepublish_scan.py` 시크릿 스캐너를 추가했습니다.
+
+**복합(중첩) 한도 우선순위 및 해제 불변식 수정**
+
+- **좁은 차단 우회·덮어쓰기·조기 해제·유령 정지 제거 (`caps.py`, `limits.py`)**: 단일 프로젝트/서비스에 대한 좁은 수동/`type="block"` 규칙이 타 프로젝트/서비스의 개인·그룹 한도를 우회하거나(`CMP-P0-01`) 상위 그룹 차단·자동 정지를 약화시키던 문제(`CMP-P0-02`)를 합집합 병합과 `exact` 경로 라우팅으로 수정했습니다. 프로젝트 단위 `POST /v1/users/{email}/unblock`이 활성 글로벌 그룹 차단을 조기 해제하던 문제(`CMP-P0-03`, Direct/Job 모드 모두)와 빈/저하 G3 텔레메트리에서 활성 블록이 유령 자동 정지로 변환되던 문제(`CMP-P0-04`), `priority` 모드에서 타 사용자 직접 변경 시 공유 풀 정지가 삭제되던 문제(`G2-P0-01`)를 근본 수정했습니다.
+- **`strictest` 파레토 계층·스코프 권한·증액 요청·모델 규칙 정합성 (`limits.py`, `cap_requests.py`, `user_model_rules.py`, `user_quota.py`, `protection.py`)**: `merge_strictest`가 `per_project`/단일 서피스 `notify` 그룹 가입 시에도 `total` 글로벌 자동 차단 기본 한도를 유지하고(`CMP-P1-01`, `G2-P1-05`), 계층별 `limit_actions.strata`/잔여량/예측을 정확히 계산하도록 개선했습니다. `caps:write` 단독 키가 `PUT /v1/caps/users/{email}`로 그룹 `type="block"`을 우회 해제하지 못하도록 `users:write` 검사를 추가했고(`CMP-P1-02`), `cap_requests.approve_request`의 5종 복합 결함(파레토 하향 차단·그룹 필드 손실·그룹/수동 차단 우회·그룹 `allow` 강등)을 모두 수정했습니다(`CMP-P1-03`). 만료된 수동 블록과 모델 위반의 병합/카테시안 확장 결함(`CMP-P1-04`), 활성 프로젝트 하드캡의 `/v1/users/{email}/quota-status` 및 `/v1/caps/users/{email}` 반영(`CMP-P2-01`), 보호 SA 등록 시 활성 프로젝트 하드캡 즉시 예외 동기화(`CMP-P2-02`), 공유 풀 예외 규칙(`priority`/`strictest` 통일, `CMP-P2-05`)을 반영했습니다.
+
+**고객 알림·웹훅 커버리지 및 복원력 완성 (`webhooks.py`, `caps.py`, `spend_caps.py`, `groups.py`, `cap_requests.py`, `governance_cycle.py`, `enforce_job.py`, `openapi.yaml`)**
+
+- **신규 이벤트 4종 추가 (총 33개 `SUPPORTED_EVENTS`, `openapi.yaml` 100% 일치)**: `enforcement.gate_triggered` (안전 게이트 G1–G7/Surge Guard/Change Budget/Deny Capacity/미해석 주체/자가보호), `enforcement.failed` (IAM 적용 실패), `project_cap.threshold_reached` (80% 사전 경고 및 `action="notify"` 100% 도달), `cap_request.restored` (임시 증액 만료 복원). `G1`/`G2` 중단 시 `caps.enforce` 감사 로그 기록 및 `enforce_job.py` 비정상 종료 코드(`1`)를 보장합니다.
+- **거짓 양성/누락 제거 및 비차단 병렬 전송**: `notify_only` 또는 IAM 실패 시 거짓 `user.blocked`/`group.blocked`/`user.unblocked`/`group.unblocked`/`project_cap.lifted` 송신을 차단하고, `PUT/DELETE /v1/caps/users/{email}`, `PATCH /v1/groups/{gid}`, `PUT/DELETE /v1/caps/groups/{gid}`, `DELETE /v1/groups/{gid}`, `DELETE`/`PUT` 프로젝트 캡 해제, 보호 SA 자동 해제 시 웹훅을 일관 발행합니다. 임계값 웹훅을 `enforcers.apply()` 이후로 이동하고, 지터 재시도·호출당 서킷 브레이커·병렬 배치 디스패치를 적용했습니다.
+- **웹훅 관리 및 메신저 호환 (`app.py`, `webhooks.py`)**: `POST /v1/admin/webhooks/{webhook_id}/test`(서명 핑), `PATCH /v1/admin/webhooks/{webhook_id}`(활성/이벤트/포맷/시크릿 회전), 최근 전송 상태 메타데이터, Slack/Google Chat/Teams 호환 `text` 포맷(HMAC 원문 바이트 서명), 공유 풀 `per_project`/`service_caps` 통합 중복 제거, `_extract_period_start()` RFC3339 스캔, 일일 `readiness.degraded` 점검 및 `model.lifecycle_notice` 하한(`-30 <= days <= 90`)을 추가했습니다.
+
+**회귀 테스트**
+
+- `tests/unit/test_v1104_sec_and_compound_fixes.py`, `tests/unit/test_v1104_notifications.py` (총 1,361개 단위 테스트 통과 + 3-프로젝트 실환경 GCP `gemini-helium` `200 -> 403 -> 200`, 57/57 HTTPS HMAC 웹훅, Gate-6 완전 클린업 검증).
+
 ## [1.10.3] - 2026-12-23
 *사전 Go-Live 사각지대 감사 후속: 상태 문서 손상 내성 및 리포지토리 위생 가드 강화 / Pre-Go-Live blind-spot audit follow-up: malformed state document resilience and repository hygiene guard*
 

@@ -37,6 +37,7 @@ import re
 
 from ..gcp import GcpError
 from ..httpkit import ApiError, iso_z, now_iso, validate_enum_param
+from ..store import dict_field
 from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.wtu")
@@ -451,13 +452,15 @@ def _build_entries(series: list[dict], scope: str, now: dt.datetime, st: dict, k
 
 def _last_known(ctx, project: str) -> dict:
     doc, _ = ctx.store.load(STATE_DOC)
-    return dict(((doc.get("projects") or {}).get(project) or {}))
+    projs = dict_field(doc, "projects", doc_name=STATE_DOC)
+    rec = projs.get(project)
+    return dict(rec) if isinstance(rec, dict) else {}
 
 
 def _from_last_known(project: str, known: dict, now: dt.datetime) -> list[dict]:
     """Rebuild pool clocks from the persisted last-known windows (extrapolated in 7-day steps once expired)."""
     out = []
-    for key, rec in sorted((known.get("pools") or {}).items()):
+    for key, rec in sorted(dict_field(known, "pools", doc_name=STATE_DOC).items()):
         if not isinstance(rec, dict) or rec.get("clock_version") != CLOCK_VERSION:
             continue
         ws = parse_rfc3339(rec.get("window_start"))
@@ -761,7 +764,7 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
             continue
         checked += 1
         known_doc = _last_known(ctx, project)
-        known = known_doc.get("pools") or {}
+        known = dict_field(known_doc, "pools", doc_name=STATE_DOC)
         new_known: dict[str, dict] = {}
         for p in status.get("pools") or []:
             if not p.get("window_start") or not (p.get("active") or p.get("clock_source") == "refilled"):
@@ -812,9 +815,9 @@ def monitor(ctx, *, now: dt.datetime | None = None) -> dict:
             updates[project] = {"pools": new_known, "clock_anchor": anchor}
     if updates:
         def save(doc):
-            projects = dict(doc.get("projects") or {})
+            projects = dict(dict_field(doc, "projects", doc_name=STATE_DOC))
             for pid, upd in updates.items():
-                merged = dict((projects.get(pid) or {}).get("pools") or {})
+                merged = dict(dict_field(projects.get(pid), "pools", doc_name=STATE_DOC))
                 merged.update(upd["pools"])
                 projects[pid] = {"pools": merged, "clock_anchor": upd["clock_anchor"], "updated_at": now_iso()}
             doc["projects"] = projects

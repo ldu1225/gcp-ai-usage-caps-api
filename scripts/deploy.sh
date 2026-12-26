@@ -93,9 +93,13 @@ ENFORCER_MEMBER="serviceAccount:${ENFORCER_SA}"
 
 # Least-privilege role sets.
 # Viewer roles let GET /v1/admin/readiness check the subnet/router, Pub/Sub, Scheduler and Cloud Run it depends on.
-API_HUB_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
+# Cloud Quotas defaults to viewer (opt-in --enable-quota-writes grants roles/cloudquotas.admin); Discovery Engine uses
+# the minimal gcpAiCapsDiscoveryEngineConfig custom role instead of a broad predefined editor role.
+QUOTA_API_ROLE="roles/cloudquotas.viewer"
+[[ "${ENABLE_QUOTA_WRITES:-0}" == "1" ]] && QUOTA_API_ROLE="roles/cloudquotas.admin"
+API_HUB_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/monitoring.viewer ${QUOTA_API_ROLE} roles/compute.networkViewer roles/pubsub.viewer roles/cloudscheduler.viewer roles/run.viewer"
 ENFORCER_HUB_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/logging.logWriter roles/serviceusage.serviceUsageConsumer roles/cloudquotas.viewer roles/monitoring.viewer"
-API_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer roles/cloudquotas.admin roles/discoveryengine.editor roles/serviceusage.serviceUsageConsumer"
+API_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/monitoring.viewer ${QUOTA_API_ROLE} roles/serviceusage.serviceUsageConsumer"
 ENFORCER_MANAGED_ROLES="roles/browser roles/logging.viewer roles/logging.privateLogViewer roles/cloudquotas.viewer roles/monitoring.viewer"
 if [[ "$USAGE_SOURCE" != "logging" ]]; then
   API_HUB_ROLES="${API_HUB_ROLES} roles/bigquery.dataViewer roles/bigquery.jobUser"
@@ -134,6 +138,7 @@ wait_for_sa "$ENFORCER_SA" "$HUB"
 for role in $API_HUB_ROLES; do grant_project_role "$HUB" "$API_MEMBER" "$role"; done
 for role in $ENFORCER_HUB_ROLES; do grant_project_role "$HUB" "$ENFORCER_MEMBER" "$role"; done
 ensure_vertex_reader_role "$HUB" "$API_MEMBER"
+ensure_discovery_engine_role "$HUB" "$API_MEMBER"
 if [[ "$USAGE_SOURCE" != "logging" && "$DATASET_MODE" == "central" && "$AUDIT_PROJECT" != "$HUB" ]]; then
   grant_project_role "$AUDIT_PROJECT" "$API_MEMBER" "roles/bigquery.dataViewer"
   grant_project_role "$AUDIT_PROJECT" "$ENFORCER_MEMBER" "roles/bigquery.dataViewer"
@@ -142,9 +147,11 @@ fi
 log "3/9 Managed project roles (${#MANAGED_ARR[@]} project(s)${SCOPE_IDS:+, scope ${SCOPE_TYPE} ${SCOPE_IDS}})"
 if [[ "$SCOPE_TYPE" != "projects" && "$GRANT_ORG_ROLES" == "1" ]]; then
   VERTEX_READER_ORG_ROLE=""
+  DISCOVERY_ENGINE_ORG_ROLE=""
   [[ -n "$ORG_ID" ]] && ensure_vertex_reader_org_role "$ORG_ID"
+  [[ -n "$ORG_ID" ]] && ensure_discovery_engine_org_role "$ORG_ID"
   for sid in ${SCOPE_ID_ARR[@]+"${SCOPE_ID_ARR[@]}"}; do
-    for role in $API_MANAGED_ROLES ${VERTEX_READER_ORG_ROLE}; do
+    for role in $API_MANAGED_ROLES ${VERTEX_READER_ORG_ROLE} ${DISCOVERY_ENGINE_ORG_ROLE}; do
       if [[ "$SCOPE_TYPE" == "folder" ]]; then grant_folder_role "$sid" "$API_MEMBER" "$role"
       else grant_org_role "$sid" "$API_MEMBER" "$role"; fi
     done
@@ -156,17 +163,24 @@ if [[ "$SCOPE_TYPE" != "projects" && "$GRANT_ORG_ROLES" == "1" ]]; then
   if [[ -z "$VERTEX_READER_ORG_ROLE" ]]; then
     for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do ensure_vertex_reader_role "$pid" "$API_MEMBER"; done
   fi
+  if [[ -z "$DISCOVERY_ENGINE_ORG_ROLE" ]]; then
+    for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do ensure_discovery_engine_role "$pid" "$API_MEMBER"; done
+  fi
 else
   for pid in ${MANAGED_ARR[@]+"${MANAGED_ARR[@]}"}; do
     for role in $API_MANAGED_ROLES; do grant_project_role "$pid" "$API_MEMBER" "$role"; done
     for role in $ENFORCER_MANAGED_ROLES; do grant_project_role "$pid" "$ENFORCER_MEMBER" "$role"; done
     ensure_vertex_reader_role "$pid" "$API_MEMBER"
+    ensure_discovery_engine_role "$pid" "$API_MEMBER"
   done
 fi
 
-log "4/9 Organization roles (IAM Deny v2 + model governance org policies)"
+log "4/9 Organization roles (IAM Deny v2; org policy admin opt-in via --grant-org-policy-admin)"
 ORG_ROLES_PENDING=0
-ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer" "${API_MEMBER}|roles/orgpolicy.policyAdmin")
+ORG_ROLE_PAIRS=("${ENFORCER_MEMBER}|roles/iam.denyAdmin" "${API_MEMBER}|roles/iam.denyReviewer")
+if [[ "${GRANT_ORG_POLICY_ADMIN:-0}" == "1" ]]; then
+  ORG_ROLE_PAIRS+=("${API_MEMBER}|roles/orgpolicy.policyAdmin")
+fi
 [[ -n "${DENY_OVERFLOW:-}" ]] && DENY_OVERFLOW="$(_norm_bool "$DENY_OVERFLOW" 2>/dev/null || printf '%s' "$DENY_OVERFLOW")"
 OVERFLOW_SETUP_ACTIVE=0
 [[ "$ENFORCEMENT_BACKEND" == "iam_deny" && "${DENY_OVERFLOW:-true}" != "false" ]] && OVERFLOW_SETUP_ACTIVE=1
@@ -557,15 +571,19 @@ else
   unset _deploy_kms_attempt _deploy_kms_max _deploy_kms_delay _deploy_wait
 fi
 # Fail-closed guard: if CLOUD_RUN_INVOKER_IAM=true was set, verify the deployed service does not still carry a stale
-# allUsers binding (which would disable Cloud Run's OIDC signature stripping protection).
+# allUsers or allAuthenticatedUsers roles/run.invoker binding (which would allow unauthenticated callers to bypass
+# Cloud Run signature validation; dual-header X-Serverless-Authorization spoofing by named invokers is blocked in auth.py).
 if [[ "${DRY_RUN:-0}" != "1" && "$CLOUD_RUN_INVOKER_IAM_VAL" == "true" ]]; then
-  if gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-       --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
-    warn "stale allUsers binding detected on ${SERVICE_NAME}; downgrading CLOUD_RUN_INVOKER_IAM to false (fail-closed)"
+  _inv_members="$(gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
+    --flatten='bindings[].members' --filter='bindings.role=roles/run.invoker' \
+    --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | sed '/^$/d' || true)"
+  if [[ -n "$_inv_members" ]] && printf '%s\n' "$_inv_members" | grep -Fqx -e 'allUsers' -e 'allAuthenticatedUsers'; then
+    warn "stale allUsers/allAuthenticatedUsers invoker binding detected on ${SERVICE_NAME}; downgrading CLOUD_RUN_INVOKER_IAM to false (fail-closed)"
     CLOUD_RUN_INVOKER_IAM_VAL="false"
     run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
       --update-env-vars="^|^CLOUD_RUN_INVOKER_IAM=false" --quiet || true
   fi
+  unset _inv_members
 fi
 # --allow-unauthenticated is only a request: when domain restricted sharing refuses the allUsers binding (or the
 # preflight could not read that policy), gcloud prints "Setting IAM policy failed" and the service answers 403 to
@@ -573,7 +591,8 @@ fi
 # Google OIDC token).
 if [[ "${DRY_RUN:-0}" != "1" && " ${RUN_FLAGS[*]} " == *" --allow-unauthenticated "* ]]; then
   if ! gcloud run services get-iam-policy "$SERVICE_NAME" --project="$HUB" --region="$REGION" \
-       --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -qx 'allUsers'; then
+       --flatten='bindings[].members' --filter='bindings.role=roles/run.invoker' \
+       --format='value(bindings.members)' 2>/dev/null | tr ';,' '\n\n' | grep -Fqx 'allUsers'; then
     info "allUsers run.invoker was refused (domain restricted sharing?); disabling the Cloud Run invoker IAM check instead"
     if check_gcloud_run_flag --no-invoker-iam-check "services update" warn; then
       run_quiet gcloud run services update "$SERVICE_NAME" --project="$HUB" --region="$REGION" --no-invoker-iam-check --quiet \

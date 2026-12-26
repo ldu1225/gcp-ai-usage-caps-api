@@ -21,6 +21,7 @@ LOG = logging.getLogger("usage_caps_api.governance_cycle")
 
 STATE_DOC = "governance_cycle"
 RECONCILE_INTERVAL = dt.timedelta(hours=1)
+READINESS_CHECK_INTERVAL = dt.timedelta(hours=24)
 
 
 def _step(name: str, fn) -> dict:
@@ -63,6 +64,7 @@ def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
     if spend_caps.billing_budget_mode(ctx.config):
         out["project_caps"] = _step("project_caps", lambda: notify_enforced_project_caps(ctx))
     out["model_lifecycle"] = _step("model_lifecycle", lambda: notify_model_lifecycle(ctx))
+    out["readiness_check"] = _step("readiness_check", lambda: notify_readiness_daily(ctx))
     doc, _ = ctx.store.load(STATE_DOC)
     last = parse_rfc3339(doc.get("last_reconcile")) if doc.get("last_reconcile") else None
     now = dt.datetime.now(dt.timezone.utc)
@@ -78,30 +80,70 @@ def run(ctx, *, dry_run: bool = False, trigger: str = "scheduler") -> dict:
 
 
 def notify_enforced_project_caps(ctx) -> dict:
-    """`project_cap.enforced` once per project per day while Google Cloud reports the spend cap as ENFORCED."""
-    from . import spend_caps, webhooks
+    """`project_cap.enforced` once per project per billing period while Google Cloud reports the spend cap as ENFORCED."""
+    from . import caps as caps_svc, spend_caps, webhooks
     if not spend_caps.enabled(ctx.config):
         return {"skipped": "spend_caps_disabled"}
     live = spend_caps.read_live_caps(ctx)
     if not live.get("ok"):
         return {"skipped": "unreadable"}
-    day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    policy = caps_svc.effective_policy(ctx)
+    period, start_utc, _ = spend_caps.current_period(ctx, policy)
+    start_iso = start_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     hits = 0
     for project, item in (live.get("items") or {}).items():
         if item.get("output_state") == spend_caps.ENFORCED:
-            if webhooks.notify_once(ctx, "%s|%s" % (project, day), "project_cap.enforced", {
-                    "project_id": project, "budget": item.get("budget"), "amount": item.get("amount"),
-                    "currency": item.get("currency")}):
+            if webhooks.notify_once(ctx, "project_cap|%s|%s|%s" % (project, period, start_iso),
+                                    "project_cap.enforced", {
+                                        "project_id": project,
+                                        "mode": "cloud_billing",
+                                        "period": period,
+                                        "amount": item.get("amount"),
+                                        "currency": item.get("currency"),
+                                        "enforcement_status": "enforced",
+                                        "budget": item.get("budget"),
+                                    }):
                 hits += 1
     return {"notified": hits}
 
 
+def notify_readiness_daily(ctx, *, now: dt.datetime | None = None) -> dict:
+    """Runs a lightweight daily readiness check when at least one webhook subscribes to `readiness.degraded`."""
+    from . import readiness, webhooks
+    if not webhooks.has_subscribers(ctx, ("readiness.degraded",)):
+        return {"skipped": "no_subscribers"}
+    now = now or dt.datetime.now(dt.timezone.utc)
+    doc, _ = ctx.store.load(STATE_DOC)
+    last = parse_rfc3339(doc.get("last_readiness_check")) if doc.get("last_readiness_check") else None
+    if last is not None and now - last < READINESS_CHECK_INTERVAL:
+        return {"skipped": "recent"}
+    report = readiness.get_readiness(ctx.child(params={"refresh": "true"}))
+    notified = 0
+    overall = report.get("overall") if isinstance(report, dict) else None
+    if overall in ("blocked", "ready_with_warnings"):
+        if webhooks.notify_once(ctx, "%s|%s" % (overall, now.strftime("%Y-%m-%d")), "readiness.degraded", {
+            "overall": overall,
+            "summary": report.get("summary"),
+            "generated_at": report.get("generated_at"),
+            "trigger": "governance_cycle",
+        }):
+            notified = 1
+
+    def mark_r(d):
+        d["last_readiness_check"] = now_iso()
+        return d
+
+    ctx.store.mutate(STATE_DOC, mark_r)
+    return {"checked": 1, "notified": notified}
+
+
 LIFECYCLE_NOTICE_DAYS = 90
+LIFECYCLE_PAST_GRACE_DAYS = 30
 
 
 def notify_model_lifecycle(ctx) -> dict:
-    """`model.lifecycle_notice` once per model/date when a model has a deprecation or shutdown date within 90 days
-    (dates come from Model Garden discovery or `models.lifecycle_overrides`)."""
+    """`model.lifecycle_notice` once per model/date when a model has a deprecation or shutdown date within
+    [-30, +90] days (dates come from Model Garden discovery or `models.lifecycle_overrides`)."""
     from . import model_registry, webhooks
     from ..timeutil import parse_date
     catalog = model_registry.load_catalog(ctx, allow_discovery=False)
@@ -117,7 +159,7 @@ def notify_model_lifecycle(ctx) -> dict:
             except Exception:  # pylint: disable=broad-except
                 continue
             days = (when - today).days
-            if days <= LIFECYCLE_NOTICE_DAYS:
+            if -LIFECYCLE_PAST_GRACE_DAYS <= days <= LIFECYCLE_NOTICE_DAYS:
                 if webhooks.notify_once(ctx, "%s|%s|%s" % (mid, field, raw), "model.lifecycle_notice", {
                         "model": mid, "publisher": entry.get("publisher"), "event": field, "date": str(raw),
                         "days_remaining": days, "replacement": entry.get("replacement")}):

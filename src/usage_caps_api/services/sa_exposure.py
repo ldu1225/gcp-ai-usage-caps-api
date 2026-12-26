@@ -32,10 +32,12 @@ class Exposure:
         self.state = caps._load_user_caps_state(ctx, policy=self.policy)  # pylint: disable=protected-access
         self.model_rules = (user_model_rules.load_rules(ctx).get("rules") or {}
                             if user_model_rules.blocking_enabled(ctx) else {})
+        from ..store import dict_field
         doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC)
         period = spend_caps.current_period(ctx, self.policy)[0]
         self.project_caps = {
-            pid: cap for pid, cap in ((p, spend_caps.decode_cap(c)) for p, c in (doc.get("projects") or {}).items())
+            pid: cap for pid, cap in ((p, spend_caps.decode_cap(c))
+                                      for p, c in dict_field(doc, "projects", doc_name=spend_caps.PROJECT_CAPS_DOC).items())
             if isinstance(cap, dict) and (cap.get("action") or "hard_cap") == "hard_cap"
             and cap.get("lifted_period") != period and not spend_caps.exempts_service_accounts(cap)}
         self._holds: dict[str, dict] = {}
@@ -95,9 +97,7 @@ class Exposure:
             add(limits.build_checks(eff, self.projects, eff.get("project_defaults") or {}, mode=mode, metered=metered,
                                     default_services=default), {} if eff["pending"] else None)
         urule_own = (state.get("_user_rules") or {}).get(email)
-        pool_exempt = (isinstance(urule_own, dict) and urule_own.get("type") == "allow"
-                       if caps.group_resolution(policy) == "strictest"
-                       else (rule or {}).get("type") == "allow")
+        pool_exempt = bool(isinstance(urule_own, dict) and urule_own.get("type") == "allow")
         if not pool_exempt:
             for gid, pool in (state.get("_group_pools") or {}).items():
                 if email in ((state.get("_group_members") or {}).get(gid) or ()):

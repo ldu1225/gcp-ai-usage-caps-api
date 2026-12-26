@@ -172,6 +172,8 @@ init_defaults() {
   ENABLE_DATA_ACCESS_LOGS=1
   ORG_ID=""
   GRANT_ORG_ROLES=0
+  GRANT_ORG_POLICY_ADMIN=0
+  ENABLE_QUOTA_WRITES=0
   BILLING_ACCOUNT=""
   SPEND_CAPS="false"
   MODE="manual"
@@ -286,7 +288,9 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --enable-data-access-logs     (default) Merge Gemini Platform DATA_READ/DATA_WRITE audit configs into every project
   --skip-data-access-logs       Do not modify project Data Access auditConfigs (aliases: --no-data-access-logs)
   --org-id ID                   Organization id (default: detected)
-  --grant-org-roles             Grant org-level roles (Deny Admin/Reviewer, Org Policy Admin; folder/org roles)
+  --grant-org-roles             Grant org-level roles (Deny Admin/Reviewer; folder/org roles)
+  --grant-org-policy-admin      Opt-in: also grant roles/orgpolicy.policyAdmin on the organization (for model org policies)
+  --enable-quota-writes         Opt-in: grant roles/cloudquotas.admin instead of roles/cloudquotas.viewer (for quota writes)
   --invoker-members M1,M2       Comma-separated IAM members granted roles/run.invoker on the Caps API service
                                 (e.g. serviceAccount:portal@proj.iam.gserviceaccount.com)
   --deny-attachment projects|scope
@@ -349,6 +353,8 @@ parse_common_args() {
       --skip-data-access-logs|--no-data-access-logs) ENABLE_DATA_ACCESS_LOGS=0; shift ;;
       --org-id) need_value "$@"; ORG_ID="$2"; shift 2 ;;
       --grant-org-roles) GRANT_ORG_ROLES=1; shift ;;
+      --grant-org-policy-admin) GRANT_ORG_POLICY_ADMIN=1; shift ;;
+      --enable-quota-writes) ENABLE_QUOTA_WRITES=1; shift ;;
       --deny-attachment) need_value "$@"; DENY_ATTACHMENT="$2"; DENY_ATTACHMENT_EXPLICIT=1; shift 2 ;;
       --billing-account) need_value "$@"; BILLING_ACCOUNT="$2"; shift 2 ;;
       --spend-caps) SPEND_CAPS="true"; shift ;;
@@ -2089,6 +2095,83 @@ ensure_vertex_reader_org_role() {
     fi
   fi
   VERTEX_READER_ORG_ROLE="organizations/${org}/roles/${VERTEX_READER_ROLE_ID}"
+}
+
+# Minimal Discovery Engine custom role (replaces broad roles/discoveryengine.editor): read/patch Engine.modelConfigs
+# and read devToolsConfigs without datastore or engine create/delete permissions.
+DISCOVERY_ENGINE_ROLE_ID="gcpAiCapsDiscoveryEngineConfig"
+DISCOVERY_ENGINE_PERMISSIONS="discoveryengine.engines.get,discoveryengine.engines.list,discoveryengine.engines.update,discoveryengine.devToolsConfigs.get"
+
+# ensure_discovery_engine_role PROJECT MEMBER
+ensure_discovery_engine_role() {
+  local project="$1" member="$2" deleted="" cur_perms="" perm="" needs_update=0
+  if ! probe gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --project="$project"; then
+    run_quiet gcloud iam roles create "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" \
+      --title="GCP AI Caps Discovery Engine model config updater" \
+      --description="Read and update Discovery Engine modelConfigs and devToolsConfigs without datastore create/delete permissions (GCP AI Usage Caps API)" \
+      --permissions="$DISCOVERY_ENGINE_PERMISSIONS" --stage=GA --quiet \
+      || run_quiet gcloud iam roles undelete "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" --quiet \
+      || { warn "could not create custom role ${DISCOVERY_ENGINE_ROLE_ID} on ${project} (needs iam.roles.create); Gemini Enterprise engine model config updates will be unavailable"; return 0; }
+  elif [[ "${DRY_RUN:-0}" != "1" ]]; then
+    deleted="$(gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" --format='value(deleted)' 2>/dev/null || true)"
+    if [[ "$deleted" == "True" || "$deleted" == "true" ]]; then
+      run_quiet gcloud iam roles undelete "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" --quiet || true
+    fi
+  fi
+  if [[ "${DRY_RUN:-0}" != "1" ]]; then
+    cur_perms="$(gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" --format='value(includedPermissions)' 2>/dev/null || true)"
+    if [[ -n "$cur_perms" ]]; then
+      for perm in ${DISCOVERY_ENGINE_PERMISSIONS//,/ }; do
+        if [[ ";${cur_perms//,/;};" != *";${perm};"* ]]; then
+          needs_update=1
+          break
+        fi
+      done
+      if [[ "$needs_update" == "1" ]]; then
+        run_quiet gcloud iam roles update "$DISCOVERY_ENGINE_ROLE_ID" --project="$project" \
+          --permissions="$DISCOVERY_ENGINE_PERMISSIONS" --stage=GA --quiet \
+          || warn "could not update permissions on custom role ${DISCOVERY_ENGINE_ROLE_ID} on ${project}"
+      fi
+    fi
+  fi
+  grant_project_role "$project" "$member" "projects/${project}/roles/${DISCOVERY_ENGINE_ROLE_ID}"
+}
+
+# ensure_discovery_engine_org_role ORG: organization-level variant for folder/organization scope grants; sets
+# DISCOVERY_ENGINE_ORG_ROLE (empty when the role cannot be created).
+ensure_discovery_engine_org_role() {
+  local org="$1" deleted="" cur_perms="" perm="" needs_update=0
+  DISCOVERY_ENGINE_ORG_ROLE=""
+  if ! probe gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org"; then
+    run_quiet gcloud iam roles create "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" \
+      --title="GCP AI Caps Discovery Engine model config updater" \
+      --description="Read and update Discovery Engine modelConfigs and devToolsConfigs without datastore create/delete permissions (GCP AI Usage Caps API)" \
+      --permissions="$DISCOVERY_ENGINE_PERMISSIONS" --stage=GA --quiet \
+      || run_quiet gcloud iam roles undelete "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" --quiet \
+      || { warn "could not create organization custom role ${DISCOVERY_ENGINE_ROLE_ID} on ${org} (needs roles/iam.organizationRoleAdmin)"; return 0; }
+  elif [[ "${DRY_RUN:-0}" != "1" ]]; then
+    deleted="$(gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" --format='value(deleted)' 2>/dev/null || true)"
+    if [[ "$deleted" == "True" || "$deleted" == "true" ]]; then
+      run_quiet gcloud iam roles undelete "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" --quiet || true
+    fi
+  fi
+  if [[ "${DRY_RUN:-0}" != "1" ]]; then
+    cur_perms="$(gcloud iam roles describe "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" --format='value(includedPermissions)' 2>/dev/null || true)"
+    if [[ -n "$cur_perms" ]]; then
+      for perm in ${DISCOVERY_ENGINE_PERMISSIONS//,/ }; do
+        if [[ ";${cur_perms//,/;};" != *";${perm};"* ]]; then
+          needs_update=1
+          break
+        fi
+      done
+      if [[ "$needs_update" == "1" ]]; then
+        run_quiet gcloud iam roles update "$DISCOVERY_ENGINE_ROLE_ID" --organization="$org" \
+          --permissions="$DISCOVERY_ENGINE_PERMISSIONS" --stage=GA --quiet \
+          || warn "could not update permissions on organization custom role ${DISCOVERY_ENGINE_ROLE_ID} on ${org}"
+      fi
+    fi
+  fi
+  DISCOVERY_ENGINE_ORG_ROLE="organizations/${org}/roles/${DISCOVERY_ENGINE_ROLE_ID}"
 }
 
 # ---------------------------------------------------------------------------

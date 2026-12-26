@@ -87,7 +87,7 @@ class UpgradeRerunTests(unittest.TestCase):
         self.assertIn("keeping the settings of the running service", out)
         self.assertIn("--model-violation-action block_service", self.stderr)       # ... and the run says how to keep blocking
         # Managed projects kept: their role grants are re-applied as well.
-        self.assertRegex(out, r"add-iam-policy-binding spoke-a .*roles/cloudquotas\.admin")
+        self.assertRegex(out, r"add-iam-policy-binding spoke-a .*roles/cloudquotas\.viewer")
 
     def test_org_roles_already_granted_is_exact(self):
         pairs = ["serviceAccount:e@x.iam.gserviceaccount.com|roles/iam.denyAdmin",

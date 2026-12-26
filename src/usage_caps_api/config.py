@@ -19,7 +19,16 @@ from .timeutil import PERIODS, RESET_TIME_RE, WINDOWS, valid_timezone
 
 LOG = logging.getLogger("usage_caps_api.config")
 
-PROJECT_RE = re.compile(r"^[a-z][a-z0-9.\-:]{4,99}\Z")
+STANDARD_PROJECT_RE = re.compile(r"^[a-z][a-z0-9\-]{4,28}[a-z0-9]\Z")
+DOMAIN_PROJECT_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+"
+    r":[a-z][a-z0-9\-]{4,28}[a-z0-9]\Z"
+)
+PROJECT_RE = re.compile(
+    r"^(?:[a-z][a-z0-9\-]{4,28}[a-z0-9]|"
+    r"[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?)+"
+    r":[a-z][a-z0-9\-]{4,28}[a-z0-9])\Z"
+)
 DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z")
 TABLE_RE = re.compile(r"^[A-Za-z0-9_\-$]{1,1024}\Z")
 COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,299}\Z")
@@ -270,7 +279,9 @@ def repo_root() -> str:
 
 
 def valid_project(value) -> bool:
-    return isinstance(value, str) and bool(PROJECT_RE.match(value))
+    return isinstance(value, str) and len(value) <= 100 and bool(
+        STANDARD_PROJECT_RE.match(value) or DOMAIN_PROJECT_RE.match(value)
+    )
 
 
 def valid_dataset(value) -> bool:

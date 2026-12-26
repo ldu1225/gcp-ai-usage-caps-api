@@ -34,6 +34,40 @@ READ_TTL_SECONDS = 15.0
 GENERATION_TTL_SECONDS = 2.0
 
 
+def dict_field(doc, key: str, *, doc_name: str = "") -> dict:
+    """Safely extracts a dict field from a loaded JSON document, logging a warning on unexpected types."""
+    if not isinstance(doc, dict):
+        if doc is not None:
+            LOG.warning("Malformed state document%s: expected dict, got %s",
+                        (" '%s'" % doc_name) if doc_name else "", type(doc).__name__)
+        return {}
+    val = doc.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        LOG.warning("Malformed field '%s'%s: expected dict, got %s; using {}",
+                    key, (" in document '%s'" % doc_name) if doc_name else "", type(val).__name__)
+        return {}
+    return val
+
+
+def list_field(doc, key: str, *, doc_name: str = "") -> list:
+    """Safely extracts a list field from a loaded JSON document, logging a warning on unexpected types."""
+    if not isinstance(doc, dict):
+        if doc is not None:
+            LOG.warning("Malformed state document%s: expected dict, got %s",
+                        (" '%s'" % doc_name) if doc_name else "", type(doc).__name__)
+        return []
+    val = doc.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        LOG.warning("Malformed field '%s'%s: expected list, got %s; using []",
+                    key, (" in document '%s'" % doc_name) if doc_name else "", type(val).__name__)
+        return []
+    return val
+
+
 class StoreConflict(Exception):
     pass
 

@@ -10,6 +10,7 @@ import time
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import now_iso, paginate_list
+from ..store import list_field
 
 LOG = logging.getLogger("usage_caps_api.audit")
 
@@ -73,7 +74,7 @@ def write_audit(ctx, action: str, *, target: str | None = None, details: dict | 
     # Persist to store ring buffer so GET /v1/audit-logs is fast and works offline.
     try:
         def append(doc):
-            items = [e for e in (doc.get("entries") or []) if isinstance(e, dict)]
+            items = [e for e in list_field(doc, "entries", doc_name=LOCAL_AUDIT_DOC) if isinstance(e, dict)]
             items.append(entry)
             doc["entries"] = items[-MAX_LOCAL_ENTRIES:]
         ctx.store.mutate(LOCAL_AUDIT_DOC, append)
@@ -128,7 +129,7 @@ def _read_cloud_logging(ctx, limit: int = 200) -> list[dict]:
 def list_audit_logs(ctx) -> dict:
     """GET /v1/audit-logs?action=&target=&actor=&limit=&cursor="""
     doc, _ = ctx.store.load(LOCAL_AUDIT_DOC)
-    local_entries = list(reversed([e for e in (doc.get("entries") or []) if isinstance(e, dict)]))
+    local_entries = list(reversed([e for e in list_field(doc, "entries", doc_name=LOCAL_AUDIT_DOC) if isinstance(e, dict)]))
     cloud_entries = []
     if getattr(ctx.app, "gcp", None) is not None and type(ctx.app.gcp).__name__ == "Gcp":
         cloud_entries = _read_cloud_logging(ctx, limit=500)

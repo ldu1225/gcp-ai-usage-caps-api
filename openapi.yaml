@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.10.3
+  version: 1.10.4
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.10.3 }
+                  version: { type: string, example: 1.10.4 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -1803,7 +1803,7 @@ paths:
     get:
       tags: [Admin]
       summary: List configured outbound webhooks
-      description: Requires scope `admin`.
+      description: Requires scope `admin`. Includes `format` and latest delivery metadata (`last_status`, `last_error`, `last_attempt_at`) without exposing signing secrets.
       responses:
         "200":
           description: List of outbound webhooks (without signing secret)
@@ -1814,7 +1814,9 @@ paths:
         Requires scope `admin`. Returns `secret` once for verifying `X-Signature-256`. The URL must be public HTTPS on
         port 443 or 8443; numeric shorthand IPv4 hosts (`127.1`, `0177.0.0.1`, `2130706433`) and hosts that resolve to
         private / loopback / link-local / metadata addresses are rejected (400). Every delivery re-resolves the host,
-        re-checks the address and connects only to that checked address; redirects are never followed.
+        re-checks the address and connects only to that checked address; redirects are never followed. Setting `format`
+        (or registering a Slack, Google Chat, or Microsoft Teams webhook URL with `format: generic`) includes a clean,
+        plain-text `text` summary alongside the signed JSON envelope.
       requestBody:
         required: true
         content:
@@ -1825,6 +1827,10 @@ paths:
               properties:
                 name: { type: string }
                 url: { type: string, format: uri }
+                format:
+                  type: string
+                  enum: [generic, slack, google_chat, teams]
+                  default: generic
                 events:
                   type: array
                   items:
@@ -1836,6 +1842,7 @@ paths:
                       - user.unblocked
                       - project_cap.enforced
                       - project_cap.lifted
+                      - project_cap.threshold_reached
                       - model.access_changed
                       - model.lifecycle_notice
                       - model.first_seen
@@ -1858,13 +1865,85 @@ paths:
                       - wtu.pool_reset
                       - cap_request.created
                       - cap_request.decided
+                      - cap_request.restored
                       - enforcement.external_change
+                      - enforcement.gate_triggered
+                      - enforcement.failed
                 enabled: { type: boolean, default: true }
       responses:
         "201":
           description: Webhook registered
 
   /v1/admin/webhooks/{webhook_id}:
+    patch:
+      tags: [Admin]
+      summary: Update an outbound webhook or rotate its signing secret
+      description: |
+        Requires scope `admin`. Updates `name`, `enabled`, `events`, or `format`, and optionally rotates the HMAC-SHA256
+        signing secret when `rotate_secret: true` (the new `whsec_...` secret is returned once in the response).
+      parameters:
+        - name: webhook_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                enabled: { type: boolean }
+                format:
+                  type: string
+                  enum: [generic, slack, google_chat, teams]
+                events:
+                  type: array
+                  items:
+                    type: string
+                    enum:
+                      - cap.threshold_reached
+                      - cap.exceeded
+                      - user.blocked
+                      - user.unblocked
+                      - project_cap.enforced
+                      - project_cap.lifted
+                      - project_cap.threshold_reached
+                      - model.access_changed
+                      - model.lifecycle_notice
+                      - model.first_seen
+                      - model.catalog_changed
+                      - user.model_violation
+                      - rate_limit.threshold_reached
+                      - quota_request.created
+                      - quota_request.updated
+                      - readiness.degraded
+                      - group.cap_threshold_reached
+                      - group.cap_exceeded
+                      - group.blocked
+                      - group.unblocked
+                      - group.membership_changed
+                      - usage.unmetered_requests
+                      - protected_service_account.registered
+                      - protected_service_account.removed
+                      - wtu.pool_threshold_reached
+                      - wtu.pool_exhaustion_forecast
+                      - wtu.pool_reset
+                      - cap_request.created
+                      - cap_request.decided
+                      - cap_request.restored
+                      - enforcement.external_change
+                      - enforcement.gate_triggered
+                      - enforcement.failed
+                rotate_secret: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Webhook updated (includes new `secret` only when `rotate_secret` is true)
+        "400":
+          description: Invalid webhook id or request body
+        "404":
+          description: Webhook not found
     delete:
       tags: [Admin]
       summary: Delete an outbound webhook
@@ -1877,6 +1956,26 @@ paths:
       responses:
         "200":
           description: Webhook deleted
+
+  /v1/admin/webhooks/{webhook_id}/test:
+    post:
+      tags: [Admin]
+      summary: Send a signed test ping to an outbound webhook
+      description: |
+        Requires scope `admin`. Delivers a signed `webhook.test` payload directly to the webhook, records delivery
+        metadata (`last_status`, `last_error`, `last_attempt_at`), and returns HTTP status, latency, and any error code.
+      parameters:
+        - name: webhook_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Test delivery attempt completed
+        "400":
+          description: Invalid webhook id
+        "404":
+          description: Webhook not found
 
   # ===========================================================================
   # Models (catalog, usage, access decision)
@@ -3232,6 +3331,12 @@ components:
         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         remaining: { type: ["object", "null"] }
         blocked_services: { type: array, items: { type: string } }
+        project_cap_enforced:
+          type: boolean
+          description: "true when an enforced project-level hard cap (gcp-ai-caps-project-cap) currently blocks this principal on this project"
+        project_cap_block_source:
+          type: ["string", "null"]
+          description: "project_cap:<project_id> when paused by a project-level hard cap"
         enforcement_status:
           type: string
           enum: [none, propagating, enforced, notify_only, restoring]
@@ -3590,7 +3695,7 @@ components:
           type: object
           properties:
             percent_used: { type: ["number", "null"] }
-            limiting_factor: { type: ["string", "null"], enum: [personal_cap, personal_wtu, wtu_pool, manual_block, null] }
+            limiting_factor: { type: ["string", "null"], enum: [personal_cap, personal_wtu, wtu_pool, manual_block, model_policy, project_cap, null] }
             resets_at: { type: ["string", "null"] }
             projected_exhaustion_at: { type: ["string", "null"] }
         personal_cap: { type: object }
@@ -3603,6 +3708,9 @@ components:
             personal_available: { type: boolean }
             unreadable_projects: { type: array, items: { type: string } }
         block: { type: ["object", "null"] }
+        project_cap_enforced:
+          type: boolean
+          description: "true when an enforced project-level hard cap currently blocks this principal on one or more queried/assigned projects"
         warning_thresholds: { type: array, items: { type: integer } }
         messages: { type: array, items: { type: string } }
         tips: { type: array, items: { type: string } }
@@ -3911,7 +4019,14 @@ components:
         group_pools: { type: array, items: { type: string }, description: "Shared-pool groups this user counts against" }
         block_source:
           type: ["string", "null"]
-          description: "manual, model_policy, rule, group:<id> or auto_cap"
+          description: "manual, model_policy, rule, group:<id>, project_cap:<project_id>, or auto_cap"
+        project_cap_enforced:
+          type: boolean
+          description: "true when an enforced project-level hard cap currently blocks this principal on one or more active projects"
+        project_cap_projects:
+          type: array
+          items: { type: string }
+          description: "Managed project IDs whose enforced project-level hard cap currently blocks this principal"
         principal_type: { type: string, enum: [user, service_account, workforce] }
         protected: { type: boolean, description: "Never written to a deny policy. Usage is still reported" }
         protected_reason: { type: ["string", "null"], enum: [caps_control_plane, google_managed_service_agent, registered, null] }

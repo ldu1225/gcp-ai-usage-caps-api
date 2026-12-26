@@ -242,10 +242,11 @@ class Feature1MultiGroupStrictestTests(unittest.TestCase):
         env.use(ALICE, requests=5, project=HUB)
         env.use(BOB, requests=5, project=HUB)
 
-        # Priority mode: g-allow (priority 10) wins for ALICE (blocks g-limit) and exempts BOB from g-pool.
+        # Priority mode: g-allow (priority 10) wins for ALICE (blocks g-limit), while shared pools
+        # only exempt *user-level* allow rules consistently across priority and strictest modes (CMP-P2-05).
         env.enforce()
         self.assertNotIn(ALICE, env.denied())
-        self.assertNotIn(BOB, env.denied())
+        self.assertIn(BOB, env.denied())
 
         # Strictest mode: group allow does NOT lift another group's limit OR shared pool!
         env.put_policy(group_resolution="strictest")

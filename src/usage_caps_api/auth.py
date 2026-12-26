@@ -28,6 +28,7 @@ import urllib.parse
 from dataclasses import dataclass
 
 from .httpkit import ApiError, now_iso
+from .store import list_field
 from .timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.auth")
@@ -48,6 +49,32 @@ CLOUD_RUN_STRIPPED_SIG = "SIGNATURE_REMOVED_BY_GOOGLE"
 CERT_FORCE_REFRESH_MIN_INTERVAL = 60.0
 _B64URL_RE = re.compile(r"^[A-Za-z0-9\-_]+\Z")
 FORWARDING_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP")
+_DUAL_AUTH_HEADERS = frozenset(("x-serverless-authorization", "x-goog-iap-jwt-assertion"))
+
+
+def _has_header_ci(headers, names: frozenset[str]) -> bool:
+    if not headers:
+        return False
+    items = headers.items() if hasattr(headers, "items") else ()
+    for k, v in items:
+        if str(k).lower() in names and v is not None:
+            return True
+    return False
+
+
+def _header_ci(headers, name: str) -> str:
+    if not headers:
+        return ""
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val:
+            return str(val)
+    want = name.lower()
+    items = headers.items() if hasattr(headers, "items") else ()
+    for k, v in items:
+        if str(k).lower() == want and v is not None:
+            return str(v)
+    return ""
 
 
 @dataclass(frozen=True)
@@ -164,7 +191,7 @@ def create_api_key(store, *, name: str, scopes: list[str], created_by: str = "sy
 
     def add(doc):
         now = dt.datetime.now(dt.timezone.utc)
-        keys = [k for k in (doc.get("keys") or []) if isinstance(k, dict)]
+        keys = [k for k in list_field(doc, "keys", doc_name=API_KEYS_DOC) if isinstance(k, dict)]
         active_count = sum(1 for k in keys if _is_key_active(k, now))
         if active_count >= MAX_API_KEYS:
             raise ApiError("bad_request", "Maximum number of active API keys (%d) reached." % MAX_API_KEYS)
@@ -192,7 +219,7 @@ def public_key_view(rec: dict) -> dict:
         "id": rec.get("id"),
         "name": rec.get("name"),
         "prefix": rec.get("prefix"),
-        "scopes": list(rec.get("scopes") or []),
+        "scopes": list(list_field(rec, "scopes", doc_name=API_KEYS_DOC)),
         "created_at": rec.get("created_at"),
         "created_by": rec.get("created_by"),
         "expires_at": rec.get("expires_at"),
@@ -204,7 +231,8 @@ def public_key_view(rec: dict) -> dict:
 
 def list_api_keys(store) -> list[dict]:
     doc, _ = store.load(API_KEYS_DOC)
-    keys = [public_key_view(k) for k in (doc.get("keys") or []) if isinstance(k, dict) and k.get("id")]
+    keys = [public_key_view(k) for k in list_field(doc, "keys", doc_name=API_KEYS_DOC)
+            if isinstance(k, dict) and k.get("id")]
     keys.sort(key=lambda k: k.get("created_at") or "", reverse=True)
     return keys
 
@@ -214,7 +242,7 @@ def revoke_api_key(store, key_id: str, *, revoked_by: str = "system") -> dict:
         raise ApiError("bad_request", "Invalid API key id.")
 
     def do_revoke(doc):
-        for k in doc.get("keys") or []:
+        for k in list_field(doc, "keys", doc_name=API_KEYS_DOC):
             if isinstance(k, dict) and k.get("id") == key_id:
                 if not k.get("revoked_at"):
                     k["revoked_at"] = now_iso()
@@ -513,7 +541,7 @@ class Authenticator:
             self._last_used_touch[key_id] = now
         try:
             def mark(doc):
-                for k in doc.get("keys") or []:
+                for k in list_field(doc, "keys", doc_name=API_KEYS_DOC):
                     if isinstance(k, dict) and k.get("id") == key_id:
                         k["last_used_at"] = now_iso()
                         break
@@ -556,10 +584,11 @@ class Authenticator:
             live_gen = gen_fn(API_KEYS_DOC) if callable(gen_fn) else None
             if live_gen is not None and live_gen != cached_gen:
                 doc, _ = self.store.load(API_KEYS_DOC, fresh=True)
-        self._known_key_ids = frozenset(str(r.get("id")) for r in (doc.get("keys") or []) if isinstance(r, dict))
+        raw_keys = list_field(doc, "keys", doc_name=API_KEYS_DOC)
+        self._known_key_ids = frozenset(str(r.get("id")) for r in raw_keys if isinstance(r, dict))
         self._known_at = time.monotonic()
         hit = None
-        for rec in doc.get("keys") or []:
+        for rec in raw_keys:
             if isinstance(rec, dict) and rec.get("id") == key_id:
                 hit = rec
                 break
@@ -577,12 +606,13 @@ class Authenticator:
             live_gen = gen_fn(API_KEYS_DOC)
             if live_gen is not None and live_gen != cached_gen:
                 doc, _ = self.store.load(API_KEYS_DOC, fresh=True)
+                raw_keys = list_field(doc, "keys", doc_name=API_KEYS_DOC)
                 self._known_key_ids = frozenset(
-                    str(r.get("id")) for r in (doc.get("keys") or []) if isinstance(r, dict)
+                    str(r.get("id")) for r in raw_keys if isinstance(r, dict)
                 )
                 self._known_at = time.monotonic()
                 hit = None
-                for rec in doc.get("keys") or []:
+                for rec in raw_keys:
                     if isinstance(rec, dict) and rec.get("id") == key_id:
                         hit = rec
                         break
@@ -598,11 +628,11 @@ class Authenticator:
         if exp is not None and dt.datetime.now(dt.timezone.utc) >= exp:
             raise ApiError("unauthenticated", "API key has expired.")
         self._touch_last_used(key_id)
-        scopes = frozenset(s for s in (hit.get("scopes") or []) if s in ALL_SCOPES_SET)
+        scopes = frozenset(s for s in list_field(hit, "scopes", doc_name=API_KEYS_DOC) if s in ALL_SCOPES_SET)
         return Caller(id="key:" + key_id, name=str(hit.get("name") or key_id), auth_type="api_key",
                       scopes=scopes, rate_key="key:" + key_id)
 
-    def _verify_oidc(self, token: str, path: str, *, cheap: bool = False) -> Caller:
+    def _verify_oidc(self, token: str, path: str, *, cheap: bool = False, headers=None) -> Caller:
         auth_cfg = self.cfg.get("auth") or {}
         raw_base = str(auth_cfg.get("public_base_url") or "")
         bases = [b.strip().rstrip("/") for b in raw_base.split(",") if b.strip()]
@@ -628,9 +658,16 @@ class Authenticator:
             raise ApiError("unauthenticated", "Invalid or expired Google OIDC token.")
         hdr_seg, pay_seg, sig_seg = token.split(".")
         is_stripped = (sig_seg == CLOUD_RUN_STRIPPED_SIG)
-        if is_stripped and not self._cloud_run_invoker_iam_enabled():
-            LOG.warning("OIDC token rejected reason=stripped_signature_disallowed")
-            raise ApiError("unauthenticated", "Invalid or expired Google OIDC token.")
+        if is_stripped:
+            if not self._cloud_run_invoker_iam_enabled():
+                LOG.warning("OIDC token rejected reason=stripped_signature_disallowed")
+                raise ApiError("unauthenticated", "Invalid or expired Google OIDC token.")
+            # SEC-P0-01: When X-Serverless-Authorization or x-goog-iap-jwt-assertion is present, Cloud Run / IAP
+            # validates that header and forwards Authorization unmodified; trusting a stripped Authorization JWT
+            # allows any roles/run.invoker caller to impersonate privileged OIDC service accounts.
+            if _has_header_ci(headers, _DUAL_AUTH_HEADERS):
+                LOG.warning("OIDC token rejected reason=stripped_signature_dual_header")
+                raise ApiError("unauthenticated", "Invalid or expired Google OIDC token.")
         if cheap and not is_stripped:
             # Lockout CPU protection: fast-reject malformed, non-RS256, expired, or unallowlisted OIDC tokens
             # before running expensive RS256 verification.
@@ -686,7 +723,7 @@ class Authenticator:
 
     def authenticate(self, headers, peer: str, path: str, *, allow_optional: bool = False,
                      cheap: bool = False) -> Caller | None:
-        auth = headers.get("Authorization") or ""
+        auth = _header_ci(headers, "Authorization")
         token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
         if token:
             boot = self._verify_bootstrap(token)
@@ -695,7 +732,7 @@ class Authenticator:
             # JWTs have two dots; API keys start with gcpai_ (bootstrap key already checked above so keys
             # containing two dots are not misrouted to OIDC).
             if token.count(".") == 2 and not token.startswith(KEY_PREFIX + "_"):
-                return self._verify_oidc(token, path, cheap=cheap)
+                return self._verify_oidc(token, path, cheap=cheap, headers=headers)
             return self._verify_api_key(token, cheap=cheap)
         # Optional local loopback dev bypass (explicit opt-in only, strictly refused on Cloud Run).
         if (self.cfg.get("auth") or {}).get("allow_local_insecure") and not self.environ.get("K_SERVICE"):

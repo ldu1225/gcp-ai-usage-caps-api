@@ -36,6 +36,7 @@ import re
 from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso, paginate_list
+from ..store import dict_field, list_field
 from . import audit, limits, protection, sa_exposure, webhooks
 
 LOG = logging.getLogger("usage_caps_api.groups")
@@ -64,20 +65,31 @@ def utcnow() -> dt.datetime:
 # Model
 # ---------------------------------------------------------------------------
 
-def _dict_field(doc, key: str) -> dict:
-    raw = doc.get(key) if isinstance(doc, dict) else None
-    return raw if isinstance(raw, dict) else {}
+def _dict_field(doc, key: str, *, doc_name: str = GROUPS_DOC) -> dict:
+    return dict_field(doc, key, doc_name=doc_name)
+
+
+def _group_priority(g) -> int:
+    raw = g.get("priority", DEFAULT_PRIORITY) if isinstance(g, dict) else DEFAULT_PRIORITY
+    if isinstance(raw, bool):
+        return DEFAULT_PRIORITY
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PRIORITY
 
 
 def load_groups(ctx) -> dict[str, dict]:
     doc, _ = ctx.store.load(GROUPS_DOC)
-    raw = _dict_field(doc, "groups")
+    raw = _dict_field(doc, "groups", doc_name=GROUPS_DOC)
     return {gid: g for gid, g in raw.items() if isinstance(g, dict) and GROUP_ID_RE.match(gid)}
 
 
 def listed_members(group: dict) -> list[str]:
     """Explicit members, service accounts included. Records written before 1.9.0 keep both in `members`."""
-    return sorted(set(group.get("members") or []) | set(group.get("service_account_members") or []))
+    m = [x for x in list_field(group, "members", doc_name=GROUPS_DOC) if isinstance(x, str)]
+    sa = [x for x in list_field(group, "service_account_members", doc_name=GROUPS_DOC) if isinstance(x, str)]
+    return sorted(set(m) | set(sa))
 
 
 def split_members(members) -> dict:
@@ -88,17 +100,20 @@ def split_members(members) -> dict:
 
 
 def effective_members(group: dict) -> list[str]:
-    excluded = set(group.get("excluded") or [])
-    people = set(listed_members(group)) | set(group.get("synced_members") or [])
+    excluded = {x for x in list_field(group, "excluded", doc_name=GROUPS_DOC) if isinstance(x, str)}
+    synced = {x for x in list_field(group, "synced_members", doc_name=GROUPS_DOC) if isinstance(x, str)}
+    people = set(listed_members(group)) | synced
     return sorted(p for p in people if p not in excluded)
 
 
 def service_account_treatment(rec: dict, email: str) -> str:
     """`skip` | `notify` | `block`: what this group record may do to this service account."""
+    if not isinstance(rec, dict):
+        return "notify"
     action = rec.get("service_account_action")
     if action not in limits.GROUP_SA_ACTIONS:
         return "notify"
-    if action == "block" and email not in (rec.get("confirmed_service_accounts") or {}):
+    if action == "block" and email not in dict_field(rec, "confirmed_service_accounts"):
         return "notify"
     return action
 
@@ -118,7 +133,7 @@ def record_for(rec: dict | None, email: str, *, is_block: bool = False) -> dict 
         return None if denies_outright else dict(rec, _max_action="notify")
     if rec.get("type") == "allow":
         return rec
-    confirmed = (rec.get("confirmed_service_accounts") or {}).get(email)
+    confirmed = dict_field(rec, "confirmed_service_accounts").get(email)
     services = config.normalize_services((confirmed or {}).get("services") if isinstance(confirmed, dict) else ())
     if not services:
         return None if denies_outright else dict(rec, _max_action="notify")
@@ -130,7 +145,7 @@ def record_for(rec: dict | None, email: str, *, is_block: bool = False) -> dict 
 
 def membership(groups: dict[str, dict]) -> dict[str, list[str]]:
     """person -> [group ids ordered by (priority, id)]"""
-    order = sorted(groups.items(), key=lambda kv: (int(kv[1].get("priority", DEFAULT_PRIORITY)), kv[0]))
+    order = sorted(groups.items(), key=lambda kv: (_group_priority(kv[1]), kv[0]))
     out: dict[str, list[str]] = {}
     for gid, g in order:
         for person in effective_members(g):
@@ -302,26 +317,29 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: di
             mem.pop(p, None)
     dormant: dict[str, list[str]] = {}
     for section, label in (("rules", "cap_rule"), ("blocks", "block")):
-        for em in (state.get(section) or {}):
+        for em in dict_field(state, section):
             if prot.reason(em):
                 dormant.setdefault(em, []).append(label)
-    groups_meta = {gid: {"id": gid, "name": g.get("name") or gid, "priority": int(g.get("priority", DEFAULT_PRIORITY))}
+    groups_meta = {gid: {"id": gid, "name": g.get("name") or gid, "priority": _group_priority(g)}
                    for gid, g in groups.items()}
-    grules = {g: r for g, r in (state.get("group_rules") or {}).items()
+    grules = {g: r for g, r in dict_field(state, "group_rules").items()
               if isinstance(r, dict) and g in groups and not _expired(r, now)}
-    gblocks = {g: b for g, b in (state.get("group_blocks") or {}).items()
+    gblocks = {g: b for g, b in dict_field(state, "group_blocks").items()
                if isinstance(b, dict) and g in groups and not _expired(b, now)}
-    raw_rules = {em: r for em, r in (state.get("rules") or {}).items() if em not in dormant}
+    raw_rules = {em: r for em, r in dict_field(state, "rules").items() if em not in dormant}
     user_rules = {em: r for em, r in raw_rules.items() if isinstance(r, dict) and not _expired(r, now)}
     rules = dict(raw_rules)
-    blocks = {em: b for em, b in (state.get("blocks") or {}).items() if em not in dormant}
+    blocks = {}
+    for em, b in dict_field(state, "blocks").items():
+        if em in dormant:
+            continue
+        eff_b = caps_svc.effective_block_record(b, now)
+        blocks[em] = eff_b if eff_b is not None else b
     unapplied: dict[str, list[str]] = {}
     for person, gids in mem.items():
         urule = user_rules.get(person)
         user_allow_or_block = isinstance(urule, dict) and urule.get("type") in ("allow", "block")
-        ublock = blocks.get(person)
-        if isinstance(ublock, dict) and _expired(ublock, now):
-            ublock = None
+        ublock = caps_svc.effective_block_record(blocks.get(person), now)
         if not strictest:
             if urule is None:
                 for g in gids:
@@ -419,9 +437,7 @@ def resolve_effective_rule(ctx, email: str, state: dict | None = None, policy: d
     rule = (state.get("rules") or {}).get(email)
     if isinstance(rule, dict) and _expired(rule, now):
         rule = None
-    mblock = (state.get("blocks") or {}).get(email)
-    if isinstance(mblock, dict) and _expired(mblock, now):
-        mblock = None
+    mblock = caps_svc.effective_block_record((state.get("blocks") or {}).get(email), now)
     mem = list((state.get("_membership") or {}).get(email, []))
     pools = state.get("_group_pools") or {}
     members_map = state.get("_group_members") or {}
@@ -552,7 +568,10 @@ def separate_service_accounts(ctx) -> None:
     def pending(doc) -> dict:
         out = {}
         for gid, g in _dict_field(doc, "groups").items():
-            if isinstance(g, dict) and any(identity.is_service_account(m) for m in g.get("members") or []):
+            if isinstance(g, dict) and any(
+                isinstance(m, str) and identity.is_service_account(m)
+                for m in list_field(g, "members", doc_name=GROUPS_DOC)
+            ):
                 out[gid] = dict(g, **split_members(listed_members(g)))
         return out
 
@@ -584,7 +603,7 @@ def _sync_confirmations(ctx, gid: str, before: dict, after: dict, *, confirmed: 
         rule = limits.decode_rule(rec)
         if rule.get("service_account_action") != "block":
             return None
-        have = dict(rule.get("confirmed_service_accounts") or {})
+        have = dict(dict_field(rule, "confirmed_service_accounts"))
         new = {em: c for em, c in have.items() if em in members}
         services = (rule.get("services") if is_block else
                     limits.rule_services(rule, policy.get("default_block_services")))
@@ -599,7 +618,7 @@ def _sync_confirmations(ctx, gid: str, before: dict, after: dict, *, confirmed: 
     def changes(cur: dict) -> dict:
         out = {}
         for section, is_block in (("group_rules", False), ("group_blocks", True)):
-            rec = (cur.get(section) or {}).get(gid)
+            rec = dict_field(cur, section, doc_name=caps_svc.USER_CAPS_DOC).get(gid)
             new = updated(rec, is_block) if isinstance(rec, dict) else None
             if new is not None:
                 out[section] = new
@@ -608,7 +627,7 @@ def _sync_confirmations(ctx, gid: str, before: dict, after: dict, *, confirmed: 
     if changes(doc):
         def save(cur):
             for section, rec in changes(cur).items():
-                cur[section] = dict(cur.get(section) or {}, **{gid: rec})
+                cur[section] = dict(dict_field(cur, section, doc_name=caps_svc.USER_CAPS_DOC), **{gid: rec})
             return cur
         ctx.store.mutate(caps_svc.USER_CAPS_DOC, save)
     return sorted(waiting)
@@ -632,16 +651,16 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         "id": gid,
         "name": g.get("name") or gid,
         "description": g.get("description") or "",
-        "priority": int(g.get("priority", DEFAULT_PRIORITY)),
+        "priority": _group_priority(g),
         "members": listed_members(g),
         "member_types": {m: identity.principal_type(m) for m in eff},
         "service_account_members": [m for m in eff if identity.is_service_account(m)],
         "protected_members": [m for m in eff if prot.reason(m)],
         "google_group": g.get("google_group"),
-        "synced_members": sorted(g.get("synced_members") or []),
+        "synced_members": sorted(x for x in list_field(g, "synced_members", doc_name=GROUPS_DOC) if isinstance(x, str)),
         "synced_at": g.get("synced_at"),
         "sync_error": g.get("sync_error"),
-        "excluded": sorted(g.get("excluded") or []),
+        "excluded": sorted(x for x in list_field(g, "excluded", doc_name=GROUPS_DOC) if isinstance(x, str)),
         "effective_members": eff,
         "member_count": len(eff),
         "cap_rule": _rule_out(rule, mode),
@@ -668,7 +687,7 @@ def list_groups(ctx) -> dict:
     caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     rules_doc, _ = ctx.store.load(user_model_rules.RULES_DOC)
     rows = [_group_view(ctx, gid, g, caps_doc=caps_doc, rules_doc=rules_doc)
-            for gid, g in sorted(groups.items(), key=lambda kv: (int(kv[1].get("priority", DEFAULT_PRIORITY)), kv[0]))]
+            for gid, g in sorted(groups.items(), key=lambda kv: (_group_priority(kv[1]), kv[0]))]
     member = identity.person_key(ctx.params.get("member") or "") if ctx.params.get("member") else None
     if ctx.params.get("member") and not member:
         raise ApiError("bad_request", "Parameter 'member' must be a valid email or workforce principal.")
@@ -776,8 +795,15 @@ def patch_group(ctx) -> dict:
     unconfirmed = _sync_confirmations(ctx, gid, before, after, confirmed=sa_impact.confirmed(ctx))
     enforcement = _after_membership_change(ctx, gid, before, after, priority_changed=priority_changed)
     caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
+    added = sorted(set(effective_members(after)) - set(effective_members(before)))
+    removed = sorted(set(effective_members(before)) - set(effective_members(after)))
     audit.write_audit(ctx, "group.updated", target="group:" + gid,
-                      details={"fields": sorted(updates), "unconfirmed_service_accounts": unconfirmed})
+                      details={"fields": sorted(updates), "effective_added": added, "effective_removed": removed,
+                               "unconfirmed_service_accounts": unconfirmed})
+    if added or removed:
+        webhooks.dispatch_event(ctx, "group.membership_changed", {
+            "group": gid, "added": added, "removed": removed, "trigger": "patch", "actor": ctx.caller.id,
+        })
     out = _group_view(ctx, gid, load_groups(ctx)[gid])
     out["enforcement"] = enforcement
     return out
@@ -840,6 +866,20 @@ def delete_group(ctx) -> dict:
     audit.write_audit(ctx, "group.deleted", target="group:" + gid,
                       details={"members": len(members_before), "enforcement": enforcement,
                                "released_model_blocks": released})
+    now_del = caps_svc.utcnow()
+    had_active_block = (
+        (isinstance(holder.get("block"), dict) and not caps_svc._rule_expired(holder["block"], now_del))  # pylint: disable=protected-access
+        or (isinstance(holder.get("rule"), dict) and holder["rule"].get("type") == "block"
+            and not caps_svc._rule_expired(holder["rule"], now_del))  # pylint: disable=protected-access
+    )
+    policy_del = caps_svc.effective_policy(ctx)
+    if had_active_block and caps_svc._enforcement_ok_for_lift(policy_del, enforcement):  # pylint: disable=protected-access
+        webhooks.dispatch_event(ctx, "group.unblocked", {
+            "group": gid, "reason": "group_deleted", "trigger": "group_deleted",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     out = {"object": "group", "id": gid, "deleted": True, "enforcement": enforcement}
     if released:
         out["released_blocks"] = released
@@ -862,7 +902,8 @@ def _edit_list(ctx, field: str, event: str) -> dict:
         if gid not in groups or not isinstance(groups.get(gid), dict):
             raise ApiError("not_found", "Group '%s' does not exist." % gid)
         g = dict(groups[gid])
-        listed = listed_members(g) if field == "members" else (g.get(field) or [])
+        listed = (listed_members(g) if field == "members"
+                  else [x for x in list_field(g, field, doc_name=GROUPS_DOC) if isinstance(x, str)])
         cur = [p for p in listed if p not in set(remove)]
         for p in add:
             if p not in cur:
@@ -921,12 +962,13 @@ def get_user_groups(ctx) -> dict:
     rows = []
     for gid in mem.get(email, []):
         g = groups[gid]
-        rows.append({"id": gid, "name": g.get("name") or gid, "priority": int(g.get("priority", DEFAULT_PRIORITY)),
+        rows.append({"id": gid, "name": g.get("name") or gid, "priority": _group_priority(g),
                      "via": "member" if email in listed_members(g) else "google_group",
                      "cap_rule": _rule_out(stored_rule(raw_doc, gid),
                                            caps_svc.effective_policy(ctx).get("enforcement_mode")),
-                     "block": _dict_field(raw_doc, "group_blocks").get(gid)})
-    excluded_from = sorted(gid for gid, g in groups.items() if email in (g.get("excluded") or []))
+                     "block": _dict_field(raw_doc, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC).get(gid)})
+    excluded_from = sorted(gid for gid, g in groups.items()
+                           if email in list_field(g, "excluded", doc_name=GROUPS_DOC))
     now = utcnow()
     rule = state["rules"].get(email)
     if isinstance(rule, dict) and _expired(rule, now):
@@ -1267,12 +1309,12 @@ def sync_all(ctx, *, force: bool = False) -> dict:
 
 def _drop_group_suspensions(susps: dict, people, gid: str) -> dict:
     """Removes suspensions that exist only because of group `gid`'s shared pool."""
-    out = dict(susps)
+    out = dict(susps) if isinstance(susps, dict) else {}
     tag = "group:" + gid
     for p in people:
         s = out.get(p)
         if isinstance(s, dict):
-            reasons = [r for r in (s.get("reasons") or []) if isinstance(r, str)]
+            reasons = [r for r in list_field(s, "reasons") if isinstance(r, str)]
             if reasons and all(r == tag for r in reasons if r.startswith("group:")) and \
                     all(r.startswith("group:") for r in reasons):
                 out.pop(p, None)
@@ -1289,8 +1331,8 @@ def _record_projects(*recs) -> set[str]:
 
 def _group_scoped_projects(doc: dict, gids) -> set[str]:
     out: set[str] = set()
-    gblocks = doc.get("group_blocks") or {}
-    grules = doc.get("group_rules") or {}
+    gblocks = dict_field(doc, "group_blocks")
+    grules = dict_field(doc, "group_rules")
     for g in gids:
         out |= _record_projects(gblocks.get(g), grules.get(g))
     return out
@@ -1300,7 +1342,7 @@ def _has_enforced_policy(ctx, gid: str) -> bool:
     from . import caps as caps_svc
     doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     rule = stored_rule(doc, gid) or {}
-    return gid in (doc.get("group_blocks") or {}) or rule.get("type") in ("block", "allow") or is_shared_pool(rule)
+    return gid in dict_field(doc, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC) or rule.get("type") in ("block", "allow") or is_shared_pool(rule)
 
 
 def _reconcile(ctx, doc: dict, group_restores: dict, *, deny_client=None,
@@ -1365,9 +1407,10 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
     mem = membership(groups)
     rel_gids = {gid} | {g for p in affected for g in mem.get(p, [])}
     doc_cur, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    gblocks = doc_cur.get("group_blocks") or {}
-    grules = {g: limits.decode_rule(r) for g, r in (doc_cur.get("group_rules") or {}).items()}
-    susps = doc_cur.get("suspensions") or {}
+    gblocks = dict_field(doc_cur, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC)
+    grules = {g: limits.decode_rule(r) for g, r in dict_field(doc_cur, "group_rules", doc_name=caps_svc.USER_CAPS_DOC).items()
+              if isinstance(r, dict)}
+    susps = dict_field(doc_cur, "suspensions", doc_name=caps_svc.USER_CAPS_DOC)
     has_direct = any(
         (g in gblocks or (grules.get(g) or {}).get("type") in ("block", "allow") or is_shared_pool(grules.get(g)))
         for g in rel_gids
@@ -1386,7 +1429,8 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
 
             def save(doc):
                 if removed:
-                    doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, removed, gid)
+                    doc["suspensions"] = _drop_group_suspensions(
+                        dict_field(doc, "suspensions", doc_name=caps_svc.USER_CAPS_DOC), removed, gid)
                 if prune_people:
                     caps_svc._prune_applied_denies_in_doc(doc, people=prune_people)  # pylint: disable=protected-access
                 return doc
@@ -1400,7 +1444,7 @@ def _after_membership_change(ctx, gid: str, before: dict, after: dict, *,
     if removed:
         from . import user_model_rules
         rdoc, _ = ctx.store.load(user_model_rules.RULES_DOC)
-        if (rdoc.get("group_rules") or {}).get(gid):
+        if dict_field(rdoc, "group_rules", doc_name=user_model_rules.RULES_DOC).get(gid):
             # A person who left the group is no longer bound by its model rule: release only blocks it caused.
             targets = user_model_rules.group_rule_release_targets(ctx, gid, removed)
             if targets:
@@ -1439,7 +1483,7 @@ def block_group(ctx, *, deny_client=None) -> dict:
     members = effective_members(g)
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
-            sec = dict(doc.get("group_blocks") or {})
+            sec = dict(dict_field(doc, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC))
             prev_blk = sec.get(gid)
             sec[gid] = blk
             doc["group_blocks"] = sec
@@ -1461,10 +1505,13 @@ def block_group(ctx, *, deny_client=None) -> dict:
     audit.write_audit(ctx, "group.blocked", target="group:" + gid,
                       details={"services": services, "projects": projects, "reason": reason, "until": until,
                                "members": len(members), "enforcement": enforcement, **accounts})
-    webhooks.dispatch_event(ctx, "group.blocked", {
-        "group": gid, "services": services, "projects": projects or "all", "reason": reason, "until": until,
-        "members": applied_to, "actor": ctx.caller.id,
-        "service_accounts_not_blocked": accounts["service_accounts"]["notified"]})
+    if caps_svc._enforcement_ok_for_block(policy, enforcement):  # pylint: disable=protected-access
+        webhooks.dispatch_event(ctx, "group.blocked", {
+            "group": gid, "services": services, "projects": projects or "all", "reason": reason, "until": until,
+            "members": applied_to, "actor": ctx.caller.id, "trigger": "manual",
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+            "service_accounts_not_blocked": accounts["service_accounts"]["notified"]})
     return {"object": "group_block", "group": gid, "status": "blocked", "blocked_services": services,
             "projects": projects, "scope": "projects" if projects else "all", "reason": reason or None,
             "until": until, "members_blocked": applied_to,
@@ -1530,29 +1577,34 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
     reason = caps_text(ctx.body or {}, "reason", 200)
     holder = {"had_block": False, "had_rule_block": False, "block": None, "rule": None}
     stored, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-    gblock, grule = (stored.get("group_blocks") or {}).get(gid), limits.decode_rule((stored.get("group_rules") or {}).get(gid))
+    gblock = dict_field(stored, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC).get(gid)
+    grule = stored_rule(stored, gid)
     grule = grule if (grule or {}).get("type") == "block" else None
     # Only the accounts this group's block was denying: the limits of the others are not in the way of anything.
     held = caps_svc.hold_legacy_rules(ctx, [p for p in effective_members(g) if identity.is_service_account(p) and (
         record_for(gblock, p, is_block=True) is not None or record_for(grule, p) is not None)])
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         def save(doc):
-            sec = dict(doc.get("group_blocks") or {})
+            sec = dict(dict_field(doc, "group_blocks", doc_name=caps_svc.USER_CAPS_DOC))
             holder["block"] = sec.pop(gid, None)
             holder["had_block"] = holder["block"] is not None
             doc["group_blocks"] = sec
-            rules = dict(doc.get("group_rules") or {})
-            if (rules.get(gid) or {}).get("type") == "block":
+            rules = dict(dict_field(doc, "group_rules", doc_name=caps_svc.USER_CAPS_DOC))
+            cur_gr = limits.decode_rule(rules.get(gid)) if isinstance(rules.get(gid), dict) else None
+            if isinstance(cur_gr, dict) and cur_gr.get("type") == "block":
                 holder["rule"] = rules.pop(gid, None)
                 holder["had_rule_block"] = True
             doc["group_rules"] = rules
             had_any = holder["had_block"] or holder["had_rule_block"]
+            susps = dict(dict_field(doc, "suspensions", doc_name=caps_svc.USER_CAPS_DOC))
             if had_any:
-                doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)
+                susps = _drop_group_suspensions(susps, effective_members(g), gid)
             # The rule of these accounts is on hold now, so what it caused ends as well. A block of the account stays.
-            holder["lifted"] = [p for p in held if p not in (doc.get("blocks") or {})]
+            user_blocks = dict_field(doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC)
+            holder["lifted"] = [p for p in held if p not in user_blocks]
             for p in holder["lifted"]:
-                doc["suspensions"].pop(p, None)
+                susps.pop(p, None)
+            doc["suspensions"] = susps
             if had_any or holder["lifted"]:
                 caps_svc._prune_applied_denies_in_doc(  # pylint: disable=protected-access
                     doc, people=set(effective_members(g)) | set(holder["lifted"]))
@@ -1572,13 +1624,19 @@ def unblock_group(ctx, *, deny_client=None) -> dict:
         LOG.info("group %s unblock: no active group block", gid)
     still = [r["email"] for r in details if r["when"] == "now"]
     had = bool(holder["had_block"] or holder["had_rule_block"])
+    policy_ug = caps_svc.effective_policy(ctx)
     audit.write_audit(ctx, "group.unblocked", target="group:" + gid,
                       details={"reason": reason, "members": len(effective_members(g)), "still_blocked": still,
                                "enforcement": enforcement, "noop": not had})
-    if had:
+    if had and caps_svc._enforcement_ok_for_lift(policy_ug, enforcement):  # pylint: disable=protected-access
         # A repeated unblock changes nothing: no duplicate group.unblocked notification (WS3-11).
-        webhooks.dispatch_event(ctx, "group.unblocked", {"group": gid, "reason": reason, "actor": ctx.caller.id,
-                                                         "members_still_blocked": still})
+        # Also suppress false-positive notification when IAM Deny removal failed.
+        webhooks.dispatch_event(ctx, "group.unblocked", {
+            "group": gid, "reason": reason, "actor": ctx.caller.id,
+            "members_still_blocked": still,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {"object": "group_unblock", "group": gid, "status": "active",
             "had_block": had,
             "members_still_blocked": still, "still_blocked_details": details, "still_blocked_checked": checked,
@@ -1641,7 +1699,7 @@ def _group_cap_view(ctx, gid: str, g: dict, payload: dict, raw_doc: dict) -> dic
         "object": "group_cap",
         "group": gid,
         "name": g.get("name") or gid,
-        "priority": int(g.get("priority", DEFAULT_PRIORITY)),
+        "priority": _group_priority(g),
         "rule": _rule_out(rule, (payload.get("policy") or {}).get("enforcement_mode")),
         "block": (dict(block, service_account_action=block.get("service_account_action") or "notify")
                   if isinstance(block, dict) else block),
@@ -1677,7 +1735,7 @@ def list_group_caps(ctx) -> dict:
     payload, _ = caps_svc.compute_caps_status(ctx, fresh=fresh)
     raw_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
     rows = [_group_cap_view(ctx, gid, g, payload, raw_doc) for gid, g in
-            sorted(load_groups(ctx).items(), key=lambda kv: (int(kv[1].get("priority", DEFAULT_PRIORITY)), kv[0]))]
+            sorted(load_groups(ctx).items(), key=lambda kv: (_group_priority(kv[1]), kv[0]))]
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     page["period"] = payload["period"]
     return page
@@ -1731,7 +1789,7 @@ def put_group_cap(ctx) -> dict:
         prev = {}
 
         def save(doc):
-            sec = dict(doc.get("group_rules") or {})
+            sec = dict(dict_field(doc, "group_rules", doc_name=caps_svc.USER_CAPS_DOC))
             prev_r = limits.decode_rule(sec.get(gid))
             if rule["type"] in ("block", "allow") or (isinstance(prev_r, dict) and prev_r.get("type") in ("block", "allow")):
                 caps_svc._require_override_scope(ctx, "Creating or modifying a type='block'/'allow' group override")  # pylint: disable=protected-access
@@ -1763,6 +1821,34 @@ def put_group_cap(ctx) -> dict:
         if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
             enforcement = lim_enf
     audit.write_audit(ctx, "caps.group.updated", target="group:" + gid, details={"type": rule["type"], "rule": rule})
+    now_gc = caps_svc.utcnow()
+    prev_r = prev.get("rule") if isinstance(prev.get("rule"), dict) else None
+    if (rule["type"] == "block" and not caps_svc._rule_expired(rule, now_gc)  # pylint: disable=protected-access
+            and caps_svc._enforcement_ok_for_block(policy, enforcement)):  # pylint: disable=protected-access
+        expanded = expand_state(ctx, caps_svc._load_user_caps_state(ctx))  # pylint: disable=protected-access
+        applied_to = sorted(p for p in members if (
+            gid in limits.source_groups(((expanded["rules"].get(p) or {}) if (expanded["rules"].get(p) or {}).get("type") == "block" else {}).get("source"))
+            or gid in limits.source_groups((expanded["blocks"].get(p) or {}).get("source"))
+        ))
+        accounts_gc = service_account_view(ctx, g, rule, is_block=True)
+        webhooks.dispatch_event(ctx, "group.blocked", {
+            "group": gid, "services": list(rule.get("services") or []),
+            "projects": rule.get("projects") or "all",
+            "reason": rule.get("note") or "", "until": rule.get("until"),
+            "members": applied_to, "actor": ctx.caller.id, "trigger": "group_cap_override",
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+            "service_accounts_not_blocked": accounts_gc["service_accounts"]["notified"],
+        })
+    elif (prev_r is not None and prev_r.get("type") == "block" and rule["type"] != "block"
+          and not caps_svc._rule_expired(prev_r, now_gc)  # pylint: disable=protected-access
+          and caps_svc._enforcement_ok_for_lift(policy, enforcement)):  # pylint: disable=protected-access
+        webhooks.dispatch_event(ctx, "group.unblocked", {
+            "group": gid, "reason": rule.get("note") or "group_cap_updated",
+            "trigger": "group_cap_override", "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {"object": "group_cap_rule", "group": gid, "rule": _rule_out(rule, policy.get("enforcement_mode")),
             **service_account_view(ctx, g, rule), "enforcement": enforcement}
 
@@ -1779,13 +1865,14 @@ def delete_group_cap(ctx) -> dict:
         holder = {}
 
         def remove(doc):
-            sec = dict(doc.get("group_rules") or {})
+            sec = dict(dict_field(doc, "group_rules", doc_name=caps_svc.USER_CAPS_DOC))
             cur_r = limits.decode_rule(sec.get(gid))
             if isinstance(cur_r, dict) and cur_r.get("type") in ("block", "allow"):
                 caps_svc._require_override_scope(ctx, "Deleting a type='%s' group override" % cur_r.get("type"))  # pylint: disable=protected-access
             holder["rule"] = limits.decode_rule(sec.pop(gid, None))
             doc["group_rules"] = sec
-            doc["suspensions"] = _drop_group_suspensions(doc.get("suspensions") or {}, effective_members(g), gid)
+            doc["suspensions"] = _drop_group_suspensions(
+                dict_field(doc, "suspensions", doc_name=caps_svc.USER_CAPS_DOC), effective_members(g), gid)
             if holder["rule"] is not None:
                 caps_svc._prune_applied_denies_in_doc(doc, people=effective_members(g))  # pylint: disable=protected-access
             return doc
@@ -1801,6 +1888,17 @@ def delete_group_cap(ctx) -> dict:
         if lim_enf is not None and (enforcement is None or lim_enf.get("applied") or lim_enf.get("executed")):
             enforcement = lim_enf
     audit.write_audit(ctx, "caps.group.deleted", target="group:" + gid)
+    old_r = holder.get("rule") if isinstance(holder.get("rule"), dict) else None
+    policy_gd = caps_svc.effective_policy(ctx)
+    if (old_r is not None and old_r.get("type") == "block"
+            and not caps_svc._rule_expired(old_r, caps_svc.utcnow())  # pylint: disable=protected-access
+            and caps_svc._enforcement_ok_for_lift(policy_gd, enforcement)):  # pylint: disable=protected-access
+        webhooks.dispatch_event(ctx, "group.unblocked", {
+            "group": gid, "reason": "group_cap_deleted", "trigger": "group_cap_deleted",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {"object": "group_cap_rule", "group": gid, "deleted": True, "enforcement": enforcement}
 
 
@@ -1969,7 +2067,7 @@ def get_group_model_rule(ctx) -> dict:
     _require_group(ctx, gid)
     doc, _ = ctx.store.load(user_model_rules.RULES_DOC)
     return {"object": "model_rule", "scope": "group", "group": gid,
-            "rule": (doc.get("group_rules") or {}).get(gid)}
+            "rule": dict_field(doc, "group_rules", doc_name=user_model_rules.RULES_DOC).get(gid)}
 
 
 def put_group_model_rule(ctx) -> dict:
@@ -1979,7 +2077,7 @@ def put_group_model_rule(ctx) -> dict:
     rule = user_model_rules.validate_rule(ctx, ctx.body or {})
 
     def save(doc):
-        sec = dict(doc.get("group_rules") or {})
+        sec = dict(dict_field(doc, "group_rules", doc_name=user_model_rules.RULES_DOC))
         user_model_rules.require_block_authority(ctx, rule, sec.get(gid))
         sec[gid] = rule
         doc["group_rules"] = sec
@@ -2008,7 +2106,7 @@ def delete_group_model_rule(ctx) -> dict:
     g = _require_group(ctx, gid)
 
     def save(doc):
-        sec = dict(doc.get("group_rules") or {})
+        sec = dict(dict_field(doc, "group_rules", doc_name=user_model_rules.RULES_DOC))
         existed = sec.pop(gid, None) is not None
         doc["group_rules"] = sec
         return existed

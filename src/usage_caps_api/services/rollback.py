@@ -9,6 +9,7 @@ import logging
 
 from .. import identity
 from ..httpkit import iso_z
+from ..store import dict_field, list_field
 from . import enforcers, limits, protection
 
 LOG = logging.getLogger("usage_caps_api.rollback")
@@ -101,10 +102,13 @@ def _mode(ctx, _reads) -> dict:
 def _project_caps(ctx, reads: _Reads) -> dict:
     from . import spend_caps
     doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=True)
-    stored = {pid: spend_caps.decode_cap(cap) for pid, cap in (doc.get("projects") or {}).items()}
+    stored = {pid: spend_caps.decode_cap(cap)
+              for pid, cap in dict_field(doc, "projects", doc_name=spend_caps.PROJECT_CAPS_DOC).items()}
     exempt = {pid for pid, cap in stored.items() if spend_caps.exempts_service_accounts(cap)}
     _state, all_live, _unreadable = reads.get()
-    wanted = sorted((set(stored) | set(doc.get("active_deny_projects") or ())) & set(ctx.all_projects))
+    active_deny = {p for p in list_field(doc, "active_deny_projects", doc_name=spend_caps.PROJECT_CAPS_DOC)
+                   if isinstance(p, str)}
+    wanted = sorted((set(stored) | active_deny) & set(ctx.all_projects))
     live = {pid: all_live[pid] for pid in wanted if pid in all_live}
     missing = [pid for pid in wanted if pid not in all_live]
     if missing:
@@ -127,7 +131,8 @@ def _project_caps(ctx, reads: _Reads) -> dict:
 def _open_rules(ctx, _reads) -> dict:
     from . import caps
     doc, _ = ctx.store.load(caps.USER_CAPS_DOC, fresh=True)
-    affected = {name for section in ("rules", "group_rules") for name, rec in (doc.get(section) or {}).items()
+    affected = {name for section in ("rules", "group_rules")
+                for name, rec in dict_field(doc, section, doc_name=caps.USER_CAPS_DOC).items()
                 if isinstance(rec, dict) and rec.get("effective_type") and limits.can_block(limits.decode_rule(rec))}
     if affected:
         return _item("rules_that_stop_blocking", "info",

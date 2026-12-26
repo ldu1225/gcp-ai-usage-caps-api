@@ -53,29 +53,30 @@ data "google_project" "this" {
 }
 
 locals {
-  api_sa_member        = "serviceAccount:${google_service_account.api_sa.email}"
-  enforcer_sa_member   = "serviceAccount:${google_service_account.enforcer_sa.email}"
-  quota_project        = var.quota_project_id != "" ? var.quota_project_id : var.project_id
-  settings_bucket_raw  = lower(replace(replace("${var.project_id}-${var.service_name}-state", ":", "-"), ".", "-"))
-  settings_bucket_auto = length(local.settings_bucket_raw) <= 63 ? local.settings_bucket_raw : "${trim(substr(local.settings_bucket_raw, 0, 54), "-")}-${substr(md5(local.settings_bucket_raw), 0, 8)}"
-  settings_bucket      = var.settings_bucket_name != "" ? var.settings_bucket_name : local.settings_bucket_auto
-  bootstrap_secret     = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
-  dataset_location     = var.dataset_location != "" ? var.dataset_location : var.region
-  dataset_kms_key_eff  = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
-  manage_kms_iam       = var.manage_kms_iam && var.kms_key != ""
-  manage_ds_kms_iam    = var.manage_kms_iam && local.use_bigquery && local.dataset_kms_key_eff != ""
-  kms_key_in_hub       = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/")) || (local.use_bigquery && local.dataset_kms_key_eff != "" && startswith(local.dataset_kms_key_eff, "projects/${var.project_id}/"))
-  cmek_bq_projects     = local.manage_ds_kms_iam ? toset(distinct(concat(local.dataset_projects, [var.project_id]))) : toset([])
-  run_url              = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
-  invoker_iam_enforced = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check
-  public_base_urls     = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
-  public_base_url      = length(local.public_base_urls) > 0 ? join(",", local.invoker_iam_enforced ? distinct(concat(local.public_base_urls, [local.run_url])) : local.public_base_urls) : local.run_url
-  primary_base_url     = local.invoker_iam_enforced ? local.run_url : (length(local.public_base_urls) > 0 ? local.public_base_urls[0] : local.run_url)
-  enforcer_job_name    = "${var.service_name}-enforcer"
-  enforcer_job_ref     = "projects/${var.project_id}/locations/${var.region}/jobs/${local.enforcer_job_name}"
-  usage_topic_name     = "${var.service_name}-usage-events"
-  usage_sub_id         = "${var.service_name}-usage-events-push"
-  usage_sub_ref        = "projects/${var.project_id}/subscriptions/${local.usage_sub_id}"
+  api_sa_member               = "serviceAccount:${google_service_account.api_sa.email}"
+  enforcer_sa_member          = "serviceAccount:${google_service_account.enforcer_sa.email}"
+  quota_project               = var.quota_project_id != "" ? var.quota_project_id : var.project_id
+  settings_bucket_raw         = lower(replace(replace("${var.project_id}-${var.service_name}-state", ":", "-"), ".", "-"))
+  settings_bucket_auto        = length(local.settings_bucket_raw) <= 63 ? local.settings_bucket_raw : "${trim(substr(local.settings_bucket_raw, 0, 54), "-")}-${substr(md5(local.settings_bucket_raw), 0, 8)}"
+  settings_bucket             = var.settings_bucket_name != "" ? var.settings_bucket_name : local.settings_bucket_auto
+  bootstrap_secret            = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
+  dataset_location            = var.dataset_location != "" ? var.dataset_location : var.region
+  dataset_kms_key_eff         = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
+  manage_kms_iam              = var.manage_kms_iam && var.kms_key != ""
+  manage_ds_kms_iam           = var.manage_kms_iam && local.use_bigquery && local.dataset_kms_key_eff != ""
+  kms_key_in_hub              = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/")) || (local.use_bigquery && local.dataset_kms_key_eff != "" && startswith(local.dataset_kms_key_eff, "projects/${var.project_id}/"))
+  cmek_bq_projects            = local.manage_ds_kms_iam ? toset(distinct(concat(local.dataset_projects, [var.project_id]))) : toset([])
+  run_url                     = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
+  invoker_iam_enforced        = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check
+  cloud_run_invoker_iam_trust = local.invoker_iam_enforced
+  public_base_urls            = compact([for u in split(",", var.public_base_url) : trimsuffix(trimspace(u), "/")])
+  public_base_url             = length(local.public_base_urls) > 0 ? join(",", local.invoker_iam_enforced ? distinct(concat(local.public_base_urls, [local.run_url])) : local.public_base_urls) : local.run_url
+  primary_base_url            = local.invoker_iam_enforced ? local.run_url : (length(local.public_base_urls) > 0 ? local.public_base_urls[0] : local.run_url)
+  enforcer_job_name           = "${var.service_name}-enforcer"
+  enforcer_job_ref            = "projects/${var.project_id}/locations/${var.region}/jobs/${local.enforcer_job_name}"
+  usage_topic_name            = "${var.service_name}-usage-events"
+  usage_sub_id                = "${var.service_name}-usage-events-push"
+  usage_sub_ref               = "projects/${var.project_id}/subscriptions/${local.usage_sub_id}"
 
   # Hub-and-spoke topology ---------------------------------------------------------------------------------------
   use_bigquery     = var.usage_source != "logging"
@@ -119,6 +120,8 @@ locals {
     "monitoring.googleapis.com",
   ], var.enable_vertex_inference_logging ? ["aiplatform.googleapis.com"] : [], local.use_bigquery && !local.central ? ["bigquery.googleapis.com"] : [])
 
+  api_quota_role = var.enable_quota_writes ? "roles/cloudquotas.admin" : "roles/cloudquotas.viewer"
+
   api_roles = concat([
     "roles/browser",
     "roles/logging.viewer",
@@ -126,8 +129,7 @@ locals {
     "roles/logging.logWriter",
     "roles/serviceusage.serviceUsageConsumer",
     "roles/monitoring.viewer",
-    "roles/cloudquotas.admin",
-    "roles/discoveryengine.editor",
+    local.api_quota_role,
     # readiness checks of the subnet/router, Pub/Sub, Scheduler and Cloud Run
     "roles/compute.networkViewer",
     "roles/pubsub.viewer",
@@ -151,8 +153,7 @@ locals {
     "roles/logging.viewer",
     "roles/logging.privateLogViewer",
     "roles/monitoring.viewer",
-    "roles/cloudquotas.admin",
-    "roles/discoveryengine.editor",
+    local.api_quota_role,
     "roles/serviceusage.serviceUsageConsumer",
   ], local.use_bigquery && !local.central ? ["roles/bigquery.dataViewer"] : [])
 
@@ -164,13 +165,17 @@ locals {
     "roles/monitoring.viewer",
   ], local.use_bigquery && !local.central ? ["roles/bigquery.dataViewer"] : [])
 
-  # Organization-only roles: Deny Admin (enforcer), Deny Reviewer + Organization Policy Administrator (API, model
-  # governance writes of constraints/vertexai.allowedModels).
-  org_role_grants = {
-    "enforcer|roles/iam.denyAdmin"    = local.enforcer_sa_member
-    "api|roles/iam.denyReviewer"      = local.api_sa_member
-    "api|roles/orgpolicy.policyAdmin" = local.api_sa_member
-  }
+  # Organization-only roles: Deny Admin (enforcer), Deny Reviewer (API). Organization Policy Administrator
+  # (constraints/vertexai.allowedModels writes) is opt-in via var.grant_org_policy_admin (default false).
+  org_role_grants = merge(
+    {
+      "enforcer|roles/iam.denyAdmin" = local.enforcer_sa_member
+      "api|roles/iam.denyReviewer"   = local.api_sa_member
+    },
+    var.grant_org_policy_admin ? {
+      "api|roles/orgpolicy.policyAdmin" = local.api_sa_member
+    } : {},
+  )
 
   managed_api_pairs = var.enable_managed_apis ? {
     for pair in setproduct(local.managed_projects, local.managed_apis) : "${pair[0]}|${pair[1]}" => { project = pair[0], service = pair[1] }
@@ -200,9 +205,12 @@ locals {
     "log_id(\"aiplatform.googleapis.com/inference_request\")",
   ])
 
-  vertex_logging_reader_role_id = "gcpAiCapsVertexLoggingReader"
-  vertex_reader_org_active      = var.create_vertex_logging_reader_role && local.scope_grants && var.organization_id != ""
-  vertex_reader_projects        = var.create_vertex_logging_reader_role ? toset(concat([var.project_id], var.grant_managed_roles && !local.vertex_reader_org_active ? local.managed_projects : [])) : toset([])
+  vertex_logging_reader_role_id   = "gcpAiCapsVertexLoggingReader"
+  vertex_reader_org_active        = var.create_vertex_logging_reader_role && local.scope_grants && var.organization_id != ""
+  vertex_reader_projects          = var.create_vertex_logging_reader_role ? toset(concat([var.project_id], var.grant_managed_roles && !local.vertex_reader_org_active ? local.managed_projects : [])) : toset([])
+  discovery_engine_role_id        = "gcpAiCapsDiscoveryEngineConfig"
+  discovery_engine_org_active     = var.create_discovery_engine_config_role && local.scope_grants && var.organization_id != ""
+  discovery_engine_config_project = var.create_discovery_engine_config_role ? toset(concat([var.project_id], var.grant_managed_roles && !local.discovery_engine_org_active ? local.managed_projects : [])) : toset([])
 
   deny_overflow_active       = var.grant_org_roles && var.organization_id != "" && var.enforcement_backend == "iam_deny" && var.deny_overflow
   deny_overflow_tag_parts    = var.deny_overflow_tag_key != "" ? split("/", var.deny_overflow_tag_key) : []
@@ -221,7 +229,7 @@ locals {
     AUDIT_PROJECT_ID               = local.audit_project
     DATASET_MODE                   = local.central ? "central" : "per_project"
     USAGE_SOURCE                   = var.usage_source
-    CLOUD_RUN_INVOKER_IAM          = local.invoker_iam_enforced ? "true" : "false"
+    CLOUD_RUN_INVOKER_IAM          = local.cloud_run_invoker_iam_trust ? "true" : "false"
     SCOPE_TYPE                     = var.scope_type
     SCOPE_IDS                      = join(",", var.scope_ids)
     BILLING_ACCOUNT_ID             = var.billing_account_id
@@ -768,6 +776,62 @@ resource "google_organization_iam_member" "scope_vertex_logging_reader" {
   for_each   = local.vertex_reader_org_active && var.scope_type == "organization" ? toset(var.scope_ids) : toset([])
   org_id     = each.value
   role       = google_organization_iam_custom_role.vertex_logging_reader[0].id
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
+}
+
+# Minimal custom role for Gemini Enterprise engine modelConfigs reads/patches and devToolsConfig reads (least privilege instead of broad predefined editor).
+resource "google_project_iam_custom_role" "discovery_engine_config" {
+  for_each    = local.discovery_engine_config_project
+  project     = each.value
+  role_id     = local.discovery_engine_role_id
+  title       = "GCP AI Caps Discovery Engine model config updater"
+  description = "Read and update Discovery Engine modelConfigs and devToolsConfigs without datastore create/delete permissions (GCP AI Usage Caps API)"
+  permissions = [
+    "discoveryengine.engines.get",
+    "discoveryengine.engines.list",
+    "discoveryengine.engines.update",
+    "discoveryengine.devToolsConfigs.get",
+  ]
+  stage      = "GA"
+  depends_on = [google_project_service.apis, google_project_service.managed_apis]
+}
+
+resource "google_project_iam_member" "api_discovery_engine_config" {
+  for_each = google_project_iam_custom_role.discovery_engine_config
+  project  = each.value.project
+  role     = each.value.id
+  member   = local.api_sa_member
+}
+
+resource "google_organization_iam_custom_role" "discovery_engine_config" {
+  count       = local.discovery_engine_org_active ? 1 : 0
+  org_id      = var.organization_id
+  role_id     = local.discovery_engine_role_id
+  title       = "GCP AI Caps Discovery Engine model config updater"
+  description = "Read and update Discovery Engine modelConfigs and devToolsConfigs without datastore create/delete permissions (GCP AI Usage Caps API)"
+  permissions = [
+    "discoveryengine.engines.get",
+    "discoveryengine.engines.list",
+    "discoveryengine.engines.update",
+    "discoveryengine.devToolsConfigs.get",
+  ]
+  stage      = "GA"
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_folder_iam_member" "scope_discovery_engine_config" {
+  for_each   = local.discovery_engine_org_active && var.scope_type == "folder" ? toset(var.scope_ids) : toset([])
+  folder     = "folders/${each.value}"
+  role       = google_organization_iam_custom_role.discovery_engine_config[0].id
+  member     = local.api_sa_member
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_organization_iam_member" "scope_discovery_engine_config" {
+  for_each   = local.discovery_engine_org_active && var.scope_type == "organization" ? toset(var.scope_ids) : toset([])
+  org_id     = each.value
+  role       = google_organization_iam_custom_role.discovery_engine_config[0].id
   member     = local.api_sa_member
   depends_on = [google_project_service.apis]
 }

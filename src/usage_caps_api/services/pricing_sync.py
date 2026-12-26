@@ -18,6 +18,7 @@ import urllib.parse
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
+from ..store import dict_field
 from .. import timeutil
 from . import audit
 from . import models_catalog as mc
@@ -37,7 +38,9 @@ def learn_families(ctx) -> int:
         doc, _ = ctx.store.load("model_catalog")
     except Exception:  # pylint: disable=broad-except
         return 0
-    ids = list((doc.get("models") or {}).keys()) + list((doc.get("observed") or {}).keys())
+    ids = list(dict_field(doc, "models", doc_name="model_catalog").keys()) + list(
+        dict_field(doc, "observed", doc_name="model_catalog").keys()
+    )
     return mc.learn_models(ids)
 
 
@@ -229,13 +232,14 @@ def sync_pricing(ctx) -> dict:
     prev_doc, _ = ctx.store.load("pricing", fresh=True)
     if failures or not models_out:
         # Never let a partial / failed scan wipe good prices: keep previously synced entries that were not refreshed.
-        for key, entry in (prev_doc.get("models") or {}).items():
+        for key, entry in dict_field(prev_doc, "models", doc_name="pricing").items():
             models_out.setdefault(key, entry)
 
     # Fetch FX for configured, active-policy, and project-cap non-USD currencies
     currencies: list[str] = []
     pdoc, _ = ctx.store.load("project_caps")
-    proj_curs = [(v or {}).get("currency") for v in (pdoc.get("projects") or {}).values() if isinstance(v, dict)]
+    proj_curs = [(v or {}).get("currency") for v in dict_field(pdoc, "projects", doc_name="project_caps").values()
+                 if isinstance(v, dict)]
     for raw_cur in ((ctx.config.get("pricing") or {}).get("currency"),
                     caps_svc.effective_policy(ctx).get("currency"), *proj_curs):
         c = str(raw_cur or "USD").strip().upper()
@@ -329,7 +333,7 @@ def _catalog_model_ids_by_key(ctx) -> dict[str, list[str]]:
     except Exception:  # pylint: disable=broad-except
         return {}
     buckets: dict[str, list[tuple[int, str]]] = {}
-    for mid, entry in (doc.get("models") or {}).items():
+    for mid, entry in dict_field(doc, "models", doc_name="model_catalog").items():
         if not isinstance(mid, str) or not mid:
             continue
         k = mc.normalize_model_id(mid)
@@ -337,7 +341,7 @@ def _catalog_model_ids_by_key(ctx) -> dict[str, list[str]]:
             continue
         rank = 2 if (isinstance(entry, dict) and entry.get("delisted_at")) else 0
         buckets.setdefault(k, []).append((rank, mid))
-    for mid in (doc.get("observed") or {}):
+    for mid in dict_field(doc, "observed", doc_name="model_catalog"):
         if not isinstance(mid, str) or not mid:
             continue
         k = mc.normalize_model_id(mid)

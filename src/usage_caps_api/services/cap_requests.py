@@ -28,6 +28,7 @@ import secrets
 
 from .. import config, identity, timeutil
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
+from ..store import dict_field, list_field
 from . import audit, caps as caps_svc, limits, protection, webhooks
 
 LOG = logging.getLogger("usage_caps_api.cap_requests")
@@ -238,7 +239,7 @@ def _approve_replay_response(ctx, rec: dict) -> dict:
     if email:
         try:
             caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-            raw = (caps_doc.get("rules") or {}).get(email)
+            raw = dict_field(caps_doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(email)
             if isinstance(raw, dict):
                 policy = caps_svc.effective_policy(ctx)
                 rule_out = caps_svc.rule_view(limits.decode_rule(raw), policy.get("enforcement_mode"))
@@ -256,7 +257,7 @@ def overlay_expired_restores(ctx, raw_rules: dict, now: dt.datetime) -> dict:
         return raw_rules
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     out = None
-    for rec in doc.get("requests") or []:
+    for rec in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC):
         if not isinstance(rec, dict):
             continue
         if (rec.get("status") != "approved" or rec.get("duration") != "period_end"
@@ -309,7 +310,7 @@ def create_request(ctx) -> dict:
     # Check idempotency BEFORE running journal recovery, restores, or snapshot reads.
     if idem is not None:
         snap, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
-        for existing in snap.get("requests") or []:
+        for existing in list_field(snap, "requests", doc_name=CAP_REQUESTS_DOC):
             if isinstance(existing, dict) and _same_create_idem(existing, caller_id, idem, now):
                 if existing.get("create_fingerprint") != fp:
                     raise ApiError("conflict",
@@ -325,7 +326,7 @@ def create_request(ctx) -> dict:
 
     def save(doc):
         outcome.clear()
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
         if idem is not None:
             for existing in items:
                 if _same_create_idem(existing, caller_id, idem, now):
@@ -399,7 +400,7 @@ def list_requests(ctx) -> dict:
         raise ApiError("bad_request", "Parameter 'email' must be a valid email or workforce principal.")
 
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC)
-    all_items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+    all_items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
     summary = {s: sum(1 for r in all_items if r.get("status") == s) for s in STATUSES}
     summary["total"] = len(all_items)
 
@@ -419,7 +420,7 @@ def get_request(ctx) -> dict:
     """GET /v1/cap-requests/{request_id}"""
     rid = _validate_request_id(ctx.path_params.get("request_id"))
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC)
-    for r in doc.get("requests") or []:
+    for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC):
         if isinstance(r, dict) and r.get("id") == rid:
             return _public(r)
     raise ApiError("not_found", "Cap request '%s' not found." % rid)
@@ -454,23 +455,69 @@ def _inherited_on_limit(eff: dict, approved: dict, mode: str) -> str | None:
     return limits.strongest(explicit_actions)
 
 
+def _clean_service_caps_for_put(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for svc, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        clean = {k: copy.deepcopy(entry[k]) for k in ("cost_cap", "token_cap", "request_cap", "on_limit")
+                 if entry.get(k) is not None}
+        if any(clean.get(k) is not None for k in ("cost_cap", "token_cap", "request_cap")):
+            out[svc] = clean
+    return out
+
+
+def _clean_project_caps_for_put(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for pid, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        clean = {k: copy.deepcopy(entry[k]) for k in ("cost_cap", "token_cap", "request_cap", "on_limit")
+                 if entry.get(k) is not None}
+        scaps = _clean_service_caps_for_put(entry.get("service_caps"))
+        if scaps:
+            clean["service_caps"] = scaps
+        if any(clean.get(k) is not None for k in ("cost_cap", "token_cap", "request_cap")) or scaps:
+            out[pid] = clean
+    return out
+
+
 def _build_put_body(existing_own: dict | None, approved: dict, *,
                     duration: str, restore_at: str | None, note: str | None,
-                    request_id: str, confirm_sa, inherited_on_limit: str | None = None) -> dict:
-    """Builds PUT /v1/caps/users/{email} body preserving every other field of an existing user limit rule."""
+                    request_id: str, confirm_sa, inherited_on_limit: str | None = None,
+                    inherited_group_rule: dict | None = None) -> dict:
+    """Builds PUT /v1/caps/users/{email} body preserving every other field of an existing user limit rule
+    (or, when promoting a group member with no own rule, preserving the group's scope/metering/sub-caps)."""
     body: dict = {"type": "limit"}
     if isinstance(existing_own, dict) and existing_own.get("type") == "limit":
         for key in ("cost_cap", "token_cap", "request_cap", "scope", "on_limit", "metered_services", "services"):
             if existing_own.get(key) is not None:
                 body[key] = copy.deepcopy(existing_own[key])
-        if existing_own.get("project_caps"):
-            body["project_caps"] = copy.deepcopy(existing_own["project_caps"])
-        if existing_own.get("service_caps"):
-            body["service_caps"] = copy.deepcopy(existing_own["service_caps"])
+        pcaps = _clean_project_caps_for_put(existing_own.get("project_caps"))
+        if pcaps:
+            body["project_caps"] = pcaps
+        scaps = _clean_service_caps_for_put(existing_own.get("service_caps"))
+        if scaps:
+            body["service_caps"] = scaps
         if existing_own.get("note"):
             body["note"] = existing_own["note"]
-    elif inherited_on_limit in limits.ACTIONS:
-        body["on_limit"] = inherited_on_limit
+    else:
+        if isinstance(inherited_group_rule, dict) and inherited_group_rule.get("type") == "limit":
+            for key in ("cost_cap", "token_cap", "request_cap", "scope", "metered_services", "services"):
+                if inherited_group_rule.get(key) is not None:
+                    body[key] = copy.deepcopy(inherited_group_rule[key])
+            pcaps = _clean_project_caps_for_put(inherited_group_rule.get("project_caps"))
+            if pcaps:
+                body["project_caps"] = pcaps
+            scaps = _clean_service_caps_for_put(inherited_group_rule.get("service_caps"))
+            if scaps:
+                body["service_caps"] = scaps
+        if inherited_on_limit in limits.ACTIONS:
+            body["on_limit"] = inherited_on_limit
     for dim, val in approved.items():
         body[dim] = val
     if duration == "period_end":
@@ -603,7 +650,7 @@ def recover_stale_journals(ctx, *, request_id: str | None = None, email: str | N
     now = now or utcnow()
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     candidates: list[tuple[str, str, str, dict | None]] = []
-    for r in doc.get("requests") or []:
+    for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC):
         if not isinstance(r, dict) or r.get("status") != "open":
             continue
         if request_id is not None and r.get("id") != request_id:
@@ -629,7 +676,7 @@ def recover_stale_journals(ctx, *, request_id: str | None = None, email: str | N
         should_forward = False
         if journal is not None:
             caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-            raw = (caps_doc.get("rules") or {}).get(em)
+            raw = dict_field(caps_doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(em)
             cur_raw = copy.deepcopy(raw) if isinstance(raw, dict) else None
             should_forward = _rule_matches_journal(cur_raw, journal)
 
@@ -637,7 +684,7 @@ def recover_stale_journals(ctx, *, request_id: str | None = None, email: str | N
 
         def recover_one(cdoc):
             outcome.clear()
-            items = [r for r in cdoc.get("requests") or [] if isinstance(r, dict)]
+            items = [r for r in list_field(cdoc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
             target = next((r for r in items if r.get("id") == rid), None)
             if target is None or target.get("status") != "open":
                 return cdoc
@@ -682,7 +729,7 @@ def recover_stale_journals(ctx, *, request_id: str | None = None, email: str | N
 
 def _release_claim(ctx, rid: str, token: str) -> None:
     def release(doc):
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
         for rec in items:
             if rec.get("id") == rid and isinstance(rec.get("_claim"), dict) and rec["_claim"].get("token") == token:
                 rec.pop("_claim", None)
@@ -698,7 +745,7 @@ def _release_claim(ctx, rid: str, token: str) -> None:
 
 def _revert_user_rule(ctx, email: str, expected_fp: str, previous_raw: dict | None) -> bool:
     def revert(doc):
-        rules = dict(doc.get("rules") or {})
+        rules = dict(dict_field(doc, "rules", doc_name=caps_svc.USER_CAPS_DOC))
         cur = rules.get(email)
         if _rule_fingerprint(cur) == expected_fp:
             if previous_raw is None:
@@ -735,7 +782,10 @@ def approve_request(ctx) -> dict:
     # to this request's email only.
     caller_id = ctx.caller.id
     snap0, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
-    snap_target = next((r for r in (snap0.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid), None)
+    snap_target = next(
+        (r for r in list_field(snap0, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict) and r.get("id") == rid),
+        None,
+    )
     if snap_target is not None and idem is not None and _same_decision_idem(snap_target, caller_id, idem):
         eff_app0 = approved_override or copy.deepcopy(snap_target.get("requested") or {})
         eff_dur0 = duration_override or snap_target.get("duration") or "period_end"
@@ -756,7 +806,7 @@ def approve_request(ctx) -> dict:
 
     def claim(doc):
         claimed.clear()
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
         target = next((r for r in items if r.get("id") == rid), None)
         if target is None:
             raise ApiError("not_found", "Cap request '%s' not found." % rid)
@@ -811,13 +861,19 @@ def approve_request(ctx) -> dict:
         state = caps_svc._load_user_caps_state(ctx, policy=policy, now=now)  # pylint: disable=protected-access
         eff = caps_svc.resolve_effective_limits(email, state, policy, now=now)
         caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-        raw_existing = (caps_doc.get("rules") or {}).get(email)
+        raw_existing = dict_field(caps_doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(email)
         orig_raw_for_cas = copy.deepcopy(raw_existing) if isinstance(raw_existing, dict) else None
         previous_raw = copy.deepcopy(orig_raw_for_cas)
         decoded_existing = limits.decode_rule(previous_raw) if isinstance(previous_raw, dict) else None
         if isinstance(decoded_existing, dict) and caps_svc._rule_expired(decoded_existing, now):  # pylint: disable=protected-access
             decoded_existing = None
             previous_raw = None
+        # Also inspect group-expanded rule and active manual/group/model blocks so cap requests never silently
+        # bypass an active block (user or group) or downgrade a group 'allow' rule to a finite limit.
+        eff_rule = (state.get("rules") or {}).get(email)
+        if isinstance(eff_rule, dict) and caps_svc._rule_expired(eff_rule, now):  # pylint: disable=protected-access
+            eff_rule = None
+        eff_block = caps_svc.effective_block_record((state.get("blocks") or {}).get(email), now)
         # If the current rule is itself an active temporary cap-request rule, preserve the original pre-request rule
         # so chaining two `period_end` requests in the same window still restores the user's true original rule.
         restore_target_raw = copy.deepcopy(previous_raw)
@@ -825,7 +881,7 @@ def approve_request(ctx) -> dict:
             cur_fp = _rule_fingerprint(previous_raw)
             cur_ts = previous_raw.get("updated_at")
             cdoc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
-            for earlier in reversed(cdoc.get("requests") or []):
+            for earlier in reversed(list_field(cdoc, "requests", doc_name=CAP_REQUESTS_DOC)):
                 if (isinstance(earlier, dict) and earlier.get("email") == email
                         and earlier.get("status") == "approved" and earlier.get("duration") == "period_end"
                         and earlier.get("restore_status") == "pending"
@@ -835,17 +891,24 @@ def approve_request(ctx) -> dict:
                     superseded_id = earlier.get("id")
                     break
 
-        if isinstance(decoded_existing, dict) and decoded_existing.get("type") == "allow":
+        if ((isinstance(decoded_existing, dict) and decoded_existing.get("type") == "allow")
+                or (isinstance(eff_rule, dict) and eff_rule.get("type") == "allow")):
             raise ApiError("bad_request",
                            "User '%s' currently has an unlimited 'allow' rule; approving a finite cap would lower it."
                            % email)
-        if isinstance(decoded_existing, dict) and decoded_existing.get("type") == "block":
+        if ((isinstance(decoded_existing, dict) and decoded_existing.get("type") == "block")
+                or (isinstance(eff_rule, dict) and eff_rule.get("type") == "block")
+                or isinstance(eff_block, dict)):
             raise ApiError("user_block_rule_active",
-                           "User '%s' currently has an active 'block' rule; remove or unblock it before approving a "
+                           "User '%s' currently has an active block; remove or unblock it before approving a "
                            "cap increase." % email,
                            status=409)
         for dim, val in eff_approved.items():
-            cur_eff = float(eff.get(dim) or 0)
+            strata_vals = [float(eff.get(dim) or 0)]
+            for ex in (eff.get("extra_checks") or {}).get(dim) or ():
+                if isinstance(ex, dict) and float(ex.get("limit") or 0) > 0:
+                    strata_vals.append(float(ex["limit"]))
+            cur_eff = max(strata_vals) if strata_vals else 0.0
             if cur_eff > 0 and float(val) < cur_eff - 1e-9:
                 raise ApiError("bad_request",
                                "Approved %s (%s) cannot be lower than current effective %s (%s)."
@@ -854,6 +917,10 @@ def approve_request(ctx) -> dict:
                     and decoded_existing.get(dim) is not None and float(decoded_existing[dim]) == 0):
                 raise ApiError("bad_request",
                                "Approved %s (%s) cannot lower an explicit unlimited (0) user override." % (dim, val))
+            if (decoded_existing is None and isinstance(eff_rule, dict) and eff_rule.get("type") == "limit"
+                    and eff_rule.get(dim) is not None and float(eff_rule[dim]) == 0):
+                raise ApiError("bad_request",
+                               "Approved %s (%s) cannot lower an explicit unlimited (0) group override." % (dim, val))
 
         if eff_duration == "period_end":
             win = caps_svc._period_info(ctx, policy, now)  # pylint: disable=protected-access
@@ -868,9 +935,16 @@ def approve_request(ctx) -> dict:
             if decoded_existing is None and not identity.is_service_account(email)
             else None
         )
+        inherited_group = (
+            eff_rule
+            if (decoded_existing is None and isinstance(eff_rule, dict) and eff_rule.get("type") == "limit"
+                and str(eff_rule.get("source") or "").startswith("group:"))
+            else None
+        )
         put_body = _build_put_body(decoded_existing, eff_approved, duration=eff_duration,
                                    restore_at=restore_at, note=note, request_id=rid, confirm_sa=confirm_sa,
-                                   inherited_on_limit=inherited_action)
+                                   inherited_on_limit=inherited_action,
+                                   inherited_group_rule=inherited_group)
         expected_rule = _expected_encoded_rule(ctx, email, put_body, policy)
 
         # Phase 2b: persist write-ahead journal BEFORE touching `user_caps`, so a hard kill between `put_user_cap`
@@ -893,7 +967,7 @@ def approve_request(ctx) -> dict:
         }
 
         def save_journal(doc):
-            items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+            items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
             target = next((r for r in items if r.get("id") == rid), None)
             if target is None or not isinstance(target.get("_claim"), dict) or target["_claim"].get("token") != claim_token:
                 raise ApiError("conflict", "Approval claim for '%s' was lost; retry." % rid, status=409)
@@ -914,7 +988,7 @@ def approve_request(ctx) -> dict:
         cap_written = True
 
         after_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-        written_raw = copy.deepcopy((after_doc.get("rules") or {}).get(email))
+        written_raw = copy.deepcopy(dict_field(after_doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(email))
         written_fp = _rule_fingerprint(written_raw)
 
         # Phase 3: finalize request status to "approved" and store restore metadata.
@@ -922,7 +996,7 @@ def approve_request(ctx) -> dict:
 
         def finalize(doc):
             final_holder.clear()
-            items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+            items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
             target = next((r for r in items if r.get("id") == rid), None)
             if target is None:
                 raise ApiError("conflict", "Approval claim for '%s' was lost; retry." % rid, status=409)
@@ -966,7 +1040,8 @@ def approve_request(ctx) -> dict:
         try:
             fresh_cdoc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
             fresh_target = next(
-                (r for r in (fresh_cdoc.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid),
+                (r for r in list_field(fresh_cdoc, "requests", doc_name=CAP_REQUESTS_DOC)
+                 if isinstance(r, dict) and r.get("id") == rid),
                 None,
             )
             if fresh_target is not None and fresh_target.get("status") == "approved":
@@ -983,7 +1058,7 @@ def approve_request(ctx) -> dict:
                 # when either the write did not land or the revert succeeded (otherwise keep journal for recovery).
                 try:
                     cur_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-                    cur_raw = (cur_doc.get("rules") or {}).get(email)
+                    cur_raw = dict_field(cur_doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(email)
                     if _rule_matches_journal(cur_raw, journal):
                         reverted = _revert_user_rule(ctx, email, _rule_fingerprint(cur_raw), previous_raw)
                 except Exception:  # pylint: disable=broad-except
@@ -1011,7 +1086,10 @@ def _decide_terminal(ctx, target_status: str) -> dict:
     # Phase 0: check idempotency FIRST (0 writes on replay).
     if idem is not None:
         snap0, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
-        snap_target = next((r for r in (snap0.get("requests") or []) if isinstance(r, dict) and r.get("id") == rid), None)
+        snap_target = next(
+            (r for r in list_field(snap0, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict) and r.get("id") == rid),
+            None,
+        )
         if snap_target is not None and _same_decision_idem(snap_target, caller_id, idem):
             if snap_target.get("status") == target_status and snap_target.get("decision_fingerprint") == dfp:
                 return dict(_public(snap_target), idempotent_replay=True)
@@ -1026,7 +1104,7 @@ def _decide_terminal(ctx, target_status: str) -> dict:
 
     def decide(doc):
         outcome.clear()
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
         target = next((r for r in items if r.get("id") == rid), None)
         if target is None:
             raise ApiError("not_found", "Cap request '%s' not found." % rid)
@@ -1100,7 +1178,7 @@ def pending_previous_rule_restores(ctx) -> list[str]:
     previous user rule (rollback check)."""
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     out = set()
-    for rec in doc.get("requests") or []:
+    for rec in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC):
         if not isinstance(rec, dict) or not rec.get("email"):
             continue
         if (rec.get("status") == "approved" and rec.get("duration") == "period_end"
@@ -1141,7 +1219,7 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
     now = now or utcnow()
     doc, _ = ctx.store.load(CAP_REQUESTS_DOC, fresh=True)
     due: list[dict] = []
-    for rec in doc.get("requests") or []:
+    for rec in list_field(doc, "requests", doc_name=CAP_REQUESTS_DOC):
         if not isinstance(rec, dict):
             continue
         if email is not None and rec.get("email") != email:
@@ -1157,7 +1235,7 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
     # Pre-check which due records still match the temporary rule so we only journal `_restore_in_progress` for
     # records we are actually about to restore (leaving prior admin deletions distinguishable as skipped_admin_modified).
     pre_caps, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-    pre_rules = pre_caps.get("rules") or {}
+    pre_rules = dict_field(pre_caps, "rules", doc_name=caps_svc.USER_CAPS_DOC)
     starting_ids: set[str] = set()
     for rec in due:
         if rec.get("_restore_in_progress"):
@@ -1168,7 +1246,7 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
             starting_ids.add(rec["id"])
     if starting_ids:
         def mark_started(cdoc):
-            items = [r for r in cdoc.get("requests") or [] if isinstance(r, dict)]
+            items = [r for r in list_field(cdoc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
             for r in items:
                 if r.get("id") in starting_ids and r.get("restore_status") == "pending":
                     r["_restore_in_progress"] = True
@@ -1182,14 +1260,14 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
 
     outcomes: dict[str, str] = {}
     batch_state: dict = {"changed": False}
-    due_meta: dict[str, tuple[str, bool]] = {
-        rec["id"]: (rec["email"], rec.get("_previous_rule") is not None) for rec in due
+    due_meta: dict[str, tuple[str, bool, str | None]] = {
+        rec["id"]: (rec["email"], rec.get("_previous_rule") is not None, rec.get("restore_at")) for rec in due
     }
 
     def apply_all_restores(udoc):
         outcomes.clear()
         batch_state["changed"] = False
-        rules = dict(udoc.get("rules") or {})
+        rules = dict(dict_field(udoc, "rules", doc_name=caps_svc.USER_CAPS_DOC))
         any_wrote = False
         for rec in due:
             rid = rec["id"]
@@ -1231,7 +1309,7 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
 
     def mark_done(cdoc):
         transitioned.clear()
-        items = [r for r in cdoc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(cdoc, "requests", doc_name=CAP_REQUESTS_DOC) if isinstance(r, dict)]
         for r in items:
             rid = r.get("id")
             if rid in outcomes and r.get("restore_status") == "pending":
@@ -1252,14 +1330,26 @@ def restore_expired(ctx, now: dt.datetime | None = None, *, email: str | None = 
     except _SkipCapReqWrite:
         pass
 
+    restore_events: list[tuple[str, dict]] = []
     for rid, out in transitioned:
-        em, had_prev = due_meta[rid]
+        em, had_prev, orig_restore_at = due_meta[rid]
         if out == "restored":
             audit.write_audit(ctx, "cap_request.restored", target=em,
                               details={"id": rid, "had_previous_rule": had_prev})
         else:
             audit.write_audit(ctx, "cap_request.restore_skipped", target=em,
                               details={"id": rid, "reason": "admin_modified"})
+        restore_events.append(("cap_request.restored", {
+            "id": rid,
+            "email": em,
+            "principal_type": identity.principal_type(em),
+            "restore_status": out,
+            "had_previous_rule": had_prev,
+            "restore_at": orig_restore_at,
+            "restored_at": now_s,
+        }))
+    if restore_events:
+        webhooks.dispatch_events_batch(ctx, restore_events)
     if changed_rules:
         caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     return {"restored": restored_count, "skipped": skipped_count}

@@ -365,7 +365,19 @@ variable "organization_id" {
 variable "grant_org_roles" {
   type        = bool
   default     = false
-  description = "Grant organization-only roles: Deny Admin (enforcer), Deny Reviewer + Organization Policy Administrator (API)."
+  description = "Grant organization-only roles: Deny Admin (enforcer) and Deny Reviewer (API). Organization Policy Administrator is separately opt-in via grant_org_policy_admin."
+}
+
+variable "grant_org_policy_admin" {
+  type        = bool
+  default     = false
+  description = "Opt-in (default false): when grant_org_roles = true, also grant organization-wide roles/orgpolicy.policyAdmin to the API runtime SA (required only for managing constraints/vertexai.allowedModels via the API)."
+}
+
+variable "enable_quota_writes" {
+  type        = bool
+  default     = false
+  description = "Opt-in (default false): grant roles/cloudquotas.admin instead of roles/cloudquotas.viewer on the hub and managed projects (required only for quota adjustment writes via /v1/quotas)."
 }
 
 variable "vpc_network" {
@@ -542,6 +554,12 @@ variable "create_vertex_logging_reader_role" {
   type        = bool
   default     = true
   description = "Create the one-permission custom role gcpAiCapsVertexLoggingReader (aiplatform.endpoints.fetchPublisherModelConfig) in the hub and every managed project and grant it to the runtime service account (readiness + GET /v1/projects/{p}/vertex-logging). Import existing roles created by scripts/deploy.sh instead of recreating them."
+}
+
+variable "create_discovery_engine_config_role" {
+  type        = bool
+  default     = true
+  description = "Create the minimal custom role gcpAiCapsDiscoveryEngineConfig (discoveryengine.engines.get, discoveryengine.engines.list, discoveryengine.engines.update, discoveryengine.devToolsConfigs.get) in the hub and every managed project instead of granting broad roles/discoveryengine.editor."
 }
 
 variable "cap_scope" {

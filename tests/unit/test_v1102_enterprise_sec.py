@@ -505,16 +505,24 @@ class AlbRateLimitHstsOidcLockoutCertTests(unittest.TestCase):
             self.assertEqual(st_b, 401)
 
     def test_request_is_https_rightmost_proto_coalescing_and_cloud_run_hsts(self):
-        # Spoofed leftmost "http", proxy appended "https" -> HTTPS (True)
-        self.assertTrue(httpkit.request_is_https(_MultiHeaders([("X-Forwarded-Proto", "http, https")]), environ={}))
-        self.assertTrue(httpkit.request_is_https(
-            _MultiHeaders([("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")]), environ={},
-        ))
-        # Rightmost explicitly "http" -> False (even on Cloud Run)
-        self.assertFalse(httpkit.request_is_https(_MultiHeaders([("X-Forwarded-Proto", "https, http")]), environ={}))
-        self.assertFalse(httpkit.request_is_https(
-            _MultiHeaders([("X-Forwarded-Proto", "http")]), environ={"K_SERVICE": "caps"},
-        ))
+        # Off Cloud Run without TRUST_PROXY_HTTPS, X-Forwarded-Proto MUST NOT be trusted (SEC-P3-03).
+        self.assertFalse(httpkit.request_is_https(_MultiHeaders([("X-Forwarded-Proto", "https")]), environ={}))
+        self.assertFalse(httpkit.request_is_https(_MultiHeaders([("X-Forwarded-Proto", "http, https")]), environ={}))
+        # With TRUST_PROXY_HTTPS or K_SERVICE, spoofed leftmost "http" + proxy rightmost "https" -> True.
+        for env_trust in ({"TRUST_PROXY_HTTPS": "true"}, {"K_SERVICE": "caps"}):
+            self.assertTrue(httpkit.request_is_https(
+                _MultiHeaders([("X-Forwarded-Proto", "http, https")]), environ=env_trust,
+            ))
+            self.assertTrue(httpkit.request_is_https(
+                _MultiHeaders([("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "https")]), environ=env_trust,
+            ))
+            # Rightmost explicitly "http" -> False (even on Cloud Run or with TRUST_PROXY_HTTPS)
+            self.assertFalse(httpkit.request_is_https(
+                _MultiHeaders([("X-Forwarded-Proto", "https, http")]), environ=env_trust,
+            ))
+            self.assertFalse(httpkit.request_is_https(
+                _MultiHeaders([("X-Forwarded-Proto", "http")]), environ=env_trust,
+            ))
         # On Cloud Run with missing or non-http proto -> True (HSTS emitted)
         self.assertTrue(httpkit.request_is_https(_MultiHeaders([]), environ={"K_SERVICE": "caps"}))
         self.assertTrue(httpkit.request_is_https(

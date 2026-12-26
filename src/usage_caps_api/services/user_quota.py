@@ -18,7 +18,7 @@ import datetime as dt
 from .. import identity
 from ..httpkit import ApiError, iso_z
 from ..timeutil import parse_rfc3339
-from . import caps as caps_svc, wtu as wtu_svc
+from . import caps as caps_svc, spend_caps as spend_caps_svc, wtu as wtu_svc
 
 MAX_POOL_PROJECTS = 5
 TIPS = (
@@ -54,13 +54,27 @@ def _personal_forecast(snap: dict, now: dt.datetime) -> dict:
     reset = parse_rfc3339(period.get("next_reset"))
     usage = snap.get("usage") or {}
     limit = snap.get("limit") or {}
+    limit_actions = snap.get("limit_actions") or {}
     currency = limit.get("currency") or "USD"
     dims = [
-        (float(usage.get("estimated_cost") or 0.0), float(limit.get("cost_cap") or 0.0), currency),
-        (float(usage.get("total_tokens") or 0.0), float(limit.get("token_cap") or 0.0), "tokens"),
-        (float(usage.get("requests") or 0.0), float(limit.get("request_cap") or 0.0), "requests"),
+        ("cost_cap", float(usage.get("estimated_cost") or 0.0), float(limit.get("cost_cap") or 0.0), currency),
+        ("token_cap", float(usage.get("total_tokens") or 0.0), float(limit.get("token_cap") or 0.0), "tokens"),
+        ("request_cap", float(usage.get("requests") or 0.0), float(limit.get("request_cap") or 0.0), "requests"),
     ]
-    active_dims = [d for d in dims if d[1] > 0]
+    active_dims = []
+    for dim_key, u_v, c_v, unit in dims:
+        la = limit_actions.get(dim_key) if isinstance(limit_actions, dict) else None
+        strata = la.get("strata") if isinstance(la, dict) else None
+        if isinstance(strata, list) and strata:
+            for st in strata:
+                if not isinstance(st, dict):
+                    continue
+                s_lim = float(st.get("limit") or 0.0)
+                s_use = st.get("usage")
+                if s_lim > 0 and s_use is not None:
+                    active_dims.append((float(s_use), s_lim, unit))
+        elif c_v > 0:
+            active_dims.append((u_v, c_v, unit))
     for prow in snap.get("projects") or []:
         plim = prow.get("limit")
         if not isinstance(plim, dict):
@@ -89,7 +103,7 @@ def _personal_forecast(snap: dict, now: dt.datetime) -> dict:
     if active_dims:
         used, cap, unit = max(active_dims, key=lambda d: (d[0] / d[1], d[2] == currency))
     else:
-        used, cap, unit = dims[0]
+        _, used, cap, unit = dims[0]
     out = {"burn_rate_per_hour": None, "projected_usage_at_reset": None, "projected_pct_at_reset": None,
            "projected_exhaustion_at": None, "at_risk": False, "unit": unit}
     if start is None or now <= start:
@@ -154,6 +168,7 @@ def _scope_snapshot_to_project(snap: dict, policy: dict, project: str) -> dict:
     has_project_cap = (proj_row is not None and isinstance(proj_row.get("limit"), dict)) or pdef is not None
 
     if cap_scope == "per_project" or has_project_cap:
+        out["limit_actions"] = {}
         cur = (snap.get("limit") or {}).get("currency") or policy.get("currency") or "USD"
         if proj_row is not None and isinstance(proj_row.get("limit"), dict):
             out["limit"] = dict(proj_row["limit"])
@@ -213,6 +228,9 @@ def quota_status_handler(ctx) -> dict:
     if sel != "all":
         snap = _scope_snapshot_to_project(snap, policy, sel)
         want = [sel]
+        proj_cap_blocks = spend_caps_svc.active_project_cap_blocks_for_user(
+            ctx, email, [sel], policy=policy, now=now,
+        )
     else:
         # Projects whose pool this person draws from: where they used AI this period, plus the WTU anchor project.
         used = [p["project"] for p in (snap.get("projects") or []) if (p.get("usage") or {}).get("requests")]
@@ -221,6 +239,23 @@ def quota_status_handler(ctx) -> dict:
             if p and p in ctx.all_projects and p not in want:
                 want.append(p)
         want = want[:MAX_POOL_PROJECTS]
+        cand_projs = [p["project"] for p in (snap.get("projects") or []) if p.get("project")]
+        all_enforced = spend_caps_svc.active_enforced_project_ids(ctx, policy=policy, now=now)
+        if ctx.all_projects and set(all_enforced) >= set(ctx.all_projects):
+            cand_projs = list(ctx.all_projects)
+        proj_cap_blocks = spend_caps_svc.active_project_cap_blocks_for_user(
+            ctx, email, cand_projs, policy=policy, now=now,
+        )
+    if proj_cap_blocks:
+        snap = caps_svc._apply_project_cap_overlay(  # pylint: disable=protected-access
+            ctx, snap, policy=policy, now=now, precomputed=proj_cap_blocks,
+        )
+    else:
+        snap = dict(snap, project_cap_enforced=False)
+        if str(snap.get("block_source") or "").startswith("project_cap:"):
+            snap["status"] = "active"
+            snap["block_source"] = None
+            snap["restore_at"] = None
     pools, personal_wtu, unreadable = [], [], []
     if st["enabled"]:
         res = ctx.run({p: (lambda p=p: wtu_svc.project_status(ctx, p, include_users=True, fresh=fresh)) for p in want})
@@ -263,12 +298,15 @@ def quota_status_handler(ctx) -> dict:
         bs = str(snap.get("block_source") or "")
         if bs == "model_policy" or bs.startswith("model_policy:"):
             factor = "model_policy"
+        elif bs.startswith("project_cap:"):
+            factor = "project_cap"
         elif bs in ("manual", "rule") or bs.startswith("group:"):
             factor = "manual_block"
         else:
             factor = "personal_cap"
         limiting = {"factor": factor,
-                    "utilization_pct": personal_pct, "resets_at": snap.get("restore_at"),
+                    "utilization_pct": 100.0 if factor == "project_cap" else personal_pct,
+                    "resets_at": snap.get("restore_at"),
                     "projected_exhaustion_at": None}
     elif candidates:
         f, pct, reset, exhaust = max(candidates, key=lambda c: (c[1], c[0] == "personal_cap"))
@@ -283,14 +321,18 @@ def quota_status_handler(ctx) -> dict:
         block = {
             "blocked": True,
             "status": status,
+            "source": snap.get("block_source"),
             "reason": snap.get("block_source"),
             "limit_hit": (limiting or {}).get("factor"),
             "over_cap_reasons": snap.get("over_cap_reasons") or [],
             "restore_at": snap.get("restore_at"),
             "blocked_services": snap.get("blocked_services") or [],
             "blocked_projects": snap.get("blocked_projects") or {},
+            "project_cap_enforced": bool(proj_cap_blocks),
             "contact": _contact(ctx),
         }
+        if proj_cap_blocks:
+            block["project_cap_projects"] = sorted(proj_cap_blocks)
     messages = []
     if level in ("warning", "critical") and limiting:
         messages.append("%s at %.0f%%; resets at %s." % (
@@ -334,6 +376,7 @@ def quota_status_handler(ctx) -> dict:
             "unreadable_projects": unreadable,
         },
         "block": block,
+        "project_cap_enforced": bool(proj_cap_blocks),
         "warning_thresholds": thresholds,
         "messages": messages,
         "tips": list(TIPS) if level in ("warning", "critical", "exhausted") else [],

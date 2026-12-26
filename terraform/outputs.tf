@@ -33,8 +33,10 @@ output "org_iam_commands" {
     [
       "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/iam.denyAdmin --condition=None",
       "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/iam.denyReviewer --condition=None",
-      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/orgpolicy.policyAdmin --condition=None",
     ],
+    var.grant_org_policy_admin ? [
+      "gcloud organizations add-iam-policy-binding ${var.organization_id != "" ? var.organization_id : "ORGANIZATION_ID"} --member=serviceAccount:${google_service_account.api_sa.email} --role=roles/orgpolicy.policyAdmin --condition=None",
+    ] : [],
     var.enforcement_backend == "iam_deny" && var.deny_overflow ? [
       "gcloud resource-manager tags keys create ${local.deny_overflow_tag_short} --parent=organizations/${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}",
       "gcloud resource-manager tags keys add-iam-policy-binding ${local.deny_overflow_tag_org != "" ? local.deny_overflow_tag_org : "ORGANIZATION_ID"}/${local.deny_overflow_tag_short} --member=serviceAccount:${google_service_account.enforcer_sa.email} --role=roles/resourcemanager.tagAdmin",

@@ -15,9 +15,11 @@ import http.client
 import hmac
 import json
 import logging
+import random
 import re
 import secrets
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +27,7 @@ import urllib.request
 
 from .. import config
 from ..httpkit import ApiError, now_iso
+from ..store import dict_field, list_field
 from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.webhooks")
@@ -38,6 +41,7 @@ SUPPORTED_EVENTS = (
     "user.unblocked",
     "project_cap.enforced",
     "project_cap.lifted",
+    "project_cap.threshold_reached",
     "model.access_changed",
     "model.lifecycle_notice",
     "model.first_seen",
@@ -60,9 +64,14 @@ SUPPORTED_EVENTS = (
     "protected_service_account.removed",
     "cap_request.created",
     "cap_request.decided",
+    "cap_request.restored",
     "enforcement.external_change",
+    "enforcement.gate_triggered",
+    "enforcement.failed",
 )
 SUPPORTED_EVENTS_SET = frozenset(SUPPORTED_EVENTS)
+WEBHOOK_FORMATS = ("generic", "slack", "google_chat", "teams")
+WEBHOOK_FORMATS_SET = frozenset(WEBHOOK_FORMATS)
 MAX_WEBHOOKS = 50
 DELIVERY_TIMEOUT_SECONDS = 5
 MAX_DISPATCH_WORKERS = 10
@@ -72,6 +81,13 @@ MAX_NOTIFIED_ACTIVE = 50000
 NOTIFIED_PRUNE_BATCH = 1000
 CLAIM_TTL_SECONDS = 60.0
 CLAIMS_FIELD = "notified_claims"
+DEFAULT_EVENT_RETRIES = 2
+BATCH_EVENT_RETRIES = 1
+RETRY_BACKOFF_SECONDS = (0.2, 0.5)
+MAX_RETRY_AFTER_SECONDS = 1.0
+CIRCUIT_BREAKER_THRESHOLD = 2
+_RETRYABLE_STATUSES = frozenset((429, 500, 502, 503, 504))
+_CHAT_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 class _SkipWebhookWrite(Exception):
@@ -89,10 +105,16 @@ def public_webhook_view(rec: dict) -> dict:
         "id": rec.get("id"),
         "name": rec.get("name"),
         "url": rec.get("url"),
-        "events": list(rec.get("events") or []),
+        "events": list(list_field(rec, "events", doc_name=WEBHOOKS_DOC)),
         "enabled": rec.get("enabled") is not False,
+        "format": rec.get("format") if rec.get("format") in WEBHOOK_FORMATS_SET else "generic",
+        "last_status": rec.get("last_status"),
+        "last_error": rec.get("last_error"),
+        "last_attempt_at": rec.get("last_attempt_at"),
         "created_at": rec.get("created_at"),
         "created_by": rec.get("created_by"),
+        **({"updated_at": rec.get("updated_at"), "updated_by": rec.get("updated_by")}
+           if rec.get("updated_at") else {}),
     }
 
 
@@ -116,7 +138,8 @@ def audit_url(url: str) -> str:
 
 def list_webhooks(ctx) -> dict:
     doc, _ = ctx.store.load(WEBHOOKS_DOC)
-    items = [public_webhook_view(w) for w in (doc.get("webhooks") or []) if isinstance(w, dict) and w.get("id")]
+    items = [public_webhook_view(w) for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC)
+             if isinstance(w, dict) and w.get("id")]
     return {"object": "list", "data": items, "total": len(items)}
 
 
@@ -159,6 +182,10 @@ def create_webhook(ctx) -> dict:
     enabled = body.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ApiError("bad_request", "Field 'enabled' must be a boolean.")
+    raw_fmt = body.get("format", "generic")
+    if not isinstance(raw_fmt, str) or raw_fmt.strip().lower() not in WEBHOOK_FORMATS_SET:
+        raise ApiError("bad_request", "Field 'format' must be one of: %s." % ", ".join(WEBHOOK_FORMATS))
+    fmt = raw_fmt.strip().lower()
 
     wh_id = "wh_" + secrets.token_hex(6)
     secret = "whsec_" + secrets.token_urlsafe(24)
@@ -168,13 +195,14 @@ def create_webhook(ctx) -> dict:
         "url": url,
         "events": clean_events,
         "enabled": enabled,
+        "format": fmt,
         "secret": secret,
         "created_at": now_iso(),
         "created_by": ctx.caller.id,
     }
 
     def add(doc):
-        items = [w for w in (doc.get("webhooks") or []) if isinstance(w, dict)]
+        items = [w for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC) if isinstance(w, dict)]
         if len(items) >= MAX_WEBHOOKS:
             raise ApiError("bad_request", "Maximum number of webhooks (%d) reached." % MAX_WEBHOOKS)
         items.append(record)
@@ -186,9 +214,131 @@ def create_webhook(ctx) -> dict:
     # The audit log is readable with the caps:read scope, webhooks only with admin: the entry names the receiving
     # host, not the full URL (webhook URLs of chat and automation services carry their credential in the path or query).
     audit.write_audit(ctx, "webhook.created", target=wh_id,
-                      details={"url": audit_url(url), "events": clean_events})
+                      details={"url": audit_url(url), "events": clean_events, "format": fmt})
     # Return secret once on creation (never returned on GET).
     return dict(public_webhook_view(record), secret=secret)
+
+
+def update_webhook(ctx) -> dict:
+    """PATCH /v1/admin/webhooks/{webhook_id}: update enabled, events, format, name, and/or rotate signing secret."""
+    wh_id = str(ctx.path_params.get("webhook_id") or "").strip()
+    if not WEBHOOK_ID_RE.match(wh_id):
+        raise ApiError("bad_request", "Invalid webhook id.")
+    body = ctx.body or {}
+    updates: dict = {}
+    if "name" in body:
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ApiError("bad_request", "Field 'name' must be a non-empty string.")
+        if config.CONTROL_RE.search(raw_name):
+            raise ApiError("bad_request", "Field 'name' must be a printable string.")
+        updates["name"] = raw_name.strip()[:120]
+    if "enabled" in body:
+        if not isinstance(body.get("enabled"), bool):
+            raise ApiError("bad_request", "Field 'enabled' must be a boolean.")
+        updates["enabled"] = body["enabled"]
+    if "events" in body:
+        events = body.get("events")
+        if not isinstance(events, list) or not events:
+            raise ApiError("bad_request", "Field 'events' must be a non-empty list of event names.")
+        clean_events = []
+        for ev in events:
+            s = str(ev or "").strip()
+            if s not in SUPPORTED_EVENTS_SET:
+                raise ApiError("bad_request", "Unsupported webhook event '%s'. Valid events: %s."
+                               % (s, ", ".join(SUPPORTED_EVENTS)))
+            if s not in clean_events:
+                clean_events.append(s)
+        updates["events"] = clean_events
+    if "format" in body:
+        raw_fmt = body.get("format")
+        if not isinstance(raw_fmt, str) or raw_fmt.strip().lower() not in WEBHOOK_FORMATS_SET:
+            raise ApiError("bad_request", "Field 'format' must be one of: %s." % ", ".join(WEBHOOK_FORMATS))
+        updates["format"] = raw_fmt.strip().lower()
+    rotate_secret = False
+    if "rotate_secret" in body:
+        if not isinstance(body.get("rotate_secret"), bool):
+            raise ApiError("bad_request", "Field 'rotate_secret' must be a boolean.")
+        rotate_secret = body["rotate_secret"]
+    if not updates and not rotate_secret:
+        raise ApiError("bad_request", "No updatable fields supplied.")
+
+    new_secret = ("whsec_" + secrets.token_urlsafe(24)) if rotate_secret else None
+    holder: dict = {}
+
+    def apply_patch(doc):
+        items = [dict(w) for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC) if isinstance(w, dict)]
+        target = None
+        for w in items:
+            if w.get("id") == wh_id:
+                target = w
+                break
+        if target is None:
+            raise ApiError("not_found", "Webhook '%s' not found." % wh_id)
+        target.update(updates)
+        if new_secret is not None:
+            target["secret"] = new_secret
+        target["updated_at"] = now_iso()
+        target["updated_by"] = ctx.caller.id
+        doc["webhooks"] = items
+        holder["record"] = dict(target)
+        return target
+
+    ctx.store.mutate(WEBHOOKS_DOC, apply_patch)
+    from . import audit
+    audit.write_audit(ctx, "webhook.updated", target=wh_id,
+                      details={"fields": sorted(updates), "secret_rotated": rotate_secret})
+    out = public_webhook_view(holder["record"])
+    if new_secret is not None:
+        out["secret"] = new_secret
+    return out
+
+
+def test_webhook(ctx) -> dict:
+    """POST /v1/admin/webhooks/{webhook_id}/test: sends a signed `webhook.test` ping and records delivery health."""
+    wh_id = str(ctx.path_params.get("webhook_id") or "").strip()
+    if not WEBHOOK_ID_RE.match(wh_id):
+        raise ApiError("bad_request", "Invalid webhook id.")
+    doc, _ = ctx.store.load(WEBHOOKS_DOC, fresh=True)
+    hook = next((dict(w) for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC)
+                 if isinstance(w, dict) and w.get("id") == wh_id), None)
+    if hook is None:
+        raise ApiError("not_found", "Webhook '%s' not found." % wh_id)
+
+    tested_at = now_iso()
+    effective_fmt = _effective_format(hook)
+    payload = {
+        "webhook_id": wh_id,
+        "name": hook.get("name"),
+        "format": effective_fmt,
+        "tested_by": ctx.caller.id,
+        "tested_at": tested_at,
+    }
+    t0 = time.monotonic()
+    results = _deliver_hooks(ctx, [hook], "webhook.test", payload, retries=0)
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    res = results[0] if results else {"webhook_id": wh_id, "status": None, "delivered": False, "error": "no_result"}
+    _record_delivery_statuses(ctx, results)
+    from . import audit
+    audit.write_audit(ctx, "webhook.tested", target=wh_id, details={
+        "delivered": bool(res.get("delivered")),
+        "status": res.get("status"),
+        "error": res.get("error"),
+        "latency_ms": latency_ms,
+        "format": effective_fmt,
+    })
+    return {
+        "object": "webhook_test",
+        "webhook_id": wh_id,
+        "event": "webhook.test",
+        "enabled": hook.get("enabled") is not False,
+        "format": effective_fmt,
+        "delivered": bool(res.get("delivered")),
+        "status": res.get("status"),
+        "latency_ms": latency_ms,
+        "error": res.get("error"),
+        "tested_at": tested_at,
+    }
 
 
 def delete_webhook(ctx) -> dict:
@@ -197,7 +347,7 @@ def delete_webhook(ctx) -> dict:
         raise ApiError("bad_request", "Invalid webhook id.")
 
     def remove(doc):
-        items = [w for w in (doc.get("webhooks") or []) if isinstance(w, dict)]
+        items = [w for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC) if isinstance(w, dict)]
         kept = [w for w in items if w.get("id") != wh_id]
         if len(kept) == len(items):
             raise ApiError("not_found", "Webhook '%s' not found." % wh_id)
@@ -348,40 +498,335 @@ def _event_identity(event_type: str, dedupe_key: str | None) -> tuple[str, str |
     return "evt_" + secrets.token_hex(8), None
 
 
+def _effective_format(hook: dict) -> str:
+    explicit = str(hook.get("format") or "generic").strip().lower()
+    if explicit in ("slack", "google_chat", "teams"):
+        return explicit
+    try:
+        host = (urllib.parse.urlparse(str(hook.get("url") or "")).hostname or "").strip().lower()
+    except ValueError:
+        host = ""
+    if host == "hooks.slack.com" or host.endswith(".hooks.slack.com"):
+        return "slack"
+    if host == "chat.googleapis.com":
+        return "google_chat"
+    if (host.endswith(".webhook.office.com") or host.endswith(".logic.azure.com")
+            or host.endswith(".environment.api.powerplatform.com")):
+        return "teams"
+    return "generic"
+
+
+def _sanitize_chat_text(text: str) -> str:
+    clean = _CHAT_CTRL_RE.sub(" ", str(text or "")).replace("<", "[").replace(">", "]").strip()
+    return clean[:1000]
+
+
+def _format_summary_text(event_type: str, payload: dict) -> str:
+    p = payload if isinstance(payload, dict) else {}
+    if event_type == "webhook.test":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] webhook.test: Test delivery succeeded for webhook %s." % (p.get("webhook_id") or "")
+        )
+    if event_type in ("cap.threshold_reached", "cap.exceeded"):
+        scope = p.get("project") or p.get("scope") or "total"
+        svc = (" service=%s" % p["service"]) if p.get("service") else ""
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] %s: %s reached %s%% (utilization=%s%%, scope=%s%s, on_limit=%s)."
+            % (event_type, p.get("email") or "user", p.get("threshold_pct"), p.get("utilization_pct"),
+               scope, svc, p.get("on_limit") or "auto")
+        )
+    if event_type == "user.blocked":
+        svcs = ",".join(p.get("services") or []) or "all"
+        projs = ",".join(p["projects"]) if isinstance(p.get("projects"), list) else (p.get("projects") or "all")
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] user.blocked: %s blocked on %s (projects=%s, trigger=%s)."
+            % (p.get("email") or "user", svcs, projs, p.get("trigger") or "unknown")
+        )
+    if event_type == "user.unblocked":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] user.unblocked: %s unblocked (trigger=%s)."
+            % (p.get("email") or "user", p.get("trigger") or "unknown")
+        )
+    if event_type in ("project_cap.threshold_reached", "project_cap.enforced", "project_cap.lifted"):
+        extra = ""
+        if p.get("threshold_pct") is not None:
+            extra += " threshold=%s%% utilization=%s%%" % (p.get("threshold_pct"), p.get("utilization_pct"))
+        if p.get("amount") is not None:
+            extra += " cap=%s %s" % (p.get("amount"), p.get("currency") or "USD")
+        if p.get("enforcement_status"):
+            extra += " status=%s" % p["enforcement_status"]
+        if p.get("reason"):
+            extra += " reason=%s" % p["reason"]
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] %s: project=%s period=%s%s."
+            % (event_type, p.get("project_id") or "", p.get("period") or "", extra)
+        )
+    if event_type in ("group.cap_threshold_reached", "group.cap_exceeded"):
+        proj = (" project=%s" % p["project"]) if p.get("project") else ""
+        svc = (" service=%s" % p["service"]) if p.get("service") else ""
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] %s: group=%s reached %s%% (utilization=%s%%%s%s)."
+            % (event_type, p.get("group") or "", p.get("threshold_pct"), p.get("utilization_pct"), proj, svc)
+        )
+    if event_type in ("group.blocked", "group.unblocked", "group.membership_changed"):
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] %s: group=%s trigger=%s."
+            % (event_type, p.get("group") or "", p.get("trigger") or "manual")
+        )
+    if event_type == "enforcement.gate_triggered":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] enforcement.gate_triggered: gate=%s status=%s aborted=%s detail=%s"
+            % (p.get("gate") or "", p.get("status") or "", bool(p.get("aborted")), p.get("detail") or "")
+        )
+    if event_type == "enforcement.failed":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] enforcement.failed: trigger=%s failed=%s detail=%s"
+            % (p.get("trigger") or "", p.get("failed"), p.get("detail") or "")
+        )
+    if event_type == "enforcement.external_change":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] enforcement.external_change: attachment=%s count=%s."
+            % (p.get("attachment") or "", p.get("count") or 0)
+        )
+    if event_type in ("cap_request.created", "cap_request.decided", "cap_request.restored"):
+        st = p.get("status") or p.get("restore_status") or "created"
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] %s: id=%s email=%s status=%s."
+            % (event_type, p.get("id") or "", p.get("email") or "", st)
+        )
+    if event_type == "readiness.degraded":
+        return _sanitize_chat_text(
+            "[GCP AI Usage Caps] readiness.degraded: overall=%s." % (p.get("overall") or "degraded")
+        )
+    parts = []
+    for k in ("email", "group", "project_id", "model", "status", "overall", "trigger", "action", "id"):
+        if p.get(k) is not None:
+            parts.append("%s=%s" % (k, p[k]))
+    detail = " ".join(parts) if parts else "event received"
+    return _sanitize_chat_text("[GCP AI Usage Caps] %s: %s." % (event_type, detail))
+
+
+def _build_raw_envelope(hook: dict, event_id: str, event_type: str, timestamp_iso: str, payload: dict) -> bytes:
+    envelope: dict = {
+        "id": event_id,
+        "event": event_type,
+        "timestamp": timestamp_iso,
+        "data": payload,
+    }
+    if _effective_format(hook) != "generic":
+        envelope["text"] = _format_summary_text(event_type, payload)
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _safe_error_code(err: Exception | None, status: int | None = None) -> str | None:
+    if status is not None:
+        if 200 <= int(status) < 300:
+            return None
+        return "http_%d" % int(status)
+    if err is None:
+        return None
+    if isinstance(err, urllib.error.HTTPError):
+        return "http_%d" % int(err.code)
+    if isinstance(err, ValueError):
+        msg = str(err).lower()
+        if "redirect" in msg:
+            return "redirect_blocked"
+        if "public ip" in msg:
+            return "non_public_host"
+        return "ValueError"
+    return type(err).__name__
+
+
+def _retry_after_seconds(err: Exception) -> float | None:
+    hdrs = getattr(err, "headers", None)
+    if not hdrs:
+        return None
+    try:
+        raw = hdrs.get("Retry-After")
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        if val > 0:
+            return min(MAX_RETRY_AFTER_SECONDS, val)
+    except ValueError:
+        return None
+    return None
+
+
+def _is_retryable_error(err: Exception) -> bool:
+    if isinstance(err, ValueError):
+        return False
+    if isinstance(err, urllib.error.HTTPError):
+        return int(err.code) in _RETRYABLE_STATUSES
+    return isinstance(err, (TimeoutError, socket.timeout, ConnectionError, OSError,
+                            http.client.HTTPException, urllib.error.URLError))
+
+
+class _CircuitBreaker:
+    """Thread-safe per-webhook circuit breaker for a single delivery batch."""
+
+    def __init__(self, threshold: int = CIRCUIT_BREAKER_THRESHOLD):
+        self._threshold = max(1, int(threshold))
+        self._lock = threading.Lock()
+        self._failures: dict[str, int] = {}
+
+    def is_open(self, webhook_id: str) -> bool:
+        with self._lock:
+            return self._failures.get(webhook_id, 0) >= self._threshold
+
+    def record_success(self, webhook_id: str) -> None:
+        with self._lock:
+            self._failures[webhook_id] = 0
+
+    def record_failure(self, webhook_id: str) -> bool:
+        with self._lock:
+            n = self._failures.get(webhook_id, 0) + 1
+            self._failures[webhook_id] = n
+            return n >= self._threshold
+
+
+def _retry_sleep(attempt: int, retry_after: float | None = None) -> None:
+    if retry_after is not None:
+        delay = min(MAX_RETRY_AFTER_SECONDS, max(0.0, retry_after))
+    elif RETRY_BACKOFF_SECONDS:
+        base = float(RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)])
+        delay = base * random.uniform(0.8, 1.2) if base > 0 else 0.0
+    else:
+        delay = 0.0
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _deliver_single_hook(hook: dict, *, deliver, event_id: str, idem_key: str | None, event_type: str,
+                         ts: str, ts_iso: str, payload: dict, retries: int = 0,
+                         breaker: _CircuitBreaker | None = None) -> dict:
+    wid = str(hook.get("id") or "")
+    if breaker is not None and wid and breaker.is_open(wid):
+        return {"webhook_id": wid, "status": None, "delivered": False, "error": "circuit_open",
+                "skipped": True, "attempts": 0, "at": ts_iso}
+    raw = _build_raw_envelope(hook, event_id, event_type, ts_iso, payload)
+    sig = sign_payload(str(hook.get("secret") or ""), ts, raw)
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "GcpAiUsageCapsApi-Webhook/1.0",
+        "X-Webhook-Id": wid,
+        "X-Webhook-Event": event_type,
+        "X-Webhook-Timestamp": ts,
+        "X-Signature-256": sig,
+    }
+    if idem_key is not None:
+        headers["Idempotency-Key"] = idem_key
+    max_attempts = max(1, int(retries) + 1)
+    last_status: int | None = None
+    last_err: str | None = None
+    attempts_done = 0
+    for attempt in range(max_attempts):
+        if attempt > 0 and breaker is not None and wid and breaker.is_open(wid):
+            break
+        attempts_done = attempt + 1
+        try:
+            status = int(deliver(hook["url"], raw, headers))
+            last_status = status
+            if 200 <= status < 300:
+                if breaker is not None and wid:
+                    breaker.record_success(wid)
+                return {"webhook_id": wid, "status": status, "delivered": True, "error": None,
+                        "attempts": attempts_done, "at": now_iso()}
+            last_err = _safe_error_code(None, status=status)
+            if status in _RETRYABLE_STATUSES and attempt + 1 < max_attempts:
+                _retry_sleep(attempt)
+                continue
+            break
+        except Exception as err:  # pylint: disable=broad-except
+            if isinstance(err, urllib.error.HTTPError):
+                last_status = int(err.code)
+            else:
+                last_status = None
+            last_err = _safe_error_code(err)
+            if _is_retryable_error(err) and attempt + 1 < max_attempts:
+                _retry_sleep(attempt, retry_after=_retry_after_seconds(err))
+                continue
+            break
+    if breaker is not None and wid:
+        breaker.record_failure(wid)
+    LOG.warning("webhook delivery failed id=%s event=%s status=%s error=%s attempts=%d",
+                wid, event_type, last_status, last_err, attempts_done)
+    return {"webhook_id": wid, "status": last_status, "delivered": False, "error": last_err,
+            "attempts": attempts_done, "at": now_iso()}
+
+
+def _apply_delivery_statuses(doc: dict, statuses_by_wid: dict[str, dict]) -> bool:
+    if not statuses_by_wid:
+        return False
+    items = list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC)
+    if not items:
+        return False
+    changed = False
+    new_items = []
+    for w in items:
+        if not isinstance(w, dict):
+            continue
+        wid = str(w.get("id") or "")
+        st = statuses_by_wid.get(wid)
+        if st is not None:
+            w = dict(w)
+            w["last_status"] = st.get("status")
+            w["last_error"] = st.get("error")
+            w["last_attempt_at"] = st.get("at") or now_iso()
+            changed = True
+        new_items.append(w)
+    if changed:
+        doc["webhooks"] = new_items
+    return changed
+
+
+def _collect_status_updates(results: list[dict]) -> dict[str, dict]:
+    updates: dict[str, dict] = {}
+    for r in results or ():
+        if not isinstance(r, dict) or r.get("skipped") or not r.get("webhook_id"):
+            continue
+        updates[str(r["webhook_id"])] = r
+    return updates
+
+
+def _record_delivery_statuses(ctx, results: list[dict]) -> None:
+    if getattr(ctx, "simulation", False):
+        return
+    updates = _collect_status_updates(results)
+    if not updates:
+        return
+
+    def _mut(doc):
+        if not _apply_delivery_statuses(doc, updates):
+            raise _SkipWebhookWrite()
+        return doc
+
+    try:
+        ctx.store.mutate(WEBHOOKS_DOC, _mut)
+    except _SkipWebhookWrite:
+        pass
+    except Exception:  # pylint: disable=broad-except
+        pass
+
+
 def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, sender=None,
-                   dedupe_key: str | None = None) -> list[dict]:
+                   dedupe_key: str | None = None, retries: int = 0,
+                   breaker: _CircuitBreaker | None = None) -> list[dict]:
     if not hooks:
         return []
     ts = str(int(time.time()))
+    ts_iso = now_iso()
     event_id, idem_key = _event_identity(event_type, dedupe_key)
-    envelope = {
-        "id": event_id,
-        "event": event_type,
-        "timestamp": now_iso(),
-        "data": payload,
-    }
-    raw = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     deliver = sender or getattr(ctx.app, "webhook_sender", None) or _default_sender
 
     def _send_one(hook: dict) -> dict:
-        sig = sign_payload(str(hook.get("secret") or ""), ts, raw)
-        headers = {
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "GcpAiUsageCapsApi-Webhook/1.0",
-            "X-Webhook-Id": str(hook.get("id") or ""),
-            "X-Webhook-Event": event_type,
-            "X-Webhook-Timestamp": ts,
-            "X-Signature-256": sig,
-        }
-        if idem_key is not None:
-            headers["Idempotency-Key"] = idem_key
-        try:
-            status = deliver(hook["url"], raw, headers)
-            ok = 200 <= int(status) < 300
-            return {"webhook_id": hook["id"], "status": status, "delivered": ok}
-        except Exception as err:  # pylint: disable=broad-except
-            LOG.warning("webhook delivery failed id=%s event=%s error=%s", hook.get("id"), event_type, type(err).__name__)
-            return {"webhook_id": hook["id"], "status": None, "delivered": False, "error": type(err).__name__}
+        return _deliver_single_hook(
+            hook, deliver=deliver, event_id=event_id, idem_key=idem_key, event_type=event_type,
+            ts=ts, ts_iso=ts_iso, payload=payload, retries=retries, breaker=breaker,
+        )
 
     if len(hooks) == 1:
         return [_send_one(hooks[0])]
@@ -390,16 +835,75 @@ def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, se
         return list(pool.map(_send_one, hooks))
 
 
-def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None) -> list[dict]:
-    """Delivers an event to every enabled webhook subscribed to `event_type`. Never raises."""
+def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None,
+                   retries: int = DEFAULT_EVENT_RETRIES) -> list[dict]:
+    """Delivers an event to every enabled webhook subscribed to `event_type` with bounded retries. Never raises."""
     if getattr(ctx, "simulation", False):
         return []
     if event_type not in SUPPORTED_EVENTS_SET:
         return []
     doc, _ = ctx.store.load(WEBHOOKS_DOC)
-    hooks = [w for w in (doc.get("webhooks") or [])
-             if isinstance(w, dict) and w.get("enabled") is not False and event_type in (w.get("events") or ())]
-    return _deliver_hooks(ctx, hooks, event_type, payload, sender=sender)
+    hooks = [w for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC)
+             if isinstance(w, dict) and w.get("enabled") is not False and event_type in list_field(w, "events")]
+    if not hooks:
+        return []
+    results = _deliver_hooks(ctx, hooks, event_type, payload, sender=sender, retries=retries)
+    _record_delivery_statuses(ctx, results)
+    return results
+
+
+def dispatch_events_batch(ctx, events: list[tuple[str, dict]], *, sender=None,
+                          retries: int = BATCH_EVENT_RETRIES,
+                          breaker_threshold: int = CIRCUIT_BREAKER_THRESHOLD) -> list[list[dict]]:
+    """Concurrently dispatches a batch of `(event_type, payload)` one-shot events with bounded retries and a
+    per-webhook circuit breaker so a broken customer endpoint never stalls enforcement cycles. Never raises."""
+    if getattr(ctx, "simulation", False) or not events:
+        return []
+    doc, _ = ctx.store.load(WEBHOOKS_DOC)
+    hooks_cache: dict[str, list[dict]] = {}
+    tasks: list[tuple[int, int, dict, str, dict, str, str, str]] = []
+    out: list[list[dict]] = [[] for _ in events]
+    for ev_idx, (event_type, payload) in enumerate(events):
+        if event_type not in SUPPORTED_EVENTS_SET:
+            continue
+        hooks = hooks_cache.get(event_type)
+        if hooks is None:
+            hooks = _subscribed_hooks(doc, event_type)
+            hooks_cache[event_type] = hooks
+        if not hooks:
+            continue
+        ts = str(int(time.time()))
+        ts_iso = now_iso()
+        event_id, _ = _event_identity(event_type, None)
+        out[ev_idx] = [None] * len(hooks)  # type: ignore[list-item]
+        for h_idx, h in enumerate(hooks):
+            tasks.append((ev_idx, h_idx, h, event_type, payload, event_id, ts, ts_iso))
+    if not tasks:
+        return out
+    deliver = sender or getattr(ctx.app, "webhook_sender", None) or _default_sender
+    breaker = _CircuitBreaker(threshold=breaker_threshold)
+
+    def _run_task(t):
+        ev_idx, h_idx, hook, event_type, payload, event_id, ts, ts_iso = t
+        res = _deliver_single_hook(
+            hook, deliver=deliver, event_id=event_id, idem_key=None, event_type=event_type,
+            ts=ts, ts_iso=ts_iso, payload=payload, retries=retries, breaker=breaker,
+        )
+        return ev_idx, h_idx, res
+
+    flat_results: list[dict] = []
+    if len(tasks) == 1:
+        ei, hi, r0 = _run_task(tasks[0])
+        out[ei][hi] = r0
+        flat_results.append(r0)
+    else:
+        workers = min(MAX_DISPATCH_WORKERS, len(tasks))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-whe") as pool:
+            for ei, hi, ri in pool.map(_run_task, tasks):
+                out[ei][hi] = ri
+                flat_results.append(ri)
+    _record_delivery_statuses(ctx, flat_results)
+    return out
 
 
 def _hook_notified_key(key: str, webhook_id: str) -> str:
@@ -414,14 +918,12 @@ def _notified_sort_key(item: tuple[str, object]) -> tuple[float, str]:
 
 
 def _extract_period_start(key: str) -> str | None:
-    """Returns the embedded RFC3339 period_start from threshold/pool/unmetered dedupe keys, or None."""
+    """Returns the embedded RFC3339 period/window start from threshold/pool/WTU/project-cap dedupe keys, or None."""
     base_key = key.split("|wh:", 1)[0]
     parts = base_key.split("|")
-    for idx in (1, 2):
-        if idx < len(parts):
-            cand = parts[idx]
-            if cand and cand != "all" and "T" in cand and parse_rfc3339(cand) is not None:
-                return cand
+    for cand in parts[1:]:
+        if cand and cand != "all" and "T" in cand and parse_rfc3339(cand) is not None:
+            return cand
     return None
 
 
@@ -465,9 +967,9 @@ def _prune_claims(claims: dict, now_ts: float) -> dict:
 
 def _subscribed_hooks(doc: dict, event_type: str) -> list[dict]:
     return [
-        w for w in (doc.get("webhooks") or [])
+        w for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC)
         if isinstance(w, dict) and w.get("enabled") is not False
-        and event_type in (w.get("events") or ()) and w.get("id")
+        and event_type in list_field(w, "events") and w.get("id")
     ]
 
 
@@ -482,9 +984,9 @@ def has_subscribers(ctx, event_types) -> bool:
         doc, _ = ctx.store.load(WEBHOOKS_DOC, fresh=True)
     except Exception:  # pylint: disable=broad-except
         return False
-    for w in (doc.get("webhooks") or []):
+    for w in list_field(doc, "webhooks", doc_name=WEBHOOKS_DOC):
         if isinstance(w, dict) and w.get("enabled") is not False and w.get("id"):
-            if wanted & set(w.get("events") or ()):
+            if wanted & set(list_field(w, "events")):
                 return True
     return False
 
@@ -549,10 +1051,11 @@ def dispatch_batch_once(ctx, items: list[tuple[str, str, dict]], *,
         to_deliver.clear()
         now_ts = time.time()
         ts_now = now_iso()
-        sent = dict(cur.get("notified") or {})
-        claims = _prune_claims(cur.get(CLAIMS_FIELD) if isinstance(cur.get(CLAIMS_FIELD), dict) else {}, now_ts)
+        sent = dict(dict_field(cur, "notified", doc_name=WEBHOOKS_DOC))
+        raw_claims = dict_field(cur, CLAIMS_FIELD, doc_name=WEBHOOKS_DOC)
+        claims = _prune_claims(raw_claims, now_ts)
         cur_hooks_cache: dict[str, list[dict]] = {}
-        dirty = len(claims) != len(cur.get(CLAIMS_FIELD) or {})
+        dirty = len(claims) != len(raw_claims)
         for key, event_type, payload in candidates:
             if key in sent:
                 continue
@@ -600,10 +1103,18 @@ def dispatch_batch_once(ctx, items: list[tuple[str, str, dict]], *,
         return completed
 
     succeeded_by_key: dict[str, list[str]] = {}
+    status_updates: dict[str, dict] = {}
+    status_lock = threading.Lock()
+    breaker = _CircuitBreaker(threshold=CIRCUIT_BREAKER_THRESHOLD)
     try:
         def _run_entry(entry):
             key, event_type, payload, claimed_hooks, _wids = entry
-            results = _deliver_hooks(ctx, claimed_hooks, event_type, payload, dedupe_key=key)
+            results = _deliver_hooks(ctx, claimed_hooks, event_type, payload, dedupe_key=key,
+                                     retries=0, breaker=breaker)
+            upd = _collect_status_updates(results)
+            if upd:
+                with status_lock:
+                    status_updates.update(upd)
             return key, [str(r["webhook_id"]) for r in results if r.get("delivered") and r.get("webhook_id")]
 
         if len(to_deliver) == 1:
@@ -621,8 +1132,8 @@ def dispatch_batch_once(ctx, items: list[tuple[str, str, dict]], *,
             fin_completed.clear()
             now_ts = time.time()
             ts_now = now_iso()
-            sent = dict(cur.get("notified") or {})
-            claims = _prune_claims(cur.get(CLAIMS_FIELD) if isinstance(cur.get(CLAIMS_FIELD), dict) else {}, now_ts)
+            sent = dict(dict_field(cur, "notified", doc_name=WEBHOOKS_DOC))
+            claims = _prune_claims(dict_field(cur, CLAIMS_FIELD, doc_name=WEBHOOKS_DOC), now_ts)
             cur_hooks_cache: dict[str, list[dict]] = {}
             for key, event_type, _payload, claimed_hooks, all_wids in to_deliver:
                 for h in claimed_hooks:
@@ -655,6 +1166,8 @@ def dispatch_batch_once(ctx, items: list[tuple[str, str, dict]], *,
             else:
                 cur.pop(CLAIMS_FIELD, None)
             cur["notified"] = sent
+            if status_updates:
+                _apply_delivery_statuses(cur, status_updates)
             return cur
 
         try:
@@ -685,11 +1198,14 @@ def threshold_dedupe_key(email: str, period_start: str, threshold_pct: int, *,
 def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: int,
                           utilization_pct: float, usage: dict, limit: dict, project: str | None = None,
                           service: str | None = None, on_limit: str | None = None,
-                          principal_type: str | None = None) -> bool:
+                          principal_type: str | None = None,
+                          matched_group_id: str | None = None) -> bool:
     """Emits `cap.threshold_reached` (or `cap.exceeded` at >=100%) at most once per (user, [project,] period,
     threshold). `project` is set for per-project caps (user assigned to several projects)."""
     dedupe_key = threshold_dedupe_key(email, period_start, threshold_pct, project=project, service=service)
-    extra = {k: v for k, v in (("service", service), ("on_limit", on_limit), ("principal_type", principal_type)) if v}
+    extra = {k: v for k, v in (("service", service), ("on_limit", on_limit),
+                               ("principal_type", principal_type),
+                               ("matched_group_id", matched_group_id)) if v is not None}
     event_name = "cap.exceeded" if int(threshold_pct) >= 100 else "cap.threshold_reached"
     return _dispatch_once(ctx, dedupe_key, event_name, {
         "email": email,

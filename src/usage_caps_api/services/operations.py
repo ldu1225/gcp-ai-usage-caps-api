@@ -16,6 +16,7 @@ import re
 import secrets
 
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
+from ..store import list_field
 from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.operations")
@@ -58,7 +59,7 @@ def create(ctx, kind: str, *, target: str, detail: str, result: dict | None = No
         return public_view(op)
 
     def save(doc):
-        items = [o for o in (doc.get("operations") or []) if isinstance(o, dict)]
+        items = [o for o in list_field(doc, "operations", doc_name=OPERATIONS_DOC) if isinstance(o, dict)]
         items.append(op)
         doc["operations"] = items[-MAX_OPERATIONS:]
         return op
@@ -73,7 +74,7 @@ def update(ctx, op_id: str, **fields) -> dict | None:
     out = {"op": None}
 
     def save(doc):
-        for o in doc.get("operations") or []:
+        for o in list_field(doc, "operations", doc_name=OPERATIONS_DOC):
             if isinstance(o, dict) and o.get("id") == op_id:
                 o.update(fields)
                 o["updated_at"] = now_iso()
@@ -90,7 +91,8 @@ def public_view(op: dict) -> dict:
 
 def _find(ctx, op_id: str) -> dict | None:
     doc, _ = ctx.store.load(OPERATIONS_DOC)
-    return next((dict(o) for o in (doc.get("operations") or []) if isinstance(o, dict) and o.get("id") == op_id), None)
+    return next((dict(o) for o in list_field(doc, "operations", doc_name=OPERATIONS_DOC)
+                 if isinstance(o, dict) and o.get("id") == op_id), None)
 
 
 def get_operation(ctx) -> dict:
@@ -124,7 +126,7 @@ def get_operation(ctx) -> dict:
 def list_operations(ctx) -> dict:
     """GET /v1/operations?kind=&status="""
     doc, _ = ctx.store.load(OPERATIONS_DOC)
-    items = [public_view(o) for o in reversed(doc.get("operations") or []) if isinstance(o, dict)]
+    items = [public_view(o) for o in reversed(list_field(doc, "operations", doc_name=OPERATIONS_DOC)) if isinstance(o, dict)]
     kind = (ctx.params.get("kind") or "").strip()
     status = (ctx.params.get("status") or "").strip()
     # WS3-03: unknown filters are a 400, not an empty list.

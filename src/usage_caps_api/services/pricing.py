@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 
 from ..gcp import GcpError
+from ..store import dict_field
 from . import models_catalog as mc
 from .base import to_float, to_int
 
@@ -1076,17 +1077,21 @@ def _scale(entry: dict, rate: float) -> dict:
 
 def synced_prices(ctx, currency: str):
     doc, _ = ctx.store.load("pricing")
-    if not (doc.get("synced_at") and doc.get("models")):
+    models = dict_field(doc, "models", doc_name="pricing")
+    if not (doc.get("synced_at") and models):
         return None
     if currency == "USD":
         rate, as_of = 1.0, doc.get("synced_at")
     else:
-        item = ((doc.get("fx") or {}).get("rates") or {}).get(currency) or {}
+        fx_doc = dict_field(doc, "fx", doc_name="pricing")
+        rates_doc = dict_field(fx_doc, "rates", doc_name="pricing")
+        raw_item = rates_doc.get(currency)
+        item = raw_item if isinstance(raw_item, dict) else {}
         rate, as_of = to_float(item.get("rate")), item.get("as_of")
         if not rate:
             return None
     out = {}
-    for key, item in (doc.get("models") or {}).items():
+    for key, item in models.items():
         if isinstance(item, dict):
             entry = _scale(item, rate)
             if entry:
@@ -1154,7 +1159,10 @@ def _fx_factor(ctx, from_currency: str, to_currency: str, table: PriceTable | No
                 pdoc, _ = store.load("pricing")
             except Exception:  # pylint: disable=broad-except
                 pdoc = {}
-            r = to_float((((pdoc.get("fx") or {}).get("rates") or {}).get(code) or {}).get("rate"))
+            fx_doc = dict_field(pdoc, "fx", doc_name="pricing")
+            rates_doc = dict_field(fx_doc, "rates", doc_name="pricing")
+            raw_item = rates_doc.get(code)
+            r = to_float(raw_item.get("rate") if isinstance(raw_item, dict) else None)
             if r is not None and math.isfinite(r) and r > 0:
                 return float(r)
         return None

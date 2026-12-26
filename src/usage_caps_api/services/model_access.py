@@ -25,6 +25,7 @@ import logging
 from .. import config
 from ..gcp import GcpError, log_safe, upstream_reason_suffix
 from ..httpkit import ApiError, now_iso, paginate_list
+from ..store import dict_field
 from . import audit, model_registry as reg, operations, webhooks
 
 LOG = logging.getLogger("usage_caps_api.model_access")
@@ -301,13 +302,13 @@ def access_evaluator(ctx, project: str, catalog: dict | None = None):
 
 def _intent(ctx, scope: str) -> dict | None:
     doc, _ = ctx.store.load(INTENT_DOC)
-    rec = (doc.get("scopes") or {}).get(scope)
+    rec = dict_field(doc, "scopes", doc_name=INTENT_DOC).get(scope)
     return dict(rec) if isinstance(rec, dict) else None
 
 
 def _save_intent(ctx, scope: str, intent: dict | None):
     def save(d):
-        scopes = dict(d.get("scopes") or {})
+        scopes = dict(dict_field(d, "scopes", doc_name=INTENT_DOC))
         if intent is None:
             scopes.pop(scope, None)
         else:
@@ -905,7 +906,7 @@ def reconcile(ctx, *, dry_run: bool = False) -> dict:
     catalog = reg.load_catalog(ctx)
     pending = [
         (scope, intent)
-        for scope, intent in sorted((doc.get("scopes") or {}).items())
+        for scope, intent in sorted(dict_field(doc, "scopes", doc_name=INTENT_DOC).items())
         if isinstance(intent, dict) and intent.get("mode") in ("allow_list", "deny_list")
     ]
     results = []

@@ -24,6 +24,7 @@ import secrets
 from .. import config, timeutil
 from ..gcp import GcpError, log_safe, upstream_reason_suffix
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
+from ..store import dict_field, list_field
 from . import audit, operations, webhooks
 
 LOG = logging.getLogger("usage_caps_api.quotas")
@@ -387,7 +388,7 @@ def _public(rec: dict) -> dict:
 
 def _load_requests(ctx) -> list[dict]:
     doc, _ = ctx.store.load(REQUESTS_DOC)
-    return [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+    return [r for r in list_field(doc, "requests", doc_name=REQUESTS_DOC) if isinstance(r, dict)]
 
 
 def _trim_requests(items: list[dict], limit: int = MAX_REQUESTS) -> list[dict]:
@@ -412,12 +413,12 @@ def _trim_requests(items: list[dict], limit: int = MAX_REQUESTS) -> list[dict]:
 
 def _save_request(ctx, rec: dict, *, clear_inflight: tuple[str, str] | None = None):
     def save(doc):
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict) and r.get("id") != rec["id"]]
+        items = [r for r in list_field(doc, "requests", doc_name=REQUESTS_DOC) if isinstance(r, dict) and r.get("id") != rec["id"]]
         items.append(rec)
         doc["requests"] = _trim_requests(items, MAX_REQUESTS)
         if clear_inflight is not None:
             slot, token = clear_inflight
-            inflight = dict(doc.get("idempotency_inflight") or {})
+            inflight = dict(dict_field(doc, "idempotency_inflight", doc_name=REQUESTS_DOC))
             if isinstance(inflight.get(slot), dict) and inflight[slot].get("token") == token:
                 inflight.pop(slot, None)
                 doc["idempotency_inflight"] = inflight
@@ -435,7 +436,7 @@ def _reserve_idempotency(ctx, project: str, idem: str, lid: str, requested: int,
 
     def reserve(doc):
         outcome.clear()
-        items = [r for r in doc.get("requests") or [] if isinstance(r, dict)]
+        items = [r for r in list_field(doc, "requests", doc_name=REQUESTS_DOC) if isinstance(r, dict)]
         for rec in items:
             if rec.get("idempotency_key") == idem and rec.get("project_id") == project:
                 if rec.get("limit_id") != lid or rec.get("requested_value") != requested:
@@ -443,7 +444,7 @@ def _reserve_idempotency(ctx, project: str, idem: str, lid: str, requested: int,
                 else:
                     outcome.update(state="replay", rec=dict(rec))
                 return doc
-        inflight = dict(doc.get("idempotency_inflight") or {})
+        inflight = dict(dict_field(doc, "idempotency_inflight", doc_name=REQUESTS_DOC))
         for k, entry in list(inflight.items()):
             at = timeutil.parse_rfc3339((entry or {}).get("at")) if isinstance(entry, dict) else None
             if at is None or (now_dt - at).total_seconds() > IDEMPOTENCY_INFLIGHT_TTL:
@@ -469,7 +470,7 @@ def _reserve_idempotency(ctx, project: str, idem: str, lid: str, requested: int,
 
 def _release_idempotency(ctx, slot: str, token: str) -> None:
     def release(doc):
-        inflight = dict(doc.get("idempotency_inflight") or {})
+        inflight = dict(dict_field(doc, "idempotency_inflight", doc_name=REQUESTS_DOC))
         if isinstance(inflight.get(slot), dict) and inflight[slot].get("token") == token:
             inflight.pop(slot, None)
             doc["idempotency_inflight"] = inflight

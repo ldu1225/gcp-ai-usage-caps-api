@@ -35,7 +35,8 @@ import urllib.parse
 from .. import identity, timeutil
 from ..auth import INTERNAL_SCOPE
 from ..gcp import GcpError
-from ..httpkit import ApiError
+from ..httpkit import ApiError, _reject_json_constant
+from ..store import dict_field
 from . import (caps as caps_svc, limits, pricing as pricing_svc, protection, usage as usage_svc, user_model_rules,
                webhooks)
 from .base import iso
@@ -75,7 +76,8 @@ def decode_push(body: dict) -> dict | None:
     if not isinstance(data, str) or not data or len(data) > MAX_DATA_CHARS:
         return None
     try:
-        entry = json.loads(base64.b64decode(data, validate=True).decode("utf-8"))
+        entry = json.loads(base64.b64decode(data, validate=True).decode("utf-8"),
+                           parse_constant=_reject_json_constant)
     except (binascii.Error, ValueError, UnicodeDecodeError):
         return None
     return entry if isinstance(entry, dict) else None
@@ -456,7 +458,10 @@ def _usd_fx_rate(ctx, policy: dict, code: str, pricing=None) -> float | None:
         if isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(rate) and rate > 0:
             return float(rate)
     pdoc, _ = ctx.store.load("pricing")
-    item = ((pdoc.get("fx") or {}).get("rates") or {}).get(code) or {}
+    fx_doc = dict_field(pdoc, "fx", doc_name="pricing")
+    rates_doc = dict_field(fx_doc, "rates", doc_name="pricing")
+    raw_item = rates_doc.get(code)
+    item = raw_item if isinstance(raw_item, dict) else {}
     r_doc = item.get("rate")
     if isinstance(r_doc, (int, float)) and not isinstance(r_doc, bool) and math.isfinite(r_doc) and r_doc > 0:
         return float(r_doc)
@@ -677,8 +682,7 @@ def handle_usage_event(ctx) -> dict:
     # enforcement cycle) and the hard cap of the project still apply.
     allowed = bool(row and (row.get("rule") or {}).get("type") == "allow")
     own_rule = ((internal.get("state") or {}).get("_user_rules") or {}).get(person)
-    pool_exempt = (isinstance(own_rule, dict) and own_rule.get("type") == "allow"
-                   if caps_svc.group_resolution(policy) == "strictest" else allowed)
+    pool_exempt = bool(isinstance(own_rule, dict) and own_rule.get("type") == "allow")
 
     metering = internal.get("metering")
     eff_limits = caps_svc.resolve_effective_limits(person, internal.get("state") or {}, policy, now=now)
@@ -719,8 +723,10 @@ def handle_usage_event(ctx) -> dict:
 
     over_any = False
     over_quiet = False      # some limit is exceeded whose action is notify or review
-    raw_thresholds = policy.get("webhook_thresholds")
-    thresholds = sorted(int(t) for t in ([80, 100] if raw_thresholds is None else raw_thresholds))
+    thresholds = caps_svc.effective_webhook_thresholds(policy)
+    person_ptype = identity.principal_type(person)
+    person_matched_gid = (row or {}).get("matched_group_id")
+    person_on_limit = (row or {}).get("on_limit") or ("block" if mode == "auto" else "review")
 
     # Identities whose limits use per-rule actions or services, and every service account: the same evaluation the
     # enforcement cycle runs, on the snapshot plus the entries seen since. Skip personal checks when already blocked,
@@ -732,7 +738,8 @@ def handle_usage_event(ctx) -> dict:
         checks = [] if protection.of_state(internal.get("state")).reason(person) else _exact_checks(
             person, eff_limits, unseen_all_person, policy=policy, pricing=pricing, metering=metering, mode=mode)
         caps_svc.notify_check_thresholds(ctx, person, checks, thresholds=thresholds,
-                                         period_start=win["start_iso"] or "all", currency=pricing.currency)
+                                         period_start=win["start_iso"] or "all", currency=pricing.currency,
+                                         matched_group_id=person_matched_gid)
         everywhere = set((row or {}).get("blocked_services") or ())
         in_project = (row or {}).get("blocked_projects") or {}
         over_any = any(c.over and c.action == "block"
@@ -764,7 +771,8 @@ def handle_usage_event(ctx) -> dict:
                         ctx, email=person, period_start=win["start_iso"] or "all", threshold_pct=thr,
                         utilization_pct=ratio_val * 100.0,
                         usage={"requests": base_req, "total_tokens": base_tokens, "estimated_cost": base_cost},
-                        limit=lim)
+                        limit=lim, on_limit=person_on_limit, principal_type=person_ptype,
+                        matched_group_id=person_matched_gid)
         over_any = over_any or bool(over)
 
     # 2) Cap of the project this request ran in (user assigned to several projects / per-project caps)
@@ -801,11 +809,15 @@ def handle_usage_event(ctx) -> dict:
                         ctx, email=person, period_start=win["start_iso"] or "all", threshold_pct=thr,
                         utilization_pct=p_ratio * 100.0,
                         usage={"requests": p_req, "total_tokens": p_tokens, "estimated_cost": p_cost},
-                        limit=p_lim, project=event_project)
+                        limit=p_lim, project=event_project, on_limit=person_on_limit,
+                        principal_type=person_ptype, matched_group_id=person_matched_gid)
         over_any = over_any or bool(p_over)
 
     # 3) Shared group pools the person belongs to (pooled usage of all members + unseen events of all members)
     raw_pools = (internal.get("state") or {}).get("_group_pools") or {}
+    period_s = win["start_iso"] or "all"
+    active_ps = {win["start_iso"]} if win.get("start_iso") else None
+    pool_wh_events: list[tuple[str, str, dict]] = []
     for gid, pool in sorted((internal.get("group_pools") or {}).items()):
         members = set(pool.get("members") or ())
         if pool_exempt or person not in members:
@@ -823,49 +835,10 @@ def handle_usage_event(ctx) -> dict:
         if pool.get("uses_new_fields") and metering is not None:
             p_checks = _pool_exact_checks(gid, pool, pool_unseen, policy=policy, pricing=pricing,
                                           metering=metering, mode=mode)
-            for c in p_checks:
-                if c.ratio is None:
-                    continue
-                if c.service is not None:
-                    for thr in thresholds:
-                        if c.ratio * 100.0 >= thr:
-                            dkey = ("%s|%s|svc:%s|%s|%d" % (gid, c.scope, c.service, win["start_iso"] or "all", thr)
-                                    if c.scope != limits.ALL
-                                    else "%s|svc:%s|%s|%d" % (gid, c.service, win["start_iso"] or "all", thr))
-                            body = {"group": gid, "service": c.service, "dimension": limits.REASON_OF[c.dimension],
-                                    "threshold_pct": thr, "utilization_pct": round(c.ratio * 100, 2),
-                                    "value": c.value, "limit": c.limit, "period_start": win["start_iso"],
-                                    "trigger": "usage_event"}
-                            if c.scope != limits.ALL:
-                                body["project"] = c.scope
-                            webhooks.notify_once(ctx, dkey,
-                                                 "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                                                 body)
-            tot_ratios = [c.ratio for c in p_checks if c.scope == limits.ALL and c.service is None and c.ratio is not None]
-            if tot_ratios:
-                g_ratio = max(tot_ratios)
-                for thr in thresholds:
-                    if g_ratio * 100.0 >= thr:
-                        webhooks.notify_once(ctx, "%s|%s|%d" % (gid, win["start_iso"] or "all", thr),
-                                             "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                                             {"group": gid, "threshold_pct": thr, "utilization_pct": round(g_ratio * 100, 2),
-                                              "limit": pool.get("limit") or {}, "period_start": win["start_iso"],
-                                              "trigger": "usage_event"})
-            if event_project:
-                gp_ratios = [c.ratio for c in p_checks
-                             if c.scope == event_project and c.service is None and c.ratio is not None]
-                if gp_ratios:
-                    gp_ratio = max(gp_ratios)
-                    p_pool_row = next((pr for pr in (pool.get("projects") or []) if pr.get("project") == event_project), None)
-                    for thr in thresholds:
-                        if gp_ratio * 100.0 >= thr:
-                            webhooks.notify_once(
-                                ctx, "%s|%s|%s|%d" % (gid, event_project, win["start_iso"] or "all", thr),
-                                "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                                {"group": gid, "project": event_project, "threshold_pct": thr,
-                                 "utilization_pct": round(gp_ratio * 100, 2),
-                                 "limit": (p_pool_row or {}).get("limit") or {},
-                                 "period_start": win["start_iso"], "trigger": "usage_event"})
+            pool_wh_events.extend(caps_svc.collect_group_pool_threshold_events(
+                gid, pool, thresholds=thresholds, period_start=period_s, trigger="usage_event",
+                project_filter=event_project or None, checks_override=p_checks,
+            ))
             over_any = over_any or any(c.over and c.action == "block" for c in p_checks)
             over_quiet = over_quiet or any(c.over and c.action != "block" for c in p_checks)
             continue
@@ -877,26 +850,25 @@ def handle_usage_event(ctx) -> dict:
             over_quiet = over_quiet or any(c.over and c.action != "block" for c in p_checks)
             continue
         pool_blocks = mode == "auto"
+        tot_ratio_ov: float | None = None
+        tot_usage_ov: dict | None = None
         if scope == "total":
             g_lim = pool.get("limit") or {}
+            g_tokens = int((pool.get("usage") or {}).get("total_tokens") or 0) + pool_added["total_tokens"]
+            g_req = int((pool.get("usage") or {}).get("requests") or 0) + pool_added["requests"]
             g_cost_raw = (pool.get("usage") or {}).get("estimated_cost")
             g_cost = _combine_cost(g_cost_raw, pool_added_cost, pricing)
             g_over, g_ratio, _ = caps_svc.cap_check(
-                int((pool.get("usage") or {}).get("total_tokens") or 0) + pool_added["total_tokens"],
-                int((pool.get("usage") or {}).get("requests") or 0) + pool_added["requests"],
+                g_tokens, g_req,
                 int(g_lim.get("token_cap") or 0), int(g_lim.get("request_cap") or 0), g_cost,
                 float(g_lim.get("cost_cap") or 0.0))
-            if g_ratio is not None:
-                for thr in thresholds:
-                    if g_ratio * 100.0 >= thr:
-                        webhooks.notify_once(ctx, "%s|%s|%d" % (gid, win["start_iso"] or "all", thr),
-                                             "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                                             {"group": gid, "threshold_pct": thr, "utilization_pct": round(g_ratio * 100, 2),
-                                              "limit": g_lim, "period_start": win["start_iso"], "trigger": "usage_event"})
+            tot_ratio_ov = g_ratio
+            tot_usage_ov = {"requests": g_req, "total_tokens": g_tokens, "estimated_cost": g_cost}
             over_any = over_any or bool(g_over and pool_blocks)
             over_quiet = over_quiet or bool(g_over and not pool_blocks)
 
         # Per-project shared group pools (`scope == "per_project"` or explicit `project_caps`)
+        proj_overrides: dict[str, dict] = {}
         if event_project:
             p_pool_row = next((pr for pr in (pool.get("projects") or []) if pr.get("project") == event_project), None)
             gp_lim = (p_pool_row or {}).get("limit")
@@ -919,26 +891,32 @@ def handle_usage_event(ctx) -> dict:
                     gp_tokens, gp_req,
                     int(gp_lim.get("token_cap") or 0), int(gp_lim.get("request_cap") or 0),
                     gp_cost, float(gp_lim.get("cost_cap") or 0.0))
-                if gp_ratio is not None:
-                    for thr in thresholds:
-                        if gp_ratio * 100.0 >= thr:
-                            webhooks.notify_once(
-                                ctx, "%s|%s|%s|%d" % (gid, event_project, win["start_iso"] or "all", thr),
-                                "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached",
-                                {"group": gid, "project": event_project, "threshold_pct": thr,
-                                 "utilization_pct": round(gp_ratio * 100, 2),
-                                 "usage": {"requests": gp_req, "total_tokens": gp_tokens, "estimated_cost": gp_cost},
-                                 "limit": gp_lim, "period_start": win["start_iso"], "trigger": "usage_event"})
+                proj_overrides[event_project] = {
+                    "ratio": gp_ratio,
+                    "usage": {"requests": gp_req, "total_tokens": gp_tokens, "estimated_cost": gp_cost},
+                    "limit": gp_lim,
+                }
                 over_any = over_any or bool(gp_over and pool_blocks)
                 over_quiet = over_quiet or bool(gp_over and not pool_blocks)
+        pool_wh_events.extend(caps_svc.collect_group_pool_threshold_events(
+            gid, pool, thresholds=thresholds, period_start=period_s, trigger="usage_event",
+            project_filter=event_project or None,
+            total_ratio_override=tot_ratio_ov, total_usage_override=tot_usage_ov,
+            project_overrides=proj_overrides,
+        ))
+    if pool_wh_events:
+        webhooks.dispatch_batch_once(ctx, pool_wh_events, active_period_starts=active_ps)
 
     # 4) Project-level monthly AI cap (billing-free log_iam_deny mode)
     from . import spend_caps as spend_caps_svc
     proj_over = False
     if event_project and not spend_caps_svc.billing_budget_mode(ctx.config):
         pdoc, _ = ctx.store.load(spend_caps_svc.PROJECT_CAPS_DOC)
-        pcfg = spend_caps_svc.decode_cap((pdoc.get("projects") or {}).get(event_project))
-        if isinstance(pcfg, dict) and (pcfg.get("action") or "hard_cap") == "hard_cap":
+        pcfg = spend_caps_svc.decode_cap(
+            dict_field(pdoc, "projects", doc_name=spend_caps_svc.PROJECT_CAPS_DOC).get(event_project)
+        )
+        pcfg_action = (pcfg.get("action") or "hard_cap") if isinstance(pcfg, dict) else None
+        if isinstance(pcfg, dict) and pcfg_action in ("hard_cap", "notify"):
             period, p_start, _ = spend_caps_svc.current_period(ctx, policy, now=now)
             if pcfg.get("lifted_period") != period:
                 p_amt, p_cur = spend_caps_svc._cap_amount_currency(pcfg)
@@ -984,9 +962,18 @@ def handle_usage_event(ctx) -> dict:
                             LOG.warning("project cap FX rate unavailable for %s (%s -> %s); skipping delta check",
                                         event_project, pol_cur, p_cur)
                             ev_cost = None
-                    if ev_cost is not None and base_spend + ev_cost >= p_amt:
-                        proj_over = True
-                        over_any = True
+                    if ev_cost is not None:
+                        tot_proj_spend = base_spend + ev_cost
+                        spend_caps_svc._emit_project_cap_thresholds(  # pylint: disable=protected-access
+                            ctx, pid=event_project, period=period, start_utc=p_start,
+                            amount=p_amt, currency=p_cur, spend=tot_proj_spend,
+                            action=pcfg_action, services=p_svcs, policy=policy, lifted=False,
+                        )
+                        if pcfg_action == "hard_cap" and tot_proj_spend >= p_amt:
+                            proj_over = True
+                            over_any = True
+                        elif pcfg_action == "notify" and tot_proj_spend >= p_amt:
+                            over_quiet = True
 
     if not over_any:
         if user_blocked_ack is not None:

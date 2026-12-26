@@ -180,8 +180,12 @@ def _usd_fx_rate(ctx, pricing, currency: str) -> float | None:
         if isinstance(r, (int, float)) and r > 0:
             return float(r)
     try:
+        from ..store import dict_field
         pdoc, _ = ctx.store.load("pricing")
-        r = (((pdoc.get("fx") or {}).get("rates") or {}).get(cur) or {}).get("rate")
+        fx = dict_field(pdoc, "fx", doc_name="pricing")
+        rates = dict_field(fx, "rates", doc_name="pricing")
+        entry = rates.get(cur)
+        r = entry.get("rate") if isinstance(entry, dict) else None
         if isinstance(r, (int, float)) and r > 0:
             return float(r)
     except Exception:  # pylint: disable=broad-except

@@ -26,6 +26,7 @@ import urllib.parse
 
 from .. import config, identity
 from ..gcp import GcpError
+from ..store import dict_field, list_field
 from . import deny_layout as dl
 
 LOG = logging.getLogger("usage_caps_api.deny_capacity")
@@ -52,6 +53,28 @@ def _caps_cfg(ctx) -> dict:
     return (getattr(ctx, "config", None) or {}).get("caps") or {}
 
 
+_LAYOUT_DICT_KEYS = ("learned", "foreign", "foreign_bytes", "foreign_rules", "foreign_meta",
+                     "shards", "hierarchy", "tags")
+
+
+def _sanitize_layout_doc(doc) -> dict:
+    if not isinstance(doc, dict):
+        return {}
+    out = dict(doc)
+    for k in _LAYOUT_DICT_KEYS:
+        if k in out:
+            out[k] = dict_field(doc, k, doc_name=LAYOUT_DOC)
+    if "shards" in out:
+        out["shards"] = {
+            ap: [p for p in plist if isinstance(p, str)]
+            for ap, plist in out["shards"].items()
+            if isinstance(ap, str) and isinstance(plist, list)
+        }
+    if "hosts" in out:
+        out["hosts"] = [h for h in list_field(doc, "hosts", doc_name=LAYOUT_DOC) if isinstance(h, str)]
+    return out
+
+
 def layout_doc(ctx) -> dict:
     store = getattr(ctx, "store", None)
     if store is None or not hasattr(store, "load"):
@@ -60,7 +83,7 @@ def layout_doc(ctx) -> dict:
         doc, _ = store.load(LAYOUT_DOC)
     except Exception:  # pylint: disable=broad-except
         return {}
-    return doc if isinstance(doc, dict) else {}
+    return _sanitize_layout_doc(doc)
 
 
 def _mutate(ctx, fn) -> bool:
@@ -68,7 +91,12 @@ def _mutate(ctx, fn) -> bool:
     if store is None or not hasattr(store, "mutate"):
         return True
     try:
-        store.mutate(LAYOUT_DOC, fn)
+        def _wrapped(doc):
+            clean = _sanitize_layout_doc(doc)
+            doc.clear()
+            doc.update(clean)
+            return fn(doc)
+        store.mutate(LAYOUT_DOC, _wrapped)
         return True
     except Exception:  # pylint: disable=broad-except
         LOG.warning("deny layout ledger update failed")
@@ -103,7 +131,7 @@ def _is_our_shard(pid: str, base_pid: str) -> bool:
 
 def shard_limit(ctx) -> int:
     cfg_n = int(_caps_cfg(ctx).get("deny_shard_principals") or dl.DEFAULT_SHARD_PRINCIPALS)
-    learned = (layout_doc(ctx).get("learned") or {}).get("shard_principals")
+    learned = dict_field(layout_doc(ctx), "learned", doc_name=LAYOUT_DOC).get("shard_principals")
     n = min(cfg_n, int(learned)) if isinstance(learned, int) and learned > 0 else cfg_n
     return max(dl.MIN_SHARD_PRINCIPALS, n)
 
@@ -113,44 +141,46 @@ def shard_bytes(ctx) -> int:
 
 
 def resource_bytes_limit(ctx, doc: dict | None = None) -> int:
-    doc = layout_doc(ctx) if doc is None else doc
+    doc = layout_doc(ctx) if doc is None else _sanitize_layout_doc(doc)
     cfg_b = int(_caps_cfg(ctx).get("deny_resource_bytes") or dl.IAM_RESOURCE_BYTES_LIMIT)
-    learned = (doc.get("learned") or {}).get("resource_bytes")
+    learned = dict_field(doc, "learned", doc_name=LAYOUT_DOC).get("resource_bytes")
     b = min(cfg_b, int(learned)) if isinstance(learned, int) and learned > 0 else cfg_b
     return max(dl.MIN_RESOURCE_BYTES, b)
 
 
 def capacity_for(ctx, ap: str, doc: dict | None = None) -> int:
-    doc = layout_doc(ctx) if doc is None else doc
+    doc = layout_doc(ctx) if doc is None else _sanitize_layout_doc(doc)
     reserve = int(_caps_cfg(ctx).get("deny_capacity_reserve", dl.DEFAULT_RESERVE))
-    foreign = int((doc.get("foreign") or {}).get(ap) or 0)
+    foreign = int(dict_field(doc, "foreign", doc_name=LAYOUT_DOC).get(ap) or 0)
     return max(0, dl.IAM_RESOURCE_PRINCIPAL_LIMIT - reserve - foreign)
 
 
 def bytes_capacity_for(ctx, ap: str, doc: dict | None = None) -> int:
-    doc = layout_doc(ctx) if doc is None else doc
-    foreign_b = int((doc.get("foreign_bytes") or {}).get(ap) or 0)
+    doc = layout_doc(ctx) if doc is None else _sanitize_layout_doc(doc)
+    foreign_b = int(dict_field(doc, "foreign_bytes", doc_name=LAYOUT_DOC).get(ap) or 0)
     return max(0, resource_bytes_limit(ctx, doc) - foreign_b)
 
 
 def rule_capacity_for(ctx, ap: str, doc: dict | None = None) -> int:
-    doc = layout_doc(ctx) if doc is None else doc
-    foreign_r = int((doc.get("foreign_rules") or {}).get(ap) or 0)
+    doc = layout_doc(ctx) if doc is None else _sanitize_layout_doc(doc)
+    foreign_r = int(dict_field(doc, "foreign_rules", doc_name=LAYOUT_DOC).get(ap) or 0)
     return max(0, dl.IAM_RESOURCE_RULE_LIMIT - foreign_r)
 
 
 def ledger_active(ctx, doc: dict | None = None) -> bool:
-    doc = layout_doc(ctx) if doc is None else doc
-    return bool(doc.get("active") or any(doc.get("shards", {}).values()) or doc.get("hosts"))
+    doc = layout_doc(ctx) if doc is None else _sanitize_layout_doc(doc)
+    return bool(doc.get("active") or any(dict_field(doc, "shards", doc_name=LAYOUT_DOC).values())
+                or list_field(doc, "hosts", doc_name=LAYOUT_DOC))
 
 
 def ledger_shard_ids(doc: dict, ap: str) -> list:
-    return [p for p in (doc.get("shards") or {}).get(ap) or [] if isinstance(p, str)]
+    raw = dict_field(doc, "shards", doc_name=LAYOUT_DOC).get(ap)
+    return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
 
 
 def hierarchy_map(doc: dict) -> dict:
     out = {}
-    for proj, rec in (doc.get("hierarchy") or {}).items():
+    for proj, rec in dict_field(doc, "hierarchy", doc_name=LAYOUT_DOC).items():
         if isinstance(rec, dict) and isinstance(rec.get("ancestors"), list):
             out[proj] = [a for a in rec["ancestors"] if isinstance(a, str)]
     return out

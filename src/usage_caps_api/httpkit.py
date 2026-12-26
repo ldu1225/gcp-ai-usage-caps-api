@@ -155,6 +155,11 @@ def json_bytes(payload) -> bytes:
 
 
 def request_is_https(headers, environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    on_cloud_run = bool(env.get("K_SERVICE"))
+    trust_proxy = on_cloud_run or str(env.get("TRUST_PROXY_HTTPS") or "").strip().lower() in BOOL_TRUE_VALUES
+    if not trust_proxy:
+        return False
     if headers is not None:
         get_all = getattr(headers, "get_all", None)
         if callable(get_all):
@@ -170,8 +175,7 @@ def request_is_https(headers, environ=None) -> bool:
             return True
         if last == "http":
             return False
-    env = os.environ if environ is None else environ
-    return bool(env.get("K_SERVICE"))
+    return on_cloud_run
 
 
 def _trusted_proxy_hops(env, explicit: int | None = None) -> int:

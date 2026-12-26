@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 
 from .. import config, identity
 from ..gcp import GcpError, log_safe
+from ..store import dict_field, list_field
 
 LOG = logging.getLogger("usage_caps_api.enforcers")
 
@@ -213,19 +214,18 @@ def _active_cap_rule_projects(ctx) -> set[str]:
         return out
     try:
         pdoc, _ = store.load("policy")
-        pol = pdoc.get("policy") if isinstance(pdoc, dict) else None
-        if isinstance(pol, dict):
-            for p in (pol.get("project_defaults") or {}):
-                pid = str(p or "").strip().lower()
-                if config.valid_project(pid):
-                    out.add(pid)
+        pol = dict_field(pdoc, "policy", doc_name="policy")
+        for p in dict_field(pol, "project_defaults", doc_name="policy"):
+            pid = str(p or "").strip().lower()
+            if config.valid_project(pid):
+                out.add(pid)
     except Exception:  # pylint: disable=broad-except
         pass
     try:
         udoc, _ = store.load("user_caps")
         if isinstance(udoc, dict):
             for section in ("blocks", "rules", "suspensions", "group_blocks", "group_rules"):
-                for rec in (udoc.get(section) or {}).values():
+                for rec in dict_field(udoc, section, doc_name="user_caps").values():
                     if not isinstance(rec, dict):
                         continue
                     if isinstance(rec.get("projects"), list):
@@ -238,28 +238,27 @@ def _active_cap_rule_projects(ctx) -> set[str]:
                             pid = str(p or "").strip().lower()
                             if config.valid_project(pid):
                                 out.add(pid)
-            bg = udoc.get("pending_breakglass_restores") or {}
-            if isinstance(bg, dict):
-                for ps in (bg.get("projects") or {}).values():
-                    if isinstance(ps, list):
-                        for p in ps:
-                            pid = str(p or "").strip().lower()
-                            if config.valid_project(pid):
-                                out.add(pid)
-                for p in (bg.get("extra_projects") or ()):
-                    pid = str(p or "").strip().lower()
-                    if config.valid_project(pid):
-                        out.add(pid)
+            bg = dict_field(udoc, "pending_breakglass_restores", doc_name="user_caps")
+            for ps in dict_field(bg, "projects", doc_name="user_caps").values():
+                if isinstance(ps, list):
+                    for p in ps:
+                        pid = str(p or "").strip().lower()
+                        if config.valid_project(pid):
+                            out.add(pid)
+            for p in list_field(bg, "extra_projects", doc_name="user_caps"):
+                pid = str(p or "").strip().lower()
+                if config.valid_project(pid):
+                    out.add(pid)
     except Exception:  # pylint: disable=broad-except
         pass
     try:
         cdoc, _ = store.load("project_caps")
         if isinstance(cdoc, dict):
-            for p in (cdoc.get("projects") or {}):
+            for p in dict_field(cdoc, "projects", doc_name="project_caps"):
                 pid = str(p or "").strip().lower()
                 if config.valid_project(pid):
                     out.add(pid)
-            for p in (cdoc.get("active_deny_projects") or ()):
+            for p in list_field(cdoc, "active_deny_projects", doc_name="project_caps"):
                 pid = str(p or "").strip().lower()
                 if config.valid_project(pid):
                     out.add(pid)
@@ -370,7 +369,7 @@ def _ledger_doc(ctx) -> dict:
 
 def ledger_points(ctx) -> list[str]:
     """Attachment points recorded as holding (or having held) managed user deny rules, within the allowlist."""
-    raw = _ledger_doc(ctx).get("attachments") or []
+    raw = list_field(_ledger_doc(ctx), "attachments", doc_name=LEDGER_DOC)
     if not raw:
         return []
     allowed = set(allowed_attachments(ctx))
@@ -381,7 +380,7 @@ def lift_markers(ctx, now: float | None = None) -> dict[str, dict]:
     """{person_key: {"at": epoch, "attachments": [...]}} for deny entries removed within LIFT_MARK_TTL."""
     now = time.time() if now is None else now
     out = {}
-    for person, rec in (_ledger_doc(ctx).get("lifts") or {}).items():
+    for person, rec in dict_field(_ledger_doc(ctx), "lifts", doc_name=LEDGER_DOC).items():
         if isinstance(rec, dict) and isinstance(rec.get("at"), (int, float)) and now - rec["at"] < LIFT_MARK_TTL:
             out[person] = rec
     return out
@@ -401,15 +400,15 @@ def ledger_update(ctx, *, add=(), remove=(), lifted: dict | None = None, now: fl
         return True
     now = time.time() if now is None else now
     cur = _ledger_doc(ctx)
-    have = set(cur.get("attachments") or [])
+    have = set(a for a in list_field(cur, "attachments", doc_name=LEDGER_DOC) if isinstance(a, str))
     if not lifted and set(add) <= have and not (remove & have):
         return True
 
     def _mut(doc):
-        pts = [a for a in (doc.get("attachments") or []) if isinstance(a, str) and a not in remove]
+        pts = [a for a in list_field(doc, "attachments", doc_name=LEDGER_DOC) if isinstance(a, str) and a not in remove]
         pts += [a for a in add if a not in pts]
         doc["attachments"] = pts
-        lifts = {p: r for p, r in (doc.get("lifts") or {}).items()
+        lifts = {p: r for p, r in dict_field(doc, "lifts", doc_name=LEDGER_DOC).items()
                  if isinstance(r, dict) and isinstance(r.get("at"), (int, float)) and now - r["at"] < LIFT_MARK_TTL}
         for person, aps in lifted.items():
             lifts[person] = {"at": now, "attachments": sorted(set(aps))}
@@ -1971,7 +1970,11 @@ def read_every_policy(ctx, *, client: DenyPolicyClient | None = None) -> tuple[D
     unreadable += sum(1 for host in (state.physical or {}).values() if host.error or host.foreign)
     from . import spend_caps
     caps_doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=True)
-    projects = sorted(set(caps_doc.get("projects") or {}) | set(caps_doc.get("active_deny_projects") or ()))
+    projects = sorted(
+        set(dict_field(caps_doc, "projects", doc_name=spend_caps.PROJECT_CAPS_DOC))
+        | {p for p in list_field(caps_doc, "active_deny_projects", doc_name=spend_caps.PROJECT_CAPS_DOC)
+           if isinstance(p, str)}
+    )
     project_caps = read_project_cap_state(ctx, projects, client=client, fresh=True)
     unreadable += sum(1 for st in project_caps.values() if st.error is not None or st.foreign)
     return state, project_caps, unreadable + len(set(client.stale_reads))

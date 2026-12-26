@@ -27,6 +27,7 @@ import threading
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso, paginate_list
+from ..store import dict_field, list_field
 from . import models_catalog as mc
 from . import pricing as pricing_svc
 
@@ -183,8 +184,10 @@ def publishers_to_scan(ctx, doc: dict | None = None) -> list[str]:
     cfg = [str(p).strip().lower() for p in ((ctx.config.get("models") or {}).get("publishers") or [])]
     if doc is None:
         doc, _ = ctx.store.load(CATALOG_DOC)
-    seen = [str((o or {}).get("publisher") or "") for o in (doc.get("observed") or {}).values()]
-    seen += [str((o or {}).get("publisher") or "") for o in (doc.get("models") or {}).values()]
+    seen = [str(o.get("publisher") or "") for o in dict_field(doc, "observed", doc_name=CATALOG_DOC).values()
+            if isinstance(o, dict)]
+    seen += [str(o.get("publisher") or "") for o in dict_field(doc, "models", doc_name=CATALOG_DOC).values()
+             if isinstance(o, dict)]
     out = []
     for p in cfg + sorted(set(seen)):
         if p and PUBLISHER_RE.match(p) and p not in out:
@@ -230,15 +233,16 @@ def discover(ctx) -> dict:
     def save(doc):
         changes["added"].clear()
         changes["delisted"].clear()
-        prev = doc.get("models") or {}
+        prev = dict_field(doc, "models", doc_name=CATALOG_DOC)
         merged = {}
         for mid, entry in models.items():
-            old = prev.get(mid) or {}
+            raw_old = prev.get(mid)
+            old = raw_old if isinstance(raw_old, dict) else {}
             merged[mid] = dict(entry, first_listed=old.get("first_listed") or fetched_at)
             if not old or old.get("delisted_at"):
                 changes["added"].append(mid)
         for mid, old in prev.items():
-            if mid in merged:
+            if mid in merged or not isinstance(old, dict):
                 continue
             if old.get("publisher") in ok_publishers and not old.get("delisted_at"):
                 changes["delisted"].append(mid)
@@ -274,22 +278,24 @@ def record_observed(ctx, usage) -> list[str]:
         return []
     doc, _ = ctx.store.load(CATALOG_DOC)
     baseline = doc.get("observed") is None   # first observation after install: record silently (no webhook storm)
-    observed = doc.get("observed") or {}
+    observed = dict_field(doc, "observed", doc_name=CATALOG_DOC)
     need = baseline
     for model, m in seen.items():
         cur = observed.get(model)
-        if cur is None:
+        if not isinstance(cur, dict):
             need = True
             break
-        last = parse_rfc3339(cur.get("last_seen")) if cur.get("last_seen") else None
+        raw_last = cur.get("last_seen")
+        last = parse_rfc3339(raw_last) if isinstance(raw_last, str) and raw_last else None
         if isinstance(m.get("last_seen"), dt.datetime) and (last is None or m["last_seen"] - last > OBSERVE_WRITE_INTERVAL):
             need = True
             break
-        if not set(m.get("surfaces") or ()) <= set(cur.get("surfaces") or ()):
+        cur_svcs = [s for s in list_field(cur, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+        if not set(m.get("surfaces") or ()) <= set(cur_svcs):
             need = True
             break
-        if not set(m.get("projects") or ()) <= set(cur.get("projects") or ()) and \
-                len(cur.get("projects") or ()) < MAX_OBSERVED_PROJECTS:
+        cur_projs = [p for p in list_field(cur, "projects", doc_name=CATALOG_DOC) if isinstance(p, str)]
+        if not set(m.get("projects") or ()) <= set(cur_projs) and len(cur_projs) < MAX_OBSERVED_PROJECTS:
             need = True
             break
     if not need:
@@ -301,29 +307,38 @@ def record_observed(ctx, usage) -> list[str]:
     def save(d):
         new_models.clear()
         is_baseline[0] = d.get("observed") is None
-        obs = dict(d.get("observed") or {})
-        garden = d.get("models") or {}
+        obs = {k: v for k, v in dict_field(d, "observed", doc_name=CATALOG_DOC).items() if isinstance(v, dict)}
+        garden = dict_field(d, "models", doc_name=CATALOG_DOC)
         for model, m in seen.items():
-            cur = dict(obs.get(model) or {})
-            first = cur.get("first_seen")
+            raw_cur = obs.get(model)
+            cur = dict(raw_cur) if isinstance(raw_cur, dict) else {}
+            first = cur.get("first_seen") if isinstance(cur.get("first_seen"), str) else None
             if not cur:
                 new_models.append({"model": model, "publisher": m.get("publisher"),
                                    "surfaces": sorted(m.get("surfaces") or ()),
                                    "projects": sorted(m.get("projects") or ())[:20],
                                    "users": len(m.get("users") or ()), "first_seen": _iso(m.get("first_seen")) or now,
                                    "in_model_garden": model in garden})
-            cur["publisher"] = cur.get("publisher") or m.get("publisher") or (garden.get(model) or {}).get("publisher")
-            cur["surfaces"] = sorted(set(cur.get("surfaces") or ()) | set(m.get("surfaces") or ()))
-            cur["projects"] = sorted(set(cur.get("projects") or ()) | set(m.get("projects") or ()))[:MAX_OBSERVED_PROJECTS]
-            cur["users_seen"] = max(int(cur.get("users_seen") or 0), len(m.get("users") or ()))
+            g_ent = garden.get(model) if isinstance(garden.get(model), dict) else {}
+            cur["publisher"] = cur.get("publisher") or m.get("publisher") or g_ent.get("publisher")
+            cur_svcs = [s for s in list_field(cur, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+            cur_projs = [p for p in list_field(cur, "projects", doc_name=CATALOG_DOC) if isinstance(p, str)]
+            cur["surfaces"] = sorted(set(cur_svcs) | set(m.get("surfaces") or ()))
+            cur["projects"] = sorted(set(cur_projs) | set(m.get("projects") or ()))[:MAX_OBSERVED_PROJECTS]
+            try:
+                prev_users = int(cur.get("users_seen") or 0) if not isinstance(cur.get("users_seen"), bool) else 0
+            except (TypeError, ValueError):
+                prev_users = 0
+            cur["users_seen"] = max(prev_users, len(m.get("users") or ()))
             cand_first = _iso(m.get("first_seen"))
             cur["first_seen"] = min(x for x in (first, cand_first, now) if x)
+            prev_last = cur.get("last_seen") if isinstance(cur.get("last_seen"), str) else None
             cand_last = _iso(m.get("last_seen")) or now
-            cur["last_seen"] = max(x for x in (cur.get("last_seen"), cand_last) if x)
-            cur["recorded_at"] = cur.get("recorded_at") or now
+            cur["last_seen"] = max(x for x in (prev_last, cand_last) if x)
+            cur["recorded_at"] = cur.get("recorded_at") if isinstance(cur.get("recorded_at"), str) and cur.get("recorded_at") else now
             obs[model] = cur
         if len(obs) > MAX_OBSERVED:
-            for k in sorted(obs, key=lambda k: obs[k].get("last_seen") or "")[:len(obs) - MAX_OBSERVED]:
+            for k in sorted(obs, key=lambda k: (obs[k].get("last_seen") if isinstance(obs[k].get("last_seen"), str) else ""))[:len(obs) - MAX_OBSERVED]:
                 del obs[k]
         d["observed"] = obs
         return d
@@ -371,13 +386,16 @@ def load_catalog(ctx, *, refresh: bool = False, allow_discovery: bool = True) ->
             LOG.warning("model discovery failed: %s", type(err).__name__)
     helpers = _helper_ids(ctx)
     out: dict[str, dict] = {}
-    for mid, entry in (doc.get("models") or {}).items():
+    for mid, entry in dict_field(doc, "models", doc_name=CATALOG_DOC).items():
         if isinstance(entry, dict) and MODEL_ID_RE.match(mid):
-            out[mid] = dict(entry, observed=None, hidden=mid in helpers)
-    for mid, obs in (doc.get("observed") or {}).items():
+            eid = entry.get("id") if isinstance(entry.get("id"), str) and entry.get("id") else mid
+            out[mid] = dict(entry, id=eid, observed=None, hidden=mid in helpers)
+    for mid, obs in dict_field(doc, "observed", doc_name=CATALOG_DOC).items():
         if not (isinstance(obs, dict) and MODEL_ID_RE.match(mid)):
             continue
-        view = {"surfaces": obs.get("surfaces") or [], "projects": len(obs.get("projects") or []),
+        obs_surfaces = [s for s in list_field(obs, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+        obs_projects = list_field(obs, "projects", doc_name=CATALOG_DOC)
+        view = {"surfaces": obs_surfaces, "projects": len(obs_projects),
                 "users_seen": obs.get("users_seen"), "first_seen": obs.get("first_seen"),
                 "last_seen": obs.get("last_seen")}
         if mid in out:
@@ -398,7 +416,10 @@ def load_catalog(ctx, *, refresh: bool = False, allow_discovery: bool = True) ->
                     out[ov["model"]][k] = ov[k]
     new_hints: dict[str, str] = {}
     for mid, entry in out.items():
-        surfaces = set(entry.get("available_surfaces") or ()) | set((entry.get("observed") or {}).get("surfaces") or ())
+        avail_s = [s for s in list_field(entry, "available_surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+        obs_dict = entry.get("observed") if isinstance(entry.get("observed"), dict) else {}
+        obs_s = [s for s in list_field(obs_dict, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+        surfaces = set(avail_s) | set(obs_s)
         entry["surfaces"] = sorted(surfaces)
         if entry.get("publisher"):
             new_hints[mid] = entry["publisher"]
@@ -489,9 +510,9 @@ def model_view(entry: dict, pricing: pricing_svc.Pricing | None, *, access: dict
         "family": entry.get("family"),
         "resource_name": "publishers/%s/models/%s" % (pub, mid) if pub else None,
         "policy_values": ["publishers/%s/models/%s:%s" % (pub, mid, a)
-                          for a in (entry.get("supported_actions") or ["predict"])] if pub else [],
-        "surfaces": list(entry.get("surfaces") or []),
-        "available_surfaces": list(entry.get("available_surfaces") or []),
+                          for a in (list_field(entry, "supported_actions", doc_name=CATALOG_DOC) or ["predict"])] if pub else [],
+        "surfaces": list(list_field(entry, "surfaces", doc_name=CATALOG_DOC)),
+        "available_surfaces": list(list_field(entry, "available_surfaces", doc_name=CATALOG_DOC)),
         "lifecycle": {
             "stage": stage,
             "version_id": entry.get("version_id"),
@@ -582,8 +603,8 @@ def list_models(ctx) -> dict:
         rows.append(model_view(entry, pricing, access=access_eval(entry) if access_eval else None, usage=u))
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     doc, _ = ctx.store.load(CATALOG_DOC)
-    page["catalog"] = {"fetched_at": doc.get("fetched_at"), "errors": doc.get("errors") or {},
-                       "publishers": doc.get("publishers") or publishers_to_scan(ctx, doc),
+    page["catalog"] = {"fetched_at": doc.get("fetched_at"), "errors": dict_field(doc, "errors", doc_name=CATALOG_DOC),
+                       "publishers": list_field(doc, "publishers", doc_name=CATALOG_DOC) or publishers_to_scan(ctx, doc),
                        "model_garden_models": sum(1 for e in catalog.values() if e.get("source") == "model_garden"),
                        "observed_only_models": sum(1 for e in catalog.values() if e.get("source") == "observed")}
     return page

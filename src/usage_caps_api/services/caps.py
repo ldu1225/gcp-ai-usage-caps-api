@@ -22,7 +22,7 @@ import threading
 from .. import __version__, config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso, paginate_list
-from ..store import StoreError
+from ..store import StoreError, dict_field, list_field
 from . import (audit, enforcers, groups as groups_svc, limits, pricing as pricing_svc, protection, sa_exposure,
                usage as usage_svc,
                webhooks)
@@ -49,6 +49,94 @@ _CYCLE_WEBHOOK_EVENTS = frozenset((
 
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+def effective_webhook_thresholds(policy: dict | None) -> list[int]:
+    """Returns sorted threshold percentages to evaluate. Preserves explicit empty `[]` (disabled),
+    defaults to `[80, 100]` when unset, and ensures `100` is always evaluated for `cap.exceeded`
+    whenever at least one warning threshold is configured."""
+    raw = (policy or {}).get("webhook_thresholds")
+    if raw is None:
+        return [80, 100]
+    vals = sorted({int(t) for t in raw})
+    if not vals:
+        return []
+    if 100 not in vals:
+        vals.append(100)
+        vals.sort()
+    return vals
+
+
+def _enforcement_ok_for_block(policy: dict, enforcement: dict | None, *, require_applied: bool = False) -> bool:
+    """True when IAM block enforcement succeeded (or was queued to Enforcer Job); False on notify_only or IAM error."""
+    if (policy.get("enforcement_backend") or "iam_deny") == "notify_only":
+        return False
+    if not isinstance(enforcement, dict):
+        return False
+    if enforcement.get("simulated") or enforcement.get("error"):
+        return False
+    if enforcement.get("violations"):
+        return False
+    if enforcement.get("mode") == "enforcer_job":
+        return bool(enforcement.get("applied", True))
+    items = enforcement.get("items") or []
+    if any(isinstance(it, dict) and it.get("status") == "failed" for it in items):
+        return False
+    if require_applied:
+        return bool(enforcement.get("applied"))
+    return True
+
+
+def _enforcement_ok_for_lift(policy: dict, enforcement: dict | None) -> bool:
+    """True when an explicit lift succeeded (or was queued to Enforcer Job) without IAM errors."""
+    if not isinstance(enforcement, dict):
+        return False
+    if enforcement.get("simulated") or enforcement.get("error"):
+        return False
+    if enforcement.get("violations"):
+        return False
+    if enforcement.get("mode") == "enforcer_job":
+        return bool(enforcement.get("applied", True))
+    items = enforcement.get("items") or []
+    if any(isinstance(it, dict) and it.get("status") == "failed" for it in items):
+        return False
+    if (policy.get("enforcement_backend") or "iam_deny") == "notify_only":
+        return bool(enforcement.get("applied"))
+    return True
+
+
+def _remaining_blocks_summary(ctx, email: str, policy: dict) -> tuple[list[str], list[str] | None, list[str]]:
+    """Returns `(remaining_services, remaining_projects, remaining_group_blocks)` for `email` after a lift."""
+    now = utcnow()
+    def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+    expanded = _load_user_caps_state(ctx, policy=policy)
+    blk = effective_block_record((expanded.get("blocks") or {}).get(email), now)
+    rule = (expanded.get("rules") or {}).get(email)
+    rule_blk = rule if (isinstance(rule, dict) and rule.get("type") == "block" and not _rule_expired(rule, now)) else None
+    susp = (expanded.get("suspensions") or {}).get(email)
+    susp_act = susp if (isinstance(susp, dict) and not _suspension_ended(susp, now)) else None
+    rem_recs = [r for r in (blk, rule_blk, susp_act) if isinstance(r, dict)]
+    rem_svcs: list[str] = []
+    rem_projs: list[str] | None = None
+    if rem_recs:
+        svcs_all: set[str] = set()
+        projs_all: set[str] = set()
+        any_global = False
+        for r in rem_recs:
+            svcs_all |= _record_services_set(r, def_svcs)
+            if r.get("projects") is None:
+                any_global = True
+            else:
+                projs_all.update(r.get("projects") or ())
+        rem_svcs = [s for s in config.VALID_SERVICES if s in svcs_all]
+        rem_projs = None if any_global else sorted(projs_all)
+    group_left: list[str] = []
+    for src in (blk, rule_blk):
+        if isinstance(src, dict):
+            for g in limits.source_groups(src.get("source")):
+                if g not in group_left:
+                    group_left.append(g)
+    return rem_svcs, rem_projs, group_left
 
 
 def effective_policy(ctx) -> dict:
@@ -656,7 +744,7 @@ def save_policy_updates(ctx, updates: dict, *, if_revision: str | None = None) -
             raise ApiError("policy_revision_mismatch", "The policy changed since it was read (revision %s, expected "
                                                        "%s). Read it again and repeat the change."
                            % (_revision_of(doc), if_revision))
-        pol = dict(doc.get("policy") or {})
+        pol = dict(dict_field(doc, "policy", doc_name=POLICY_DOC))
         for k, v in updates.items():
             if k == "user_warning_thresholds" and v is None:
                 pol.pop(k, None)
@@ -877,6 +965,80 @@ def _rule_expired(rule: dict | None, now: dt.datetime) -> bool:
     return until is not None and now >= until
 
 
+def effective_block_record(blk: dict | None, now: dt.datetime | None = None) -> dict | None:
+    """Resolves an active block record at `now`, stripping an expired `model_overlay` while preserving
+    any active underlying manual holds (or vice versa). Returns None when fully expired."""
+    if not isinstance(blk, dict):
+        return None
+    now = now or utcnow()
+    overlay = blk.get("model_overlay")
+    if not isinstance(overlay, dict):
+        return None if _rule_expired(blk, now) else blk
+    manual_expired = _rule_expired(blk, now)
+    overlay_expired = _rule_expired(overlay, now)
+    if manual_expired and overlay_expired:
+        return None
+    man_holds = limits.from_public(blk.get("manual_holds"))
+    ov_holds = limits.from_public(overlay.get("holds"))
+    if overlay_expired or not ov_holds:
+        if manual_expired or not man_holds:
+            return None
+        clean = limits.normalize(man_holds)
+        out = {k: v for k, v in blk.items() if k not in ("model_overlay", "manual_holds")}
+        out["holds"] = limits.to_public(clean)
+        out["projects"] = limits.scope_projects(clean)
+        out["services"] = [s for s in config.VALID_SERVICES if any(s in v for v in clean.values())]
+        return out
+    if manual_expired or not man_holds:
+        clean = limits.normalize(ov_holds)
+        return {
+            "email": blk.get("email"),
+            "services": [s for s in config.VALID_SERVICES if any(s in v for v in clean.values())],
+            "projects": limits.scope_projects(clean),
+            "holds": limits.to_public(clean),
+            "until": overlay.get("until"),
+            "reason": overlay.get("reason") or blk.get("reason") or "model policy violation",
+            "source": "model_policy",
+            "rule_sources": list(overlay.get("rule_sources") or ()),
+            "violation_ids": list(overlay.get("violation_ids") or ()),
+            "updated_at": overlay.get("updated_at") or blk.get("updated_at"),
+            "updated_by": "system:model-rules",
+        }
+    merged = limits.merge(man_holds, ov_holds)
+    out = dict(blk)
+    out["holds"] = limits.to_public(merged)
+    out["projects"] = limits.scope_projects(merged)
+    out["services"] = [s for s in config.VALID_SERVICES if any(s in v for v in merged.values())]
+    return out
+
+
+def _is_narrow_block(src: dict | None, def_svcs, managed=None) -> bool:
+    """True when a block record/rule does NOT cover every default block service on every managed project."""
+    if not isinstance(src, dict):
+        return False
+    want = set(def_svcs or config.VALID_SERVICES)
+    if not want:
+        return False
+    rh = limits.record_holds(src)
+    if rh is not None:
+        everywhere = set(rh.get(limits.ALL) or ())
+        if everywhere >= want:
+            return False
+        if managed:
+            if all((everywhere | set(rh.get(p) or ())) >= want for p in managed):
+                return False
+        return True
+    projects = src.get("projects")
+    svcs = set(src.get("services") or def_svcs or config.VALID_SERVICES)
+    if svcs < want:
+        return True
+    if projects is not None:
+        if managed and set(projects) >= set(managed):
+            return False
+        return True
+    return False
+
+
 def _suspension_ended(susp: dict | None, now: dt.datetime) -> bool:
     if not susp or not susp.get("until"):
         return False
@@ -1017,6 +1179,25 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
                 in_sync = set(u.get("blocked_services") or ()) == desired_svcs
             if not in_sync:
                 block_list.append(email)
+            def_s = policy.get("default_block_services") or config.VALID_SERVICES
+            narrow = (
+                (isinstance(mblock, dict) and _is_narrow_block(mblock, def_s))
+                or (rtype == "block" and _is_narrow_block(rule, def_s))
+            )
+            if narrow and over is True:
+                if over_scope == "all" and not denied_all:
+                    if mode == "auto":
+                        suspend_list.append(email)
+                    else:
+                        review_list.append(email)
+                elif isinstance(over_scope, list) and not denied_all:
+                    miss_p = [p for p in over_scope if p not in denied_projects]
+                    if miss_p:
+                        if mode == "auto":
+                            suspend_list.append(email)
+                            suspend_projects[email] = miss_p
+                        else:
+                            review_list.append(email)
             continue
         if rtype == "allow":
             if currently_denied:
@@ -1289,7 +1470,7 @@ def resolve_effective_limits(email: str, state: dict, policy: dict, *,
     mem = (state.get("_membership") or {}).get(email, [])
 
     if group_resolution(policy) == "strictest":
-        if isinstance(urule, dict) and urule.get("type") in ("allow", "block"):
+        if isinstance(urule, dict) and urule.get("type") == "allow":
             eff = limits.merge_chain([], defaults=defaults, default_action=default_action,
                                      default_scope=def_scope, project_defaults=proj_defaults)
         else:
@@ -1298,27 +1479,23 @@ def resolve_effective_limits(email: str, state: dict, policy: dict, *,
                 gr = groups_svc.record_for(grules.get(gid), email)
                 if isinstance(gr, dict) and not _rule_expired(gr, now) and not groups_svc.is_shared_pool(gr):
                     active_grs.append((gid, gr))
-            if urule is None and any(gr.get("type") == "block" for _, gr in active_grs):
-                eff = limits.merge_chain([], defaults=defaults, default_action=default_action,
-                                         default_scope=def_scope, project_defaults=proj_defaults)
-            else:
-                group_limits = [("group:" + gid, gr) for gid, gr in active_grs if gr.get("type") == "limit"]
-                if urule is None and not group_limits:
-                    raw_r = (state.get("rules") or {}).get(email)
-                    if isinstance(raw_r, dict) and not _rule_expired(raw_r, now) and raw_r.get("type") == "limit":
-                        src = str(raw_r.get("source") or "")
-                        if src.startswith("group:"):
-                            group_limits.append((src, raw_r))
-                        else:
-                            urule = raw_r
-                eff = limits.merge_strictest(
-                    urule if (isinstance(urule, dict) and urule.get("type") == "limit") else None,
-                    group_limits,
-                    defaults=defaults, default_action=default_action, default_scope=def_scope,
-                    project_defaults=proj_defaults, mode=policy.get("enforcement_mode") or "manual",
-                    default_services=policy.get("default_block_services"),
-                    metered_surfaces=policy.get("metered_surfaces"),
-                )
+            group_limits = [("group:" + gid, gr) for gid, gr in active_grs if gr.get("type") == "limit"]
+            if urule is None and not group_limits:
+                raw_r = (state.get("rules") or {}).get(email)
+                if isinstance(raw_r, dict) and not _rule_expired(raw_r, now) and raw_r.get("type") == "limit":
+                    src = str(raw_r.get("source") or "")
+                    if src.startswith("group:"):
+                        group_limits.append((src, raw_r))
+                    else:
+                        urule = raw_r
+            eff = limits.merge_strictest(
+                urule if (isinstance(urule, dict) and urule.get("type") == "limit") else None,
+                group_limits,
+                defaults=defaults, default_action=default_action, default_scope=def_scope,
+                project_defaults=proj_defaults, mode=policy.get("enforcement_mode") or "manual",
+                default_services=policy.get("default_block_services"),
+                metered_surfaces=policy.get("metered_surfaces"),
+            )
         for pcap in eff["project_caps"].values():
             pcap["source"] = "user_project_cap" if pcap["origin"] == "user" else "group_project_cap"
         eff["cost_cap"] = float(eff["cost_cap"] or 0.0)
@@ -1346,10 +1523,11 @@ def resolve_effective_limits(email: str, state: dict, policy: dict, *,
                 chain.append(("user", None, raw_r))
 
     limit_chain: list[tuple[str, dict]] = []
-    if chain and chain[0][2].get("type") == "limit":
-        for kind, gid, r in chain:
-            if r.get("type") != "limit":
-                break
+    for kind, gid, r in chain:
+        rtype = r.get("type")
+        if rtype == "allow":
+            break
+        if rtype == "limit":
             limit_chain.append(("user" if kind == "user" else "group:%s" % gid, r))
 
     eff = limits.merge_chain(limit_chain, defaults=defaults, default_action=default_action,
@@ -1489,10 +1667,8 @@ def _remaining(c_cap, t_cap, r_cap, rec, cost) -> dict:
 
 
 def _explicit_holds(rule: dict | None, mblock: dict | None, def_svcs, *, split=None) -> dict:
-    """What a rule of type `block` and a manual block deny together. Where the manual block applies, its services
-    replace the ones of the rule; a manual block for one project leaves the rule in force in the others. `split`: the
-    managed projects when each has its own attachment point. With an organization or folder point the rule applies
-    above the projects and cannot be replaced below."""
+    """What a rule of type `block` and a manual/group block deny together: always their union so a narrower
+    block never weakens or drops services denied by a broader active block."""
     def add(out: dict, src: dict) -> dict:
         rec_holds = limits.record_holds(src)
         if rec_holds is not None:
@@ -1504,19 +1680,9 @@ def _explicit_holds(rule: dict | None, mblock: dict | None, def_svcs, *, split=N
         return out
 
     rule = rule if (rule or {}).get("type") == "block" else None
-    if not isinstance(mblock, dict):
-        return add({}, rule) if rule else {}
-    if rule is None:
-        return add({}, mblock)
-    of_rule, of_block = add({}, rule), add({}, mblock)
-    if not split:
-        return dict(of_rule, **of_block)        # replaced only where both sit on the same attachment point
-    if mblock.get("projects") is None:
-        return of_block
-    out: dict = {}
-    for p in split:
-        limits.add_hold(out, p, of_block.get(p) or (of_rule.get(limits.ALL) or set()) | (of_rule.get(p) or set()))
-    return out
+    of_rule = add({}, rule) if rule else {}
+    of_block = add({}, mblock) if isinstance(mblock, dict) else {}
+    return limits.merge(of_rule, of_block)
 
 
 def _project_points(layout) -> tuple | None:
@@ -1529,7 +1695,8 @@ def _both_blocks_in_sync(rule: dict, mblock: dict, def_svcs, blocked_global: set
     everywhere, here = set(rule.get("services") or def_svcs), set(mblock.get("services") or def_svcs)
     for p in managed:
         live = blocked_global | set(blocked_projects.get(p) or ())
-        if live != everywhere and not (p in mblock["projects"] and live in (here, here | everywhere)):
+        expected = (here | everywhere) if p in mblock["projects"] else everywhere
+        if live != expected:
             return False
     return True
 
@@ -1550,9 +1717,16 @@ def _block_in_sync(src: dict, def_svcs, blocked_global: set, blocked_projects: d
         return all((set(blocked_projects.get(p) or ()) - blocked_global) == svcs for p, svcs in want_projs.items())
     desired = set(src.get("services") or def_svcs)
     projects = src.get("projects")
+    susp_global_svcs = (
+        set(susp.get("services") or ())
+        if (isinstance(susp, dict) and susp.get("projects") is None)
+        else set()
+    )
     if projects is None:
-        return blocked_global == desired
-    if blocked_global:
+        if isinstance(susp, dict) and susp.get("projects") is None and not susp_global_svcs:
+            return desired <= blocked_global
+        return blocked_global == (desired | susp_global_svcs)
+    if blocked_global and not (isinstance(susp, dict) and susp.get("projects") is None):
         return False
     desired_projects = set(projects)
     susp_projects = (set(susp.get("projects") or ())
@@ -1662,7 +1836,11 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
     deny_projects = deny_state.projects_by_person() if backend == "iam_deny" else {}
     active_rules = {em: r for em, r in state["rules"].items() if isinstance(r, dict) and not _rule_expired(r, now)}
-    active_blocks = {em: b for em, b in state["blocks"].items() if isinstance(b, dict) and not _rule_expired(b, now)}
+    active_blocks = {}
+    for em, b in state["blocks"].items():
+        eb = effective_block_record(b, now)
+        if eb is not None:
+            active_blocks[em] = eb
     suspensions = state["suspensions"]
     member_of = state.get("_membership") or {}
     pools = groups_svc.pool_status(state, usage_res, pricing, policy, cap_check, pricing_svc.estimate_cost,
@@ -1699,17 +1877,30 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         proj_defaults = eff_limits["project_defaults"]
         my_pools = [g for g in member_of.get(email, []) if g in pools and email in pools[g]["members"]]
         urule_own = (state.get("_user_rules") or {}).get(email)
-        pool_exempt = (isinstance(urule_own, dict) and urule_own.get("type") == "allow"
-                       if group_resolution(policy) == "strictest"
-                       else bool(rule and rule.get("type") == "allow"))
-        # `exact`: evaluated check by check (limits.py). Everybody whose limits use no 1.9 field keeps the original
-        # evaluation below, so their plan is the same as before.
+        # Shared-pool caps exempt only *user-level* `allow` rules consistently across priority & strictest modes.
+        pool_exempt = isinstance(urule_own, dict) and urule_own.get("type") == "allow"
+        has_narrow_block = (
+            _is_narrow_block(mblock, def_svcs, ctx.all_projects)
+            or (isinstance(rule, dict) and rule.get("type") == "block"
+                and _is_narrow_block(rule, def_svcs, ctx.all_projects))
+        )
+        has_any_cap = (
+            float(eff_limits["cost_cap"] or 0) > 0
+            or int(eff_limits["token_cap"] or 0) > 0
+            or int(eff_limits["request_cap"] or 0) > 0
+            or bool(eff_limits["project_caps"])
+            or bool(eff_limits["service_caps"])
+            or bool(proj_defaults)
+            or bool(my_pools)
+        )
+        # `exact`: evaluated check by check (limits.py). Scoped/narrow blocks combined with any active cap/pool
+        # always use `exact` so uncovered projects/services are enforced and unioned cleanly.
         exact = bool(ptype == identity.SERVICE_ACCOUNT or limits.needs_exact(eff_limits)
                      or limits.record_holds(susp) is not None or limits.record_holds(mblock) is not None
                      or limits.record_holds(rule) is not None
+                     or (has_narrow_block and has_any_cap and not (rule and rule.get("type") == "allow"))
                      or any(pools[g]["uses_new_fields"] for g in my_pools)
-                     or (group_resolution(policy) == "strictest" and (rule or {}).get("type") == "allow"
-                         and bool(my_pools) and not pool_exempt))
+                     or ((rule or {}).get("type") == "allow" and bool(my_pools) and not pool_exempt))
         row_metered = list(eff_limits["metered_services"] or metered) if exact else metered
         u_ok = metering.ok(row_metered) if exact else usage_res.ok
         urec = (metering.record(email, row_metered) if exact else usage_res.users.get(email)) or {
@@ -1763,7 +1954,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         block_src = mblock or (rule if (rule and rule.get("type") == "block") else None)
         ev = None
         if exact:
-            exempt = bool(prot_reason or (rule and rule.get("type") in ("allow", "block")))
+            exempt = bool(prot_reason or (rule and rule.get("type") == "allow"))
             if eff_limits["pending"]:
                 # freeze_service_account_rules: this rule keeps what is denied now and adds nothing.
                 now_denied = live_points.get(email) or {}
@@ -1969,9 +2160,24 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             if block_src is not None and not prot_reason:
                 blocks_now = explicit_now
             live = live_points.get(email) or {}
-            ended = _suspension_ended(suspensions.get(email), now) or (over is False and _period_over(
-                suspensions.get(email), policy, win))
-            kept = {} if ended else layout.retained(live, ev["holdable"])
+            raw_susp = suspensions.get(email)
+            has_active_susp = (
+                isinstance(raw_susp, dict)
+                and not _suspension_ended(raw_susp, now)
+                and not (over is False and _period_over(raw_susp, policy, win))
+            )
+            if has_active_susp:
+                raw_holds = limits.record_holds(raw_susp)
+                if raw_holds is not None:
+                    susp_cap = raw_holds
+                else:
+                    s_svcs = frozenset(raw_susp.get("services") or config.VALID_SERVICES)
+                    s_projs = raw_susp.get("projects")
+                    susp_cap = {limits.ALL: s_svcs} if s_projs is None else {p: s_svcs for p in s_projs}
+                live_susp = layout.only_lifts(live, susp_cap)
+                kept = limits.within(live_susp, ev["holdable"])
+            else:
+                kept = {}
             ev["target"] = limits.plan_target(layout, live, ev["want"], blocks_now)
             ev["target_degraded"] = limits.plan_target(layout, live, limits.merge(ev["want"], kept), blocks_now)
         rows.append({
@@ -2016,7 +2222,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "quota_breakdown": (pricing_svc.quota_breakdown(urec, pricing) if u_ok
                                 else pricing_svc.empty_quota_breakdown(
                                     exclude_included_quota=bool(pricing.exclude_included_quota))),
-            "remaining": _remaining(c_cap, t_cap, r_cap, urec, est_cost) if scope == "total" else
+            "remaining": _remaining_from_checks(ev, c_cap, t_cap, r_cap, urec, est_cost) if scope == "total" else
                          {"cost": None, "tokens": None, "requests": None},
             "projects": project_rows,
             "multi_project": sum(1 for pr_ in project_rows if pr_["usage"]["requests"]) > 1,
@@ -2261,6 +2467,36 @@ def _unmetered_fields(metering, email: str, services, eff: dict) -> dict:
     return {"unmetered_requests": view, "amount_incomplete": bool(view and view["total"])}
 
 
+def _remaining_from_checks(ev, c_cap, t_cap, r_cap, rec, cost) -> dict:
+    """Computes total remaining headroom per dimension; when Pareto strata exist in `ev`, evaluates each check
+    against its own metered usage slice instead of subtracting multi-surface spend from a narrower-surface headline."""
+    base = _remaining(c_cap, t_cap, r_cap, rec, cost)
+    if ev is None:
+        return base
+    out = dict(base)
+    for dim, key in (("cost_cap", "cost"), ("token_cap", "tokens"), ("request_cap", "requests")):
+        checks = [
+            c for c in (ev.get("checks") or ())
+            if c.scope == limits.ALL and c.service is None and c.dimension == dim
+            and not str(c.source or "").startswith("pool:") and float(c.limit or 0) > 0
+        ]
+        if not checks:
+            continue
+        headrooms = []
+        any_none = False
+        for c in checks:
+            if c.value is None:
+                any_none = True
+            else:
+                headrooms.append(max(0.0, float(c.limit) - float(c.value)))
+        if headrooms:
+            val = min(headrooms)
+            out[key] = round(val, 6) if key == "cost" else int(val)
+        elif any_none:
+            out[key] = None
+    return out
+
+
 def _action_fields(ev, eff: dict, project_rows: list, total_reasons: list, urec: dict, cost, pool_tags: list, *,
                    mode: str, rule, block_src) -> dict:
     """What happens at each limit, and which limits are exceeded now (GET /v1/caps/users rows)."""
@@ -2269,10 +2505,54 @@ def _action_fields(ev, eff: dict, project_rows: list, total_reasons: list, urec:
     default = limits.mode_action(mode)
     actions = {}
     for dim in limits.DIMENSIONS:
-        if float(eff.get(dim) or 0) > 0:
-            det = (eff.get("detail") or {}).get(dim) or {}
-            actions[dim] = {"on_limit": limits.effective_action(det.get("on_limit"), mode),
-                            "source": det.get("source") or "policy"}
+        if float(eff.get(dim) or 0) <= 0:
+            continue
+        det = (eff.get("detail") or {}).get(dim) or {}
+        candidates: list[tuple[float, dict]] = [(float(eff.get(dim) or 0), det)]
+        for ex in (eff.get("extra_checks") or {}).get(dim) or ():
+            if isinstance(ex, dict) and float(ex.get("limit") or 0) > 0:
+                candidates.append((float(ex["limit"]), ex.get("detail") or {}))
+        best_lim, best_det = max(
+            candidates,
+            key=lambda item: (limits._RANK[limits.effective_action(item[1].get("on_limit"), mode)], -item[0]),  # pylint: disable=protected-access
+        )
+        entry: dict = {
+            "on_limit": limits.effective_action(best_det.get("on_limit"), mode),
+            "source": best_det.get("source") or "policy",
+        }
+        if ev is not None:
+            dim_checks = [
+                c for c in (ev.get("checks") or ())
+                if c.scope == limits.ALL and c.service is None and c.dimension == dim
+                and not str(c.source or "").startswith("pool:")
+            ]
+            if dim_checks:
+                entry["strata"] = [
+                    {
+                        "limit": c.limit,
+                        "usage": c.value,
+                        "remaining": (round(max(0.0, float(c.limit) - float(c.value)), 6)
+                                      if (c.value is not None and dim == "cost_cap")
+                                      else (max(0, int(c.limit) - int(c.value)) if c.value is not None else None)),
+                        "on_limit": c.action,
+                        "source": c.source,
+                        "metered_services": sorted(c.metered),
+                    }
+                    for c in dim_checks
+                ]
+        elif len(candidates) > 1:
+            entry["strata"] = [
+                {
+                    "limit": lim_v,
+                    "usage": None,
+                    "remaining": None,
+                    "on_limit": limits.effective_action(d.get("on_limit"), mode),
+                    "source": d.get("source") or "policy",
+                    "metered_services": list(d.get("metered") or config.VALID_SERVICES),
+                }
+                for lim_v, d in candidates
+            ]
+        actions[dim] = entry
     if ev is not None:
         caps_: dict[tuple, dict] = {}
         for c in ev["checks"]:
@@ -2555,8 +2835,79 @@ def rule_view(rule: dict | None, mode: str | None) -> dict | None:
     return out
 
 
+def _apply_project_cap_overlay(ctx, pub: dict, *, policy: dict, now: dt.datetime | None = None,
+                               pdoc: dict | None = None, prot=None,
+                               precomputed: dict[str, dict] | None = None) -> dict:
+    """Overlays active enforced `log_iam_deny` project hard caps onto a public user-cap view without
+    polluting internal enforcement rows (user-level `allow` rules do NOT exempt from Project Hard Caps)."""
+    from . import spend_caps
+    out = dict(pub)
+    email = out.get("email") or ""
+    if precomputed is not None:
+        pblocks = dict(precomputed)
+    else:
+        cand = [pr_.get("project") for pr_ in (out.get("projects") or []) if isinstance(pr_, dict) and pr_.get("project")]
+        all_enforced = spend_caps.active_enforced_project_ids(ctx, policy=policy, now=now, pdoc=pdoc)
+        if ctx.all_projects and set(all_enforced) >= set(ctx.all_projects):
+            cand = list(ctx.all_projects)
+        pblocks = spend_caps.active_project_cap_blocks_for_user(
+            ctx, email, cand, policy=policy, now=now, pdoc=pdoc, prot=prot,
+        )
+    if not pblocks:
+        out["project_cap_enforced"] = False
+        return out
+
+    out["project_cap_enforced"] = True
+    out["project_cap_projects"] = sorted(pblocks)
+    first_pid = sorted(pblocks)[0]
+    first_info = pblocks[first_pid]
+
+    bp = {p: set(v or ()) for p, v in (out.get("blocked_projects") or {}).items()}
+    eff_svcs = set(out.get("effective_blocked_services") or ())
+    eff_global = set(out.get("blocked_services") or ())
+    for pid, info in pblocks.items():
+        svcs = set(info.get("services") or ())
+        eff_svcs |= svcs
+        rem = svcs - eff_global
+        if rem:
+            bp.setdefault(pid, set()).update(rem)
+    out["blocked_projects"] = {p: sorted(v) for p, v in sorted(bp.items()) if v}
+    out["effective_blocked_services"] = sorted(eff_svcs)
+
+    new_projects = []
+    seen_p = set()
+    for pr_ in out.get("projects") or []:
+        p_out = dict(pr_)
+        pid = p_out.get("project")
+        if pid in pblocks:
+            seen_p.add(pid)
+            info = pblocks[pid]
+            p_out["project_cap_enforced"] = True
+            p_out["project_cap_block_source"] = info["source"]
+            p_out["blocked_services"] = sorted(set(p_out.get("blocked_services") or ()) | set(info.get("services") or ()))
+            if p_out.get("status") not in ("blocked", "suspended"):
+                p_out["status"] = "blocked"
+            if p_out.get("enforcement_status") in (None, "none"):
+                p_out["enforcement_status"] = "enforced"
+        else:
+            p_out["project_cap_enforced"] = False
+        new_projects.append(p_out)
+    out["projects"] = new_projects
+
+    if out.get("status") not in ("blocked", "suspended"):
+        out["status"] = "blocked"
+        out["status_scope"] = ("all" if (ctx.all_projects and set(pblocks) >= set(ctx.all_projects)) else "projects")
+        out["block_source"] = first_info["source"]
+        if not out.get("restore_at"):
+            out["restore_at"] = first_info.get("restore_at")
+        if out.get("enforcement_status") in (None, "none"):
+            out["enforcement_status"] = "enforced"
+    return out
+
+
 def list_user_caps(ctx) -> dict:
     """GET /v1/caps/users?status=&email=&project=&multi_project=&fresh=&limit=&cursor="""
+    from . import spend_caps
     status_f = (ctx.params.get("status") or "").strip().lower()
     if status_f and status_f not in ("active", "over_cap", "suspended", "blocked"):
         raise ApiError("bad_request", "Parameter 'status' must be active, over_cap, suspended, or blocked.")
@@ -2567,8 +2918,15 @@ def list_user_caps(ctx) -> dict:
         if project_f not in ctx.all_projects:
             raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project_f)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
-    payload, _ = compute_caps_status(ctx, fresh=fresh)
-    rows = [_public_user_cap(r) for r in payload["users"]]
+    payload, internal = compute_caps_status(ctx, fresh=fresh)
+    pdoc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=fresh)
+    pol = internal.get("policy") or effective_policy(ctx)
+    prot = protection.of_state(internal.get("state") or {})
+    all_rows = [
+        _apply_project_cap_overlay(ctx, _public_user_cap(r), policy=pol, pdoc=pdoc, prot=prot)
+        for r in payload["users"]
+    ]
+    rows = list(all_rows)
     if status_f:
         rows = [r for r in rows if r["status"] == status_f]
     email_f = (ctx.params.get("email") or "").strip().lower()
@@ -2582,17 +2940,21 @@ def list_user_caps(ctx) -> dict:
     page["period"] = payload["period"]
     page["deny_read"] = payload.get("deny_read") or {"stale": False, "stale_attachments": []}
     page["summary"] = {
-        "total": len(payload["users"]),
-        "active": sum(1 for r in payload["users"] if r["status"] == "active"),
-        "over_cap": sum(1 for r in payload["users"] if r["status"] == "over_cap"),
-        "suspended": sum(1 for r in payload["users"] if r["status"] == "suspended"),
-        "blocked": sum(1 for r in payload["users"] if r["status"] == "blocked"),
+        "total": len(all_rows),
+        "active": sum(1 for r in all_rows if r["status"] == "active"),
+        "over_cap": sum(1 for r in all_rows if r["status"] == "over_cap"),
+        "suspended": sum(1 for r in all_rows if r["status"] == "suspended"),
+        "blocked": sum(1 for r in all_rows if r["status"] == "blocked"),
     }
     return page
 
 
 def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
+    from . import spend_caps
     payload, internal = compute_caps_status(ctx, fresh=fresh)
+    pdoc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=fresh)
+    pol_eff = internal.get("policy") or effective_policy(ctx)
+    prot_obj = protection.of_state(internal.get("state") or {})
     for row in payload["users"]:
         if row["email"] == email:
             pub = dict(_public_user_cap(row), period=payload["period"])
@@ -2603,7 +2965,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
             has_pool = bool(pub.get("group_pools"))
             if not (has_top_cap or has_proj_cap or has_svc_cap or has_pool):
                 pub["utilization_pct"] = None
-            return pub
+            return _apply_project_cap_overlay(ctx, pub, policy=pol_eff, pdoc=pdoc, prot=prot_obj)
     pol = payload["policy"]
     state = internal.get("state") or {}
     mode = pol.get("enforcement_mode")
@@ -2661,7 +3023,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
     else:
         util_pct = None
     block_src = mblock or (rule if (rule or {}).get("type") == "block" else None)
-    return {
+    snap_out = {
         "email": email,
         "uid": identity.uid_for(email),
         "status": "active",
@@ -2715,6 +3077,7 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         **_action_fields(None, eff, project_rows, [], {}, 0.0, [], mode=mode, rule=rule, block_src=block_src),
         "period": payload["period"],
     }
+    return _apply_project_cap_overlay(ctx, snap_out, policy=pol_eff, pdoc=pdoc, prot=prot_obj)
 
 
 def get_user_cap(ctx) -> dict:
@@ -2905,12 +3268,27 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
     if rtype in ("block", "allow"):
         _require_override_scope(ctx, "Setting a type='%s' user override" % rtype)
     email = direct_target(ctx)
+    policy = effective_policy(ctx)
+    now_chk = utcnow()
     caller = getattr(ctx, "caller", None)
+
+    def _active_group_block_rule(doc_in: dict, own_dec: dict | None) -> dict | None:
+        if isinstance(own_dec, dict) and not _rule_expired(own_dec, now_chk):
+            return None
+        eff_r, _mb, _mem, _pools, _st = groups_svc.resolve_effective_rule(
+            ctx, email, _state_from_doc(doc_in), policy, now=now_chk
+        )
+        if isinstance(eff_r, dict) and eff_r.get("type") == "block" and str(eff_r.get("source") or "").startswith("group:"):
+            return eff_r
+        return None
+
     if not getattr(ctx, "read_only_preview", False) and caller is not None and not caller.has_scope("users:write"):
         stored_chk, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
-        cur_chk = limits.decode_rule((stored_chk.get("rules") or {}).get(email))
+        cur_chk = limits.decode_rule(dict_field(stored_chk, "rules", doc_name=USER_CAPS_DOC).get(email))
         if isinstance(cur_chk, dict) and cur_chk.get("type") in ("block", "allow"):
             _require_override_scope(ctx, "Modifying an existing type='%s' user override" % cur_chk.get("type"))
+        elif _active_group_block_rule(stored_chk, cur_chk) is not None:
+            _require_override_scope(ctx, "Overriding an active group type='block' rule")
     raw_wif = _raw_workforce_for_target(ctx, email)
     until = body.get("until")
     if until is not None and until != "":
@@ -2919,7 +3297,6 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
     else:
         until = None
 
-    policy = effective_policy(ctx)
     rule: dict = {
         "email": email,
         "type": rtype,
@@ -2943,18 +3320,20 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
     if identity.is_service_account(email):
         stored, _ = ctx.store.load(USER_CAPS_DOC)
         _prepare_service_account_rule(ctx, email, rule, policy,
-                                      limits.decode_rule((stored.get("rules") or {}).get(email)))
+                                      limits.decode_rule(dict_field(stored, "rules", doc_name=USER_CAPS_DOC).get(email)))
     if limits.uses_new_fields(rule):
         protection.require_enforcer(ctx, "This rule uses per-rule actions or services")
 
     prev: dict = {}
 
     def save(doc):
-        rules = dict(doc.get("rules") or {})
+        rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
         cur_raw = rules.get(email)
         cur_decoded = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else None
         if rtype in ("block", "allow") or (isinstance(cur_decoded, dict) and cur_decoded.get("type") in ("block", "allow")):
             _require_override_scope(ctx, "Creating or modifying a type='block'/'allow' user override")
+        elif _active_group_block_rule(doc, cur_decoded) is not None:
+            _require_override_scope(ctx, "Overriding an active group type='block' rule")
         if expected_updated_at is not _UNSET:
             cur_ua = cur_raw.get("updated_at") if isinstance(cur_raw, dict) else None
             if cur_ua != expected_updated_at:
@@ -3003,6 +3382,41 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
         if relax is not None:
             enforcement = relax if enforcement is None else dict(enforcement, restore_cycle=relax)
     audit.write_audit(ctx, "caps.user.updated", target=email, details={"type": rtype, "rule": rule})
+    now_ev = utcnow()
+    if (rtype == "block" and not _rule_expired(rule, now_ev)
+            and _enforcement_ok_for_block(policy, enforcement)
+            and email not in ((enforcement or {}).get("unresolvable_principals") or ())):
+        webhooks.dispatch_event(ctx, "user.blocked", {
+            "email": email,
+            "principal_type": identity.principal_type(email),
+            "services": list(rule.get("services") or []),
+            "projects": rule.get("projects") or "all",
+            "reason": rule.get("note") or "",
+            "until": rule.get("until"),
+            "trigger": "user_cap_override",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
+    elif (prev_type == "block" and rtype != "block"
+          and not _rule_expired(prev.get("rule"), now_ev)
+          and _enforcement_ok_for_lift(policy, enforcement)):
+        rem_svcs, rem_projs, group_left = _remaining_blocks_summary(ctx, email, policy)
+        prev_r = prev.get("rule") or {}
+        webhooks.dispatch_event(ctx, "user.unblocked", {
+            "email": email,
+            "principal_type": identity.principal_type(email),
+            "unblocked_services": list(prev_r.get("services") or config.VALID_SERVICES),
+            "unblocked_projects": prev_r.get("projects") or "all",
+            "remaining_services": rem_svcs,
+            "remaining_projects": rem_projs,
+            "remaining_group_blocks": group_left,
+            "reason": rule.get("note") or "user_cap_updated",
+            "trigger": "user_cap_override",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {"object": "user_cap_rule", "email": email, "rule": rule_view(rule, policy.get("enforcement_mode")),
             "enforcement": enforcement}
 
@@ -3011,11 +3425,12 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
 def delete_user_cap(ctx) -> dict:
     """DELETE /v1/caps/users/{email}: deletes per-user override so user reverts to global policy."""
     email = direct_target(ctx, removing=True)
+    policy = effective_policy(ctx)
 
     holder: dict = {}
 
     def remove(doc):
-        rules = dict(doc.get("rules") or {})
+        rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
         cur_raw = rules.get(email)
         old_r = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else {}
         if old_r.get("type") in ("block", "allow"):
@@ -3028,6 +3443,7 @@ def delete_user_cap(ctx) -> dict:
         return doc
 
     enforcement = None
+    old: dict = {}
     with _WRITE_LOCK:
         doc = ctx.store.mutate(USER_CAPS_DOC, remove)
         if not holder.get("existed"):
@@ -3037,7 +3453,7 @@ def delete_user_cap(ctx) -> dict:
             # Deleting a block rule is an explicit lift (applied now, never withheld by telemetry); deleting an allow
             # rule re-applies the person's own records.
             enforcement = _safe_direct_change(
-                ctx, effective_policy(ctx), doc,
+                ctx, policy, doc,
                 group_restores={email: []} if old.get("type") == "block" else None,
                 extra_projects=_record_projects_of(old) or None,
                 affected_people=(email,))
@@ -3046,6 +3462,23 @@ def delete_user_cap(ctx) -> dict:
     if relax is not None:
         enforcement = relax if enforcement is None else dict(enforcement, restore_cycle=relax)
     audit.write_audit(ctx, "caps.user.deleted", target=email)
+    if (old.get("type") == "block" and not _rule_expired(old, utcnow())
+            and _enforcement_ok_for_lift(policy, enforcement)):
+        rem_svcs, rem_projs, group_left = _remaining_blocks_summary(ctx, email, policy)
+        webhooks.dispatch_event(ctx, "user.unblocked", {
+            "email": email,
+            "principal_type": identity.principal_type(email),
+            "unblocked_services": list(old.get("services") or config.VALID_SERVICES),
+            "unblocked_projects": old.get("projects") or "all",
+            "remaining_services": rem_svcs,
+            "remaining_projects": rem_projs,
+            "remaining_group_blocks": group_left,
+            "reason": "user_cap_deleted",
+            "trigger": "user_cap_deleted",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {"email": email, "deleted": True, "enforcement": enforcement}
 
 
@@ -3116,7 +3549,17 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
     state = groups_svc.expand_state(ctx, state, now, policy=policy)
     def_svcs = frozenset(policy.get("default_block_services") or config.VALID_SERVICES)
     rules = {em: r for em, r in (state.get("rules") or {}).items() if isinstance(r, dict) and not _rule_expired(r, now)}
-    blocks = {em: b for em, b in (state.get("blocks") or {}).items() if isinstance(b, dict) and not _rule_expired(b, now)}
+    if "_user_rules" in state:
+        user_rules = {em: r for em, r in (state.get("_user_rules") or {}).items()
+                      if isinstance(r, dict) and not _rule_expired(r, now)}
+    else:
+        user_rules = {em: r for em, r in rules.items()
+                      if not str(r.get("source") or "").startswith("group:")}
+    blocks = {}
+    for em, b in (state.get("blocks") or {}).items():
+        eb = effective_block_record(b, now)
+        if eb is not None:
+            blocks[em] = eb
     suspensions = state.get("suspensions") or {}
     logged_principals: dict[str, str] = {}
     for pkey, uri in (deny_state.principals_by_person() if hasattr(deny_state, "principals_by_person") else {}).items():
@@ -3150,18 +3593,33 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
 
     for em in [e for e in restores if e in precise]:
         precise[em] = limits.normalize(explicit(em))        # an unblock lifts what limits hold, never a current block
+    for em in [e for e in restore_projects if e in precise]:
+        # Active explicit blocks survive project-scoped lifts as defense-in-depth.
+        precise[em] = limits.merge(precise[em], explicit(em))
+    def _allow_lifts_suspension(em: str, susp: dict | None) -> bool:
+        """Only user-level `allow` lifts shared-pool suspensions (parity with caps.py:1881).
+        Group-level `allow` still lifts personal (non-pool) suspensions."""
+        if em in blocks:
+            return False
+        if (user_rules.get(em) or {}).get("type") == "allow":
+            return True
+        if (rules.get(em) or {}).get("type") == "allow":
+            return not _has_group_pool_reason(susp)
+        return False
+
     for em, susp in suspensions.items():
         held = limits.record_holds(susp)
         if em in precise or held is None:
             continue
         gone = (em in restores or _suspension_ended(susp, now)
-                or ((rules.get(em) or {}).get("type") == "allow" and em not in blocks)
+                or _allow_lifts_suspension(em, susp)
                 or (em in group_restores and _only_groups(susp, set(group_restores[em] or ()))))
         live = {ap: deny_state.services_at(ap).get(em) or frozenset() for ap in aps}
-        precise[em] = limits.merge({} if gone else layout.only_lifts(live, held), explicit(em))
-        if em in restore_projects:
-            left = limits.drop_projects({"holds": limits.to_public(precise[em])}, restore_projects[em], ctx.all_projects)
-            precise[em] = limits.from_public((left or {}).get("holds"))
+        susp_holds = {} if gone else layout.only_lifts(live, held)
+        if susp_holds and em in restore_projects:
+            left = limits.drop_projects({"holds": limits.to_public(susp_holds)}, restore_projects[em], ctx.all_projects)
+            susp_holds = limits.from_public((left or {}).get("holds"))
+        precise[em] = limits.merge(susp_holds, explicit(em))
 
     def applies(ap: str, projects) -> bool:
         if projects is None:
@@ -3175,50 +3633,50 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
             return None
         return None if _only_groups(susp, lifted) else susp
 
-    current: dict[str, dict[str, set[str]]] = {
-        ap: {em: set(svcs) for em, svcs in deny_state.services_at(ap).items()} for ap in aps}
+    current: dict[str, dict[str, set[str]]] = {}
     for ap in aps:
-        cur = current[ap]
-        # Record-driven reconciliation (WS3-07): an entry survives only when a current record (block, block rule,
-        # active suspension, or an addition planned by this run) justifies it at THIS attachment point. Anything else
-        # is a stale rule left by a race / lost record and is removed wherever it is found.
-        just: set[str] = set()
+        live_cur = {em: set(svcs) for em, svcs in deny_state.services_at(ap).items()}
+        # Record-driven reconciliation (WS3-07) with per-layer UNION (CMP-P0-02): every active justified layer
+        # (suspension, block rule, manual/group block) unions its services at `ap` instead of overwriting broader layers.
+        cur: dict[str, set[str]] = {}
         lifted_here = set(restores) | {em for em, projs in restore_projects.items() if applies(ap, projs)}
         for em, susp in suspensions.items():
             if em in lifted_here or em in group_restores:
                 continue
             if isinstance(susp, dict) and not _suspension_ended(susp, now) and applies(ap, susp.get("projects")):
-                just.add(em)
-        for em in restores:
-            cur.pop(em, None)
-        for em, projs in restore_projects.items():
-            if applies(ap, projs):
-                cur.pop(em, None)
+                live_s = set(live_cur.get(em) or ())
+                s_list = susp.get("services")
+                s_svcs = (live_s & set(s_list)) if (s_list and live_s) else (live_s or set(s_list or ()))
+                if identity.is_service_account(em):
+                    s_svcs &= live_s
+                change = (service_changes or {}).get(em)
+                if change and em not in precise:
+                    s_svcs = (s_svcs - set(change.get("remove") or ())) | set(change.get("add") or ())
+                if s_svcs:
+                    cur.setdefault(em, set()).update(s_svcs)
         for em, lifted in group_restores.items():
-            was = cur.pop(em, None) or set()
+            was = set(live_cur.get(em) or ())
             susp = own_suspension(em, set(lifted or ()))
             if susp is not None and applies(ap, susp.get("projects")):
                 eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
-                cur[em] = set(eff_s or (rules.get(em) or {}).get("services") or def_svcs)
+                s_svcs = set(eff_s or (rules.get(em) or {}).get("services") or def_svcs)
                 if identity.is_service_account(em):
-                    cur[em] &= was      # see above: a stored suspension adds nothing
-                just.add(em)
+                    s_svcs &= was      # see above: a stored suspension adds nothing
+                if s_svcs:
+                    cur.setdefault(em, set()).update(s_svcs)
         for em in add_suspensions:
             if applies(ap, suspend_projects.get(em)):
                 rule = rules.get(em) or {}
                 eff_s = resolve_effective_limits(em, state, policy, now=now)["services"]
-                cur[em] = set(cur.get(em) or ()) | set(eff_s or rule.get("services") or def_svcs)
-                just.add(em)
+                s_svcs = set(eff_s or rule.get("services") or def_svcs)
+                if s_svcs:
+                    cur.setdefault(em, set()).update(s_svcs)
         for em in add_blocks:
             src = blocks.get(em) or rules.get(em) or {}
             if applies(ap, src.get("projects")):
-                cur[em] = set(src.get("services") or def_svcs)
-                just.add(em)
-            else:
-                susp = suspensions.get(em)
-                active_susp = isinstance(susp, dict) and not _suspension_ended(susp, now) and applies(ap, susp.get("projects"))
-                if not active_susp:
-                    cur.pop(em, None)
+                b_svcs = set(src.get("services") or def_svcs)
+                if b_svcs:
+                    cur.setdefault(em, set()).update(b_svcs)
         for em, rule in rules.items():
             if rule.get("type") == "block":
                 r_holds = limits.record_holds(rule)
@@ -3226,40 +3684,34 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
                           else (set(rule.get("services") or def_svcs) if applies(ap, rule.get("projects")) else set()))
                 if r_svcs:
                     if em in deferred_set and em not in precise:
-                        kept = set(cur.get(em) or ()) & r_svcs
+                        kept = set(live_cur.get(em) or ()) & r_svcs
                         if kept:
-                            cur[em] = kept
-                            just.add(em)
+                            cur.setdefault(em, set()).update(kept)
                     else:
-                        cur[em] = r_svcs
-                        just.add(em)
+                        cur.setdefault(em, set()).update(r_svcs)
             elif rule.get("type") == "allow" and em not in blocks:
-                cur.pop(em, None)
+                if em not in add_suspensions and _allow_lifts_suspension(em, suspensions.get(em)):
+                    cur.pop(em, None)
         for em, blk in blocks.items():
             b_holds = limits.record_holds(blk)
             b_svcs = (set(layout.services_at(b_holds, ap)) if b_holds is not None
                       else (set(blk.get("services") or def_svcs) if applies(ap, blk.get("projects")) else set()))
             if b_svcs:
                 if em in deferred_set and em not in precise:
-                    kept = set(cur.get(em) or ()) & b_svcs
+                    kept = set(live_cur.get(em) or ()) & b_svcs
                     if kept:
-                        cur[em] = kept
-                        just.add(em)
+                        cur.setdefault(em, set()).update(kept)
                 else:
-                    cur[em] = b_svcs
-                    just.add(em)
-        for em, change in (service_changes or {}).items():
-            if em in cur and em in just and em not in precise and em not in blocks:
-                cur[em] = (set(cur[em]) - set(change.get("remove") or ())) | set(change.get("add") or ())
+                    cur.setdefault(em, set()).update(b_svcs)
         for em, holds in precise.items():
             svcs = layout.services_at(holds, ap)
             if svcs:
                 cur[em] = set(svcs)
-                just.add(em)
             else:
                 cur.pop(em, None)
-        for em in [e for e in cur if e not in just or prot.reason(e)]:
+        for em in [e for e in cur if not cur[e] or prot.reason(e)]:
             cur.pop(em, None)
+        current[ap] = cur
 
     out: dict[str, dict[str, frozenset[str]]] = {}
     for ap, people in current.items():
@@ -3272,6 +3724,13 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
                 m[uri] = frozenset(svcs)
         out[ap] = m
     return out
+
+
+def _has_group_pool_reason(susp: dict | None) -> bool:
+    """True when any shared-pool group (`group:<gid>`) contributed to this suspension."""
+    if not isinstance(susp, dict):
+        return False
+    return any(isinstance(r, str) and r.startswith("group:") for r in (susp.get("reasons") or ()))
 
 
 def _only_groups(susp: dict, lifted: set) -> bool:
@@ -3337,7 +3796,7 @@ def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) ->
         }
 
         def save(doc):
-            blocks = dict(doc.get("blocks") or {})
+            blocks = dict(dict_field(doc, "blocks", doc_name=USER_CAPS_DOC))
             prev_blk = blocks.get(email)
             new_blk = dict(blk)
             if identity.is_workforce_key(email):
@@ -3359,10 +3818,15 @@ def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) ->
     audit.write_audit(ctx, "user.blocked", target=email,
                       details={"services": services, "projects": projects, "reason": reason, "until": until,
                                "enforcement": enforcement})
-    webhooks.dispatch_event(ctx, "user.blocked", {
-        "email": email, "services": services, "projects": projects or "all", "reason": reason, "until": until,
-        "trigger": "manual", "actor": ctx.caller.id,
-    })
+    if (_enforcement_ok_for_block(policy, enforcement)
+            and email not in ((enforcement or {}).get("unresolvable_principals") or ())):
+        webhooks.dispatch_event(ctx, "user.blocked", {
+            "email": email, "principal_type": identity.principal_type(email),
+            "services": services, "projects": projects or "all", "reason": reason, "until": until,
+            "trigger": "manual", "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
+        })
     return {
         "object": "user_block",
         "email": email,
@@ -3397,6 +3861,44 @@ def _narrow_record(rec: dict | None, target_projects: list[str] | None, target_s
         return rec
     if target_projects is None and target_services is None:
         return None
+    if isinstance(rec.get("model_overlay"), dict) or isinstance(rec.get("manual_holds"), dict):
+        man_base = ({k: v for k, v in rec.items() if k not in ("model_overlay", "manual_holds")}
+                    | {"holds": copy.deepcopy(rec.get("manual_holds") or {})})
+        man_left = (_narrow_record(man_base, target_projects, target_services, managed, def_svcs)
+                    if rec.get("manual_holds") else None)
+        ov = rec.get("model_overlay") if isinstance(rec.get("model_overlay"), dict) else None
+        ov_left = (_narrow_record(dict(ov), target_projects, target_services, managed, def_svcs)
+                   if ov and ov.get("holds") else None)
+        if man_left is None and ov_left is None:
+            return None
+        if ov_left is None:
+            return man_left
+        if man_left is None:
+            ov_h = limits.record_holds(ov_left) or {}
+            return {
+                "email": rec.get("email"),
+                "services": [s for s in config.VALID_SERVICES if any(s in v for v in ov_h.values())],
+                "projects": limits.scope_projects(ov_h),
+                "holds": limits.to_public(ov_h),
+                "until": ov_left.get("until"),
+                "reason": ov_left.get("reason") or rec.get("reason") or "model policy violation",
+                "source": "model_policy",
+                "rule_sources": list(ov_left.get("rule_sources") or ()),
+                "violation_ids": list(ov_left.get("violation_ids") or ()),
+                "updated_at": now_iso(),
+                "updated_by": "system:model-rules",
+            }
+        m_h = limits.record_holds(man_left) or {}
+        o_h = limits.record_holds(ov_left) or {}
+        comb = limits.merge(m_h, o_h)
+        out_m = dict(man_left)
+        out_m["manual_holds"] = limits.to_public(m_h)
+        out_m["model_overlay"] = dict(ov_left, holds=limits.to_public(o_h), projects=limits.scope_projects(o_h),
+                                      services=[s for s in config.VALID_SERVICES if any(s in v for v in o_h.values())])
+        out_m["holds"] = limits.to_public(comb)
+        out_m["projects"] = limits.scope_projects(comb)
+        out_m["services"] = [s for s in config.VALID_SERVICES if any(s in v for v in comb.values())]
+        return out_m
     if target_services is None:
         return _narrow(rec, target_projects, managed)
     drop_s = set(target_services)
@@ -3468,9 +3970,10 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
     reason = text_field(body, "reason", "note")
     managed = list(ctx.all_projects)
     stored, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
-    own_rule = limits.decode_rule((stored.get("rules") or {}).get(email))
+    own_rule = limits.decode_rule(dict_field(stored, "rules", doc_name=USER_CAPS_DOC).get(email))
     held = []
-    if email in (stored.get("blocks") or {}) or email in (stored.get("suspensions") or {}):
+    if (email in dict_field(stored, "blocks", doc_name=USER_CAPS_DOC)
+            or email in dict_field(stored, "suspensions", doc_name=USER_CAPS_DOC)):
         held = hold_legacy_rules(ctx, [email], projects=target_projects)
     again = bool(not held and identity.is_service_account(email) and (own_rule or {}).get("type") == "limit"
                  and limits.can_block(own_rule, policy.get("enforcement_mode")))
@@ -3486,9 +3989,9 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
                         removed_projects.add(p.strip().lower())
 
         def save(doc):
-            blocks = dict(doc.get("blocks") or {})
-            rules = dict(doc.get("rules") or {})
-            susps = dict(doc.get("suspensions") or {})
+            blocks = dict(dict_field(doc, "blocks", doc_name=USER_CAPS_DOC))
+            rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
+            susps = dict(dict_field(doc, "suspensions", doc_name=USER_CAPS_DOC))
             existing_blk = blocks.get(email)
             existing_rule = rules.get(email)
             remaining_holder["had"] = bool(existing_blk or email in susps
@@ -3594,13 +4097,18 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
                                "remaining_services": remaining_holder["services"],
                                "remaining_projects": remaining_holder["projects"],
                                "reason": reason, "enforcement": enforcement, "noop": not changed})
-    if changed:
+    if changed and _enforcement_ok_for_lift(policy, enforcement):
         # Unblocking someone who is not blocked changes nothing: no duplicate user.unblocked notification (WS3-11).
+        # Also suppress false-positive notification when IAM Deny removal failed.
         webhooks.dispatch_event(ctx, "user.unblocked", {
-            "email": email, "unblocked_services": unblocked_svcs_out,
+            "email": email, "principal_type": identity.principal_type(email),
+            "unblocked_services": unblocked_svcs_out,
             "unblocked_projects": target_projects or "all",
             "remaining_services": remaining_holder["services"], "remaining_projects": remaining_holder["projects"],
+            "remaining_group_blocks": group_left,
             "reason": reason, "trigger": "manual", "actor": ctx.caller.id,
+            "enforcement_applied": bool((enforcement or {}).get("applied")),
+            "enforcement_mode": (enforcement or {}).get("mode") or "direct",
         })
     return {
         "object": "user_unblock",
@@ -3640,11 +4148,13 @@ def _queue_breakglass(ctx, force_unblock=None, restore_projects: dict | None = N
         return
 
     def _queue(doc):
-        bg = dict(doc.get("pending_breakglass_restores") or {})
-        bg_all = list(bg.get("all") or [])
-        bg_proj = {k: list(v) for k, v in (bg.get("projects") or {}).items()}
-        bg_groups = {k: list(v) for k, v in (bg.get("groups") or {}).items()}
-        bg_extra = list(bg.get("extra_projects") or [])
+        bg = dict(dict_field(doc, "pending_breakglass_restores", doc_name=USER_CAPS_DOC))
+        bg_all = list(list_field(bg, "all", doc_name=USER_CAPS_DOC))
+        bg_proj = {k: list(v) for k, v in dict_field(bg, "projects", doc_name=USER_CAPS_DOC).items()
+                   if isinstance(v, list)}
+        bg_groups = {k: list(v) for k, v in dict_field(bg, "groups", doc_name=USER_CAPS_DOC).items()
+                     if isinstance(v, list)}
+        bg_extra = list(list_field(bg, "extra_projects", doc_name=USER_CAPS_DOC))
         for person in lifts:
             if person not in bg_all:
                 bg_all.append(person)
@@ -3673,10 +4183,13 @@ def _queue_breakglass(ctx, force_unblock=None, restore_projects: dict | None = N
 
 def _pending_breakglass(ctx) -> tuple[list[str], dict, dict, list[str]]:
     doc, _ = ctx.store.load(USER_CAPS_DOC)
-    bg = doc.get("pending_breakglass_restores") or {}
-    return (list(bg.get("all") or []), {k: list(v or ()) for k, v in (bg.get("projects") or {}).items()},
-            {k: list(v or ()) for k, v in (bg.get("groups") or {}).items()},
-            list(bg.get("extra_projects") or []))
+    bg = dict_field(doc, "pending_breakglass_restores", doc_name=USER_CAPS_DOC)
+    return (list(list_field(bg, "all", doc_name=USER_CAPS_DOC)),
+            {k: list(v or ()) for k, v in dict_field(bg, "projects", doc_name=USER_CAPS_DOC).items()
+             if isinstance(v, (list, tuple))},
+            {k: list(v or ()) for k, v in dict_field(bg, "groups", doc_name=USER_CAPS_DOC).items()
+             if isinstance(v, (list, tuple))},
+            list(list_field(bg, "extra_projects", doc_name=USER_CAPS_DOC)))
 
 
 def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups, applied_extra=()) -> None:
@@ -3685,14 +4198,17 @@ def _clear_breakglass(ctx, applied_all, applied_proj, applied_groups, applied_ex
     applied_groups = applied_groups or {}
 
     def _clear(doc):
-        bg = dict(doc.get("pending_breakglass_restores") or {})
-        rest_all = [e for e in (bg.get("all") or []) if e not in set(applied_all)]
+        bg = dict(dict_field(doc, "pending_breakglass_restores", doc_name=USER_CAPS_DOC))
+        rest_all = [e for e in list_field(bg, "all", doc_name=USER_CAPS_DOC) if e not in set(applied_all)]
         rest_proj = {k: [p for p in v if p not in set(applied_proj.get(k) or ())]
-                     for k, v in (bg.get("projects") or {}).items()}
+                     for k, v in dict_field(bg, "projects", doc_name=USER_CAPS_DOC).items()
+                     if isinstance(v, (list, tuple))}
         # Preserve empty-list `group_restores` entries (e.g. `{email: []}` queued for a block-rule lift) unless `k`
         # itself was explicitly included in `applied_groups`.
         rest_groups = {}
-        for k, v in (bg.get("groups") or {}).items():
+        for k, v in dict_field(bg, "groups", doc_name=USER_CAPS_DOC).items():
+            if not isinstance(v, (list, tuple)):
+                continue
             if k not in applied_groups:
                 rest_groups[k] = list(v or ())
             else:
@@ -3856,6 +4372,8 @@ def _reconcile_direct_change(ctx, policy: dict, state_doc: dict, *,
     if unresolvable:
         out["unresolvable_principals"] = unresolvable
     withheld_direct = {identity.cleanup_key(p) for p in res.get("withheld") or ()}
+    if withheld_direct:
+        _notify_withheld_principals(ctx, withheld_direct, trigger="direct_change", now=utcnow())
     _update_applied_denies_after_direct(
         ctx, state_doc, deny_state, per_ap, res,
         stale_aps=set(getattr(eff_client, "stale_reads", None) or ()),
@@ -3882,6 +4400,20 @@ def _report_unresolvable(ctx, apply_res: dict, *, trigger: str) -> list[str]:
                               details={"trigger": trigger, "principals": keys, "count": len(keys),
                                        "detail": "IAM could not resolve these principals; no deny entry was written "
                                                  "for them. Check that the accounts exist."})
+            if webhooks.has_subscribers(ctx, ("enforcement.gate_triggered",)):
+                day = utcnow().strftime("%Y-%m-%d")
+                sig = hashlib.sha256(",".join(keys).encode("utf-8")).hexdigest()[:12]
+                webhooks.notify_once(ctx, "PRINCIPAL_NOT_FOUND|%s|%s" % (day, sig), "enforcement.gate_triggered", {
+                    "gate": "PRINCIPAL_NOT_FOUND",
+                    "status": "warn",
+                    "aborted": False,
+                    "trigger": trigger,
+                    "principals": keys[:MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE],
+                    "count": len(keys),
+                    "principals_truncated": len(keys) > MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE,
+                    "detail": "IAM could not resolve %d principal(s); no deny entry was written for them." % len(keys),
+                    "at": now_iso(),
+                })
 
         def _remember(doc):
             if keys:
@@ -4595,17 +5127,25 @@ def _notify_only_release(ctx, policy: dict, *, deny_client=None, use_job: bool =
             "released": released, "changes": apply_res.get("items") or []}
 
 
-def _after_lifts(targets: dict, lifted_all, lifted_projects: dict, managed) -> dict:
-    """Queued unblocks win over the plan of the same run."""
+def _after_lifts(targets: dict, lifted_all, lifted_projects: dict, managed, *, explicit_fn=None) -> dict:
+    """Queued unblocks win over limit suspensions of the same run, while active explicit blocks survive."""
     out = dict(targets)
     for em in lifted_all:
         if em in out:
-            out[em] = dict(out[em], denied={}, suspended={})
+            exp = limits.to_public(explicit_fn(em)) if explicit_fn is not None else {}
+            out[em] = dict(out[em], denied=exp, suspended={})
     for em, projects in (lifted_projects or {}).items():
         if em in out:
-            for key in ("denied", "suspended"):
-                left = limits.drop_projects({"holds": out[em][key]}, projects, managed) if out[em][key] else None
-                out[em] = dict(out[em], **{key: (left or {}).get("holds") or {}})
+            susp_left = (limits.drop_projects({"holds": out[em]["suspended"]}, projects, managed)
+                         if out[em].get("suspended") else None)
+            new_susp = (susp_left or {}).get("holds") or {}
+            if explicit_fn is not None:
+                new_denied = limits.to_public(limits.merge(limits.from_public(new_susp), explicit_fn(em)))
+            else:
+                den_left = (limits.drop_projects({"holds": out[em]["denied"]}, projects, managed)
+                            if out[em].get("denied") else None)
+                new_denied = (den_left or {}).get("holds") or {}
+            out[em] = dict(out[em], denied=new_denied, suspended=new_susp)
     return out
 
 
@@ -4639,9 +5179,9 @@ def _lift_blocks_removed_during_run(ctx, policy: dict, added: list[str], *, deny
     state = groups_svc.expand_state(ctx, _state_from_doc(doc), now, policy=policy)
     gone = []
     for em in added:
-        blk = (state.get("blocks") or {}).get(em)
+        blk = effective_block_record((state.get("blocks") or {}).get(em), now)
         rule = (state.get("rules") or {}).get(em)
-        blocked = ((isinstance(blk, dict) and not _rule_expired(blk, now))
+        blocked = (isinstance(blk, dict)
                    or (isinstance(rule, dict) and rule.get("type") == "block" and not _rule_expired(rule, now)))
         if not blocked:
             gone.append(em)
@@ -4704,7 +5244,7 @@ def _restores_of(plan: dict) -> dict:
 
 
 def _collect_check_threshold_events(email: str, checks, *, thresholds, period_start: str,
-                                    currency: str) -> list[tuple[str, str, dict]]:
+                                    currency: str, matched_group_id: str | None = None) -> list[tuple[str, str, dict]]:
     out: list[tuple[str, str, dict]] = []
     if not thresholds:
         return out
@@ -4731,6 +5271,7 @@ def _collect_check_threshold_events(email: str, checks, *, thresholds, period_st
                     "usage": {usage_view[c.dimension]: c.value for c in items},
                     "limit": dict({c.dimension: c.limit for c in items}, currency=currency),
                     "principal_type": identity.principal_type(email),
+                    "matched_group_id": matched_group_id,
                 }
                 if service:
                     payload["service"] = service
@@ -4740,14 +5281,340 @@ def _collect_check_threshold_events(email: str, checks, *, thresholds, period_st
     return out
 
 
-def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start: str, currency: str) -> None:
+def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start: str, currency: str,
+                            matched_group_id: str | None = None) -> None:
     """`cap.threshold_reached` / `cap.exceeded` for limits evaluated check by check: one event per scope, service and
     threshold, naming what happens at the limit."""
     events = _collect_check_threshold_events(email, checks, thresholds=thresholds,
-                                             period_start=period_start, currency=currency)
+                                             period_start=period_start, currency=currency,
+                                             matched_group_id=matched_group_id)
     if events:
         webhooks.dispatch_batch_once(ctx, events,
                                      active_period_starts={period_start} if period_start and period_start != "all" else None)
+
+
+def collect_group_pool_threshold_events(gid: str, pool: dict, *, thresholds: list[int], period_start: str,
+                                        trigger: str = "scheduler", project_filter: str | None = None,
+                                        checks_override=None, total_ratio_override: float | None = None,
+                                        total_usage_override: dict | None = None,
+                                        project_overrides: dict[str, dict] | None = None) -> list[tuple[str, str, dict]]:
+    """Unified shared-group-pool threshold event collector used by BOTH `caps.enforce_cycle` and `usage_events.py`.
+
+    Covers `scope="total"`, EVERY project row (`scope="per_project"` and explicit `project_caps`), and every
+    `service_caps` check with ONE consistent dedupe key format so project #2+ alerts are never dropped and
+    cross-path duplicates never happen."""
+    if not thresholds:
+        return []
+    period_s = period_start or "all"
+    checks = list(checks_override) if checks_override is not None else list(pool.get("checks") or ())
+    uses_new = bool(pool.get("uses_new_fields"))
+    scope = pool.get("scope") or "total"
+    usage_view = {"cost_cap": "estimated_cost", "token_cap": "total_tokens", "request_cap": "requests"}
+    out: list[tuple[str, str, dict]] = []
+
+    # 1) Service-scoped shared pool checks (`service_caps`)
+    svc_groups: dict[tuple, list] = {}
+    for c in checks:
+        if c.ratio is not None and c.service is not None:
+            if project_filter is not None and c.scope != limits.ALL and c.scope != project_filter:
+                continue
+            svc_groups.setdefault((c.scope, c.service), []).append(c)
+    for (sc, svc), c_items in sorted(svc_groups.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+        pct = max(c.ratio for c in c_items) * 100.0
+        for thr in thresholds:
+            if pct >= thr:
+                ev_name = "group.cap_exceeded" if int(thr) >= 100 else "group.cap_threshold_reached"
+                dkey = ("%s|%s|%s|svc:%s|%s|%d" % (ev_name, gid, sc, svc, period_s, int(thr))
+                        if sc != limits.ALL
+                        else "%s|%s|svc:%s|%s|%d" % (ev_name, gid, svc, period_s, int(thr)))
+                on_lim = limits.strongest(c.action for c in c_items if int(thr) < 100 or c.over)
+                body: dict = {
+                    "group": gid,
+                    "scope": "project" if sc != limits.ALL else "total",
+                    "project": None if sc == limits.ALL else sc,
+                    "service": svc,
+                    "threshold_pct": int(thr),
+                    "utilization_pct": round(pct, 2),
+                    "usage": {usage_view[c.dimension]: c.value for c in c_items},
+                    "limit": {c.dimension: c.limit for c in c_items},
+                    "member_count": pool.get("member_count"),
+                    "period_start": period_start,
+                    "trigger": trigger,
+                }
+                if on_lim:
+                    body["on_limit"] = on_lim
+                out.append((dkey, ev_name, body))
+
+    # 2) Total shared pool (`scope == "total"`)
+    tot_items = [c for c in checks if c.scope == limits.ALL and c.service is None and c.ratio is not None]
+    tot_pct: float | None = None
+    if total_ratio_override is not None:
+        tot_pct = float(total_ratio_override) * 100.0
+    elif tot_items:
+        tot_pct = max(c.ratio for c in tot_items) * 100.0
+    elif scope == "total" and not uses_new:
+        lim = pool.get("limit") or {}
+        u = total_usage_override or pool.get("usage") or {}
+        ratios = []
+        if lim.get("cost_cap") and u.get("estimated_cost") is not None:
+            ratios.append(float(u["estimated_cost"]) / float(lim["cost_cap"]) * 100.0)
+        if lim.get("token_cap"):
+            ratios.append(float(u.get("total_tokens") or 0) / float(lim["token_cap"]) * 100.0)
+        if lim.get("request_cap"):
+            ratios.append(float(u.get("requests") or 0) / float(lim["request_cap"]) * 100.0)
+        tot_pct = max(ratios) if ratios else None
+    if tot_pct is not None:
+        for thr in thresholds:
+            if tot_pct >= thr:
+                ev_name = "group.cap_exceeded" if int(thr) >= 100 else "group.cap_threshold_reached"
+                dkey = "%s|%s|%s|%d" % (ev_name, gid, period_s, int(thr))
+                on_lim = (limits.strongest(c.action for c in tot_items if int(thr) < 100 or c.over)
+                          if tot_items else pool.get("on_limit"))
+                body = {
+                    "group": gid,
+                    "scope": "total",
+                    "project": None,
+                    "threshold_pct": int(thr),
+                    "utilization_pct": round(tot_pct, 2),
+                    "usage": total_usage_override or pool.get("usage") or {},
+                    "limit": pool.get("limit") or {},
+                    "over_projects": list(pool.get("over_projects") or []),
+                    "member_count": pool.get("member_count"),
+                    "period_start": period_start,
+                    "trigger": trigger,
+                }
+                if on_lim:
+                    body["on_limit"] = on_lim
+                out.append((dkey, ev_name, body))
+
+    # 3) Per-project shared pool (`scope == "per_project"` or explicit `project_caps`)
+    prow_by_pid = {str(pr["project"]): pr for pr in (pool.get("projects") or [])
+                   if isinstance(pr, dict) and pr.get("project")}
+    check_projs = {c.scope for c in checks if c.scope != limits.ALL and c.service is None and c.ratio is not None}
+    if project_overrides is not None:
+        cand_projs = sorted(project_overrides)
+    else:
+        cand_projs = sorted(set(prow_by_pid) | check_projs)
+    if project_filter is not None:
+        cand_projs = [p for p in cand_projs if p == project_filter]
+    for proj in cand_projs:
+        prow = prow_by_pid.get(proj) or {}
+        p_items = [c for c in checks if c.scope == proj and c.service is None and c.ratio is not None]
+        if project_overrides is not None and proj in project_overrides:
+            ov = project_overrides[proj]
+            ppct = (float(ov["ratio"]) * 100.0) if ov.get("ratio") is not None else None
+            p_usage = ov.get("usage") or {}
+            p_lim = ov.get("limit") or prow.get("limit") or {}
+        elif p_items:
+            ppct = max(c.ratio for c in p_items) * 100.0
+            p_usage = {
+                "requests": prow.get("requests", 0),
+                "total_tokens": prow.get("total_tokens", 0),
+                "estimated_cost": prow.get("estimated_cost"),
+            } if prow else {usage_view[c.dimension]: c.value for c in p_items}
+            p_lim = prow.get("limit") or {c.dimension: c.limit for c in p_items}
+        else:
+            ppct = prow.get("utilization_pct") if prow.get("limit") else None
+            p_usage = {
+                "requests": prow.get("requests", 0),
+                "total_tokens": prow.get("total_tokens", 0),
+                "estimated_cost": prow.get("estimated_cost"),
+            }
+            p_lim = prow.get("limit") or {}
+        if ppct is None:
+            continue
+        for thr in thresholds:
+            if ppct >= thr:
+                ev_name = "group.cap_exceeded" if int(thr) >= 100 else "group.cap_threshold_reached"
+                dkey = "%s|%s|%s|%s|%d" % (ev_name, gid, proj, period_s, int(thr))
+                on_lim = (limits.strongest(c.action for c in p_items if int(thr) < 100 or c.over)
+                          if p_items else pool.get("on_limit"))
+                body = {
+                    "group": gid,
+                    "scope": "project",
+                    "project": proj,
+                    "threshold_pct": int(thr),
+                    "utilization_pct": round(ppct, 2),
+                    "usage": p_usage,
+                    "limit": p_lim,
+                    "member_count": pool.get("member_count"),
+                    "period_start": period_start,
+                    "trigger": trigger,
+                }
+                if on_lim:
+                    body["on_limit"] = on_lim
+                out.append((dkey, ev_name, body))
+    return out
+
+
+def _notify_withheld_principals(ctx, withheld_people, *, trigger: str, now: dt.datetime) -> None:
+    if not withheld_people or getattr(ctx, "simulation", False):
+        return
+    if not webhooks.has_subscribers(ctx, ("enforcement.gate_triggered",)):
+        return
+    w_sorted = sorted(str(p) for p in withheld_people if p)
+    if not w_sorted:
+        return
+    day = now.strftime("%Y-%m-%d")
+    sig = hashlib.sha256(",".join(w_sorted).encode("utf-8")).hexdigest()[:12]
+    webhooks.notify_once(ctx, "SELF_PROTECTION|%s|%s" % (day, sig), "enforcement.gate_triggered", {
+        "gate": "SELF_PROTECTION",
+        "status": "warn",
+        "aborted": False,
+        "trigger": trigger,
+        "principals": w_sorted[:MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE],
+        "count": len(w_sorted),
+        "principals_truncated": len(w_sorted) > MAX_EXTERNAL_CHANGE_WEBHOOK_PEOPLE,
+        "detail": "Self-protection withheld %d principal(s) from IAM Deny writes." % len(w_sorted),
+        "at": iso(now),
+    })
+
+
+def _notify_enforcement_gates(ctx, gates: list[dict], plan: dict, *, trigger: str, now: dt.datetime,
+                              usage_res=None) -> None:
+    if getattr(ctx, "simulation", False) or not gates:
+        return
+    if not webhooks.has_subscribers(ctx, ("enforcement.gate_triggered",)):
+        return
+    day = now.strftime("%Y-%m-%d")
+    items: list[tuple[str, str, dict]] = []
+    for g in gates:
+        if not isinstance(g, dict):
+            continue
+        gid = str(g.get("id") or "")
+        st = str(g.get("status") or "")
+        if not gid or st not in ("fail", "warn"):
+            continue
+        # Avoid false alarms on an empty healthy workspace at period start when telemetry is healthy and no
+        # restores are withheld.
+        if gid == "G3_TELEMETRY_HEALTHY" and st == "warn" and usage_res is not None:
+            if (getattr(usage_res, "ok", True) and not getattr(usage_res, "truncated", False)
+                    and not plan.get("withheld_restores")):
+                continue
+        dkey = "enforcement.gate_triggered|%s|%s|%s" % (gid, st, day)
+        items.append((dkey, "enforcement.gate_triggered", {
+            "gate": gid,
+            "status": st,
+            "detail": g.get("detail") or "",
+            "aborted": bool(plan.get("aborted")),
+            "abort_reason": plan.get("abort_reason"),
+            "trigger": trigger,
+            "deferred": len(plan.get("deferred") or ()),
+            "surge_held": len(plan.get("surge_held") or ()),
+            "capacity_held": len(plan.get("capacity_held") or ()),
+            "withheld_restores": bool(plan.get("withheld_restores")),
+            "at": iso(now),
+        }))
+    if items:
+        webhooks.dispatch_batch_once(ctx, items)
+
+
+def _notify_enforcement_failed(ctx, *, trigger: str, now: dt.datetime, apply_res: dict,
+                               changes: list[dict], scope: str = "user_caps") -> None:
+    if getattr(ctx, "simulation", False):
+        return
+    if not webhooks.has_subscribers(ctx, ("enforcement.failed",)):
+        return
+    errors = sorted({str(it.get("error") or "failed") for it in (apply_res.get("items") or ())
+                     if isinstance(it, dict) and it.get("status") == "failed"})
+    violations = [str(v) for v in (apply_res.get("violations") or ()) if v]
+    failed_items = sum(1 for it in (apply_res.get("items") or ())
+                       if isinstance(it, dict) and it.get("status") == "failed")
+    failed_changes = sum(1 for c in (changes or ()) if isinstance(c, dict) and c.get("status") == "failed")
+    hour = now.strftime("%Y-%m-%dT%H")
+    sig = hashlib.sha256((scope + "|" + ",".join(errors + violations)).encode("utf-8")).hexdigest()[:12]
+    dkey = "enforcement.failed|%s|%s|%s" % (scope, hour, sig)
+    webhooks.dispatch_batch_once(ctx, [(dkey, "enforcement.failed", {
+        "scope": scope,
+        "trigger": trigger,
+        "result": "failed",
+        "failed_items": failed_items,
+        "failed": failed_changes or failed_items,
+        "errors": errors,
+        "violations": violations,
+        "detail": "IAM Deny apply failed (%s)." % (", ".join(errors + violations) or "apply_error"),
+        "at": iso(now),
+    })])
+
+
+def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
+                                       thresholds: list[int], trigger: str) -> None:
+    if not webhooks.has_subscribers(ctx, _CYCLE_WEBHOOK_EVENTS):
+        return
+    win = internal["window"]
+    policy = internal["policy"]
+    mode = policy.get("enforcement_mode") or "manual"
+    period_s = win["start_iso"] or "all"
+    pending_events: list[tuple[str, str, dict]] = []
+    for gid, pool in sorted((internal.get("group_pools") or {}).items()):
+        pending_events.extend(collect_group_pool_threshold_events(
+            gid, pool, thresholds=thresholds, period_start=win["start_iso"] or "all", trigger=trigger,
+        ))
+    for u in payload["users"]:
+        if u.get("amount_incomplete") and u.get("on_limit"):
+            ev_name = "usage.unmetered_requests"
+            pending_events.append((
+                "%s|%s|%s" % (ev_name, u["email"], period_s),
+                ev_name,
+                {"email": u["email"], "principal_type": u["principal_type"], "period_start": win["start_iso"],
+                 "unmetered_requests": u["unmetered_requests"], "usage": u["usage"]},
+            ))
+        if (u.get("rule") or {}).get("type") == "allow" or not thresholds:
+            continue
+        if u.get("_checks") is not None:
+            pending_events.extend(_collect_check_threshold_events(
+                u["email"], u["_checks"], thresholds=thresholds,
+                period_start=period_s, currency=internal["pricing"].currency,
+                matched_group_id=u.get("matched_group_id")))
+            continue
+        u_ptype = u.get("principal_type") or identity.principal_type(u["email"])
+        u_on_limit = u.get("on_limit") or ("block" if mode == "auto" else "review")
+        u_matched_gid = u.get("matched_group_id")
+        pct = u.get("utilization_pct") if u.get("cap_scope", "total") == "total" else None
+        if pct is not None and u.get("limit", {}).get("applies") != "per_project":
+            lim = u.get("limit") or {}
+            usage_v = u.get("usage") or {}
+            ratios = []
+            if lim.get("cost_cap") and usage_v.get("estimated_cost") is not None:
+                ratios.append(usage_v["estimated_cost"] / lim["cost_cap"] * 100.0)
+            if lim.get("token_cap"):
+                ratios.append(usage_v.get("total_tokens", 0) / lim["token_cap"] * 100.0)
+            if lim.get("request_cap"):
+                ratios.append(usage_v.get("requests", 0) / lim["request_cap"] * 100.0)
+            total_pct = max(ratios) if ratios else None
+            for thr in thresholds:
+                if total_pct is not None and total_pct >= thr:
+                    ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                    pending_events.append((
+                        webhooks.threshold_dedupe_key(u["email"], period_s, thr),
+                        ev_name,
+                        {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                         "utilization_pct": round(total_pct, 2), "scope": "total", "project": None,
+                         "usage": u["usage"], "limit": u["limit"],
+                         "principal_type": u_ptype, "on_limit": u_on_limit,
+                         "matched_group_id": u_matched_gid},
+                    ))
+        for prow in u.get("projects") or []:
+            ppct = prow.get("utilization_pct")
+            if ppct is None or not prow.get("limit"):
+                continue
+            for thr in thresholds:
+                if ppct >= thr:
+                    ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                    pending_events.append((
+                        webhooks.threshold_dedupe_key(u["email"], period_s, thr, project=prow["project"]),
+                        ev_name,
+                        {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                         "utilization_pct": round(ppct, 2), "scope": "project", "project": prow["project"],
+                         "usage": prow["usage"], "limit": prow["limit"],
+                         "principal_type": u_ptype, "on_limit": u_on_limit,
+                         "matched_group_id": u_matched_gid},
+                    ))
+    if pending_events:
+        webhooks.dispatch_batch_once(
+            ctx, pending_events,
+            active_period_starts={win["start_iso"]} if win.get("start_iso") else None,
+        )
 
 
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
@@ -4798,82 +5665,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
     if backend == "iam_deny" and not dry_run:
         _arm_notify_only_release(ctx)
 
-    # 1. Threshold webhooks (80%, 100%, ...) — evaluated even in manual mode! Batched into at most one claim +
-    #    one finalize mutation (and 0 mutations + 0 payload allocations when 0 webhooks subscribe).
-    raw_thresholds = policy.get("webhook_thresholds")
-    thresholds = sorted(int(t) for t in ([80, 100] if raw_thresholds is None else raw_thresholds))
-    if not dry_run and webhooks.has_subscribers(ctx, _CYCLE_WEBHOOK_EVENTS):
-        period_s = win["start_iso"] or "all"
-        pending_events: list[tuple[str, str, dict]] = []
-        for gid, pool in sorted((internal.get("group_pools") or {}).items()):
-            pct = pool.get("utilization_pct")
-            for thr in thresholds:
-                if pct is not None and pct >= thr:
-                    ev_name = "group.cap_exceeded" if thr >= 100 else "group.cap_threshold_reached"
-                    pending_events.append((
-                        "%s|%s|%s|%d" % (ev_name, gid, period_s, thr),
-                        ev_name,
-                        {"group": gid, "threshold_pct": thr, "utilization_pct": pct, "usage": pool["usage"],
-                         "limit": pool["limit"], "over_projects": pool["over_projects"],
-                         "member_count": pool["member_count"], "period_start": win["start_iso"]},
-                    ))
-        for u in payload["users"]:
-            if u.get("amount_incomplete") and u.get("on_limit"):
-                ev_name = "usage.unmetered_requests"
-                pending_events.append((
-                    "%s|%s|%s" % (ev_name, u["email"], period_s),
-                    ev_name,
-                    {"email": u["email"], "principal_type": u["principal_type"], "period_start": win["start_iso"],
-                     "unmetered_requests": u["unmetered_requests"], "usage": u["usage"]},
-                ))
-            if (u.get("rule") or {}).get("type") == "allow" or not thresholds:
-                continue
-            if u.get("_checks") is not None:
-                pending_events.extend(_collect_check_threshold_events(
-                    u["email"], u["_checks"], thresholds=thresholds,
-                    period_start=period_s, currency=internal["pricing"].currency))
-                continue
-            pct = u.get("utilization_pct") if u.get("cap_scope", "total") == "total" else None
-            if pct is not None and u.get("limit", {}).get("applies") != "per_project":
-                lim = u.get("limit") or {}
-                usage_v = u.get("usage") or {}
-                ratios = []
-                if lim.get("cost_cap") and usage_v.get("estimated_cost") is not None:
-                    ratios.append(usage_v["estimated_cost"] / lim["cost_cap"] * 100.0)
-                if lim.get("token_cap"):
-                    ratios.append(usage_v.get("total_tokens", 0) / lim["token_cap"] * 100.0)
-                if lim.get("request_cap"):
-                    ratios.append(usage_v.get("requests", 0) / lim["request_cap"] * 100.0)
-                total_pct = max(ratios) if ratios else None
-                for thr in thresholds:
-                    if total_pct is not None and total_pct >= thr:
-                        ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
-                        pending_events.append((
-                            webhooks.threshold_dedupe_key(u["email"], period_s, thr),
-                            ev_name,
-                            {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
-                             "utilization_pct": round(total_pct, 2), "scope": "total", "project": None,
-                             "usage": u["usage"], "limit": u["limit"]},
-                        ))
-            for prow in u.get("projects") or []:
-                ppct = prow.get("utilization_pct")
-                if ppct is None or not prow.get("limit"):
-                    continue
-                for thr in thresholds:
-                    if ppct >= thr:
-                        ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
-                        pending_events.append((
-                            webhooks.threshold_dedupe_key(u["email"], period_s, thr, project=prow["project"]),
-                            ev_name,
-                            {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
-                             "utilization_pct": round(ppct, 2), "scope": "project", "project": prow["project"],
-                             "usage": prow["usage"], "limit": prow["limit"]},
-                        ))
-        if pending_events:
-            webhooks.dispatch_batch_once(
-                ctx, pending_events,
-                active_period_starts={win["start_iso"]} if win.get("start_iso") else None,
-            )
+    # Thresholds are dispatched AFTER IAM Deny apply (NTF-P1-07) so slow/broken customer webhooks never delay
+    # enforcement, while still firing in manual, notify_only, and aborted runs.
+    thresholds = effective_webhook_thresholds(policy)
 
     extra_principals = (
         internal["metering"].extra.principals
@@ -4888,6 +5682,8 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                                     use_job=bool(use_job_if_configured and deny_client is None
                                                  and (ctx.config.get("caps") or {}).get("enforcement_job")))
         if nres is not None:
+            _dispatch_cycle_threshold_webhooks(ctx, payload, internal, thresholds=thresholds, trigger=trigger)
+            _notify_enforcement_gates(ctx, gates, plan, trigger=trigger, now=now, usage_res=internal.get("usage"))
             return dict({"object": "enforcement_run", "trigger": trigger, "mode": "apply", "backend": backend,
                          "enforcement_mode": policy.get("enforcement_mode"), "gates": gates, "plan": plan,
                          "incomplete_coverage": incomplete_cov, "omitted_projects": omitted_projs},
@@ -4914,6 +5710,18 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 _prune_applied_denies(ctx, people=set(bg_all) | set((bg_groups or {}).keys()),
                                       restore_projects=bg_proj)
             _invalidate_caps_caches(ctx)
+            audit.write_audit(ctx, "caps.enforce", target="global", details={
+                "at": iso(now), "trigger": trigger, "actor": ctx.caller.id, "mode": "apply",
+                "result": "breakglass_restored" if ok_bg else "failed", "aborted": True,
+                "abort_reason": plan.get("abort_reason"),
+                "failed_gates": [g.get("id") for g in gates if g.get("status") == "fail"],
+                "incomplete_coverage": incomplete_cov, "omitted_projects": omitted_projs, "version": __version__,
+            })
+            _notify_enforcement_gates(ctx, gates, plan, trigger=trigger, now=now, usage_res=internal.get("usage"))
+            if not ok_bg:
+                _notify_enforcement_failed(ctx, trigger=trigger, now=now, apply_res=apply_res,
+                                           changes=apply_res.get("items") or [])
+            _dispatch_cycle_threshold_webhooks(ctx, payload, internal, thresholds=thresholds, trigger=trigger)
             return {
                 "object": "enforcement_run", "trigger": trigger, "mode": "apply",
                 "backend": backend, "enforcement_mode": policy.get("enforcement_mode"),
@@ -4923,6 +5731,23 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             }
     if dry_run or plan["aborted"] or backend == "notify_only":
         result = "dry_run" if dry_run else ("aborted" if plan["aborted"] else "notify_only")
+        if not dry_run:
+            if plan["aborted"]:
+                audit.write_audit(ctx, "caps.enforce", target="global", details={
+                    "at": iso(now),
+                    "trigger": trigger,
+                    "actor": ctx.caller.id,
+                    "mode": "apply",
+                    "result": "aborted",
+                    "aborted": True,
+                    "abort_reason": plan.get("abort_reason"),
+                    "failed_gates": [g.get("id") for g in gates if g.get("status") == "fail"],
+                    "incomplete_coverage": incomplete_cov,
+                    "omitted_projects": omitted_projs,
+                    "version": __version__,
+                })
+                _notify_enforcement_gates(ctx, gates, plan, trigger=trigger, now=now, usage_res=internal.get("usage"))
+            _dispatch_cycle_threshold_webhooks(ctx, payload, internal, thresholds=thresholds, trigger=trigger)
         return {
             "object": "enforcement_run",
             "trigger": trigger,
@@ -4948,6 +5773,25 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                                                           if enforcers.project_attachment(p)], client=ext_client)
     if not deny_state.readable:
         g1_msg = "Scoped IAM Deny v2 policy could not be read or a foreign policy was detected."
+        aborted_gates = [dict(g, status="fail", detail=g1_msg) if g.get("id") == "G1_POLICY_READABLE" else g
+                         for g in gates]
+        aborted_plan = dict(plan, aborted=True, abort_reason="G1_POLICY_READABLE: " + g1_msg)
+        audit.write_audit(ctx, "caps.enforce", target="global", details={
+            "at": iso(now),
+            "trigger": trigger,
+            "actor": ctx.caller.id,
+            "mode": "apply",
+            "result": "aborted",
+            "aborted": True,
+            "abort_reason": aborted_plan["abort_reason"],
+            "failed_gates": ["G1_POLICY_READABLE"],
+            "incomplete_coverage": incomplete_cov,
+            "omitted_projects": omitted_projs,
+            "version": __version__,
+        })
+        _notify_enforcement_gates(ctx, aborted_gates, aborted_plan, trigger=trigger, now=now,
+                                  usage_res=internal.get("usage"))
+        _dispatch_cycle_threshold_webhooks(ctx, payload, internal, thresholds=thresholds, trigger=trigger)
         return {
             "object": "enforcement_run",
             "trigger": trigger,
@@ -4956,14 +5800,26 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             "enforcement_mode": policy.get("enforcement_mode"),
             "executed": False,
             "result": "aborted",
-            "gates": [dict(g, status="fail", detail=g1_msg) if g.get("id") == "G1_POLICY_READABLE" else g
-                      for g in gates],
-            "plan": dict(plan, aborted=True, abort_reason="G1_POLICY_READABLE: " + g1_msg),
+            "gates": aborted_gates,
+            "plan": aborted_plan,
             "changes": changes,
             "incomplete_coverage": incomplete_cov,
             "omitted_projects": omitted_projs,
         }
-    targets = _after_lifts(plan.get("targets") or {}, bg_all, bg_proj, ctx.all_projects)
+    det_layout = internal.get("layout") or _layout_for(ctx, enforcers.attachment_points(ctx))
+    _exp_state = groups_svc.expand_state(ctx, internal["state"], now, policy=policy)
+    _exp_def_svcs = frozenset(policy.get("default_block_services") or config.VALID_SERVICES)
+    _exp_split = _project_points(det_layout)
+
+    def _explicit_for_lift(em: str) -> dict:
+        r_em = (_exp_state.get("rules") or {}).get(em)
+        if isinstance(r_em, dict) and _rule_expired(r_em, now):
+            r_em = None
+        b_em = effective_block_record((_exp_state.get("blocks") or {}).get(em), now)
+        return _explicit_holds(r_em, b_em, _exp_def_svcs, split=_exp_split)
+
+    targets = _after_lifts(plan.get("targets") or {}, bg_all, bg_proj, ctx.all_projects,
+                           explicit_fn=_explicit_for_lift)
     deferred_blocks = (set(plan.get("deferred") or ()) | set(plan.get("capacity_held") or ())
                        | set(plan.get("surge_held") or ()))
     per_ap = _desired_by_attachment(
@@ -4981,7 +5837,6 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         extra_principals=extra_principals,
     )
     stale_aps = set(internal.get("stale_deny_reads") or ()) | set(getattr(ext_client, "stale_reads", None) or ())
-    det_layout = internal.get("layout") or _layout_for(ctx, enforcers.attachment_points(ctx))
     det_by_ap: dict[str, set[str]] = {}
     if not restore_only:
         cur_caps_doc, _ = ctx.store.load(USER_CAPS_DOC, fresh=True)
@@ -5079,9 +5934,9 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
     def persist(doc):
         ext_holder["summary"] = None
         ext_holder["notify"] = []
-        susps = dict(doc.get("suspensions") or {})
+        susps = dict(dict_field(doc, "suspensions", doc_name=USER_CAPS_DOC))
         if ok_apply:
-            blocks = dict(doc.get("blocks") or {})
+            blocks = dict(dict_field(doc, "blocks", doc_name=USER_CAPS_DOC))
             for em in plan["restore"]:
                 blk = blocks.get(em)
                 if isinstance(blk, dict) and _rule_expired(blk, now):
@@ -5109,8 +5964,13 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 }, prev)
             for em, change in (plan.get("service_changes") or {}).items():
                 if isinstance(susps.get(em), dict):
-                    have = set((users_by_email.get(em) or {}).get("_suspend_services") or ())
-                    susps[em] = dict(susps[em], services=sorted(have)) if not restore_only else susps[em]
+                    if restore_only:
+                        cur_s = set(susps[em].get("services") or ())
+                        if cur_s and change.get("remove"):
+                            susps[em] = dict(susps[em], services=sorted(cur_s - set(change["remove"])))
+                    else:
+                        have = set((users_by_email.get(em) or {}).get("_suspend_services") or ())
+                        susps[em] = dict(susps[em], services=sorted(have))
             for em, target in targets.items():
                 held = limits.from_public(target["suspended"])
                 if not held:
@@ -5157,11 +6017,17 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
             changes.append({"action": "post_apply_lift", "emails": post["lifted"],
                             "status": "applied" if post.get("applied") else "failed"})
 
-    # 5. Audit & outbound webhooks
+    # 5. Audit & outbound webhooks (dispatched AFTER IAM apply so slow/broken webhooks never delay enforcement)
     has_changes = bool(plan["suspend"] or plan["block"] or plan["restore"] or plan.get("extend")
                        or plan.get("narrow") or bg_all or not ok_apply or ext_changes)
     if not (skip_noop_audit and not has_changes):
         audit.write_audit(ctx, "caps.enforce", target="global", details=run_summary)
+    _dispatch_cycle_threshold_webhooks(ctx, payload, internal, thresholds=thresholds, trigger=trigger)
+    _notify_enforcement_gates(ctx, gates, plan, trigger=trigger, now=now, usage_res=internal.get("usage"))
+    if withheld:
+        _notify_withheld_principals(ctx, withheld, trigger=trigger, now=now)
+    if not ok_apply:
+        _notify_enforcement_failed(ctx, trigger=trigger, now=now, apply_res=apply_res, changes=changes)
     notified_aps: list[str] = []
     if ext_holder["notify"]:
         ext_batch = [
@@ -5176,23 +6042,39 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         _mark_external_notified(ctx, notified_aps, iso(now))
     if ok_apply:
         def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+        cycle_events: list[tuple[str, dict]] = []
         for em in plan["suspend"]:
             if em in unresolvable_set:
                 continue
+            u_row = users_by_email.get(em) or {}
             denied = limits.from_public((targets.get(em) or {}).get("denied"))
-            webhooks.dispatch_event(ctx, "user.blocked", {
-                "email": em, "trigger": "auto_cap",
+            cycle_events.append(("user.blocked", {
+                "email": em,
+                "principal_type": u_row.get("principal_type") or identity.principal_type(em),
+                "matched_group_id": u_row.get("matched_group_id"),
+                "trigger": "auto_cap",
                 "services": sorted(set().union(*denied.values())) if denied else def_svcs,
                 "projects": (plan.get("suspend_projects") or {}).get(em) or "all",
                 "until": win["next_reset_iso"],
-                "reasons": (users_by_email.get(em) or {}).get("over_cap_reasons") or [],
-            })
+                "reasons": u_row.get("over_cap_reasons") or [],
+                "enforcement_applied": True,
+                "enforcement_mode": "direct",
+            }))
         for em in plan["restore"]:
-            reason = _service_account_release(users_by_email.get(em) or {})
+            u_row = users_by_email.get(em) or {}
+            reason = _service_account_release(u_row)
             if reason:
                 audit.write_audit(ctx, "service_account.released", target=em, details=reason)
-            webhooks.dispatch_event(ctx, "user.unblocked", dict(
-                {"email": em, "trigger": "service_account_policy" if reason else "auto_reset"}, **(reason or {})))
+            cycle_events.append(("user.unblocked", dict({
+                "email": em,
+                "principal_type": u_row.get("principal_type") or identity.principal_type(em),
+                "matched_group_id": u_row.get("matched_group_id"),
+                "trigger": "service_account_policy" if reason else "auto_reset",
+                "enforcement_applied": True,
+                "enforcement_mode": "direct",
+            }, **(reason or {}))))
+        if cycle_events:
+            webhooks.dispatch_events_batch(ctx, cycle_events)
 
     out_res = {
         "object": "enforcement_run",

@@ -544,6 +544,7 @@ SUMMARY
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/iam.denyReviewer --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=roles/orgpolicy.policyAdmin --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=organizations/${o}/roles/${VERTEX_READER_ROLE_ID} --condition=None"
+  echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${API_SA} --role=organizations/${o}/roles/${DISCOVERY_ENGINE_ROLE_ID} --condition=None"
   echo "       gcloud organizations remove-iam-policy-binding ${o} --member=serviceAccount:${ENFORCER_SA} --role=organizations/${o}/roles/${TAG_BINDER_ROLE_ID} --condition=None"
   echo "       # 결제 계정 수준 (--spend-caps --billing-account 로 부여한 경우):"
   echo "       gcloud billing accounts remove-iam-policy-binding ${BILLING_ACCOUNT:-<BILLING_ACCOUNT_ID>} --member=serviceAccount:${API_SA} --role=roles/billing.costsManager"
@@ -582,10 +583,12 @@ SUMMARY
     done
   fi
   cat <<SUMMARY
-  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${VERTEX_READER_ROLE_ID} / ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
+  6) 커스텀 역할 ${VERTEX_READER_ROLE_ID}, ${DISCOVERY_ENGINE_ROLE_ID}, ${SPEND_CAP_ROLE_ID} (각 프로젝트), ${VERTEX_READER_ROLE_ID} / ${DISCOVERY_ENGINE_ROLE_ID} / ${TAG_BINDER_ROLE_ID} (조직; 삭제한 역할 ID 는 한동안 다시 만들 수 없어 보존합니다)
        gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --project=<PROJECT>
+       gcloud iam roles delete ${DISCOVERY_ENGINE_ROLE_ID} --project=<PROJECT>
        gcloud iam roles delete ${SPEND_CAP_ROLE_ID} --project=<PROJECT>
        gcloud iam roles delete ${VERTEX_READER_ROLE_ID} --organization=${o}
+       gcloud iam roles delete ${DISCOVERY_ENGINE_ROLE_ID} --organization=${o}
        gcloud iam roles delete ${TAG_BINDER_ROLE_ID} --organization=${o}
   7) 그대로 유지되는 설정: Gemini Platform 데이터 액세스 감사 로그(auditConfigs), 추론 요청 메타데이터 로깅(ENABLED;
      끄려면 setPublisherModelConfig 로 state DISABLED), 활성화한 API, CMEK 키(--kms-key auto 로 만든 키 링은 삭제할 수 없음),
@@ -775,7 +778,7 @@ print(",".join(sorted(set(found))[:5]))
   fi
   # 4) Delete Caps custom roles (after bindings referencing them have been removed).
   for pid in "${ALL_ARR[@]}"; do
-    for _rid in "$VERTEX_READER_ROLE_ID" "$SPEND_CAP_ROLE_ID"; do
+    for _rid in "$VERTEX_READER_ROLE_ID" "$DISCOVERY_ENGINE_ROLE_ID" "$SPEND_CAP_ROLE_ID"; do
       if [[ "$DRY_RUN" == "1" ]] || probe gcloud iam roles describe "$_rid" --project="$pid"; then
         del gcloud iam roles delete "$_rid" --project="$pid"
       fi
@@ -785,7 +788,7 @@ print(",".join(sorted(set(found))[:5]))
     _org_pol_roles=""
     [[ "$DRY_RUN" != "1" ]] && _org_pol_roles="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud organizations get-iam-policy "$ORG_ID" \
       --format=json </dev/null 2>/dev/null || true)"
-    for _rid in "$VERTEX_READER_ROLE_ID" "$TAG_BINDER_ROLE_ID"; do
+    for _rid in "$VERTEX_READER_ROLE_ID" "$DISCOVERY_ENGINE_ROLE_ID" "$TAG_BINDER_ROLE_ID"; do
       _full_role="organizations/${ORG_ID}/roles/${_rid}"
       _role_in_use=""
       if [[ "$DRY_RUN" != "1" ]]; then

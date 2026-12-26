@@ -23,6 +23,7 @@ Public API (routed by app.py):
 from __future__ import annotations
 
 import logging
+import math
 import time
 
 from .. import config
@@ -631,9 +632,24 @@ def _cached(ctx, max_age: float | None = None):
     except Exception:  # pylint: disable=broad-except
         return None, None
     report = doc.get("report") if isinstance(doc, dict) else None
-    stored = float(doc.get("stored_at") or 0) if isinstance(doc, dict) else 0.0
     if not isinstance(report, dict):
         return None, None
+    raw_stored = doc.get("stored_at") if isinstance(doc, dict) else None
+    if raw_stored is None:
+        stored = 0.0
+    elif isinstance(raw_stored, bool):
+        LOG.warning("Malformed field 'stored_at' in document '%s': expected number, got bool; ignoring cache", DOC_NAME)
+        return None, None
+    else:
+        try:
+            stored = float(raw_stored)
+        except (TypeError, ValueError):
+            LOG.warning("Malformed field 'stored_at' in document '%s': expected finite number, got %s; ignoring cache",
+                        DOC_NAME, type(raw_stored).__name__)
+            return None, None
+        if not math.isfinite(stored):
+            LOG.warning("Malformed field 'stored_at' in document '%s': non-finite value; ignoring cache", DOC_NAME)
+            return None, None
     age = time.time() - stored
     if max_age is not None and age > max_age:
         return None, age

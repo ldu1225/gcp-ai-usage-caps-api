@@ -470,22 +470,65 @@ def put_protected(ctx) -> dict:
 
 
 def _lift_now(ctx, email: str) -> dict:
-    """Removes an existing denial of a newly protected identity. Queued durably first: when IAM or the Job is not
-    reachable now, the next enforcement run lifts it."""
-    from . import caps as caps_svc
+    """Removes an existing denial of a newly protected identity (both user/group managed deny and active enforced
+    project hard caps). Queued durably first: when IAM or the Job is not reachable now, the next enforcement run
+    lifts it."""
+    from . import caps as caps_svc, spend_caps
     policy = caps_svc.effective_policy(ctx)
+    had_stored_denial = False
     with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
         caps_svc._queue_breakglass(ctx, [email])  # pylint: disable=protected-access
+        from ..store import dict_field
         doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC, fresh=True)
-        susp = (doc.get("suspensions") or {}).get(email)
-        projects = caps_svc._record_projects_of(susp, (doc.get("blocks") or {}).get(email),  # pylint: disable=protected-access
-                                                (doc.get("rules") or {}).get(email))
+        susp = dict_field(doc, "suspensions", doc_name=caps_svc.USER_CAPS_DOC).get(email)
+        blk = dict_field(doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC).get(email)
+        rule = dict_field(doc, "rules", doc_name=caps_svc.USER_CAPS_DOC).get(email)
+        now_l = caps_svc.utcnow()
+        had_stored_denial = bool(
+            (isinstance(susp, dict) and not caps_svc._suspension_ended(susp, now_l))  # pylint: disable=protected-access
+            or (caps_svc.effective_block_record(blk, now_l) is not None)
+            or (isinstance(rule, dict) and rule.get("type") == "block" and not caps_svc._rule_expired(rule, now_l))  # pylint: disable=protected-access
+        )
+        projects = caps_svc._record_projects_of(susp, blk, rule)  # pylint: disable=protected-access
         res = caps_svc._safe_direct_change(ctx, policy, doc, force_unblock=[email],  # pylint: disable=protected-access
                                            extra_projects=projects or None)
         if not res.get("error") and res.get("mode") != "enforcer_job":
             items = [it for it in res.get("items") or [] if isinstance(it, dict)]
             if not res.get("violations") and all(it.get("status") in ("applied", "pending", "skipped") for it in items):
                 caps_svc._clear_breakglass(ctx, [email], {}, {})  # pylint: disable=protected-access
+    # Emit user.unblocked when registering the protected SA actually removed a live IAM deny entry (or queued an
+    # enforcer job lift for an active denial).
+    lifted_live = any(
+        isinstance(it, dict) and it.get("remove") and it.get("status") in ("applied", "pending")
+        for it in (res.get("items") or [])
+    )
+    job_lifted = bool(res.get("mode") == "enforcer_job" and res.get("applied") and had_stored_denial)
+    if not res.get("error") and not res.get("violations") and (lifted_live or job_lifted):
+        webhooks.dispatch_event(ctx, "user.unblocked", {
+            "email": email,
+            "principal_type": identity.principal_type(email),
+            "trigger": "protected_registration",
+            "reason": "registered_as_protected_service_account",
+            "actor": ctx.caller.id,
+            "enforcement_applied": bool(res.get("applied")),
+            "enforcement_mode": res.get("mode") or "direct",
+        })
+    # CMP-P2-02: Immediately reconcile any actively enforced gcp-ai-caps-project-cap policies so the newly protected SA
+    # is added to exceptionPrincipals right away instead of waiting for the next scheduled cycle.
+    if not getattr(ctx, "simulation", False) and (policy.get("enforcement_backend") or "iam_deny") == "iam_deny":
+        enforced_pids = spend_caps.active_enforced_project_ids(ctx, policy=policy)
+        if enforced_pids:
+            try:
+                pc_res = spend_caps.enforce_project_caps(
+                    ctx, dry_run=False, projects_filter=enforced_pids,
+                    trigger="protected_sa.registered",
+                    use_job_if_configured=bool((ctx.config.get("caps") or {}).get("enforcement_job")),
+                )
+                res = dict(res, project_caps=pc_res)
+            except Exception as err:  # pylint: disable=broad-except
+                LOG.warning("protected SA project-cap reconciliation failed email=%s error=%s",
+                            email, type(err).__name__)
+                res = dict(res, project_caps={"applied": 0, "error": type(err).__name__})
     return res
 
 

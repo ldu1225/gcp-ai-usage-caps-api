@@ -279,7 +279,9 @@ ROUTER.route("DELETE", "/v1/admin/api-keys/{key_id}", scope="admin", rate="write
 
 ROUTER.route("GET", "/v1/admin/webhooks", scope="admin", rate="general")(webhooks.list_webhooks)
 ROUTER.route("POST", "/v1/admin/webhooks", scope="admin", rate="write")(webhooks.create_webhook)
+ROUTER.route("PATCH", "/v1/admin/webhooks/{webhook_id}", scope="admin", rate="write")(webhooks.update_webhook)
 ROUTER.route("DELETE", "/v1/admin/webhooks/{webhook_id}", scope="admin", rate="write")(webhooks.delete_webhook)
+ROUTER.route("POST", "/v1/admin/webhooks/{webhook_id}/test", scope="admin", rate="write")(webhooks.test_webhook)
 
 # -- Models: catalog, usage, access decision ---------------------------------
 ROUTER.route("GET", "/v1/models", scope="models:read", rate="general")(model_registry.list_models)

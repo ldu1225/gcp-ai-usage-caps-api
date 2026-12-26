@@ -912,7 +912,7 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         self.assertIn('var.enable_cloudidentity_api ? ["cloudidentity.googleapis.com"] : []', main_tf)
         self.assertIn('var.enable_vertex_inference_logging ? ["aiplatform.googleapis.com"] : []', main_tf)
         self.assertIn('resource "google_organization_iam_custom_role" "vertex_logging_reader"', main_tf)
-        self.assertIn('invoker_iam_enforced = !var.allow_unauthenticated_edge && !var.no_invoker_iam_check', main_tf)
+        self.assertRegex(main_tf, r"invoker_iam_enforced\s*=\s*!var\.allow_unauthenticated_edge && !var\.no_invoker_iam_check")
         self.assertIn('(var.vpc_network == "") == (var.vpc_subnet == "")', main_tf)
         self.assertIn("google_cloud_run_v2_service_iam_member.runtime_invoker", main_tf.split('resource "google_cloud_scheduler_job" "pricing_sync"', 1)[1])
         self.assertIn("default_kms_key_name", main_tf)
@@ -991,14 +991,14 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         self.assertIn("terraform fmt -check -recursive terraform", ci_raw)
 
         qs = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
-        self.assertIn("버전 1.10.3", qs)
+        self.assertIn("버전 1.10.4", qs)
         self.assertNotIn("버전 1.9.0", qs)
 
         cm = (ROOT / "docs/cost-methodology.md").read_text(encoding="utf-8")
         self.assertIn("로컬 실행에만", cm)
 
         inst = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
-        self.assertIn("CAPS_API_REF=v1.10.3", inst)
+        self.assertIn("CAPS_API_REF=v1.10.4", inst)
         self.assertNotIn("CAPS_API_REF=v1.7.2", inst)
 
         self.assertFalse((ROOT / "~").exists())

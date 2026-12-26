@@ -31,6 +31,17 @@ VERTEX_LOGGING_READER = "projects/{project}/roles/" + VERTEX_LOGGING_READER_ID
 VERTEX_FETCH = "aiplatform.endpoints.fetchPublisherModelConfig"
 VERTEX_SET = "aiplatform.endpoints.setPublisherModelConfig"
 
+# Minimal Discovery Engine custom role (created by deploy.sh / Terraform instead of broad roles/discoveryengine.editor).
+DISCOVERY_ENGINE_CONFIG_ID = "gcpAiCapsDiscoveryEngineConfig"
+DISCOVERY_ENGINE_CONFIG = "projects/{project}/roles/" + DISCOVERY_ENGINE_CONFIG_ID
+DISCOVERY_ENGINE_PERMS_TUPLE = (
+    "discoveryengine.engines.get",
+    "discoveryengine.engines.list",
+    "discoveryengine.engines.update",
+    "discoveryengine.devToolsConfigs.get",
+)
+DISCOVERY_ENGINE_PERMS = frozenset(DISCOVERY_ENGINE_PERMS_TUPLE)
+
 # (permission, least-privilege role, level, feature, where) — where: all | hub | dataset
 RUNTIME_PERMISSIONS = (
     ("resourcemanager.projects.get", "roles/browser", "required", "scope", "all"),
@@ -48,8 +59,10 @@ RUNTIME_PERMISSIONS = (
     ("cloudquotas.quotas.get", "roles/cloudquotas.viewer", "optional", "quota_management", "all"),
     ("cloudquotas.quotas.update", "roles/cloudquotas.admin", "optional", "quota_management", "all"),
     ("monitoring.timeSeries.list", "roles/monitoring.viewer", "optional", "quota_management", "all"),
-    ("discoveryengine.engines.get", "roles/discoveryengine.viewer", "optional", "gemini_enterprise", "all"),
-    ("discoveryengine.engines.update", "roles/discoveryengine.editor", "optional", "gemini_enterprise", "all"),
+    ("discoveryengine.engines.get", DISCOVERY_ENGINE_CONFIG, "optional", "gemini_enterprise", "all"),
+    ("discoveryengine.engines.list", DISCOVERY_ENGINE_CONFIG, "optional", "gemini_enterprise", "all"),
+    ("discoveryengine.engines.update", DISCOVERY_ENGINE_CONFIG, "optional", "gemini_enterprise", "all"),
+    ("discoveryengine.devToolsConfigs.get", DISCOVERY_ENGINE_CONFIG, "optional", "gemini_enterprise", "all"),
     # Gemini Platform inference request metadata logging state (readiness + GET /v1/projects/{p}/vertex-logging). No
     # read-only predefined role is documented to hold it, so the installer creates a one-permission custom role.
     ("aiplatform.endpoints.fetchPublisherModelConfig", VERTEX_LOGGING_READER, "optional", "vertex_inference_logging",
@@ -114,14 +127,16 @@ ROLE_COVERS = {
 # Role -> permissions (subset relevant to this product) used in `bindings` mode.
 _ALL_PROJECT = {"resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy", "serviceusage.services.get", "logging.logEntries.list",
                 "logging.privateLogEntries.list", "bigquery.jobs.create", "bigquery.tables.getData",
-                "monitoring.timeSeries.list", "discoveryengine.engines.get", "discoveryengine.engines.update",
+                "monitoring.timeSeries.list", "discoveryengine.engines.get", "discoveryengine.engines.list",
+                "discoveryengine.engines.update", "discoveryengine.devToolsConfigs.get",
                 "cloudquotas.quotas.get", "cloudquotas.quotas.update", "orgpolicy.policy.get", VERTEX_FETCH, VERTEX_SET}
 ROLE_PERMISSIONS = {
     "roles/owner": _ALL_PROJECT,
     "roles/editor": _ALL_PROJECT - {"logging.privateLogEntries.list"},
     "roles/viewer": {"resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy",
                      "serviceusage.services.get", "logging.logEntries.list",
-                     "monitoring.timeSeries.list", "discoveryengine.engines.get", "cloudquotas.quotas.get",
+                     "monitoring.timeSeries.list", "discoveryengine.engines.get", "discoveryengine.engines.list",
+                     "discoveryengine.devToolsConfigs.get", "cloudquotas.quotas.get",
                      "orgpolicy.policy.get"},
     "roles/browser": {"resourcemanager.projects.get", "resourcemanager.projects.getIamPolicy"},
     "roles/iam.securityReviewer": {"resourcemanager.projects.getIamPolicy", "iam.denypolicies.get"},
@@ -146,9 +161,10 @@ ROLE_PERMISSIONS = {
     "roles/cloudquotas.admin": {"cloudquotas.quotas.get", "cloudquotas.quotas.update"},
     "roles/monitoring.viewer": {"monitoring.timeSeries.list"},
     "roles/monitoring.editor": {"monitoring.timeSeries.list"},
-    "roles/discoveryengine.viewer": {"discoveryengine.engines.get"},
-    "roles/discoveryengine.editor": {"discoveryengine.engines.get", "discoveryengine.engines.update"},
-    "roles/discoveryengine.admin": {"discoveryengine.engines.get", "discoveryengine.engines.update"},
+    "roles/discoveryengine.viewer": {"discoveryengine.engines.get", "discoveryengine.engines.list",
+                                     "discoveryengine.devToolsConfigs.get"},
+    "roles/discoveryengine.editor": set(DISCOVERY_ENGINE_PERMS),
+    "roles/discoveryengine.admin": set(DISCOVERY_ENGINE_PERMS),
     # Gemini Platform Administrator / User hold the publisher model config permissions (User: per Google's
     # request-response logging guidance; not exhaustively verified for fetch).
     "roles/aiplatform.admin": {VERTEX_FETCH, VERTEX_SET},
@@ -157,9 +173,11 @@ ROLE_PERMISSIONS = {
 
 
 def _role_permissions(role: str) -> set:
-    """Permissions of a role for `bindings` mode, including the installer's project/org custom role."""
+    """Permissions of a role for `bindings` mode, including the installer's project/org custom roles."""
     if role.endswith("/roles/" + VERTEX_LOGGING_READER_ID):
         return {VERTEX_FETCH}
+    if role.endswith("/roles/" + DISCOVERY_ENGINE_CONFIG_ID):
+        return set(DISCOVERY_ENGINE_PERMS)
     return ROLE_PERMISSIONS.get(role, set())
 
 
@@ -266,6 +284,11 @@ def cmd_create_vertex_reader(pid: str) -> str:
             "--permissions=%s --stage=GA" % (VERTEX_LOGGING_READER_ID, pid, VERTEX_FETCH))
 
 
+def cmd_create_discovery_engine_config(pid: str) -> str:
+    return ("gcloud iam roles create %s --project=%s --title=\"GCP AI Caps Discovery Engine model config updater\" "
+            "--permissions=%s --stage=GA" % (DISCOVERY_ENGINE_CONFIG_ID, pid, ",".join(DISCOVERY_ENGINE_PERMS_TUPLE)))
+
+
 def _grant_commands(run, pid: str, member: str, roles: list[str]) -> list[str]:
     cmds = []
     for role in roles:
@@ -278,6 +301,9 @@ def _grant_commands(run, pid: str, member: str, roles: list[str]) -> list[str]:
                             "only on an organization). %s" % (role, member, pid, NO_ORG_HINT))
         elif role.endswith("/roles/" + VERTEX_LOGGING_READER_ID):
             cmds.append(cmd_create_vertex_reader(pid))
+            cmds.append(cmd_bind_project(pid, member, role))
+        elif role.endswith("/roles/" + DISCOVERY_ENGINE_CONFIG_ID):
+            cmds.append(cmd_create_discovery_engine_config(pid))
             cmds.append(cmd_bind_project(pid, member, role))
         else:
             cmds.append(cmd_bind_project(pid, member, role))

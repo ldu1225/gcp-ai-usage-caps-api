@@ -8,8 +8,8 @@ applies IAM Deny v2 changes, fires deduplicated webhooks, and prints one PII-fre
 JSON summary line to stdout for Cloud Logging.
 
 Exit codes:
-    0  Succeeded (applied, nothing to do, dry run, or cleanly aborted by safety gates)
-    1  Failed (an IAM change failed or upstream error occurred; Cloud Run marks execution failed)
+    0  Succeeded (applied, nothing to do, dry run, or degraded telemetry warning)
+    1  Failed (safety gate G1/G2 hard abort, IAM change failure, or upstream error; Cloud Run marks execution failed)
     2  Configuration error (workspace unconfigured, invalid arguments, or missing GCS store on Cloud Run Job)
 """
 
@@ -250,8 +250,11 @@ def _merge_summary(acc: dict | None, cur: dict) -> dict:
     for k in ("suspended", "blocked", "restored", "failed", "deferred", "review"):
         out[k] = int(acc.get(k) or 0) + int(cur.get(k) or 0)
     out["executed"] = bool(acc.get("executed")) or bool(cur.get("executed"))
+    out["aborted"] = bool(acc.get("aborted")) or bool(cur.get("aborted"))
     if acc.get("result") == "failed":
         out["result"] = "failed"
+    elif acc.get("result") == "aborted" and out.get("result") != "failed":
+        out["result"] = "aborted"
     return out
 
 
@@ -311,8 +314,12 @@ def main(argv=None, *, app: App | None = None, environ=None) -> int:
             summary.update(merged or {})
             summary["cycles"] = cycles
             summary["governance"] = gov
+            hard_aborted = (not args.dry_run) and (bool(summary.get("aborted")) or summary.get("result") == "aborted")
+            if hard_aborted:
+                LOG.warning("enforcement job aborted by safety gate: result=%s", summary.get("result"))
             exit_code = EXIT_FAILED if (
-                summary.get("failed") or summary.get("result") == "failed" or _governance_enforcement_failed(gov)
+                summary.get("failed") or summary.get("result") == "failed" or hard_aborted
+                or _governance_enforcement_failed(gov)
             ) else EXIT_OK
     except RuntimeError as err:
         summary.update(result="configuration_error", error=scrub(str(err)))

@@ -1140,13 +1140,22 @@ class ScriptTests(unittest.TestCase):
                 self.assertIn("gcloud projects add-iam-policy-binding %s --member=serviceAccount:%s "
                               "--role=roles/logging.privateLogViewer" % (pid, RUNTIME), out)
                 self.assertIn("gcloud projects add-iam-policy-binding %s --member=serviceAccount:%s "
-                              "--role=roles/cloudquotas.admin" % (pid, RUNTIME), out)
+                              "--role=roles/cloudquotas.viewer" % (pid, RUNTIME), out)
+                self.assertNotIn("--role=roles/cloudquotas.admin", out)
                 self.assertIn("gcloud logging sinks create gcp-ai-usage-caps-api-usage-events "
                               "pubsub.googleapis.com/projects/hub-proj/topics/gcp-ai-usage-caps-api-usage-events", out)
                 self.assertRegex(out, r"usage-events .*--project=%s" % pid)
-            self.assertIn("gcloud organizations add-iam-policy-binding %s --member=serviceAccount:%s "
-                          "--role=roles/orgpolicy.policyAdmin" % (ORG, RUNTIME), out)
+            self.assertNotIn("--role=roles/orgpolicy.policyAdmin", out)
             self.assertIn("--role=roles/iam.denyAdmin", out)
+            # Opt-in PoLP flags (--grant-org-policy-admin, --enable-quota-writes) enable elevated roles explicitly.
+            res_opt = self._run("deploy.sh", ["--project", HUB, "--managed-projects", "spoke-a",
+                                              "--org-id", ORG, "--grant-org-roles",
+                                              "--grant-org-policy-admin", "--enable-quota-writes", "--dry-run"], env)
+            self.assertEqual(res_opt.returncode, 0, res_opt.stderr + res_opt.stdout)
+            self.assertIn("gcloud organizations add-iam-policy-binding %s --member=serviceAccount:%s "
+                          "--role=roles/orgpolicy.policyAdmin" % (ORG, RUNTIME), res_opt.stdout)
+            self.assertIn("gcloud projects add-iam-policy-binding spoke-a --member=serviceAccount:%s "
+                          "--role=roles/cloudquotas.admin" % RUNTIME, res_opt.stdout)
             self.assertIn("SCAN_PROJECTS=spoke-a,spoke-b", out)
             self.assertIn("AUDIT_PROJECT_ID=hub-proj", out)
             self.assertIn("MODEL_VIOLATION_ACTION=notify", out)  # safe default: model rules notify only
@@ -1365,6 +1374,53 @@ class DenyScaleAndShardsReadinessTests(unittest.TestCase):
         self.assertEqual(c["data"]["foreign_prefixed"], [])
         self.assertEqual(c["data"]["shard_count"], 3)
         self.assertEqual(c["data"]["denied_principals"], 4)
+
+    def test_bindings_mode_recognizes_discovery_engine_custom_role(self):
+        # Project-level custom role replaces broad roles/discoveryengine.editor with 0 warnings
+        cloud = FakeCloud()
+        for pid in (HUB, SPOKE):
+            cloud.projects[pid]["iam"]["bindings"] = [
+                {"role": ("projects/%s/roles/gcpAiCapsDiscoveryEngineConfig" % pid
+                          if b["role"] == "roles/discoveryengine.editor" else b["role"]),
+                 "members": list(b["members"])}
+                for b in cloud.projects[pid]["iam"]["bindings"]
+            ]
+        report = readiness.run_readiness(make_ctx(cloud), categories=["iam"])
+        for pid in (HUB, SPOKE):
+            c = one(report, "iam.runtime.permissions", pid)
+            self.assertEqual(c["status"], "pass", c)
+
+        # Organization-level custom role is also recognized via ancestor IAM bindings
+        cloud_org = FakeCloud()
+        for pid in (HUB, SPOKE):
+            cloud_org.projects[pid]["iam"]["bindings"] = [
+                b for b in cloud_org.projects[pid]["iam"]["bindings"]
+                if b["role"] != "roles/discoveryengine.editor"
+            ]
+        cloud_org.org_iam["bindings"].append({
+            "role": "organizations/%s/roles/gcpAiCapsDiscoveryEngineConfig" % ORG,
+            "members": ["serviceAccount:%s" % RUNTIME],
+        })
+        report_org = readiness.run_readiness(make_ctx(cloud_org), categories=["iam"])
+        for pid in (HUB, SPOKE):
+            c = one(report_org, "iam.runtime.permissions", pid)
+            self.assertEqual(c["status"], "pass", c)
+
+        # When Discovery Engine role is missing, recommends gcpAiCapsDiscoveryEngineConfig (not discoveryengine.editor)
+        cloud_miss = FakeCloud()
+        cloud_miss.projects[SPOKE]["iam"]["bindings"] = [
+            b for b in cloud_miss.projects[SPOKE]["iam"]["bindings"]
+            if b["role"] != "roles/discoveryengine.editor"
+        ]
+        report_miss = readiness.run_readiness(make_ctx(cloud_miss), categories=["iam"])
+        cm = one(report_miss, "iam.runtime.permissions", SPOKE)
+        self.assertEqual(cm["status"], "warn", cm)
+        self.assertIn("projects/%s/roles/gcpAiCapsDiscoveryEngineConfig" % SPOKE, cm["data"]["missing_roles"])
+        self.assertNotIn("roles/discoveryengine.editor", cm["data"]["missing_roles"])
+        cmds = "\n".join(cm["remediation"]["commands"])
+        self.assertIn("gcloud iam roles create gcpAiCapsDiscoveryEngineConfig", cmds)
+        self.assertIn("discoveryengine.devToolsConfigs.get", cmds)
+        self.assertNotIn("roles/discoveryengine.editor", cmds)
 
 
 if __name__ == "__main__":
