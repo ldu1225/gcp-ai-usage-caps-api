@@ -1181,13 +1181,13 @@ def _entry(gid: str, product: str) -> dict:
 
 # --------------------------------------------------------------------------------------------------- the model
 STATUS_TEXT = {
-    "ok": ("✅ 완료", "✅ Completed"),
-    "warn": ("⚠ 완료(경고 {n})", "⚠ Completed with {n} warning(s)"),
-    "blocked": ("⛔ 중단(조치 필요 {n})", "⛔ Stopped ({n} action(s) required)"),
-    "pf_ok": ("✅ 설치 준비 완료", "✅ Ready to install"),
-    "pf_warn": ("⚠ 설치 가능(경고 {n})", "⚠ Ready with {n} warning(s)"),
-    "pf_blocked": ("⛔ 설치 불가(조치 필요 {n})", "⛔ Not ready ({n} action(s) required)"),
-    "dry_ok": ("✅ 드라이런 완료(변경 없음)", "✅ Dry run finished (nothing changed)"),
+    "ok": ("[OK] 완료", "[OK] Completed"),
+    "warn": ("[WARN] 완료(경고 {n})", "[WARN] Completed with {n} warning(s)"),
+    "blocked": ("[BLOCKED] 중단(조치 필요 {n})", "[BLOCKED] Stopped ({n} action(s) required)"),
+    "pf_ok": ("[OK] 설치 준비 완료", "[OK] Ready to install"),
+    "pf_warn": ("[WARN] 설치 가능(경고 {n})", "[WARN] Ready with {n} warning(s)"),
+    "pf_blocked": ("[BLOCKED] 설치 불가(조치 필요 {n})", "[BLOCKED] Not ready ({n} action(s) required)"),
+    "dry_ok": ("[OK] 드라이런 완료(변경 없음)", "[OK] Dry run finished (nothing changed)"),
 }
 
 

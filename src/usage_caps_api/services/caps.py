@@ -1921,6 +1921,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             over_t, ratio_t, reasons = False, None, []
         else:
             over_t, ratio_t, reasons = None, None, []
+        personal_over_t = bool(over_t)
+        personal_total_reasons = list(reasons)
 
         blocked_global = set(deny_by_person.get(email) or ())
         blocked_projects_raw = {p: set(v) for p, v in (deny_projects.get(email) or {}).items()}
@@ -1973,6 +1975,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             proj_names |= {c.scope for c in ev["checks"] if c.over and c.scope != limits.ALL}
             over_t, ratio_t, reasons = ev["over_total"], ev["ratio_total"], ev["reasons_total"]
         project_rows, over_projects, ratios = [], [], [ratio_t] if ratio_t is not None else []
+        personal_proj_capped: set[str] = set()
+        personal_proj_over: dict[str, list[str]] = {}
         for p in sorted(proj_names):
             prec = (urec.get("by_project") or {}).get(p) or {"requests": 0, "total_tokens": 0, "by_model": {}}
             p_cost, p_partial = pricing_svc.estimate_cost(prec, pricing) if u_ok else (None, False)
@@ -1993,6 +1997,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             else:
                 pc = pt = pr = 0
                 lim_origin = None
+            if lim_origin and (pc > 0 or pt > 0 or pr > 0):
+                personal_proj_capped.add(p)
             if ev is not None:
                 p_over, p_ratio, p_reasons = ev["project"](p)
             elif lim_origin and u_ok:
@@ -2000,6 +2006,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                                                        pt, pr, p_cost, pc)
             else:
                 p_over, p_ratio, p_reasons = (False if u_ok else None), None, []
+            if p_over:
+                personal_proj_over[p] = list(p_reasons)
             if u_ok and p in pool_over_by_proj:
                 p_over = True
                 for tag in pool_over_by_proj[p]:
@@ -2180,6 +2188,71 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 kept = {}
             ev["target"] = limits.plan_target(layout, live, ev["want"], blocks_now)
             ev["target_degraded"] = limits.plan_target(layout, live, limits.merge(ev["want"], kept), blocks_now)
+        b_personal_holds: dict = {}
+        b_personal_holdable: dict = {}
+        b_personal_reasons: list[str] = []
+        b_pool_holds: dict[str, dict] = {}
+        b_pool_holdable: dict[str, dict] = {}
+        if ev is not None:
+            for c_chk in ev["checks"]:
+                c_den = c_chk.denies(eff_limits.get("ceiling"), eff_limits.get("as_is"))
+                if not c_den:
+                    continue
+                if str(c_chk.source or "").startswith("pool:"):
+                    pgid = str(c_chk.source)[5:]
+                    ph_h = b_pool_holdable.setdefault(pgid, {})
+                    for sc_, sv_ in c_den.items():
+                        limits.add_hold(ph_h, sc_, sv_)
+                    if c_chk.over:
+                        po_h = b_pool_holds.setdefault(pgid, {})
+                        for sc_, sv_ in c_den.items():
+                            limits.add_hold(po_h, sc_, sv_)
+                else:
+                    for sc_, sv_ in c_den.items():
+                        limits.add_hold(b_personal_holdable, sc_, sv_)
+                    if c_chk.over:
+                        for sc_, sv_ in c_den.items():
+                            limits.add_hold(b_personal_holds, sc_, sv_)
+                        r_lbl = limits.REASON_OF.get(c_chk.dimension)
+                        if r_lbl and r_lbl not in b_personal_reasons:
+                            b_personal_reasons.append(r_lbl)
+        elif mode == "auto" and not prot_reason:
+            s_svcs_b = frozenset(eff_limits["services"] or (rule or {}).get("services") or def_svcs)
+            if not (rule and rule.get("type") == "allow"):
+                if scope == "total" and (float(c_cap or 0) > 0 or int(t_cap or 0) > 0 or int(r_cap or 0) > 0):
+                    limits.add_hold(b_personal_holdable, limits.ALL, s_svcs_b)
+                if personal_over_t:
+                    limits.add_hold(b_personal_holds, limits.ALL, s_svcs_b)
+                    for r_lbl in personal_total_reasons:
+                        if r_lbl not in b_personal_reasons:
+                            b_personal_reasons.append(r_lbl)
+                for p_c in personal_proj_capped:
+                    limits.add_hold(b_personal_holdable, p_c, s_svcs_b)
+                for p_o, p_rs in personal_proj_over.items():
+                    limits.add_hold(b_personal_holds, p_o, s_svcs_b)
+                    for r_lbl in p_rs:
+                        if r_lbl not in b_personal_reasons:
+                            b_personal_reasons.append(r_lbl)
+            if not pool_exempt:
+                for pgid in my_pools:
+                    for c_chk in groups_svc.pool_checks_for(pools[pgid], email, mode):
+                        c_den = c_chk.denies()
+                        if not c_den:
+                            continue
+                        ph_h = b_pool_holdable.setdefault(pgid, {})
+                        for sc_, sv_ in c_den.items():
+                            limits.add_hold(ph_h, sc_, sv_)
+                        if c_chk.over:
+                            po_h = b_pool_holds.setdefault(pgid, {})
+                            for sc_, sv_ in c_den.items():
+                                limits.add_hold(po_h, sc_, sv_)
+        blocking_sources = {
+            "personal_holds": limits.normalize(b_personal_holds),
+            "personal_holdable": limits.normalize(b_personal_holdable),
+            "personal_reasons": b_personal_reasons,
+            "pool_holds": {g: limits.normalize(h) for g, h in b_pool_holds.items() if h},
+            "pool_holdable": {g: limits.normalize(h) for g, h in b_pool_holdable.items() if h},
+        }
         rows.append({
             "email": email,
             "uid": identity.uid_for(email),
@@ -2250,6 +2323,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "_service_change": service_change,
             "_mode": mode,
             "_checks": ev["checks"] if ev is not None else None,
+            "_blocking_sources": blocking_sources,
             "_suspend_services": sorted(eff_limits["services"] or (rule or {}).get("services") or def_svcs),
             "_exact": None if (ev is None or backend != "iam_deny") else {
                 "target": ev["target"], "target_degraded": ev["target_degraded"], "healthy": ev["healthy"],
@@ -2704,7 +2778,7 @@ def _public_user_cap(row: dict) -> dict:
     out.pop("_service_change", None)
     if isinstance(out.get("rule"), dict):
         out["rule"] = rule_view(out["rule"], out.get("_mode"))
-    for key in ("_mode", "_checks", "_suspend_services"):
+    for key in ("_mode", "_checks", "_blocking_sources", "_suspend_services"):
         out.pop(key, None)
     out.pop("suspension", None)
     out.pop("manual_block", None)
@@ -2835,9 +2909,479 @@ def rule_view(rule: dict | None, mode: str | None) -> dict | None:
     return out
 
 
+def _safe_layer_reason(raw, fallback: str, max_len: int = 160) -> str:
+    text = str(raw).strip() if isinstance(raw, str) else ""
+    if text:
+        text = "".join(ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in text)
+        text = " ".join(text.split())
+    if not text:
+        text = fallback
+    return text[:max_len]
+
+
+def _layer_scope(rec: dict, def_svcs: list[str], *, project: str | None = None,
+                 holds_override: dict | None = None) -> tuple[bool, list[str] | None, list[str]]:
+    """Computes `(applies, projects, services)` for one blocking record, optionally scoped to `project`."""
+    rh = holds_override if holds_override is not None else limits.record_holds(rec)
+    if rh is not None:
+        if project is not None:
+            global_svcs = set(rh.get(limits.ALL) or ())
+            proj_svcs = set(rh.get(project) or ())
+            comb = (global_svcs | proj_svcs) & set(config.VALID_SERVICES)
+            if not comb:
+                return False, None, []
+            svcs = [s for s in config.VALID_SERVICES if s in comb]
+            projs = None if (global_svcs >= comb) else [project]
+            return True, projs, svcs
+        all_svcs = {s for v in rh.values() for s in v} & set(config.VALID_SERVICES)
+        if not all_svcs:
+            return False, None, []
+        svcs = [s for s in config.VALID_SERVICES if s in all_svcs]
+        projs = limits.scope_projects(rh)
+        return True, projs, svcs
+    raw_projs = rec.get("projects")
+    projs_list = (sorted({p for p in raw_projs if isinstance(p, str) and p})
+                  if isinstance(raw_projs, list) else None)
+    raw_svcs = rec.get("services")
+    svcs_set = set(config.normalize_services(raw_svcs if raw_svcs else def_svcs)) & set(config.VALID_SERVICES)
+    if not svcs_set:
+        return False, None, []
+    svcs = [s for s in config.VALID_SERVICES if s in svcs_set]
+    if isinstance(raw_projs, list) and not projs_list:
+        return False, [], svcs
+    if project is not None:
+        if projs_list is not None and project not in projs_list:
+            return False, None, []
+        return True, (None if projs_list is None else [project]), svcs
+    return True, projs_list, svcs
+
+
+def _suspension_effective_holds(susp: dict, def_svcs: list[str]) -> dict[str, frozenset]:
+    """Effective holds of a stored suspension record (supports both modern `holds` and legacy `projects`/`services`)."""
+    rh = limits.record_holds(susp)
+    if rh is not None:
+        return rh
+    svcs = frozenset(config.normalize_services(susp.get("services") or def_svcs)) & set(config.VALID_SERVICES)
+    if not svcs:
+        return {}
+    raw_p = susp.get("projects")
+    if isinstance(raw_p, list):
+        valid_p = sorted({p for p in raw_p if isinstance(p, str) and p})
+        return limits.normalize({p: svcs for p in valid_p})
+    return {limits.ALL: svcs}
+
+
+def _personal_blocking_holds_capability(email: str, state: dict, policy: dict, projects: list[str],
+                                        def_svcs: list[str], *, now: dt.datetime) -> dict[str, frozenset]:
+    """Holds that `email`'s personal/policy/per-member-group limits can actually enforce as `block` (0 RPCs)."""
+    eff_lim = resolve_effective_limits(email, state, policy, now=now)
+    checks = limits.build_checks(
+        eff_lim,
+        projects,
+        eff_lim.get("project_defaults") or {},
+        mode="auto",
+        metered=policy.get("metered_surfaces") or config.VALID_SERVICES,
+        default_services=def_svcs,
+    )
+    out: dict = {}
+    for c_chk in checks:
+        for sc_, sv_ in c_chk.denies().items():
+            limits.add_hold(out, sc_, sv_)
+    return limits.normalize(out)
+
+
+def _pool_blocking_holds_capability(gid: str, email: str, state: dict, policy: dict, projects: list[str],
+                                    def_svcs: list[str]) -> dict[str, frozenset]:
+    """Holds that shared-pool group `gid` can actually enforce as `block` for `email` (honoring `sa_action`, 0 RPCs)."""
+    pool_rule = (state.get("_group_pools") or {}).get(gid)
+    if not isinstance(pool_rule, dict):
+        return {}
+    members = (state.get("_group_members") or {}).get(gid) or ()
+    if email not in members:
+        return {}
+    rec_for_em = groups_svc.record_for(pool_rule, email)
+    if rec_for_em is None:
+        return {}
+    peff = limits.merge_chain([("pool:" + gid, pool_rule)], defaults={}, default_action=None,
+                              default_scope="total", project_defaults={})
+    checks = limits.build_checks(
+        peff,
+        projects,
+        {},
+        mode="auto",
+        metered=policy.get("metered_surfaces") or config.VALID_SERVICES,
+        default_services=def_svcs,
+    )
+    out: dict = {}
+    is_sa = identity.is_service_account(email)
+    for c_chk in checks:
+        c_svcs = c_chk.services
+        c_act = c_chk.action
+        if is_sa:
+            c_act = limits.weaker(c_act, rec_for_em.get("_max_action"))
+            if rec_for_em.get("_confirmed_services") is not None:
+                c_svcs = c_svcs & frozenset(rec_for_em["_confirmed_services"])
+                if not c_svcs:
+                    c_act = limits.weaker(c_act, "notify")
+        if c_act == "block" and c_svcs:
+            limits.add_hold(out, c_chk.scope, c_svcs)
+    return limits.normalize(out)
+
+
+def _suspension_reasons_and_source_holds(u: dict, prev: dict | None, held: dict) -> tuple[list[str], dict[str, dict]]:
+    """Computes strictly blocking suspension `reasons` and per-source `source_holds` bounded by `held`."""
+    bsrc = u.get("_blocking_sources") if isinstance(u.get("_blocking_sources"), dict) else {}
+    prev_sh = prev.get("source_holds") if (isinstance(prev, dict) and isinstance(prev.get("source_holds"), dict)) else {}
+    prev_reasons = [r for r in ((prev or {}).get("reasons") or ()) if isinstance(r, str) and r]
+
+    p_h = limits.within(bsrc.get("personal_holds") or {}, held)
+    p_holdable = bsrc.get("personal_holdable") or {}
+    if isinstance(prev_sh.get("policy"), dict) and p_holdable:
+        p_h = limits.merge(p_h, limits.within(limits.from_public(prev_sh["policy"]), limits.within(p_holdable, held)))
+
+    pool_holds_map: dict[str, dict] = {}
+    all_gids = sorted(
+        set((bsrc.get("pool_holds") or {}).keys())
+        | set((bsrc.get("pool_holdable") or {}).keys())
+        | {k[6:] for k in prev_sh if isinstance(k, str) and k.startswith("group:") and k[6:]}
+    )
+    for gid in all_gids:
+        g_h = limits.within((bsrc.get("pool_holds") or {}).get(gid) or {}, held)
+        g_holdable = (bsrc.get("pool_holdable") or {}).get(gid) or {}
+        if isinstance(prev_sh.get("group:" + gid), dict) and g_holdable:
+            g_h = limits.merge(
+                g_h, limits.within(limits.from_public(prev_sh["group:" + gid]), limits.within(g_holdable, held)),
+            )
+        if g_h:
+            pool_holds_map[gid] = g_h
+
+    source_holds: dict[str, dict] = {}
+    reasons: list[str] = []
+    if p_h:
+        source_holds["policy"] = limits.to_public(p_h)
+        p_rs = [r for r in (bsrc.get("personal_reasons") or ())
+                if isinstance(r, str) and r and not r.startswith("group:")]
+        if not p_rs:
+            p_rs = [r for r in prev_reasons if not r.startswith("group:")]
+        for r in p_rs:
+            if r not in reasons:
+                reasons.append(r)
+    for gid, g_h in sorted(pool_holds_map.items()):
+        source_holds["group:" + gid] = limits.to_public(g_h)
+        tag = "group:" + gid
+        if tag not in reasons:
+            reasons.append(tag)
+
+    if held and not source_holds and prev_reasons:
+        prev_personal = [r for r in prev_reasons if not r.startswith("group:")]
+        prev_groups = [r[6:] for r in prev_reasons if r.startswith("group:") and r[6:]]
+        if prev_personal and p_holdable:
+            leg_p = limits.within(held, p_holdable)
+            if leg_p:
+                source_holds["policy"] = limits.to_public(leg_p)
+                reasons.extend(prev_personal)
+        for gid in sorted(set(prev_groups)):
+            g_holdable = (bsrc.get("pool_holdable") or {}).get(gid) or {}
+            if g_holdable:
+                leg_g = limits.within(held, g_holdable)
+                if leg_g:
+                    source_holds["group:" + gid] = limits.to_public(leg_g)
+                    tag = "group:" + gid
+                    if tag not in reasons:
+                        reasons.append(tag)
+    return reasons, source_holds
+
+
+_BLOCKING_LAYER_ORDER = {
+    "user_manual_block": 0,
+    "user_block_rule": 1,
+    "group_block": 2,
+    "group_block_rule": 3,
+    "model_policy_violation": 4,
+    "auto_suspension": 5,
+    "group_shared_pool": 6,
+    "project_hard_cap": 7,
+}
+
+
+def compute_blocking_layers(
+    ctx,
+    email: str,
+    *,
+    state: dict | None = None,
+    policy: dict | None = None,
+    pdoc: dict | None = None,
+    prot=None,
+    now: dt.datetime | None = None,
+    project: str | None = None,
+    project_cap_blocks: dict[str, dict] | None = None,
+    row: dict | None = None,
+    include_suspension: bool = True,
+) -> list[dict]:
+    """Authoritative multi-layer blocking explainer for a single identity.
+
+    Returns a deterministically ordered list of active blocking layer objects (empty list when not blocked).
+    Protected service accounts (builtin control-plane, Google-managed ServiceAgents, registered) ALWAYS return `[]`.
+    Expired blocks/rules/suspensions, notify-only/lifted/exempt project hard caps, and unapplied group blocks never
+    appear. Reuses pre-loaded `state`, `policy`, `pdoc`, and `prot` so list endpoints perform zero extra GCP RPCs.
+    """
+    if not email:
+        return []
+    now = now or utcnow()
+    policy = effective_policy(ctx) if policy is None else policy
+    if not isinstance(state, dict) or not state.get("_groups_expanded"):
+        if isinstance(state, dict) and state:
+            state = groups_svc.expand_state(ctx, state, now=now, policy=policy)
+        else:
+            state = _load_user_caps_state(ctx, policy=policy, now=now)
+    prot_obj = prot if prot is not None else protection.of_state(state)
+    if prot_obj.reason(email):
+        return []
+
+    def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+    layers: list[dict] = []
+
+    # 1. Active block record (user manual block, group block(s), and/or model_policy violation/overlay)
+    raw_blk = (state.get("blocks") or {}).get(email)
+    eblk = effective_block_record(raw_blk, now)
+    if isinstance(eblk, dict):
+        src = str(eblk.get("source") or "manual")
+        if src.startswith("group:"):
+            gids = limits.source_groups(src)
+            gblocks_all = state.get("_group_blocks_all") or {}
+            for gid in gids:
+                graw = groups_svc.record_for(gblocks_all.get(gid), email, is_block=True)
+                rec_use = graw if (isinstance(graw, dict) and not _rule_expired(graw, now)) else eblk
+                ok, projs, svcs = _layer_scope(rec_use, def_svcs, project=project)
+                if ok:
+                    layers.append({
+                        "layer": "group_block",
+                        "source": "group:" + gid,
+                        "projects": projs,
+                        "services": svcs,
+                        "until": rec_use.get("until") or None,
+                        "reason": _safe_layer_reason(rec_use.get("reason") or rec_use.get("note"),
+                                                     "Group block (%s)" % gid),
+                    })
+        elif src == "model_policy" and not isinstance(eblk.get("model_overlay"), dict):
+            ok, projs, svcs = _layer_scope(eblk, def_svcs, project=project)
+            if ok:
+                layers.append({
+                    "layer": "model_policy_violation",
+                    "source": "model_policy",
+                    "projects": projs,
+                    "services": svcs,
+                    "until": eblk.get("until") or None,
+                    "reason": _safe_layer_reason(eblk.get("reason"), "Model policy violation"),
+                })
+        elif isinstance(eblk.get("model_overlay"), dict):
+            man_holds = limits.from_public(eblk.get("manual_holds"))
+            if man_holds and not _rule_expired(eblk, now):
+                ok, projs, svcs = _layer_scope(eblk, def_svcs, project=project, holds_override=man_holds)
+                if ok:
+                    layers.append({
+                        "layer": "user_manual_block",
+                        "source": "manual",
+                        "projects": projs,
+                        "services": svcs,
+                        "until": eblk.get("until") or None,
+                        "reason": _safe_layer_reason(eblk.get("reason"), "Manual block"),
+                    })
+            ov = eblk["model_overlay"]
+            ov_holds = limits.from_public(ov.get("holds"))
+            if ov_holds and not _rule_expired(ov, now):
+                ok, projs, svcs = _layer_scope(ov, def_svcs, project=project, holds_override=ov_holds)
+                if ok:
+                    layers.append({
+                        "layer": "model_policy_violation",
+                        "source": "model_policy",
+                        "projects": projs,
+                        "services": svcs,
+                        "until": ov.get("until") or None,
+                        "reason": _safe_layer_reason(ov.get("reason"), "Model policy violation"),
+                    })
+        else:
+            ok, projs, svcs = _layer_scope(eblk, def_svcs, project=project)
+            if ok:
+                layers.append({
+                    "layer": "user_manual_block",
+                    "source": "manual",
+                    "projects": projs,
+                    "services": svcs,
+                    "until": eblk.get("until") or None,
+                    "reason": _safe_layer_reason(eblk.get("reason") or eblk.get("note"), "Manual block"),
+                })
+
+    # 2. Active block rule (user_block_rule or group_block_rule(s))
+    rule = (state.get("rules") or {}).get(email)
+    if isinstance(rule, dict) and rule.get("type") == "block" and not _rule_expired(rule, now):
+        rsrc = str(rule.get("source") or "")
+        if rsrc.startswith("group:"):
+            gids = limits.source_groups(rsrc)
+            grules_all = state.get("_group_rules_all") or {}
+            for gid in gids:
+                graw = groups_svc.record_for(grules_all.get(gid), email)
+                rec_use = graw if (isinstance(graw, dict) and graw.get("type") == "block"
+                                   and not _rule_expired(graw, now)) else rule
+                ok, projs, svcs = _layer_scope(rec_use, def_svcs, project=project)
+                if ok:
+                    layers.append({
+                        "layer": "group_block_rule",
+                        "source": "group:" + gid,
+                        "projects": projs,
+                        "services": svcs,
+                        "until": rec_use.get("until") or None,
+                        "reason": _safe_layer_reason(rec_use.get("note") or rec_use.get("reason"),
+                                                     "Group block rule (%s)" % gid),
+                    })
+        else:
+            ok, projs, svcs = _layer_scope(rule, def_svcs, project=project)
+            if ok:
+                layers.append({
+                    "layer": "user_block_rule",
+                    "source": "user_rule",
+                    "projects": projs,
+                    "services": svcs,
+                    "until": rule.get("until") or None,
+                    "reason": _safe_layer_reason(rule.get("note") or rule.get("reason"), "User block rule"),
+                })
+
+    # 3. Active auto_suspension / group_shared_pool
+    urule_own = (state.get("_user_rules") or {}).get(email)
+    user_allow = isinstance(urule_own, dict) and urule_own.get("type") == "allow" and not _rule_expired(urule_own, now)
+    eff_allow = isinstance(rule, dict) and rule.get("type") == "allow" and not _rule_expired(rule, now)
+    stale_susp = bool(isinstance(row, dict) and row.get("stale_suspension"))
+    susp = (row.get("suspension") if isinstance(row, dict) else (state.get("suspensions") or {}).get(email))
+    if (include_suspension and not stale_susp and not user_allow
+            and isinstance(susp, dict) and not _suspension_ended(susp, now)):
+        susp_holds = _suspension_effective_holds(susp, def_svcs)
+        if susp_holds:
+            susp_until = susp.get("until") or None
+            susp_projs = sorted(set(ctx.all_projects or ()) | {p for p in susp_holds if p != limits.ALL})
+            personal_cap_holds = ({} if eff_allow
+                                  else _personal_blocking_holds_capability(email, state, policy, susp_projs,
+                                                                           def_svcs, now=now))
+            raw_reasons = [r for r in (susp.get("reasons") or ()) if isinstance(r, str) and r]
+            personal_reasons: list[str] = []
+            pool_gids: list[str] = []
+            for r_item in raw_reasons:
+                if r_item.startswith("group:"):
+                    gid = r_item[6:]
+                    if gid and gid not in pool_gids:
+                        pool_gids.append(gid)
+                elif r_item not in personal_reasons:
+                    personal_reasons.append(r_item)
+            raw_sh = susp.get("source_holds") if isinstance(susp.get("source_holds"), dict) else None
+            if raw_sh:
+                p_raw_h = limits.from_public(raw_sh.get("policy")) if isinstance(raw_sh.get("policy"), dict) else {}
+                p_eff_h = limits.within(limits.within(p_raw_h, susp_holds), personal_cap_holds) if p_raw_h else {}
+                if p_eff_h:
+                    ok, projs, svcs = _layer_scope(susp, def_svcs, project=project, holds_override=p_eff_h)
+                    if ok:
+                        reason_txt = ("Auto-suspended: %s cap exceeded" % ", ".join(personal_reasons)
+                                      if personal_reasons else "Auto-suspended: spend or usage cap exceeded")
+                        layers.append({
+                            "layer": "auto_suspension",
+                            "source": "policy",
+                            "projects": projs,
+                            "services": svcs,
+                            "until": susp_until,
+                            "reason": _safe_layer_reason(reason_txt, "Auto-suspended: cap exceeded"),
+                        })
+                sh_pool_gids = sorted(k[6:] for k in raw_sh
+                                      if isinstance(k, str) and k.startswith("group:") and k[6:])
+                for gid in sh_pool_gids:
+                    g_raw_h = limits.from_public(raw_sh.get("group:" + gid))
+                    if not g_raw_h:
+                        continue
+                    g_cap_h = _pool_blocking_holds_capability(gid, email, state, policy, susp_projs, def_svcs)
+                    g_eff_h = limits.within(limits.within(g_raw_h, susp_holds), g_cap_h) if g_cap_h else {}
+                    if g_eff_h:
+                        ok, projs, svcs = _layer_scope(susp, def_svcs, project=project, holds_override=g_eff_h)
+                        if ok:
+                            layers.append({
+                                "layer": "group_shared_pool",
+                                "source": "group:" + gid,
+                                "projects": projs,
+                                "services": svcs,
+                                "until": susp_until,
+                                "reason": _safe_layer_reason("Group shared pool cap exceeded (%s)" % gid,
+                                                             "Group shared pool cap exceeded"),
+                            })
+            else:
+                if (personal_reasons or not pool_gids) and personal_cap_holds:
+                    p_eff_h = limits.within(susp_holds, personal_cap_holds)
+                    if p_eff_h:
+                        ok, projs, svcs = _layer_scope(susp, def_svcs, project=project, holds_override=p_eff_h)
+                        if ok:
+                            reason_txt = ("Auto-suspended: %s cap exceeded" % ", ".join(personal_reasons)
+                                          if personal_reasons else "Auto-suspended: spend or usage cap exceeded")
+                            layers.append({
+                                "layer": "auto_suspension",
+                                "source": "policy",
+                                "projects": projs,
+                                "services": svcs,
+                                "until": susp_until,
+                                "reason": _safe_layer_reason(reason_txt, "Auto-suspended: cap exceeded"),
+                            })
+                for gid in sorted(pool_gids):
+                    g_cap_h = _pool_blocking_holds_capability(gid, email, state, policy, susp_projs, def_svcs)
+                    g_eff_h = limits.within(susp_holds, g_cap_h) if g_cap_h else {}
+                    if g_eff_h:
+                        ok, projs, svcs = _layer_scope(susp, def_svcs, project=project, holds_override=g_eff_h)
+                        if ok:
+                            layers.append({
+                                "layer": "group_shared_pool",
+                                "source": "group:" + gid,
+                                "projects": projs,
+                                "services": svcs,
+                                "until": susp_until,
+                                "reason": _safe_layer_reason("Group shared pool cap exceeded (%s)" % gid,
+                                                             "Group shared pool cap exceeded"),
+                            })
+
+    # 4. Active enforced project_hard_cap(s) (non-exempt, not notify, not lifted)
+    if project_cap_blocks is None:
+        from . import spend_caps
+        cand = [project] if project is not None else list(ctx.all_projects or ())
+        project_cap_blocks = spend_caps.active_project_cap_blocks_for_user(
+            ctx, email, cand, policy=policy, now=now, pdoc=pdoc, prot=prot_obj, allow_rpc=False,
+        )
+    for pid in sorted(project_cap_blocks or ()):
+        if project is not None and pid != project:
+            continue
+        info = project_cap_blocks[pid]
+        svcs = [s for s in config.VALID_SERVICES if s in set(info.get("services") or ())]
+        if not svcs:
+            continue
+        amt = info.get("amount")
+        cur = info.get("currency") or "USD"
+        reason_txt = ("Project hard cap enforced on %s (%s %s)" % (pid, amt, cur)
+                      if amt is not None else "Project hard cap enforced on %s" % pid)
+        layers.append({
+            "layer": "project_hard_cap",
+            "source": "project_cap:" + pid,
+            "projects": [pid],
+            "services": svcs,
+            "until": info.get("restore_at") or None,
+            "reason": _safe_layer_reason(reason_txt, "Project hard cap enforced"),
+        })
+
+    layers.sort(key=lambda item: (_BLOCKING_LAYER_ORDER.get(item["layer"], 99), item["source"]))
+    return layers
+
+
+def _attach_blocking_layers(pub: dict, layers: list[dict]) -> dict:
+    pub["blocking_layers"] = layers
+    pub["blocking_layer_count"] = len(layers)
+    pub["multi_layer_blocked"] = len(layers) >= 2
+    return pub
+
+
 def _apply_project_cap_overlay(ctx, pub: dict, *, policy: dict, now: dt.datetime | None = None,
                                pdoc: dict | None = None, prot=None,
-                               precomputed: dict[str, dict] | None = None) -> dict:
+                               precomputed: dict[str, dict] | None = None,
+                               allow_rpc: bool = True) -> dict:
     """Overlays active enforced `log_iam_deny` project hard caps onto a public user-cap view without
     polluting internal enforcement rows (user-level `allow` rules do NOT exempt from Project Hard Caps)."""
     from . import spend_caps
@@ -2851,7 +3395,7 @@ def _apply_project_cap_overlay(ctx, pub: dict, *, policy: dict, now: dt.datetime
         if ctx.all_projects and set(all_enforced) >= set(ctx.all_projects):
             cand = list(ctx.all_projects)
         pblocks = spend_caps.active_project_cap_blocks_for_user(
-            ctx, email, cand, policy=policy, now=now, pdoc=pdoc, prot=prot,
+            ctx, email, cand, policy=policy, now=now, pdoc=pdoc, prot=prot, allow_rpc=allow_rpc,
         )
     if not pblocks:
         out["project_cap_enforced"] = False
@@ -2918,14 +3462,21 @@ def list_user_caps(ctx) -> dict:
         if project_f not in ctx.all_projects:
             raise ApiError("forbidden", "Project '%s' is not managed by this control plane." % project_f)
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
+    now = utcnow()
     payload, internal = compute_caps_status(ctx, fresh=fresh)
     pdoc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=fresh)
     pol = internal.get("policy") or effective_policy(ctx)
-    prot = protection.of_state(internal.get("state") or {})
-    all_rows = [
-        _apply_project_cap_overlay(ctx, _public_user_cap(r), policy=pol, pdoc=pdoc, prot=prot)
-        for r in payload["users"]
-    ]
+    state = internal.get("state") or {}
+    prot = protection.of_state(state)
+    all_rows = []
+    for r in payload["users"]:
+        pub = _apply_project_cap_overlay(
+            ctx, _public_user_cap(r), policy=pol, now=now, pdoc=pdoc, prot=prot, allow_rpc=False,
+        )
+        layers = compute_blocking_layers(
+            ctx, r["email"], state=state, policy=pol, pdoc=pdoc, prot=prot, now=now, row=r,
+        )
+        all_rows.append(_attach_blocking_layers(pub, layers))
     rows = list(all_rows)
     if status_f:
         rows = [r for r in rows if r["status"] == status_f]
@@ -2949,12 +3500,14 @@ def list_user_caps(ctx) -> dict:
     return page
 
 
-def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
+def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False, now: dt.datetime | None = None) -> dict:
     from . import spend_caps
+    now = now or utcnow()
     payload, internal = compute_caps_status(ctx, fresh=fresh)
     pdoc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC, fresh=fresh)
     pol_eff = internal.get("policy") or effective_policy(ctx)
-    prot_obj = protection.of_state(internal.get("state") or {})
+    state_int = internal.get("state") or {}
+    prot_obj = protection.of_state(state_int)
     for row in payload["users"]:
         if row["email"] == email:
             pub = dict(_public_user_cap(row), period=payload["period"])
@@ -2965,7 +3518,11 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
             has_pool = bool(pub.get("group_pools"))
             if not (has_top_cap or has_proj_cap or has_svc_cap or has_pool):
                 pub["utilization_pct"] = None
-            return _apply_project_cap_overlay(ctx, pub, policy=pol_eff, pdoc=pdoc, prot=prot_obj)
+            pub = _apply_project_cap_overlay(ctx, pub, policy=pol_eff, now=now, pdoc=pdoc, prot=prot_obj)
+            layers = compute_blocking_layers(
+                ctx, email, state=state_int, policy=pol_eff, pdoc=pdoc, prot=prot_obj, now=now, row=row,
+            )
+            return _attach_blocking_layers(pub, layers)
     pol = payload["policy"]
     state = internal.get("state") or {}
     mode = pol.get("enforcement_mode")
@@ -3077,7 +3634,11 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False) -> dict:
         **_action_fields(None, eff, project_rows, [], {}, 0.0, [], mode=mode, rule=rule, block_src=block_src),
         "period": payload["period"],
     }
-    return _apply_project_cap_overlay(ctx, snap_out, policy=pol_eff, pdoc=pdoc, prot=prot_obj)
+    snap_out = _apply_project_cap_overlay(ctx, snap_out, policy=pol_eff, now=now, pdoc=pdoc, prot=prot_obj)
+    layers = compute_blocking_layers(
+        ctx, email, state=state, policy=pol_eff, pdoc=pdoc, prot=protection.of_state(state), now=now,
+    )
+    return _attach_blocking_layers(snap_out, layers)
 
 
 def get_user_cap(ctx) -> dict:
@@ -5952,16 +6513,23 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                     new_projects = sorted(set(prev["projects"]) | set(new_projects))
                 elif new_projects is not None and prev is not None and prev.get("projects") is None:
                     new_projects = None
-                susps[em] = _with_raw_wif(em, {
+                susp_svcs_n = u.get("_suspend_services") or list(policy.get("default_block_services") or config.VALID_SERVICES)
+                held_n = ({limits.ALL: frozenset(susp_svcs_n)} if new_projects is None
+                          else {p: frozenset(susp_svcs_n) for p in new_projects})
+                susp_reasons_n, susp_sh_n = _suspension_reasons_and_source_holds(u, prev, held_n)
+                rec_n = {
                     "email": em,
                     "since": (prev or {}).get("since") or iso(now),
                     "until": win["next_reset_iso"],
                     "trigger": "auto",
                     "projects": new_projects,
-                    "reasons": list(u.get("over_cap_reasons") or []),
+                    "reasons": susp_reasons_n or list(u.get("over_cap_reasons") or []),
                     "usage": u.get("usage") or {},
                     "services": u.get("_suspend_services") or [],
-                }, prev)
+                }
+                if susp_sh_n:
+                    rec_n["source_holds"] = susp_sh_n
+                susps[em] = _with_raw_wif(em, rec_n, prev)
             for em, change in (plan.get("service_changes") or {}).items():
                 if isinstance(susps.get(em), dict):
                     if restore_only:
@@ -5980,12 +6548,16 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                     continue
                 u = users_by_email.get(em) or {}
                 prev = susps.get(em) if isinstance(susps.get(em), dict) else None
-                susps[em] = _with_raw_wif(em, {
+                susp_reasons_t, susp_sh_t = _suspension_reasons_and_source_holds(u, prev, held)
+                rec_t = {
                     "email": em, "since": (prev or {}).get("since") or iso(now), "until": win["next_reset_iso"],
                     "trigger": "auto", "projects": limits.scope_projects(held), "holds": limits.to_public(held),
-                    "reasons": list(u.get("over_cap_reasons") or []) or list((prev or {}).get("reasons") or []),
+                    "reasons": susp_reasons_t,
                     "usage": u.get("usage") or {},
-                }, prev)
+                }
+                if susp_sh_t:
+                    rec_t["source_holds"] = susp_sh_t
+                susps[em] = _with_raw_wif(em, rec_t, prev)
             for em in plan["restore"]:
                 susps.pop(em, None)
         doc["suspensions"] = susps

@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.11.0] - 2026-12-27
+*차단 사유 계층(`blocking_layers`) 공식 API, 상시 CI 안전망(500-스텝 상태기계 퍼저 · 자동 라우트 보안 메타테스트 · 단독 실환경 카나리아) 추가 / Authoritative `blocking_layers` API and permanent CI safety nets (500-step state-machine fuzzer, auto-discovery route security meta-tests, and standalone live E2E canary)*
+
+**신규 기능: 다중 차단 사유 공식 API (`blocking_layers`)**
+
+- **다중 차단 계층 공식 응답 필드 (`caps.py`, `user_quota.py`, `spend_caps.py`, `app.py`, `openapi.yaml`)**: `GET /v1/users/{email}/quota-status`, `GET /v1/caps/users/{email}`, `GET /v1/caps/users` 응답에 `blocking_layers[]`, `blocking_layer_count`, `multi_layer_blocked` 필드를 추가하고 `GET /v1/health` 인증 응답의 `capabilities`에 `"blocking_layers"`를 공식 게시했습니다. 수동 차단(`user_manual_block`), 그룹 차단(`group_block_rule`), 공유 풀 정지(`group_shared_pool`), 사용량 한도 자동 정지(`auto_suspension`), 프로젝트 하드캡(`project_hard_cap`), 모델 정책 위반(`model_policy_violation`)이 중첩될 때 모든 활성 사유·대상 프로젝트·서비스·해제 예정 시각(`until`)을 한 번에 반환합니다.
+- **정확도 및 무RPC 성능 보장**: `project_hard_cap.until`은 현재 시각이 아닌 다음 주기 초기화 시각(`next_reset`)을 반환하며, 알림 전용(`notify`)·명시적 차단 규칙이 아닌 항목은 차단 계층에서 제외합니다. `GET /v1/caps/users` 목록 조회 시 콜드 캐시에서도 추가 GCP CRM RPC가 0회 발생하도록 `project_number` 영속화 및 `allow_rpc=False` 경로를 적용했고, `?project=` 스코프 격리와 보호 SA(`protected_service_accounts`) 예외 필터링을 일관 보장합니다.
+
+**상시 자동 검증 안전망 및 단독 카나리아**
+
+- **상시 500-스텝 복합 상태기계 퍼저 (`tests/unit/test_invariant_fuzzer.py`)**: 3개 고정 시드(`20261227`, `99999`, `12345`) x 500 스텝(총 1,500 스텝) 무작위 연산(사용자/그룹/프로젝트 하드캡/공유 풀/보호 SA/예외 추가·수정·해제 + 주기적 강제 집행)으로 8대 핵심 불변식(보호 SA 무차단, 단일 계층 해제 시 잔여 계층 유지, `blocking_layers` 일치, 고아 정책 0 등)을 매 커밋 자동 검증합니다.
+- **전수 라우트 보안·상태 손상·이모지 0건 메타테스트 (`tests/unit/test_security_invariants.py`)**: `ROUTER`의 전체 117개 라우트를 동적 탐색해 인증/이중 헤더 서명 제거 JWT 401/`usage:read` 쓰기 403/`NaN`·`Infinity` 400 거부, 23개 상태 문서 로더 손상 내성, `src/` 및 `openapi.yaml` 이모지 0건을 매 커밋 자동 강제합니다(`install_guide.py` 레거시 이모지 3건 제거 포함).
+- **단독 실환경 카나리아 (`scripts/live_e2e_canary.sh`, `tests/unit/test_live_e2e_canary.py`)**: Control Plane 없이 Caps API 단독으로 3개 깡통 GCP 프로젝트에서 설치·`blocking_layers`·`gemini-helium` `200 -> 403 -> 200`·HMAC 서명 웹훅·사전/사후 스냅샷 무잔여 클린업(Gate-6)까지 원클릭 검증하는 스크립트와 오프라인 단위 테스트를 추가했습니다.
+
+**검증**
+
+- 총 1,384개 단위 테스트(77개 파일) 통과 + `scripts/prepublish_scan.py` 0건 + 3개 완전 깡통 GCP 프로젝트 실환경 `gemini-helium` 2중 차단·단계적 해제·HMAC 웹훅 28/28·Gate-6 잔여물 0건 검증 완료.
+
 ## [1.10.4] - 2026-12-26
 *엔드투엔드 보안·고객 알림·복합(중첩) 한도 우선순위 전수 감사 및 실환경 검증 하드닝 / End-to-end security, customer notification completeness, and compound multi-layer precedence hardening*
 

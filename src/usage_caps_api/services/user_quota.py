@@ -223,13 +223,23 @@ def quota_status_handler(ctx) -> dict:
     fresh = str(ctx.params.get("fresh") or "").lower() in ("1", "true")
     now = utcnow()
     st = wtu_svc.settings(ctx.config)
-    snap = caps_svc.get_user_cap_snapshot(ctx, email, fresh=fresh)
+    snap = caps_svc.get_user_cap_snapshot(ctx, email, fresh=fresh, now=now)
     policy = caps_svc.effective_policy(ctx)
+    pdoc, _ = ctx.store.load(spend_caps_svc.PROJECT_CAPS_DOC, fresh=fresh)
+    has_susp_layer = any(
+        l.get("layer") in ("auto_suspension", "group_shared_pool")
+        for l in (snap.get("blocking_layers") or ())
+        if isinstance(l, dict)
+    )
     if sel != "all":
         snap = _scope_snapshot_to_project(snap, policy, sel)
         want = [sel]
         proj_cap_blocks = spend_caps_svc.active_project_cap_blocks_for_user(
-            ctx, email, [sel], policy=policy, now=now,
+            ctx, email, [sel], policy=policy, now=now, pdoc=pdoc,
+        )
+        blocking_layers = caps_svc.compute_blocking_layers(
+            ctx, email, policy=policy, pdoc=pdoc, now=now, project=sel,
+            project_cap_blocks=proj_cap_blocks, include_suspension=has_susp_layer,
         )
     else:
         # Projects whose pool this person draws from: where they used AI this period, plus the WTU anchor project.
@@ -240,12 +250,13 @@ def quota_status_handler(ctx) -> dict:
                 want.append(p)
         want = want[:MAX_POOL_PROJECTS]
         cand_projs = [p["project"] for p in (snap.get("projects") or []) if p.get("project")]
-        all_enforced = spend_caps_svc.active_enforced_project_ids(ctx, policy=policy, now=now)
+        all_enforced = spend_caps_svc.active_enforced_project_ids(ctx, policy=policy, now=now, pdoc=pdoc)
         if ctx.all_projects and set(all_enforced) >= set(ctx.all_projects):
             cand_projs = list(ctx.all_projects)
         proj_cap_blocks = spend_caps_svc.active_project_cap_blocks_for_user(
-            ctx, email, cand_projs, policy=policy, now=now,
+            ctx, email, cand_projs, policy=policy, now=now, pdoc=pdoc,
         )
+        blocking_layers = list(snap.get("blocking_layers") or [])
     if proj_cap_blocks:
         snap = caps_svc._apply_project_cap_overlay(  # pylint: disable=protected-access
             ctx, snap, policy=policy, now=now, precomputed=proj_cap_blocks,
@@ -376,6 +387,9 @@ def quota_status_handler(ctx) -> dict:
             "unreadable_projects": unreadable,
         },
         "block": block,
+        "blocking_layers": blocking_layers,
+        "blocking_layer_count": len(blocking_layers),
+        "multi_layer_blocked": len(blocking_layers) >= 2,
         "project_cap_enforced": bool(proj_cap_blocks),
         "warning_thresholds": thresholds,
         "messages": messages,

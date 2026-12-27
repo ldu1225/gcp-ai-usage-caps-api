@@ -85,7 +85,7 @@ class PreflightIngestTest(unittest.TestCase):
             m = install_guide.build_model(install_guide.load_state(state), 2)
         ids = [b["id"] for b in m["blockers"]]
         self.assertEqual(ids, ["cmek_required", "vpcsc_perimeter", "caller_missing_roles"])
-        self.assertEqual(m["status_text"], "⛔ 설치 불가(조치 필요 3)")
+        self.assertEqual(m["status_text"], "[BLOCKED] 설치 불가(조치 필요 3)")
         owners = {b["id"]: b["owner"] for b in m["blockers"]}
         # The Caps installer can create CMEK keys itself (--kms-key auto): the installer acts, no mail.
         self.assertEqual(owners, {"cmek_required": "installer", "vpcsc_perimeter": "security_vpcsc",
@@ -226,7 +226,7 @@ class ScriptReportTest(unittest.TestCase):
             with open(log + ".preflight-args", encoding="utf-8") as fh:
                 pf_args = fh.read().split()
         self.assertIn("--install-mode", pf_args)
-        self.assertIn("⛔ 설치 불가(조치 필요 3)", text)
+        self.assertIn("[BLOCKED] 설치 불가(조치 필요 3)", text)
         for gid in ("cmek_required", "vpcsc_perimeter", "caller_missing_roles"):
             self.assertIn("`%s`" % gid, text)
         self.assertIn("받는 사람: 보안(VPC-SC) 담당", text)
@@ -253,7 +253,7 @@ class ScriptReportTest(unittest.TestCase):
             self.assertEqual(len(found), 1, res.stderr[-3000:])
             with open(found[0], encoding="utf-8") as fh:
                 text = fh.read()
-        self.assertIn("⚠ 설치 가능(경고 5)", text)
+        self.assertIn("[WARN] 설치 가능(경고 5)", text)
         self.assertIn("막힌 항목이 없습니다.", text)
         self.assertNotIn("unknown", text)
         self.assertNotIn("분류되지 않은 오류", text + res.stderr)
@@ -274,7 +274,7 @@ class ScriptReportTest(unittest.TestCase):
             self.assertEqual(len(found), 1, res.stderr[-3000:])
             with open(found[0], encoding="utf-8") as fh:
                 text = fh.read()
-        self.assertIn("⛔ 중단(조치 필요 1)", text)
+        self.assertIn("[BLOCKED] 중단(조치 필요 1)", text)
         self.assertIn("`billing_disabled`", text)
         self.assertIn("gcloud billing projects link hub-proj", text)
         self.assertIn("받는 사람: 결제 관리자", text)

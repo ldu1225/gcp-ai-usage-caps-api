@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.10.4
+  version: 1.11.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -95,7 +95,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.10.4 }
+                  version: { type: string, example: 1.11.0 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -134,7 +134,7 @@ paths:
                   capabilities:
                     type: array
                     items: { type: string }
-                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. Includes: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests, rollback_check, group_resolution, user_warning_thresholds, cap_requests, usage_source"
+                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. Includes: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests, rollback_check, group_resolution, user_warning_thresholds, cap_requests, usage_source, blocking_layers"
                   service_account_subjects: { type: boolean, description: "Whether service accounts are metered and can have limits (SERVICE_ACCOUNT_SUBJECTS)" }
                   service_account_caps: { type: string, enum: [explicit_only, inherit] }
                   enforcer: { $ref: "#/components/schemas/EnforcerStatus" }
@@ -3708,6 +3708,17 @@ components:
             personal_available: { type: boolean }
             unreadable_projects: { type: array, items: { type: string } }
         block: { type: ["object", "null"] }
+        blocking_layers:
+          type: array
+          description: "Active blocking layers currently affecting this identity (scoped to ?project= when provided, or across all managed projects when omitted; always empty for protected service accounts)"
+          items: { $ref: "#/components/schemas/BlockingLayer" }
+        blocking_layer_count:
+          type: integer
+          minimum: 0
+          description: "Number of active blocking layers in blocking_layers"
+        multi_layer_blocked:
+          type: boolean
+          description: "true when two or more active blocking layers affect this identity simultaneously"
         project_cap_enforced:
           type: boolean
           description: "true when an enforced project-level hard cap currently blocks this principal on one or more queried/assigned projects"
@@ -3942,6 +3953,37 @@ components:
         rule: { type: ["object", "null"], description: "Included on approve responses" }
         enforcement: { type: ["object", "null"], description: "Included on approve responses" }
 
+    BlockingLayer:
+      type: object
+      required: [layer, source, projects, services, until, reason]
+      properties:
+        layer:
+          type: string
+          enum:
+            - user_manual_block
+            - user_block_rule
+            - group_block
+            - group_block_rule
+            - auto_suspension
+            - group_shared_pool
+            - model_policy_violation
+            - project_hard_cap
+        source:
+          type: string
+          description: "Origin identifier: manual, user_rule, group:<gid>, policy, model_policy, or project_cap:<pid>"
+        projects:
+          type: ["array", "null"]
+          items: { type: string }
+          description: "Affected managed project IDs, or null when workspace-wide"
+        services:
+          type: array
+          items: { $ref: "#/components/schemas/Surface" }
+        until:
+          type: ["string", "null"]
+          format: date-time
+        reason:
+          type: string
+
     UserCap:
       type: object
       properties:
@@ -4020,6 +4062,17 @@ components:
         block_source:
           type: ["string", "null"]
           description: "manual, model_policy, rule, group:<id>, project_cap:<project_id>, or auto_cap"
+        blocking_layers:
+          type: array
+          description: "All active blocking layers currently affecting this identity across managed projects (always empty for protected service accounts)"
+          items: { $ref: "#/components/schemas/BlockingLayer" }
+        blocking_layer_count:
+          type: integer
+          minimum: 0
+          description: "Number of active blocking layers in blocking_layers"
+        multi_layer_blocked:
+          type: boolean
+          description: "true when two or more active blocking layers affect this identity simultaneously"
         project_cap_enforced:
           type: boolean
           description: "true when an enforced project-level hard cap currently blocks this principal on one or more active projects"

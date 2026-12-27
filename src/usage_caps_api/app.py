@@ -53,7 +53,8 @@ LOG = logging.getLogger("usage_caps_api.app")
 CAPABILITIES = ("service_account_caps", "policy_preview", "protected_service_accounts", "rule_actions",
                 "rule_metered_services", "service_caps", "group_service_account_action", "project_cap_service_accounts",
                 "policy_revision", "block_batch_prediction", "unmetered_requests", "rollback_check",
-                "group_resolution", "user_warning_thresholds", "cap_requests", "usage_source")
+                "group_resolution", "user_warning_thresholds", "cap_requests", "usage_source",
+                "blocking_layers")
 
 ROUTER = Router()
 

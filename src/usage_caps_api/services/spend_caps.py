@@ -202,14 +202,20 @@ def _invalidate_live_caps(ctx) -> None:
 # Billing-free Log-Token SKU Cost + IAM Deny v2 Project Caps (default engine)
 # ---------------------------------------------------------------------------
 
-def current_period(ctx, policy: dict | None = None, now: dt.datetime | None = None) -> tuple[str, dt.datetime, dt.datetime]:
-    """Current monthly settlement period (YYYY-MM, start_utc, end_utc) in the policy timezone."""
+def _current_period_window(ctx, policy: dict | None = None, now: dt.datetime | None = None) -> tuple[str, dict]:
+    """Current monthly settlement period `(YYYY-MM, period_window)` in the policy timezone."""
     pol = policy or {}
     tz = str(pol.get("reset_timezone") or pol.get("timezone") or ctx.tz_name or "UTC")
     day = int(pol.get("reset_day") or pol.get("reset_day_of_month") or 1)
     at = str(pol.get("reset_time") or "00:00")
     win = timeutil.period_window("monthly", "calendar", now=now, tz=tz, day=day, at=at)
     period_key = win["start"].astimezone(timeutil.get_zone(tz)).strftime("%Y-%m")
+    return period_key, win
+
+
+def current_period(ctx, policy: dict | None = None, now: dt.datetime | None = None) -> tuple[str, dt.datetime, dt.datetime]:
+    """Current monthly settlement period (YYYY-MM, start_utc, query_end_utc) in the policy timezone."""
+    period_key, win = _current_period_window(ctx, policy=policy, now=now)
     return period_key, win["start"], win["end"]
 
 
@@ -306,9 +312,24 @@ def active_enforced_project_ids(ctx, *, policy: dict | None = None, now: dt.date
     return sorted(out)
 
 
+def _cached_project_number(ctx, project: str, cfg_item: dict | None = None, *, allow_rpc: bool = True) -> str | None:
+    """Resolves project number from stored cap metadata or cache first, optionally avoiding cold CRM v3 RPCs."""
+    raw = cfg_item.get("project_number") if isinstance(cfg_item, dict) else None
+    if isinstance(raw, str) and raw.isdigit():
+        return raw
+    cache = getattr(ctx.app, "cache", None)
+    if cache is not None:
+        hit, val = cache.get(("spend_caps", "project_number", project))
+        if hit:
+            return val if isinstance(val, str) and val.isdigit() else None
+    if not allow_rpc:
+        return None
+    return _project_number_or_none(ctx, project)
+
+
 def active_project_cap_blocks_for_user(ctx, email: str, projects, *, policy: dict | None = None,
                                        now: dt.datetime | None = None, pdoc: dict | None = None,
-                                       prot=None) -> dict[str, dict]:
+                                       prot=None, allow_rpc: bool = True) -> dict[str, dict]:
     """Returns `{project_id: block_info}` for managed `projects` paused by an active `log_iam_deny` project hard cap
     from which `email` is NOT exempt (user-level `allow` rules do NOT exempt from Project Hard Caps)."""
     if not email or billing_budget_mode(ctx.config):
@@ -326,8 +347,12 @@ def active_project_cap_blocks_for_user(ctx, email: str, projects, *, policy: dic
     }
     if not stored and not active_deny:
         return {}
-    period, _, end_utc = current_period(ctx, pol, now=now)
-    restore_at = end_utc.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    period, win = _current_period_window(ctx, pol, now=now)
+    reset_utc = win.get("next_reset") or win.get("period_end")
+    restore_at = (
+        reset_utc.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if isinstance(reset_utc, dt.datetime) else None
+    )
     managed = set(ctx.all_projects or ())
     candidates = [p for p in dict.fromkeys(projects or ()) if isinstance(p, str) and p in managed]
     if not candidates:
@@ -362,7 +387,7 @@ def active_project_cap_blocks_for_user(ctx, email: str, projects, *, policy: dic
         if is_sa and exempts_service_accounts(cfg_item):
             continue
         if prot_reason == identity.REASON_GOOGLE_AGENT:
-            num = _project_number_or_none(ctx, pid)
+            num = _cached_project_number(ctx, pid, cfg_item, allow_rpc=allow_rpc)
             if num and _matches_project_number_in_email(email, num):
                 continue
         exc_raw = cfg_item.get("exceptions") or ()
@@ -888,6 +913,7 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
 
         live_exc = live_st.exceptions if live_st else ()
         plan_error = None
+        resolved_pnum = None
         if desired_svcs and backend != "notify_only":
             needs_project_num = not live_exists and not live_exc
             if exempts_service_accounts(cfg_item):
@@ -896,7 +922,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 has_agent_set = (not org_id) or any(enforcers.is_agent_identity_set(x) for x in live_exc)
                 if not has_sa_set or not has_agent_set:
                     needs_project_num = True
-            if needs_project_num and _project_number_or_none(ctx, pid) is None:
+            resolved_pnum = _project_number_or_none(ctx, pid)
+            if needs_project_num and resolved_pnum is None:
                 # Never write `gcp-ai-caps-project-cap` (public:all) without Google ServiceAgent / Agent Engine sets.
                 plan_error = "project_number_unavailable"
                 LOG.warning("Refusing project-cap write for %s: project number could not be resolved", pid)
@@ -922,7 +949,7 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             "action": action, "lifted": lifted, "want_svcs": want_svcs,
             "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
             "iam_op": iam_op, "live_st": live_st, "live": live_exists, "degraded": degraded,
-            "error": plan_error,
+            "error": plan_error, "project_number": resolved_pnum,
             "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs
                                   and (amount is None or spend is None or spend < amount)),
         })
@@ -1155,6 +1182,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             enforced_notify.append((p, st))
         items.append(dict(res, state=p["state"], amount=p["amount"], currency=p["currency"], current_spend=p["spend"]))
 
+    pnum_by_pid = {p["project"]: p["project_number"] for p in plans if p.get("project_number")}
+
     def persist(d):
         enforced_ids.clear()
         projs = dict(dict_field(d, "projects", doc_name=PROJECT_CAPS_DOC))
@@ -1166,6 +1195,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 enf_id = (projs[pid].get("enforced_id") if same_period else None) or secrets.token_hex(4)
                 enf_at = (projs[pid].get("enforced_at") if same_period else None) or now_str
                 rec = dict(projs[pid], enforced_period=period, enforced_at=enf_at, enforced_id=enf_id)
+                if pnum_by_pid.get(pid):
+                    rec["project_number"] = pnum_by_pid[pid]
                 rec.pop("pending_action", None)
                 projs[pid] = rec
                 enforced_ids[pid] = enf_id
