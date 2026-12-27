@@ -557,7 +557,10 @@ def deployer_org_permission_check(run) -> list[dict]:
                              data={"identity": member, "org_id": org, "can_grant_org_roles": None, "probe_only": True})
                 item["project"] = "organizations/%s" % org
                 return [item]
-            item = skipped(cid, "iam", *title, err, what="%s testIamPermissions" % res)
+            if crm_disabled(run, run.hub, err):
+                item = crm_disabled_skip(run, run.hub, cid, "iam", *title, what="%s testIamPermissions" % res)
+            else:
+                item = skipped(cid, "iam", *title, err, what="%s testIamPermissions" % res)
             item["project"] = res
             return [item]
         lack = [p for p in perms if p in valid and p not in granted]

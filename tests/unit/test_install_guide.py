@@ -142,13 +142,15 @@ with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
 if args[:3] == ["config", "get-value", "project"]:
     print("hub-proj"); sys.exit(0)
 if args[:3] == ["config", "get-value", "account"]:
-    print("installer@example.org"); sys.exit(0)
-if args[:2] == ["projects", "describe"]:
-    print("111111111111"); sys.exit(0)
+    print(os.environ.get("FAKE_ACCOUNT", "installer@example.org")); sys.exit(0)
+if args[:3] == ["config", "get-value", "auth/impersonate_service_account"]:
+    print(os.environ.get("FAKE_IMPERSONATE_SA", "")); sys.exit(0)
 fail = os.environ.get("FAKE_FAIL", "")
 if fail and line.startswith(fail):
     sys.stderr.write(os.environ.get("FAKE_ERR", "ERROR: failed") + "\n")
     sys.exit(1)
+if args[:2] == ["projects", "describe"]:
+    print("111111111111"); sys.exit(0)
 if "describe" in args or args[:2] == ["projects", "get-iam-policy"]:
     sys.exit(1)
 sys.exit(0)
@@ -298,6 +300,343 @@ class ScriptReportTest(unittest.TestCase):
         self.assertEqual(doc["mode"], "dry-run")
         self.assertEqual(doc["blockers"], [])
         self.assertIn("Dry run", doc["status_text"])
+
+
+class ImpersonationIdentityReportTest(unittest.TestCase):
+    """P2-A3-IMPERSONATION-IDENTITY: impersonated SA is reported as serviceAccount:<sa> across preflight and reports."""
+
+    def test_preflight_helpers_and_run_caller_prefer_impersonated_sa(self):
+        from usage_caps_api.services.readiness_core import Run
+        sa = "viewer-sa@admin-proj.iam.gserviceaccount.com"
+        env = {
+            "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT": f"hop@other.iam.gserviceaccount.com, {sa},",
+            "CLOUDSDK_CORE_ACCOUNT": "base-user@example.org",
+        }
+        self.assertEqual(preflight.installer_account(env, gcloud_bin=""), sa)
+        self.assertEqual(preflight.gcloud_identity_member(env, gcloud_bin=""), f"serviceAccount:{sa}")
+        fake_ctx = mock.Mock(
+            config={"hub": {}, "caps": {}},
+            ws={},
+            project=HUB,
+            audit_dataset="ai_audit_logs",
+            central_audit_project=HUB,
+            quota_project=HUB,
+        )
+        run = Run(fake_ctx, [HUB], {"project"}, environ=env)
+        self.assertEqual(run.caller, sa)
+
+    def test_impersonated_sa_env_in_install_report_and_remediation(self):
+        sa = "viewer-sa@admin-proj.iam.gserviceaccount.com"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_tree(tmp)
+            with open(os.path.join(ws, "scripts", "preflight.sh"), "w", encoding="utf-8") as fh:
+                fh.write(FAKE_PREFLIGHT)
+            env, _, start = stub_env(
+                tmp,
+                FAKE_PF_JSON=json.dumps(dict(REPORT, _install_mode=True)),
+                CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=sa,
+            )
+            res = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "install.sh"), "--preflight-only", "--project", HUB],
+                capture_output=True, text=True, env=env, timeout=180, cwd=start,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr[-3000:])
+            found = reports(start)
+            self.assertEqual(len(found), 1, res.stderr[-3000:])
+            with open(found[0], encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn(f"| 설치 계정 | serviceAccount:{sa} |", text)
+        self.assertIn(f"serviceAccount:{sa}", text)
+        self.assertIn(f'--member="serviceAccount:{sa}" --role="roles/run.admin"', text)
+        self.assertNotIn("serviceAccount:serviceAccount:", text)
+        self.assertNotIn("user:installer@example.org", text)
+
+    def test_impersonated_sa_from_gcloud_config_in_install_report(self):
+        sa = "cfg-viewer@admin-proj.iam.gserviceaccount.com"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_tree(tmp)
+            with open(os.path.join(ws, "scripts", "preflight.sh"), "w", encoding="utf-8") as fh:
+                fh.write(FAKE_PREFLIGHT)
+            env, _, start = stub_env(
+                tmp,
+                FAKE_PF_JSON=json.dumps(dict(REPORT, _install_mode=True)),
+                FAKE_IMPERSONATE_SA=sa,
+            )
+            env.pop("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", None)
+            res = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "install.sh"), "--preflight-only", "--project", HUB],
+                capture_output=True, text=True, env=env, timeout=180, cwd=start,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr[-3000:])
+            found = reports(start)
+            self.assertEqual(len(found), 1, res.stderr[-3000:])
+            with open(found[0], encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn(f"| 설치 계정 | serviceAccount:{sa} |", text)
+        self.assertIn(f'--member="serviceAccount:{sa}"', text)
+        self.assertNotIn("user:installer@example.org", text)
+
+    def test_build_model_honours_impersonate_env_and_avoids_double_prefix(self):
+        sa = "impersonated-sa@admin-proj.iam.gserviceaccount.com"
+        with tempfile.TemporaryDirectory() as tmp:
+            pf = os.path.join(tmp, "pf.json")
+            with open(pf, "w", encoding="utf-8") as fh:
+                json.dump(dict(REPORT, _install_mode=True), fh)
+            state = write_state(
+                tmp,
+                [("ctx", "project", HUB), ("ctx", "account", "base-user@example.org"),
+                 ("ctx", "region", "asia-northeast3"), ("pfjson", pf)],
+                args=["--project", HUB],
+                mode="preflight",
+            )
+            with mock.patch.dict(os.environ, {"CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT": sa}):
+                model = install_guide.build_model(install_guide.load_state(state), 2, "ko")
+                md = install_guide.render_markdown(model, "ko")
+        self.assertEqual(model["context"]["account"], f"serviceAccount:{sa}")
+        self.assertIn(f"| 설치 계정 | serviceAccount:{sa} |", md)
+        self.assertIn(f"serviceAccount:{sa}", md)
+        self.assertNotIn("serviceAccount:serviceAccount:", md)
+        self.assertNotIn("user:base-user@example.org", md)
+        # auth_required remediation never tells user to `gcloud auth login serviceAccount:...`
+        with tempfile.TemporaryDirectory() as tmp_auth:
+            auth_state = write_state(
+                tmp_auth,
+                [("ctx", "project", HUB), ("ctx", "account", f"serviceAccount:{sa}"),
+                 ("error", "no active gcloud account")],
+                args=["--project", HUB],
+            )
+            auth_model = install_guide.build_model(install_guide.load_state(auth_state), 1, "ko")
+        self.assertEqual(auth_model["blockers"][0]["id"], "auth_required")
+        self.assertEqual(auth_model["blockers"][0]["actions"], ["gcloud auth login"])
+
+
+class CrmDisabledClassificationTest(unittest.TestCase):
+    """P2-A3-CRM-DISABLED-CLASSIFICATION: CRM SERVICE_DISABLED is classified as api_not_enabled, not project_inaccessible."""
+
+    BLANK_PROJ = "blank-proj-001"
+    CRM_DESCRIBE_ERR = (
+        "ERROR: (gcloud.projects.describe) PERMISSION_DENIED: Cloud Resource Manager API has not been used in "
+        "project blank-proj-001 before or it is disabled. Enable it by visiting "
+        "https://console.developers.google.com/apis/api/cloudresourcemanager.googleapis.com/overview?project=blank-proj-001 "
+        "then retry. If you enabled this API recently, wait a few minutes for the action to propagate.\n"
+        "- '@type': type.googleapis.com/google.rpc.ErrorInfo\n"
+        "  domain: googleapis.com\n"
+        "  metadata:\n"
+        "    consumer: projects/blank-proj-001\n"
+        "    service: cloudresourcemanager.googleapis.com\n"
+        "  reason: SERVICE_DISABLED\n"
+    )
+    CRM_GET_IAM_SHORT_ERR = (
+        "ERROR: (gcloud.projects.get-iam-policy) PERMISSION_DENIED: Cloud Resource Manager API has not been used in "
+        "project blank-proj-001 before or it is disabled."
+    )
+
+    def test_classify_crm_disabled_describe_and_get_iam_policy(self):
+        for payload in (self.CRM_DESCRIBE_ERR, self.CRM_GET_IAM_SHORT_ERR):
+            gid, params = install_guide.classify(payload)
+            self.assertEqual(gid, "api_not_enabled", payload)
+            self.assertEqual(params.get("apis"), "cloudresourcemanager.googleapis.com")
+            self.assertEqual(params.get("project"), self.BLANK_PROJ)
+
+    def test_deploy_projects_describe_crm_disabled_report_recommends_enable_not_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_tree(tmp)
+            env, _, start = stub_env(
+                tmp,
+                FAKE_FAIL="projects describe",
+                FAKE_ERR=self.CRM_DESCRIBE_ERR,
+                CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="viewer@admin-proj.iam.gserviceaccount.com",
+            )
+            res = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "deploy.sh"), "--project", self.BLANK_PROJ, "--skip-preflight"],
+                capture_output=True, text=True, env=env, timeout=180, cwd=start,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            found = reports(start)
+            self.assertEqual(len(found), 1, res.stderr[-3000:])
+            with open(found[0], encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn("`api_not_enabled`", text)
+        self.assertIn(f"gcloud services enable cloudresourcemanager.googleapis.com --project {self.BLANK_PROJ}", text)
+        self.assertIn("| 설치 계정 | serviceAccount:viewer@admin-proj.iam.gserviceaccount.com |", text)
+        self.assertNotIn("`project_inaccessible`", text)
+        self.assertNotIn("roles/owner", text)
+
+    def test_readiness_viewer_sa_blank_project_crm_disabled_and_genuine_404_distinction(self):
+        from tests.unit.governance_fakes import GovernanceFakeGcp
+        from tests.unit.support import build_test_app, make_test_config
+        from usage_caps_api import auth
+        from usage_caps_api.gcp import GcpError
+        from usage_caps_api.services import base as svc_base, readiness
+
+        cfg = make_test_config(workspace={"project_id": self.BLANK_PROJ, "projects": []})
+        gcp = GovernanceFakeGcp()
+
+        def crm_disabled_handler(method, url, params, body):
+            if "cloudresourcemanager.googleapis.com" in url:
+                raise GcpError(
+                    "denied",
+                    status=403,
+                    reason="SERVICE_DISABLED",
+                    message=(
+                        "Cloud Resource Manager API has not been used in project blank-proj-001 before or it is "
+                        "disabled. Enable it by visiting "
+                        "https://console.developers.google.com/apis/api/cloudresourcemanager.googleapis.com/"
+                        "overview?project=blank-proj-001 then retry."
+                    ),
+                )
+            if "services:batchGet" in url:
+                return {"services": [
+                    {"config": {"name": "serviceusage.googleapis.com"}, "state": "ENABLED"},
+                    {"config": {"name": "cloudresourcemanager.googleapis.com"}, "state": "DISABLED"},
+                ]}
+            raise GcpError("denied", status=403, message="permission denied")
+
+        gcp.rest_handlers.insert(0, (lambda m, u, p, b: True, crm_disabled_handler))
+        app, _ = build_test_app(cfg=cfg, gcp=gcp)
+        ctx = svc_base.Ctx(
+            app, app.config,
+            auth.Caller(id="t", name="t", auth_type="job", scopes=frozenset(auth.ALL_SCOPES), rate_key="t"),
+        )
+        rep = readiness.run_readiness(ctx, categories=["project", "apis", "iam"])
+        proj = next(p for p in rep["projects"] if p["project_id"] == self.BLANK_PROJ)
+        exists_chk = next(c for c in proj["checks"] if c["id"] == "project.exists")
+        self.assertEqual(exists_chk["status"], "fail")
+        self.assertEqual(exists_chk["data"]["api_disabled"], "cloudresourcemanager.googleapis.com")
+        self.assertIn(
+            f"gcloud services enable cloudresourcemanager.googleapis.com --project {self.BLANK_PROJ}",
+            exists_chk["remediation"]["commands"],
+        )
+        # Ingest into install_guide -> api_not_enabled, never project_inaccessible / roles/owner
+        with tempfile.TemporaryDirectory() as tmp:
+            pf = os.path.join(tmp, "pf.json")
+            with open(pf, "w", encoding="utf-8") as fh:
+                json.dump(dict(rep, _install_mode=True), fh)
+            state = write_state(
+                tmp,
+                [("ctx", "project", self.BLANK_PROJ), ("ctx", "region", "asia-northeast3"), ("pfjson", pf)],
+                args=["--project", self.BLANK_PROJ, "--preflight-only"],
+                mode="preflight",
+            )
+            model = install_guide.build_model(install_guide.load_state(state), 2, "ko")
+            md = install_guide.render_markdown(model, "ko")
+        self.assertEqual([b["id"] for b in model["blockers"]], ["api_not_enabled"])
+        self.assertIn(f"gcloud services enable cloudresourcemanager.googleapis.com --project {self.BLANK_PROJ}", md)
+        self.assertNotIn("`project_inaccessible`", md)
+        self.assertNotIn("roles/owner", md)
+
+        # Preflight text output also uses api_not_enabled guidance, not project_inaccessible.
+        txt = preflight.format_text(rep, "ko", install_mode=True)
+        self.assertIn(f"gcloud services enable cloudresourcemanager.googleapis.com --project {self.BLANK_PROJ}", txt)
+        self.assertNotIn("roles/owner", txt)
+
+        # Genuine 404 (not SERVICE_DISABLED) still maps to project_inaccessible.
+        not_found_chk = check("project.exists", "fail", "프로젝트 존재/접근 확인",
+                              "Project ghost-proj does not exist or the caller cannot read it (not_found).")
+        self.assertEqual(install_guide.catalog_for_check("project.exists", not_found_chk), "project_inaccessible")
+
+        # Gate-2 P2 regressions:
+        # 1) Blank hub (crm_disabled=True) + unauthorized or VPC-SC spoke 403 must NEVER be misclassified as api_not_enabled.
+        from usage_caps_api.services import readiness_core, readiness_project
+        from usage_caps_api.gcp import GcpError
+
+        class _BlankHubSpoke403Run:
+            hub = "blank-hub-01"
+            def api_enabled(self, pid, api):
+                return False if (pid == self.hub and api == "cloudresourcemanager.googleapis.com") else None
+            def fact(self, pid, key):
+                return True if (pid == self.hub and key == "crm_disabled") else None
+            def set_fact(self, pid, key, val):
+                pass
+            def ancestry(self, pid):
+                return []
+            def __init__(self, err):
+                self._err = err
+            def try_call(self, _m, url, **_kw):
+                if "cloudbilling" in str(url):
+                    return {"billingEnabled": True, "billingAccountName": "billingAccounts/012345-6789AB-CDEF01"}, None
+                return None, self._err
+
+        unauth_err = GcpError("denied", 403, "The caller does not have permission")
+        checks_unauth = readiness_project.project_checks(_BlankHubSpoke403Run(unauth_err), "unauth-spoke-01")
+        self.assertEqual(checks_unauth[0]["status"], "fail")
+        self.assertEqual(install_guide.catalog_for_check("project.exists", checks_unauth[0]), "project_inaccessible")
+
+        vpcsc_err = GcpError("denied", 403, "Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: abc")
+        self.assertFalse(readiness_core.crm_disabled(_BlankHubSpoke403Run(vpcsc_err), "unauth-spoke-01", vpcsc_err))
+        checks_vpcsc = readiness_project.project_checks(_BlankHubSpoke403Run(vpcsc_err), "unauth-spoke-01")
+        self.assertEqual(checks_vpcsc[0]["status"], "fail")
+        self.assertNotIn("api_disabled", checks_vpcsc[0].get("data") or {})
+
+        # 2) Sentence-ending period must NOT be captured into extracted project ID!
+        dot_msg = (
+            "Cloud Resource Manager API has not been used in project blank-proj-001. "
+            "Visit https://console.developers.google.com/apis/api/cloudresourcemanager.googleapis.com/overview?project=blank-proj-001."
+        )
+        dot_err = GcpError("denied", 403, dot_msg, reason="SERVICE_DISABLED")
+        self.assertEqual(readiness_core.disabled_service_project(dot_err, "fallback-p"), "blank-proj-001")
+        gid, params = install_guide.classify(dot_msg)
+        self.assertEqual(gid, "api_not_enabled")
+        self.assertEqual(params.get("project"), "blank-proj-001")
+
+
+class DeployFirstCallBannerTest(unittest.TestCase):
+    """P2-A4-BANNER-INVOKER-CURL: deploy.sh First call curl banner adapts to CLOUD_RUN_INVOKER_IAM."""
+
+    def test_first_call_banner_under_invoker_iam_true_and_false(self):
+        run_url = "https://gcp-ai-usage-caps-api-111111111111.asia-northeast3.run.app"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_tree(tmp)
+
+            # 1) CLOUD_RUN_INVOKER_IAM=true (requireInvokerIam + no allUsers)
+            d_true = os.path.join(tmp, "case-true")
+            os.makedirs(d_true)
+            env_true, _, start_true = stub_env(
+                d_true,
+                PREFLIGHT_ALLOW_UNAUTHENTICATED="0",
+                PREFLIGHT_NO_INVOKER_IAM_CHECK="0",
+            )
+            res_true = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "deploy.sh"), "--project", HUB, "--dry-run", "--skip-preflight"],
+                capture_output=True, text=True, env=env_true, timeout=180, cwd=start_true,
+            )
+            self.assertEqual(res_true.returncode, 0, res_true.stderr[-3000:])
+            self.assertIn(
+                f'curl -s {run_url}/v1/admin/readiness '
+                f'-H "X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token --audiences={run_url})" '
+                f'-H "Authorization: Bearer $ADMIN"',
+                res_true.stdout,
+            )
+
+            # 2) CLOUD_RUN_INVOKER_IAM=false (default public edge)
+            d_false = os.path.join(tmp, "case-false")
+            os.makedirs(d_false)
+            env_false, _, start_false = stub_env(d_false)
+            res_false = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "deploy.sh"), "--project", HUB, "--dry-run", "--skip-preflight"],
+                capture_output=True, text=True, env=env_false, timeout=180, cwd=start_false,
+            )
+            self.assertEqual(res_false.returncode, 0, res_false.stderr[-3000:])
+            self.assertIn(
+                f'curl -s {run_url}/v1/admin/readiness -H "Authorization: Bearer $ADMIN"',
+                res_false.stdout,
+            )
+            self.assertNotIn("X-Serverless-Authorization", res_false.stdout)
+
+            # 3) CLOUD_RUN_INVOKER_IAM=false (--no-invoker-iam-check)
+            d_nic = os.path.join(tmp, "case-nic")
+            os.makedirs(d_nic)
+            env_nic, _, start_nic = stub_env(d_nic, PREFLIGHT_NO_INVOKER_IAM_CHECK="1")
+            res_nic = subprocess.run(
+                ["bash", os.path.join(ws, "scripts", "deploy.sh"), "--project", HUB, "--dry-run", "--skip-preflight"],
+                capture_output=True, text=True, env=env_nic, timeout=180, cwd=start_nic,
+            )
+            self.assertEqual(res_nic.returncode, 0, res_nic.stderr[-3000:])
+            self.assertIn(
+                f'curl -s {run_url}/v1/admin/readiness -H "Authorization: Bearer $ADMIN"',
+                res_nic.stdout,
+            )
+            self.assertNotIn("X-Serverless-Authorization", res_nic.stdout)
 
 
 if __name__ == "__main__":

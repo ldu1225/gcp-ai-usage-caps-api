@@ -7,7 +7,8 @@ import urllib.parse
 
 from ..gcp import GcpError
 from .readiness_core import (BILLING_V1, CRM_V3, SERVICEUSAGE_V1, check, cmd_enable, crm_disabled, crm_disabled_skip,
-                             disabled_service, reason_of, skipped)
+                             disabled_service, disabled_service_project, is_service_disabled, is_vpcsc, q, reason_of,
+                             skipped)
 
 # (service, level, impact features, short description). level: required | optional | surface
 HUB_APIS = (
@@ -95,16 +96,33 @@ def project_checks(run, pid: str) -> list[dict]:
     payload, err = run.try_call("GET", "%s/projects/%s" % (CRM_V3, urllib.parse.quote(pid, safe="")),
                                 project_hint=pid)
     if err is not None:
-        status = "fail"
-        detail = ("Project %s does not exist or the caller cannot read it (%s). Every other check depends on it."
-                  % (pid, reason_of(err)))
-        if err.kind not in ("denied", "not_found"):
-            status = "skip"
-            detail = "Project %s could not be read: %s." % (pid, reason_of(err))
-        out.append(check("project.exists", "project", status, "프로젝트 존재/접근 확인", "Project exists & accessible",
-                         detail, impact=["all"], blocking=True,
-                         commands=["gcloud projects describe %s" % pid]))
-        run.set_fact(pid, "exists", False if status == "fail" else None)
+        if not is_vpcsc(err) and is_service_disabled(err):
+            target = disabled_service_project(err, pid)
+            cmds = ["gcloud services enable cloudresourcemanager.googleapis.com --project %s" % q(target)]
+            if target != pid:
+                cmds.append("gcloud services enable cloudresourcemanager.googleapis.com --project %s" % q(pid))
+            detail = ("Cloud Resource Manager API (cloudresourcemanager.googleapis.com) is disabled on %s (%s). "
+                      "Enable cloudresourcemanager.googleapis.com first, then re-run preflight."
+                      % (target, reason_of(err)))
+            out.append(check("project.exists", "project", "fail",
+                             "Cloud Resource Manager API 미활성화", "Cloud Resource Manager API disabled",
+                             detail, impact=["all"], blocking=True, auto_fixable=False, commands=cmds,
+                             data={"api_disabled": "cloudresourcemanager.googleapis.com",
+                                   "apis": ["cloudresourcemanager.googleapis.com"],
+                                   "consumer_project": target}))
+            run.set_fact(pid, "crm_disabled", True)
+            run.set_fact(pid, "exists", None)
+        else:
+            status = "fail"
+            detail = ("Project %s does not exist or the caller cannot read it (%s). Every other check depends on it."
+                      % (pid, reason_of(err)))
+            if err.kind not in ("denied", "not_found"):
+                status = "skip"
+                detail = "Project %s could not be read: %s." % (pid, reason_of(err))
+            out.append(check("project.exists", "project", status, "프로젝트 존재/접근 확인", "Project exists & accessible",
+                             detail, impact=["all"], blocking=True,
+                             commands=["gcloud projects describe %s" % pid]))
+            run.set_fact(pid, "exists", False if status == "fail" else None)
     else:
         state = str((payload or {}).get("state") or "")
         name = str((payload or {}).get("name") or "")

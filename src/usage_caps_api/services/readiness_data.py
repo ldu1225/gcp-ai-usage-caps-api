@@ -18,7 +18,8 @@ import time
 import urllib.parse
 
 from . import vertex_logging as vlog
-from .readiness_core import BQ_V2, CRM_V1, CRM_V3, DOCS, LOGGING_V2, PUBSUB_V1, check, cmd_enable, q, skipped
+from .readiness_core import (BQ_V2, CRM_V1, CRM_V3, DOCS, LOGGING_V2, PUBSUB_V1, check, cmd_enable, crm_disabled,
+                             crm_disabled_skip, q, skipped)
 
 VERTEX_INFERENCE_LOG = "aiplatform.googleapis.com/inference_request"
 VERTEX_INFERENCE_TABLE = "aiplatform_googleapis_com_inference_request"
@@ -850,6 +851,9 @@ def audit_config_check(run, pid: str) -> dict:
                      "aiplatform.googleapis.com is not enabled on %s; Gemini Platform per-user usage is not applicable." % pid)
     pol, err = run.iam_policy(pid)
     if err is not None:
+        if crm_disabled(run, pid, err):
+            return crm_disabled_skip(run, pid, cid, "logging", *title,
+                                     what="the IAM policy of %s (resourcemanager.projects.getIamPolicy)" % pid)
         return skipped(cid, "logging", *title, err, what="the IAM policy of %s (resourcemanager.projects.getIamPolicy)"
                        % pid)
     types = _has_data_access((pol or {}).get("auditConfigs"))

@@ -60,9 +60,21 @@ adapt_no_org
 
 PROJECT_NUMBER="${PREFLIGHT_PROJECT_NUMBER:-}"
 if [[ -z "$PROJECT_NUMBER" ]]; then
-  PROJECT_NUMBER="$(gcloud projects describe "$HUB" --format='value(projectNumber)' 2>/dev/null || true)"
-fi
-if [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
+  _pnum_err="$(mktemp "${TMPDIR:-/tmp}/caps-pnum.XXXXXX")"
+  PROJECT_NUMBER="$(gcloud projects describe "$HUB" --format='value(projectNumber)' 2>"$_pnum_err" || true)"
+  if [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
+    if [[ "$DRY_RUN" == "1" ]]; then
+      PROJECT_NUMBER="PROJECT_NUMBER"
+    else
+      _pnum_detail="$(cat "$_pnum_err" 2>/dev/null || true)"
+      rm -f "$_pnum_err"
+      [[ -n "$_pnum_detail" ]] && printf '%s\n' "$_pnum_detail" >&2
+      die "cannot read the project number of ${HUB} ('gcloud projects describe ${HUB}' failed): check the project id and your access, then re-run"
+    fi
+  fi
+  rm -f "$_pnum_err"
+  unset _pnum_err _pnum_detail
+elif [[ ! "$PROJECT_NUMBER" =~ ^[0-9]+$ ]]; then
   [[ "$DRY_RUN" == "1" ]] && PROJECT_NUMBER="PROJECT_NUMBER" \
     || die "cannot read the project number of ${HUB} ('gcloud projects describe ${HUB}' failed): check the project id and your access, then re-run"
 fi
@@ -780,7 +792,11 @@ if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]
   echo ""
 fi
 echo " First call:"
-echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
+if [[ "${CLOUD_RUN_INVOKER_IAM_VAL:-false}" == "true" ]]; then
+  echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"X-Serverless-Authorization: Bearer \$(gcloud auth print-identity-token --audiences=${RUN_URL})\" -H \"Authorization: Bearer \$ADMIN\""
+else
+  echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
+fi
 if [[ -n "${PREFLIGHT_INGRESS:-}" ]]; then
   echo " Ingress:     --ingress=${PREFLIGHT_INGRESS} (organization policy run.allowedIngress). Calls from the internet get"
   echo "              HTTP 404. Call the API from a VM / GKE / Cloud Run in a VPC network of ${HUB} (Shared VPC"

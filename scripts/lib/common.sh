@@ -612,9 +612,18 @@ guide_caps_context() {
   guide_ctx dataset_location "$DATASET_LOCATION"
   guide_ctx service "$SERVICE_NAME"
   guide_ctx managed_projects "$MANAGED_PROJECTS"
-  local acct
-  acct="$(gcloud config get-value account 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
-  [[ "$acct" == *@* ]] && guide_ctx account "$acct"
+  local sa acct
+  sa="$(caller_service_account)"
+  if [[ -n "$sa" && "$sa" == *@* ]]; then
+    guide_ctx account "serviceAccount:${sa}"
+    guide_ctx member "serviceAccount:${sa}"
+  else
+    acct="$(trim "${CLOUDSDK_CORE_ACCOUNT:-}")"
+    [[ -n "$acct" ]] || acct="$(gcloud config get-value account 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+    acct="$(trim "$acct")"
+    [[ "$acct" == "(unset)" ]] && acct=""
+    [[ "$acct" == *@* ]] && guide_ctx account "$acct"
+  fi
   return 0
 }
 
@@ -2270,15 +2279,15 @@ ensure_deny_overflow_setup() {
 # caller_service_account -> prints the service account gcloud acts as (impersonated, or service-account credentials);
 # empty for user accounts.
 caller_service_account() {
-  local sa="${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
-  [[ -n "$sa" ]] || sa="$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)"
+  local sa="$(trim "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}")"
+  [[ -n "$sa" ]] || sa="$(gcloud config get-value auth/impersonate_service_account 2>/dev/null | tail -n 1 || true)"
   sa="$(trim "$sa")"
   [[ "$sa" == "(unset)" ]] && sa=""
   while [[ "$sa" == *, ]]; do sa="$(trim "${sa%,}")"; done
   sa="$(trim "${sa##*,}")"
   if [[ -z "$sa" ]]; then
-    sa="${CLOUDSDK_CORE_ACCOUNT:-}"
-    [[ -n "$sa" ]] || sa="$(gcloud config get-value account 2>/dev/null || true)"
+    sa="$(trim "${CLOUDSDK_CORE_ACCOUNT:-}")"
+    [[ -n "$sa" ]] || sa="$(gcloud config get-value account 2>/dev/null | tail -n 1 || true)"
     sa="$(trim "$sa")"
     [[ "$sa" == *.gserviceaccount.com ]] || sa=""
   fi

@@ -255,7 +255,7 @@ CATALOG = {
                    "Blockers could not be checked, so nothing was installed."),
         "owner": "installer",
         "actions": [
-            "gcloud auth login {account}",
+            "gcloud auth login{login_account_arg}",
             "gcloud auth print-access-token >/dev/null && echo OK",
             "python3 --version   # 3.8 이상 필요",
             "# 점검 없이 강행하려면(권장하지 않음) --skip-preflight 를 붙이세요",
@@ -477,7 +477,7 @@ CATALOG = {
         "cause": ("gcloud 로그인 세션이 없거나 만료되었습니다.", "There is no valid gcloud session."),
         "impact": ("어떤 점검도 할 수 없습니다.", "Nothing can be checked."),
         "owner": "installer",
-        "actions": ["gcloud auth login {account}"],
+        "actions": ["gcloud auth login{login_account_arg}"],
         "verify": ["gcloud auth print-access-token >/dev/null && echo OK"],
     },
     "invalid_input": {
@@ -553,7 +553,19 @@ CHECK_MAP = [
 ]
 
 
-def catalog_for_check(cid: str) -> str:
+_CHECK_API_DISABLED_RE = re.compile(
+    r"SERVICE_DISABLED|has not been used in project|"
+    r"(?:cloudresourcemanager\.googleapis\.com|Cloud Resource Manager API)[^\n]*(?:is disabled|disabled|not enabled)",
+    re.I,
+)
+
+
+def catalog_for_check(cid: str, check_item: dict | None = None) -> str:
+    if isinstance(check_item, dict):
+        data = check_item.get("data") or {}
+        detail = str(check_item.get("detail") or "")
+        if data.get("api_disabled") or (cid.startswith("project.exists") and _CHECK_API_DISABLED_RE.search(detail)):
+            return "api_not_enabled"
     for prefix, gid in CHECK_MAP:
         if cid.startswith(prefix):
             return gid
@@ -587,6 +599,17 @@ def params_from_check(c: dict, pid: str) -> dict:
         params["tag_key"] = str(data["tag_key"])
     if data.get("denied_required"):
         params["apis"] = " ".join(str(a) for a in data["denied_required"])
+    elif data.get("api_disabled"):
+        params["apis"] = str(data["api_disabled"])
+    elif data.get("apis"):
+        raw_apis = data["apis"]
+        params["apis"] = " ".join(str(a) for a in raw_apis) if isinstance(raw_apis, (list, tuple)) else str(raw_apis)
+    elif catalog_for_check(cid, c) == "api_not_enabled":
+        apis = _extract_api_services(str(c.get("detail") or ""))
+        if apis:
+            params["apis"] = " ".join(apis)
+    if data.get("consumer_project"):
+        params["project"] = str(data["consumer_project"])
     if data.get("services"):
         params["services"] = ", ".join(str(s) for s in data["services"])
     if data.get("allowed"):
@@ -606,7 +629,7 @@ def guide_for_check(c: dict, pid: str, hub: dict | None = None, lang: str = "ko"
     """{title, cause, impact, owner, owner_label, actions, verify} of the catalog entry of a readiness check, filled
     with the check's own values (used by the preflight text output; the install report builds the same from events)."""
     li = 0 if lang == "ko" else 1
-    gid = catalog_for_check(str(c.get("id") or ""))
+    gid = catalog_for_check(str(c.get("id") or ""), c)
     entry = _entry(gid, "caps")
     values = {}
     hub = hub or {}
@@ -847,6 +870,11 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
         cid = str(c.get("id") or "")
         title = c.get("title_ko") or c.get("title_en") or cid
         data = c.get("data") or {}
+        if cid in ("iam.deployer.permissions", "iam.deployer.org_permissions") and not post_install:
+            ident = str(data.get("identity") or "").strip()
+            if ident.startswith("serviceAccount:") and "YOUR_ACCOUNT" not in ident:
+                st["ctx"]["account"] = ident
+                st["ctx"]["member"] = ident
         if cid == "iam.deployer.org_permissions" and not post_install:
             if "can_grant_org_roles" in data:
                 if data["can_grant_org_roles"] is True:
@@ -878,7 +906,7 @@ def ingest_preflight_report(st: dict, path: str, *, auto_only: bool = False, pos
         if auto_only:
             continue
         if status == "fail" and c.get("blocking", True):
-            gid = catalog_for_check(cid)
+            gid = catalog_for_check(cid, c)
             params = params_from_check(c, pid)
             if gid == "caller_missing_roles":
                 roles = data.get("missing_roles") or data.get("roles") or []
@@ -1003,6 +1031,8 @@ def _extract_api_services(text: str) -> list:
         svc = m.group(1).lower()
         if _valid_api_service(svc) and svc not in found:
             found.append(svc)
+    if not found and "cloud resource manager api" in text.lower():
+        found.append("cloudresourcemanager.googleapis.com")
     return found[:6]
 
 
@@ -1065,11 +1095,17 @@ def classify_lines(lines):
     return fallback if fallback is not None else ("unknown", {})
 
 
-GENERIC_IDS = {"unknown", "cloud_build_failed", "permission_denied", "iam_propagation"}
+GENERIC_IDS = {"unknown", "cloud_build_failed", "permission_denied", "iam_propagation", "project_inaccessible"}
 SPECIFIC_IDS = {"vpcsc_perimeter", "resource_location_denied", "cmek_required", "ingress_internal_only",
                 "sa_creation_disabled", "cmek_key_project_denied", "vpc_peering_restricted", "custom_constraint_denied",
                 "vpc_egress_subnet", "required_api_denied", "build_pool_denied", "org_policy_denied", "billing_disabled",
                 "quota_exceeded", "api_not_enabled"}
+
+
+_API_PROJECT_RE = re.compile(
+    r"(?:in project |[?&]project=|['\"]?consumer['\"]?\s*:\s*['\"]?projects/)(?:projects/)?"
+    r"([a-z][a-z0-9:.\-]{3,61}[a-z0-9])(?=[\s&.,;'\"]|$)"
+)
 
 
 def classify(text: str):
@@ -1099,6 +1135,10 @@ def extract_params(gid: str, text: str) -> dict:
         apis = _extract_api_services(text)
         if apis:
             p["apis"] = " ".join(apis)
+        if gid == "api_not_enabled":
+            pm = _API_PROJECT_RE.search(text)
+            if pm:
+                p["project"] = pm.group(1)
     m = _BUILD_URL_RE.search(text)
     if m:
         p["log_url"] = m.group(0)
@@ -1119,11 +1159,39 @@ class _Fill(dict):
         return "<%s>" % key.upper()
 
 
+def _impersonated_sa_from_env(environ=None) -> str:
+    env = os.environ if environ is None else environ
+    raw = str(env.get("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT") or "").strip()
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    sa = parts[-1] if parts else ""
+    return sa if re.match(r"^[^\s@]+@[^\s@]+$", sa) else ""
+
+
 def _derived(values: dict) -> dict:
     v = dict(values)
-    if v.get("account") and not v.get("member"):
-        acct = v["account"]
-        v["member"] = ("serviceAccount:" if acct.endswith(".gserviceaccount.com") else "user:") + acct
+    acct = str(v.get("account") or "").strip()
+    mem = str(v.get("member") or "").strip()
+    if mem and (mem.startswith("serviceAccount:") or mem.startswith("user:")):
+        if not acct or (mem.startswith("serviceAccount:") and not acct.startswith("serviceAccount:")
+                        and not acct.endswith(".gserviceaccount.com")):
+            acct = mem
+    if acct and not mem:
+        if acct.startswith("serviceAccount:") or acct.startswith("user:"):
+            mem = acct
+        elif acct.endswith(".gserviceaccount.com"):
+            mem = "serviceAccount:" + acct
+        else:
+            mem = "user:" + acct
+    if acct:
+        v["account"] = acct
+    if mem:
+        v["member"] = mem
+    if not acct:
+        v["login_account_arg"] = " <ACCOUNT>"
+    elif acct.startswith("serviceAccount:") or acct.endswith(".gserviceaccount.com"):
+        v["login_account_arg"] = ""
+    else:
+        v["login_account_arg"] = " " + (acct[5:] if acct.startswith("user:") else acct)
     allowed = v.get("allowed") or ""
     if "allowed_hint" not in v:
         v["allowed_hint"] = (" (허용: %s)" % allowed) if allowed else ""
@@ -1203,6 +1271,15 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
     mode = st["meta"].get("mode") or "install"
     ctx = dict(st["ctx"])
     ctx.setdefault("product", pinfo["name"])
+    imp_sa = _impersonated_sa_from_env()
+    if imp_sa:
+        ctx["account"] = "serviceAccount:" + imp_sa
+        ctx["member"] = "serviceAccount:" + imp_sa
+    elif ctx.get("account"):
+        raw_acct = str(ctx["account"]).strip()
+        if raw_acct.endswith(".gserviceaccount.com") and not raw_acct.startswith("serviceAccount:"):
+            ctx["account"] = "serviceAccount:" + raw_acct
+            ctx.setdefault("member", ctx["account"])
 
     raw_blocks = list(st["blocks"])
     # A run that failed for another reason than its recorded blockers: classify the error text as well.

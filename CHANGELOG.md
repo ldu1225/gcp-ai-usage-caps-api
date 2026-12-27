@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.11.1] - 2026-12-27
+*고객 인도 직전 전수 실환경 검증 후속 패치: 사전 점검 위임 신원·빈 프로젝트 CRM API 분류·비공개 Cloud Run 안내 배너·Quickstart 버전 정합성 개선 / Pre-customer-handover live verification polish: impersonated caller identity in preflight reports, blank-project CRM API disabled classification, Invoker IAM curl banner, and quickstart pin alignment*
+
+**고침 및 개선**
+
+- **위임 서비스 계정 신원 정확 표기 (`scripts/lib/common.sh`, `preflight.py`, `install_guide.py`, `readiness_core.py`, `readiness_network.py`)**: `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` 또는 `gcloud config auth/impersonate_service_account`(위임 체인 포함)로 실행 시 `install-report-*.md`와 IAM 조치 명령이 기본 로그인 계정이 아닌 실제 위임 서비스 계정(`serviceAccount:<sa>`)을 표시하도록 수정했습니다.
+- **빈 프로젝트 CRM API 미활성화 정밀 분류 (`readiness_core.py`, `readiness_project.py`, `readiness_iam.py`, `readiness_data.py`, `install_guide.py`, `scripts/deploy.sh`)**: `cloudresourcemanager.googleapis.com` 미활성화(`SERVICE_DISABLED`) 오류를 `project_inaccessible`(`roles/owner`)로 오분류하지 않고 `api_not_enabled`(`gcloud services enable cloudresourcemanager.googleapis.com --project <P>`)로 안내하며, 실제 404/403 권한 거부·VPC-SC 거부는 그대로 유지하고 문장 끝 마침표(`.`)가 프로젝트 ID에 포함되지 않도록 정규식을 보강했습니다.
+- **비공개 Cloud Run(`requireInvokerIam`) 첫 호출 배너 개선 (`scripts/deploy.sh`)**: `CLOUD_RUN_INVOKER_IAM=true` 배포 완료 시 `First call:` `curl` 안내에 `-H "X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token --audiences=...)"` 이중 헤더를 자동 포함합니다.
+- **Quickstart 최신 연동 태그 동기화 (`docs/quickstart.md`)**: AI Control Plane 연동 명령을 `v2.12.1`로 갱신하고 통합 설치기(`scripts/install_all.sh`) 안내를 추가했습니다.
+
 ## [1.11.0] - 2026-12-27
 *차단 사유 계층(`blocking_layers`) 공식 API, 상시 CI 안전망(500-스텝 상태기계 퍼저 · 자동 라우트 보안 메타테스트 · 단독 실환경 카나리아) 추가 / Authoritative `blocking_layers` API and permanent CI safety nets (500-step state-machine fuzzer, auto-discovery route security meta-tests, and standalone live E2E canary)*
 

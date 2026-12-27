@@ -100,7 +100,9 @@ _AT_TYPE_RE = re.compile(r"['\"]?@type['\"]?\s*:\s*['\"]?[^\s'\",}]+", re.I)
 # The consumer project named by a SERVICE_DISABLED message. Live (2026-12): "... API has not been used in project
 # my-project-id before or it is disabled. Enable it by visiting https://...?project=my-project-id" - the project ID,
 # not the number (older messages used the number), so both forms are accepted.
-_PROJECT_NUMBER_RE = re.compile(r"(?:in project |[?&]project=)(?:projects/)?([a-z0-9][a-z0-9:.\-]{4,62}|[0-9]{6,30})(?=[\s&.,;]|$)")
+_PROJECT_NUMBER_RE = re.compile(
+    r"(?:in project |[?&]project=)(?:projects/)?([a-z0-9][a-z0-9:.\-]{3,61}[a-z0-9]|[0-9]{6,30})(?=[\s&.,;'\"]|$)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +197,23 @@ def disabled_service(err) -> str:
         svc = m.group(1).lower()
         if svc not in _NON_SERVICE_HOSTS:
             return svc
+    if "cloud resource manager api" in text.lower():
+        return "cloudresourcemanager.googleapis.com"
     return "a required API"
+
+
+def disabled_service_project(err, default: str = "") -> str:
+    """Extracts the project ID from a SERVICE_DISABLED error when available; falls back to `default`
+    (preferring human-readable `default` over a raw numeric project number when `default` is provided)."""
+    msg = str(getattr(err, "message", "") or "")
+    m = _PROJECT_NUMBER_RE.search(msg)
+    if m:
+        cand = m.group(1).strip().rstrip(".:-")
+        if cand and not cand.isdigit():
+            return cand
+        if cand and not default:
+            return cand
+    return default
 
 
 def is_service_disabled(err) -> bool:
@@ -210,12 +228,14 @@ def crm_disabled(run, pid: str, err) -> bool:
     """True when a Cloud Resource Manager call failed because cloudresourcemanager.googleapis.com is disabled
     (either reported directly as SERVICE_DISABLED or inferred from api.cloudresourcemanager.enabled=False when
     CRM returned a quota/denied error on a blank project)."""
-    if err is None:
+    if err is None or is_vpcsc(err):
         return False
     if disabled_service(err) == "cloudresourcemanager.googleapis.com":
         return True
     crm_off = (run.api_enabled(pid, "cloudresourcemanager.googleapis.com") is False
-               or run.api_enabled(run.hub, "cloudresourcemanager.googleapis.com") is False)
+               or run.api_enabled(run.hub, "cloudresourcemanager.googleapis.com") is False
+               or run.fact(pid, "crm_disabled") is True
+               or run.fact(run.hub, "crm_disabled") is True)
     if not crm_off:
         return False
     kind = getattr(err, "kind", "")
@@ -464,7 +484,14 @@ class Run:
         # elsewhere (CLI preflight) the caller is the deployer, and the runtime SA is evaluated from IAM bindings.
         self.identity_mode = "caller" if self.on_cloud_run else "bindings"
         # Account running the CLI preflight (installer), for exact VPC-SC remediation (ingress rule identity).
-        self.caller = str(self.env.get("CAPS_INSTALLER_ACCOUNT") or self.env.get("CLOUDSDK_CORE_ACCOUNT") or "").strip()
+        _imp = [p.strip() for p in str(self.env.get("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT") or "").split(",")
+                if p.strip()]
+        self.caller = str(
+            self.env.get("CAPS_INSTALLER_ACCOUNT")
+            or (_imp[-1] if _imp else "")
+            or self.env.get("CLOUDSDK_CORE_ACCOUNT")
+            or ""
+        ).strip()
 
     # -- project roles --------------------------------------------------------
     def is_hub(self, pid: str) -> bool:

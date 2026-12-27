@@ -223,6 +223,8 @@ def caller_member(email: str) -> str:
     email = str(email or "").strip()
     if not email:
         return "user:INSTALLER_EMAIL"
+    if email.startswith("serviceAccount:") or email.startswith("user:"):
+        return email
     return ("serviceAccount:%s" if email.endswith(".gserviceaccount.com") else "user:%s") % email
 
 

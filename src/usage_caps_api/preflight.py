@@ -203,20 +203,41 @@ def build_config(args) -> dict:
     return config.finalize(cfg, metered_surfaces_explicit=ms_explicit)
 
 
-def installer_account() -> str:
-    """Account the installer runs as (for exact VPC-SC ingress remediation); '' when unknown."""
-    for var in ("CAPS_INSTALLER_ACCOUNT", "CLOUDSDK_CORE_ACCOUNT"):
-        if os.environ.get(var, "").strip():
-            return os.environ[var].strip()
-    if not shutil.which("gcloud"):
-        return ""
-    try:
-        out = subprocess.run(["gcloud", "config", "get-value", "account"], capture_output=True, text=True,
-                             timeout=20, check=False).stdout
-    except Exception:  # pylint: disable=broad-except
-        return ""
-    value = (out or "").strip().splitlines()[-1:] or [""]
-    return value[0].strip() if "@" in value[0] else ""
+def installer_account(environ=None, gcloud_bin: str | None = None) -> str:
+    """Account the installer runs as (for exact VPC-SC ingress remediation); '' when unknown.
+
+    Honours service-account impersonation (CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT or
+    gcloud auth/impersonate_service_account, last entry in a delegation chain) before the base account."""
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("CAPS_INSTALLER_ACCOUNT") or "").strip()
+    if explicit:
+        return explicit
+    gcloud = gcloud_bin if gcloud_bin is not None else (shutil.which("gcloud") or "")
+
+    def _gcloud_val(prop: str) -> str:
+        if not gcloud:
+            return ""
+        try:
+            res = subprocess.run([gcloud, "config", "get-value", prop], capture_output=True, text=True,
+                                 timeout=20, stdin=subprocess.DEVNULL, check=False)
+        except Exception:  # pylint: disable=broad-except
+            return ""
+        lines = (res.stdout or "").strip().splitlines()
+        val = lines[-1].strip() if res.returncode == 0 and lines else ""
+        return "" if val == "(unset)" else val
+
+    raw_imp = str(env.get("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT") or "").strip()
+    if not raw_imp:
+        raw_imp = _gcloud_val("auth/impersonate_service_account")
+    if raw_imp:
+        parts = [p.strip() for p in raw_imp.split(",") if p.strip()]
+        if parts and "@" in parts[-1]:
+            return parts[-1]
+    core = str(env.get("CLOUDSDK_CORE_ACCOUNT") or "").strip()
+    if core:
+        return core
+    acct = _gcloud_val("account")
+    return acct if "@" in acct else ""
 
 
 def make_gcp(mode: str, quota_project: str):
@@ -279,11 +300,13 @@ def gcloud_identity_member(environ=None, gcloud_bin: str | None = None) -> str:
         out = (res.stdout or "").strip().splitlines()
         return out[-1].strip() if res.returncode == 0 and out and out[-1].strip() != "(unset)" else ""
 
-    email = value("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", "auth/impersonate_service_account").split(",")[-1]
-    email = email.strip() or value("CLOUDSDK_CORE_ACCOUNT", "core/account")
+    raw_imp = value("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", "auth/impersonate_service_account")
+    imp_parts = [p.strip() for p in raw_imp.split(",") if p.strip()]
+    imp_email = imp_parts[-1] if imp_parts else ""
+    email = imp_email or value("CLOUDSDK_CORE_ACCOUNT", "core/account")
     if not re.match(r"^[^\s@]+@[^\s@]+$", email or ""):
         return ""
-    return ("serviceAccount:" if email.endswith(".gserviceaccount.com") else "user:") + email
+    return ("serviceAccount:" if (imp_email or email.endswith(".gserviceaccount.com")) else "user:") + email
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +399,7 @@ def format_text(report: dict, lang: str = "ko", *, script: bool = True, verbose:
                                  len(blockers)))
         for pid, c in blockers:
             if ko:
-                owner = install_guide.owner_label(owner_of_check(c["id"]), "ko")
+                owner = install_guide.owner_label(owner_of_check(c["id"], c), "ko")
                 out.append("  [차단] %s @%s  (%s, 담당자: %s)" % (_title(c, lang), pid, c["id"], owner))
             else:
                 out.append("  [FAIL] %s @%s  (%s)" % (_title(c, lang), pid, c["id"]))
@@ -442,9 +465,9 @@ def blocking_items(report: dict, *, install_mode: bool = False) -> list:
             and not (install_mode and c.get("auto_fixable"))]
 
 
-def owner_of_check(cid: str) -> str:
+def owner_of_check(cid: str, check_item: dict | None = None) -> str:
     """Owner (install_guide.OWNERS key) of a failed readiness check: who has to act on it."""
-    entry = install_guide.CATALOG.get(install_guide.catalog_for_check(cid)) or {}
+    entry = install_guide.CATALOG.get(install_guide.catalog_for_check(cid, check_item)) or {}
     over = ((entry.get("product") or {}).get("caps") or {})
     return over.get("owner") or entry.get("owner") or "installer"
 
@@ -466,7 +489,7 @@ def _check_lines(c: dict, lang: str, project: str | None = None, verbose: bool =
         if c.get("auto_fixable"):
             lines.append("         담당자: 설치자 (설치 스크립트가 자동 조치)")
         else:
-            lines.append("         담당자: %s" % install_guide.owner_label(owner_of_check(c["id"]), "ko"))
+            lines.append("         담당자: %s" % install_guide.owner_label(owner_of_check(c["id"], c), "ko"))
     if c["status"] in ("fail", "warn") and not (install_mode and c.get("auto_fixable") and not verbose):
         for cmd in ((c.get("remediation") or {}).get("commands") or [])[:3]:
             first = cmd.splitlines()[0] if cmd else ""
