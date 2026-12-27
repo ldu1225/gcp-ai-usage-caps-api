@@ -85,24 +85,118 @@ def load_groups(ctx) -> dict[str, dict]:
     return {gid: g for gid, g in raw.items() if isinstance(g, dict) and GROUP_ID_RE.match(gid)}
 
 
-def listed_members(group: dict) -> list[str]:
-    """Explicit members, service accounts included. Records written before 1.9.0 keep both in `members`."""
-    m = [x for x in list_field(group, "members", doc_name=GROUPS_DOC) if isinstance(x, str)]
-    sa = [x for x in list_field(group, "service_account_members", doc_name=GROUPS_DOC) if isinstance(x, str)]
+def _normalize_member_key(value: str) -> str:
+    return identity.cleanup_key(value) or value
+
+
+def group_raw_principals(group: dict) -> dict[str, str]:
+    """Returns `{person_key: exact_mixed_case_wif_uri}` for all mixed-case Workforce Identity members in `group`."""
+    out: dict[str, str] = {}
+    raw_map = dict_field(group, "raw_principals", doc_name=GROUPS_DOC)
+    for k, v in raw_map.items():
+        if not isinstance(v, str):
+            continue
+        pk = identity.cleanup_key(k) or identity.cleanup_key(v)
+        if pk and identity.is_workforce_key(pk):
+            pref = identity.prefer_workforce_uri(out.get(pk), v, person=pk)
+            if pref and identity.workforce_has_mixed_case(pref):
+                out[pk] = pref
+    for field_name in ("members", "synced_members"):
+        for item in list_field(group, field_name, doc_name=GROUPS_DOC):
+            if not isinstance(item, str):
+                continue
+            pk = identity.cleanup_key(item)
+            if pk and identity.is_workforce_key(pk) and identity.workforce_has_mixed_case(item):
+                pref = identity.prefer_workforce_uri(out.get(pk), item, person=pk)
+                if pref:
+                    out[pk] = pref
+    return out
+
+
+def _resolve_legacy_member(key: str, raw_map: dict[str, str], *, observed_set: set[str] | None = None,
+                           observed_by_legacy: dict[str, set[str]] | None = None) -> str:
+    """Upgrades a pre-v1.12 lowercased WIF group member when `raw_principals` or unambiguous live telemetry names
+    the mixed-case subject. Never merges two colliding case variants."""
+    if not (isinstance(key, str) and identity.is_workforce_key(key) and not identity.workforce_has_mixed_case(key)):
+        return key
+    raw_hint = raw_map.get(key)
+    if raw_hint:
+        hk = identity.cleanup_key(raw_hint)
+        if hk and identity.workforce_legacy_key(hk) == key:
+            return hk
+    if observed_by_legacy is not None and (observed_set is None or key not in observed_set):
+        cands = observed_by_legacy.get(key)
+        if cands and len(cands) == 1:
+            return next(iter(cands))
+    return key
+
+
+def _observed_legacy_index(observed_keys) -> tuple[set[str], dict[str, set[str]]]:
+    obs_set: set[str] = set()
+    by_legacy: dict[str, set[str]] = {}
+    for raw_k in observed_keys or ():
+        pk = identity.cleanup_key(raw_k)
+        if not pk:
+            continue
+        obs_set.add(pk)
+        leg = identity.workforce_legacy_key(pk)
+        if leg:
+            by_legacy.setdefault(leg, set()).add(pk)
+    return obs_set, by_legacy
+
+
+def listed_members(group: dict, *, observed_keys=()) -> list[str]:
+    """Explicit members (canonical keys), service accounts included. Records written before 1.9.0 keep both in `members`."""
+    raw_map = group_raw_principals(group)
+    obs_set, obs_by_leg = _observed_legacy_index(observed_keys) if observed_keys else (None, None)
+    m = [_resolve_legacy_member(_normalize_member_key(x), raw_map, observed_set=obs_set, observed_by_legacy=obs_by_leg)
+         for x in list_field(group, "members", doc_name=GROUPS_DOC) if isinstance(x, str)]
+    sa = [_normalize_member_key(x) for x in list_field(group, "service_account_members", doc_name=GROUPS_DOC)
+          if isinstance(x, str)]
     return sorted(set(m) | set(sa))
 
 
-def split_members(members) -> dict:
-    """Stored form of an explicit member list (see the module docstring)."""
-    everyone = sorted(set(members or []))
+def split_members(members, *, existing_raw: dict | None = None) -> dict:
+    """Stored form of an explicit member list (canonical keys in `members`/`service_account_members`, plus
+    `raw_principals` preserving exact mixed-case Workforce Identity URIs for case-sensitive IAM Deny v2)."""
+    raw_map: dict[str, str] = {}
+    keys: set[str] = set()
+    for item in members or []:
+        if not isinstance(item, str):
+            continue
+        key = identity.cleanup_key(item) or item
+        keys.add(key)
+        if identity.is_workforce_key(key) and identity.workforce_has_mixed_case(item):
+            pref = identity.prefer_workforce_uri(raw_map.get(key), item, person=key)
+            if pref:
+                raw_map[key] = pref
+    for k, v in (existing_raw or {}).items():
+        if k in keys and identity.is_workforce_key(k) and isinstance(v, str):
+            pref = identity.prefer_workforce_uri(raw_map.get(k), v, person=k)
+            if pref and identity.workforce_has_mixed_case(pref):
+                raw_map[k] = pref
+    everyone = sorted(keys)
     accounts = [m for m in everyone if identity.is_service_account(m)]
-    return {"members": [m for m in everyone if m not in set(accounts)], "service_account_members": accounts}
+    out: dict = {"members": [m for m in everyone if m not in set(accounts)], "service_account_members": accounts}
+    if raw_map:
+        out["raw_principals"] = raw_map
+    else:
+        out["raw_principals"] = {}
+    return out
 
 
-def effective_members(group: dict) -> list[str]:
-    excluded = {x for x in list_field(group, "excluded", doc_name=GROUPS_DOC) if isinstance(x, str)}
-    synced = {x for x in list_field(group, "synced_members", doc_name=GROUPS_DOC) if isinstance(x, str)}
-    people = set(listed_members(group)) | synced
+def effective_members(group: dict, *, observed_keys=()) -> list[str]:
+    raw_map = group_raw_principals(group)
+    obs_set, obs_by_leg = _observed_legacy_index(observed_keys) if observed_keys else (None, None)
+    excluded = {
+        _resolve_legacy_member(_normalize_member_key(x), raw_map, observed_set=obs_set, observed_by_legacy=obs_by_leg)
+        for x in list_field(group, "excluded", doc_name=GROUPS_DOC) if isinstance(x, str)
+    }
+    synced = {
+        _resolve_legacy_member(_normalize_member_key(x), raw_map, observed_set=obs_set, observed_by_legacy=obs_by_leg)
+        for x in list_field(group, "synced_members", doc_name=GROUPS_DOC) if isinstance(x, str)
+    }
+    people = set(listed_members(group, observed_keys=observed_keys)) | synced
     return sorted(p for p in people if p not in excluded)
 
 
@@ -143,18 +237,18 @@ def record_for(rec: dict | None, email: str, *, is_block: bool = False) -> dict 
     return dict(rec, _confirmed_services=services)
 
 
-def membership(groups: dict[str, dict]) -> dict[str, list[str]]:
+def membership(groups: dict[str, dict], *, observed_keys=()) -> dict[str, list[str]]:
     """person -> [group ids ordered by (priority, id)]"""
     order = sorted(groups.items(), key=lambda kv: (_group_priority(kv[1]), kv[0]))
     out: dict[str, list[str]] = {}
     for gid, g in order:
-        for person in effective_members(g):
+        for person in effective_members(g, observed_keys=observed_keys):
             out.setdefault(person, []).append(gid)
     return out
 
 
-def members_by_group(groups: dict[str, dict]) -> dict[str, list[str]]:
-    return {gid: effective_members(g) for gid, g in groups.items()}
+def members_by_group(groups: dict[str, dict], *, observed_keys=()) -> dict[str, list[str]]:
+    return {gid: effective_members(g, observed_keys=observed_keys) for gid, g in groups.items()}
 
 
 def _expired(rec: dict | None, now: dt.datetime) -> bool:
@@ -280,7 +374,8 @@ def _synthesized_strictest_rule(person: str, eff: dict, mode: str) -> dict | Non
     return rule
 
 
-def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: dict | None = None) -> dict:
+def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: dict | None = None,
+                 observed_keys=()) -> dict:
     """Returns a copy of the user-caps state in which group rules / blocks are materialized per member.
 
     - In `priority` mode (default): a member without an active user rule inherits the first (by priority) per-member
@@ -307,8 +402,14 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: di
     mode = policy.get("enforcement_mode") or "manual"
     groups = load_groups(ctx)
     prot = protection.load_for_run(ctx)
-    mem = membership(groups)
-    members_map = members_by_group(groups)
+    mem = membership(groups, observed_keys=observed_keys)
+    members_map = members_by_group(groups, observed_keys=observed_keys)
+    group_raw_map: dict[str, str] = {}
+    for g in groups.values():
+        for pk, uri in group_raw_principals(g).items():
+            pref = identity.prefer_workforce_uri(group_raw_map.get(pk), uri, person=pk)
+            if pref:
+                group_raw_map[pk] = pref
     protected_members = {gid: [p for p in people if prot.reason(p)] for gid, people in members_map.items()}
     protected_members = {gid: people for gid, people in protected_members.items() if people}
     for gid, people in protected_members.items():
@@ -407,6 +508,12 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: di
                 elif rule_allows and person not in blocks:
                     g, gr = rule_allows[0]
                     rules[person] = dict(copy.deepcopy(gr), email=person, source="group:" + g, group=g)
+    # Attach preserved mixed-case WIF URIs to materialized group rules & blocks so IAM Deny v2 always receives exact case.
+    for person, raw_uri in group_raw_map.items():
+        if isinstance(blocks.get(person), dict) and not blocks[person].get("raw_principal"):
+            blocks[person] = dict(blocks[person], raw_principal=raw_uri)
+        if isinstance(rules.get(person), dict) and not rules[person].get("raw_principal"):
+            rules[person] = dict(rules[person], raw_principal=raw_uri)
     pools = {g: r for g, r in grules.items() if is_shared_pool(r)}
     # `skip` keeps a service account out of a shared pool altogether: its usage does not count either.
     # While the protected list cannot be read, a member account may be a protected one whose usage must not use up the
@@ -416,7 +523,8 @@ def expand_state(ctx, state: dict, now: dt.datetime | None = None, *, policy: di
     return dict(state, rules=rules, blocks=blocks, _groups_expanded=True, _membership=mem,
                 _group_members=dict(members_map, **pool_members), _group_pools=pools, _groups_meta=groups_meta,
                 _user_rules=user_rules, _group_rules_all=grules, _group_blocks_all=gblocks, _protected=prot,
-                _protected_members=protected_members, _dormant=dormant, _unapplied_group_blocks=unapplied)
+                _protected_members=protected_members, _dormant=dormant, _unapplied_group_blocks=unapplied,
+                _group_raw_principals=group_raw_map)
 
 
 def resolve_effective_rule(ctx, email: str, state: dict | None = None, policy: dict | None = None, *,
@@ -469,19 +577,29 @@ def _require_group(ctx, gid: str) -> dict:
 
 
 def _people(raw, field: str, *, removing: bool = False) -> list[str]:
+    """Validates and deduplicates people while preserving original casing of Workforce Identity Federation URIs
+    (Entra ID / Okta subjects are case-sensitive in IAM Deny v2; Google emails are normalized lowercase)."""
     if raw is None:
         return []
     if not isinstance(raw, list) or len(raw) > MAX_MEMBERS:
         raise ApiError("bad_request", "Field '%s' must be a list of up to %d emails / workforce principals."
                        % (field, MAX_MEMBERS))
-    out = []
+    out: list[str] = []
+    by_key: dict[str, int] = {}
     for item in raw:
         key = identity.cleanup_key(item) if removing else identity.person_key(item)
         if not key:
             raise ApiError("bad_request", "Invalid person '%s' in '%s' (email or workforce principal expected)."
                            % (str(item)[:80], field))
-        if key not in out:
-            out.append(key)
+        val = (identity.principal_uri(item) or key) if identity.is_workforce_key(key) else key
+        if key not in by_key:
+            by_key[key] = len(out)
+            out.append(val)
+        elif identity.is_workforce_key(key):
+            idx = by_key[key]
+            pref = identity.prefer_workforce_uri(out[idx], val, person=key)
+            if pref:
+                out[idx] = pref
     return out
 
 
@@ -646,7 +764,8 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
     prot = protection.load(ctx)
     block = _dict_field(caps_doc, "group_blocks").get(gid)
     rule = stored_rule(caps_doc, gid)
-    return {
+    raw_principals = group_raw_principals(g)
+    view = {
         "object": "group",
         "id": gid,
         "name": g.get("name") or gid,
@@ -657,10 +776,13 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         "service_account_members": [m for m in eff if identity.is_service_account(m)],
         "protected_members": [m for m in eff if prot.reason(m)],
         "google_group": g.get("google_group"),
-        "synced_members": sorted(x for x in list_field(g, "synced_members", doc_name=GROUPS_DOC) if isinstance(x, str)),
+        "synced_members": sorted(_normalize_member_key(x) for x in list_field(g, "synced_members", doc_name=GROUPS_DOC)
+                                 if isinstance(x, str)),
         "synced_at": g.get("synced_at"),
         "sync_error": g.get("sync_error"),
-        "excluded": sorted(x for x in list_field(g, "excluded", doc_name=GROUPS_DOC) if isinstance(x, str)),
+        "sync_truncated": bool(g.get("sync_truncated")),
+        "excluded": sorted(_normalize_member_key(x) for x in list_field(g, "excluded", doc_name=GROUPS_DOC)
+                           if isinstance(x, str)),
         "effective_members": eff,
         "member_count": len(eff),
         "cap_rule": _rule_out(rule, mode),
@@ -674,6 +796,9 @@ def _group_view(ctx, gid: str, g: dict, *, caps_doc: dict | None = None, rules_d
         "updated_at": g.get("updated_at"),
         "updated_by": g.get("updated_by"),
     }
+    if raw_principals:
+        view["raw_principals"] = raw_principals
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -714,7 +839,7 @@ def create_group(ctx) -> dict:
         "synced_members": [],
         "synced_at": None,
         "sync_error": None,
-        "excluded": _people(body.get("excluded"), "excluded"),
+        "excluded": sorted({_normalize_member_key(x) for x in _people(body.get("excluded"), "excluded")}),
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "updated_by": ctx.caller.id,
@@ -765,9 +890,10 @@ def patch_group(ctx) -> dict:
     if "priority" in body:
         updates["priority"] = _priority(body.get("priority"))
     if "members" in body:
-        updates.update(split_members(_people(body.get("members"), "members")))
+        updates.update(split_members(_people(body.get("members"), "members"),
+                                     existing_raw=group_raw_principals(before)))
     if "excluded" in body:
-        updates["excluded"] = _people(body.get("excluded"), "excluded")
+        updates["excluded"] = sorted({_normalize_member_key(x) for x in _people(body.get("excluded"), "excluded")})
     if "google_group" in body:
         updates["google_group"] = _google_group(body.get("google_group"))
         if not updates["google_group"]:
@@ -903,15 +1029,22 @@ def _edit_list(ctx, field: str, event: str) -> dict:
             raise ApiError("not_found", "Group '%s' does not exist." % gid)
         g = dict(groups[gid])
         listed = (listed_members(g) if field == "members"
-                  else [x for x in list_field(g, field, doc_name=GROUPS_DOC) if isinstance(x, str)])
-        cur = [p for p in listed if p not in set(remove)]
+                  else [_normalize_member_key(x) for x in list_field(g, field, doc_name=GROUPS_DOC)
+                        if isinstance(x, str)])
+        remove_keys = {_normalize_member_key(p) for p in remove}
+        existing_raw = group_raw_principals(g) if field == "members" else {}
+        cur = [p for p in listed if p not in remove_keys]
+        add_raw: list[str] = []
         for p in add:
-            if p not in cur:
-                cur.append(p)
+            pk = _normalize_member_key(p)
+            if pk not in cur:
+                cur.append(pk)
+            add_raw.append(p)
         if len(cur) > MAX_MEMBERS:
             raise ApiError("bad_request", "A group supports at most %d entries in '%s'." % (MAX_MEMBERS, field))
         if field == "members":
-            g.update(split_members(cur))
+            merged_raw = {k: v for k, v in existing_raw.items() if k not in remove_keys}
+            g.update(split_members(cur + add_raw, existing_raw=merged_raw))
         else:
             g[field] = sorted(cur)
         g.update(updated_at=now_iso(), updated_by=ctx.caller.id)
@@ -1003,9 +1136,10 @@ def get_user_groups(ctx) -> dict:
 # Google Group sync (Cloud Identity API)
 # ---------------------------------------------------------------------------
 
-def _ci_members_for_resource(ctx, name: str, group_email: str) -> list[str]:
+def _ci_members_for_resource(ctx, name: str, group_email: str, *, meta: dict | None = None) -> list[str]:
     people: list[str] = []
     token = None
+    pages_exhausted = False
     try:
         for _ in range(50):
             params = {"pageSize": 500}
@@ -1013,39 +1147,70 @@ def _ci_members_for_resource(ctx, name: str, group_email: str) -> list[str]:
                 params["pageToken"] = token
             page = ctx.rest("GET", "%s/%s/memberships:searchTransitiveMemberships" % (CI_V1, name), params=params) or {}
             for m in page.get("memberships") or []:
+                if not isinstance(m, dict):
+                    continue
+                # searchTransitiveMemberships returns both user relations (`member: "users/..."`) and nested sub-group
+                # relations (`member: "groups/..."`). Nested sub-group emails are NOT valid IAM Deny GOOGLE_USER
+                # principals and must be excluded.
+                member_res = str(m.get("member") or "").strip().lower()
+                if member_res.startswith("groups/"):
+                    continue
+                if str(m.get("type") or "").strip().upper() == "GROUP":
+                    continue
                 for key in m.get("preferredMemberKey") or []:
                     people.append(str((key or {}).get("id") or ""))
             token = page.get("nextPageToken")
             if not token:
                 break
+        if token:
+            pages_exhausted = True
     except GcpError:
-        people, token = [], None
+        people, token, pages_exhausted = [], None, False
         for _ in range(50):
             params = {"pageSize": 500, "view": "FULL"}
             if token:
                 params["pageToken"] = token
             page = ctx.rest("GET", "%s/%s/memberships" % (CI_V1, name), params=params) or {}
             for m in page.get("memberships") or []:
+                if not isinstance(m, dict):
+                    continue
                 if str(m.get("type") or "USER").upper() not in ("USER", "TYPE_UNSPECIFIED"):
                     continue
                 people.append(str((m.get("preferredMemberKey") or {}).get("id") or ""))
             token = page.get("nextPageToken")
             if not token:
                 break
+        if token:
+            pages_exhausted = True
     out = []
+    seen = set()
     for p in people:
         key = identity.person_key(p)
-        if key and not key.endswith(".gserviceaccount.com") and key != group_email and key not in out:
+        if key and not key.endswith(".gserviceaccount.com") and key != group_email and key not in seen:
+            seen.add(key)
             out.append(key)
-    return sorted(out)[:MAX_MEMBERS]
+    out.sort()
+    truncated = len(out) > MAX_MEMBERS or pages_exhausted
+    if truncated:
+        msg = ("Google Group '%s' exceeded the %d-member sync limit (%d members discovered%s); membership was "
+               "truncated to %d members. Members beyond the limit are not covered by this group's caps or blocks."
+               % (group_email, MAX_MEMBERS, len(out), ", pagination exhausted" if pages_exhausted else "", MAX_MEMBERS))
+        LOG.warning(msg)
+        if hasattr(ctx, "warn"):
+            ctx.warn("groups", "group_membership_truncated", msg)
+    if meta is not None:
+        meta["truncated"] = truncated
+        meta["total_found"] = len(out)
+        meta["pages_exhausted"] = pages_exhausted
+    return out[:MAX_MEMBERS]
 
 
-def _ci_members(ctx, group_email: str) -> list[str]:
+def _ci_members(ctx, group_email: str, *, meta: dict | None = None) -> list[str]:
     look = ctx.rest("GET", CI_V1 + "/groups:lookup", params={"groupKey.id": group_email}) or {}
     name = look.get("name")
     if not name or not str(name).startswith("groups/"):
         raise GcpError("not_found", status=404, message="Google Group not found")
-    return _ci_members_for_resource(ctx, str(name), group_email)
+    return _ci_members_for_resource(ctx, str(name), group_email, meta=meta)
 
 
 def _runtime_sa_email(ctx) -> str:
@@ -1218,18 +1383,22 @@ def discover_cloud_identity_groups(ctx) -> dict:
     }
 
 
-def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] | None = None) -> dict:
+def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] | None = None,
+              truncated: bool = False, total_found: int | None = None) -> dict:
     groups = load_groups(ctx)
     g = groups.get(gid)
     if not g or not g.get("google_group"):
         return {"group": gid, "synced": False, "reason": "no_google_group"}
     before = dict(g)
+    ci_meta: dict = {}
     if prefetched is not None:
         synced, err = prefetched
     else:
         try:
-            synced = _ci_members(ctx, g["google_group"])
+            synced = _ci_members(ctx, g["google_group"], meta=ci_meta)
             err = None
+            truncated = bool(ci_meta.get("truncated"))
+            total_found = ci_meta.get("total_found")
         except GcpError as exc:
             synced, err = None, exc.kind
 
@@ -1241,6 +1410,11 @@ def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] 
         if synced is not None:
             cur["synced_members"] = synced
             cur["sync_error"] = None
+            cur["sync_truncated"] = bool(truncated)
+            if truncated and total_found is not None:
+                cur["sync_total_found"] = int(total_found)
+            else:
+                cur.pop("sync_total_found", None)
         else:
             cur["sync_error"] = err
         cur["synced_at"] = now_iso()
@@ -1257,13 +1431,24 @@ def _sync_one(ctx, gid: str, *, prefetched: tuple[list[str] | None, str | None] 
     added = sorted(set(effective_members(after)) - set(effective_members(before)))
     removed = sorted(set(effective_members(before)) - set(effective_members(after)))
     enforcement = _after_membership_change(ctx, gid, before, after) if (added or removed) else None
+    if truncated:
+        audit.write_audit(ctx, "group.sync_truncated", target="group:" + gid, details={
+            "google_group": g["google_group"], "max_members": MAX_MEMBERS,
+            "total_found": total_found if total_found is not None else len(synced),
+        })
     if added or removed:
         audit.write_audit(ctx, "group.synced", target="group:" + gid,
-                          details={"added": added, "removed": removed, "enforcement": enforcement})
+                          details={"added": added, "removed": removed, "enforcement": enforcement,
+                                   "truncated": bool(truncated)})
         webhooks.dispatch_event(ctx, "group.membership_changed", {
-            "group": gid, "added": added, "removed": removed, "trigger": "google_group_sync"})
-    return {"group": gid, "synced": True, "members": len(synced), "added": added, "removed": removed,
-            "enforcement": enforcement}
+            "group": gid, "added": added, "removed": removed, "trigger": "google_group_sync",
+            "truncated": bool(truncated)})
+    out_res = {"group": gid, "synced": True, "members": len(synced), "added": added, "removed": removed,
+               "enforcement": enforcement, "truncated": bool(truncated)}
+    if truncated:
+        out_res["warning"] = ("Google Group '%s' exceeded %d members and was truncated."
+                              % (g["google_group"], MAX_MEMBERS))
+    return out_res
 
 
 def sync_group(ctx) -> dict:
@@ -1289,17 +1474,22 @@ def sync_all(ctx, *, force: bool = False) -> dict:
             continue
         due.append((gid, gg))
     due = due[:SYNC_BATCH_LIMIT]
-    fetched = ctx.run({gid: (lambda em=gg: _ci_members(ctx, em)) for gid, gg in due}) if due else {}
-    out = {"checked": 0, "changed": 0, "failed": 0}
+    metas: dict[str, dict] = {gid: {} for gid, _ in due}
+    fetched = ctx.run({gid: (lambda em=gg, m=metas[gid]: _ci_members(ctx, em, meta=m)) for gid, gg in due}) if due else {}
+    out = {"checked": 0, "changed": 0, "failed": 0, "truncated": 0}
     for gid, _ in due:
         out["checked"] += 1
         ok, val = fetched.get(gid, (False, None))
         pref = (val, None) if ok else (None, getattr(val, "kind", type(val).__name__))
-        res = _sync_one(ctx, gid, prefetched=pref)
+        m = metas.get(gid) or {}
+        res = _sync_one(ctx, gid, prefetched=pref, truncated=bool(m.get("truncated")),
+                        total_found=m.get("total_found"))
         if not res.get("synced"):
             out["failed"] += 1
         elif res.get("added") or res.get("removed"):
             out["changed"] += 1
+        if res.get("truncated"):
+            out["truncated"] += 1
     return out
 
 
@@ -1915,8 +2105,10 @@ def rule_metered_services(state: dict) -> set[str]:
     return out
 
 
-def _pool_checks(gid: str, rule: dict, members: list[str], pricing, policy: dict, estimate_cost, metering) -> list:
-    from . import usage as usage_svc
+def _pool_checks(gid: str, rule: dict, members: list[str], pricing, policy: dict, estimate_cost, metering, *,
+                 recorded_scopes: dict | None = None, same_period: bool = False,
+                 is_rolling: bool = False) -> list:
+    from . import pricing as pricing_svc, usage as usage_svc
     pooled = usage_svc.UsageResult("pool")
     for person in members:
         one = usage_svc.UsageResult("member")
@@ -1928,7 +2120,16 @@ def _pool_checks(gid: str, rule: dict, members: list[str], pricing, policy: dict
     checks = limits.build_checks(eff, set(record.get("by_project") or {}) - {"unknown"}, {},
                                  mode=policy.get("enforcement_mode") or "manual", metered=metering.metered,
                                  default_services=policy.get("default_block_services"))
-    limits.run_checks(checks, record, slice_user=usage_svc.slice_user, cost_of=lambda r: estimate_cost(r, pricing)[0])
+    rec_map = recorded_scopes if isinstance(recorded_scopes, dict) else {}
+    limits.run_checks(
+        checks, record, slice_user=usage_svc.slice_user, cost_of=lambda r: estimate_cost(r, pricing),
+        recorded_cost_of=(
+            (lambda c, _rm=rec_map: _rm.get(limits.cost_scope_key(c.scope, c.service, c.metered)))
+            if rec_map else None
+        ),
+        models_of=lambda part: (pricing_svc.priced_models(part, pricing), pricing_svc.unpriced_models(part, pricing)),
+        same_period=same_period, is_rolling=is_rolling,
+    )
     for c in checks:
         if not metering.ok(c.metered):
             c.value = c.over = None
@@ -1955,8 +2156,9 @@ def pool_checks_for(pool: dict, email: str, mode: str) -> list:
 
 
 def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estimate_cost,
-                metering=None) -> dict[str, dict]:
+                metering=None, *, win: dict | None = None, now: dt.datetime | None = None) -> dict[str, dict]:
     """Evaluates every shared-pool group cap against the pooled usage of its effective members."""
+    from . import pricing as pricing_svc
     if metering is None:
         from . import caps as caps_svc
         metering = caps_svc.Metering(policy.get("metered_surfaces") or config.VALID_SERVICES, usage_res)
@@ -1964,10 +2166,20 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
     out: dict[str, dict] = {}
     pools = state.get("_group_pools") or {}
     members_map = state.get("_group_members") or {}
+    pool_susps = state.get("_pool_suspensions") or {}
+    is_rolling = (policy.get("window") or "calendar") == "rolling"
+    cur_period_start = (win or {}).get("start_iso") if isinstance(win, dict) else None
     currency = pricing.currency
     for gid, rule in pools.items():
         members = members_map.get(gid) or []
         own_metering = rule.get("metered_services")
+        pool_metered = frozenset(own_metering if own_metering is not None else metering.metered)
+        ps_rec = pool_susps.get(gid) if isinstance(pool_susps.get(gid), dict) else None
+        same_period = bool(
+            not is_rolling and isinstance(ps_rec, dict) and cur_period_start
+            and ps_rec.get("period_start") == cur_period_start
+        )
+        rec_scopes = dict(ps_rec.get("scopes") or {}) if same_period else {}
         if own_metering is not None:
             usage_res = _PoolUsage(metering.ok(own_metering), {p: metering.record(p, own_metering) for p in members})
             recs = [r for r in usage_res.users.values() if int(r.get("requests") or 0)]
@@ -1976,15 +2188,37 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
             recs = [usage_res.users.get(p) for p in members if usage_res.users.get(p)]
         tokens = sum(int(r.get("total_tokens") or 0) for r in recs)
         requests = sum(int(r.get("requests") or 0) for r in recs)
-        costs = [estimate_cost(r, pricing)[0] for r in recs] if usage_res.ok else []
-        cost = round(sum(c for c in costs if c is not None), 6) if usage_res.ok and all(c is not None for c in costs) else None
+        cost_pairs = [estimate_cost(r, pricing) for r in recs] if usage_res.ok else []
+        cost_partial = any(bool(p) for _, p in cost_pairs)
+        cost_unavail = any(c is None and not p for c, p in cost_pairs)
+        if not usage_res.ok or cost_unavail:
+            cost = None
+        elif recs and all(c is None for c, _ in cost_pairs):
+            cost = None
+        else:
+            cost = round(sum(float(c) for c, _ in cost_pairs if c is not None), 6)
+        tot_priced = sorted({m for r in recs for m in pricing_svc.priced_models(r, pricing)}) if usage_res.ok else []
+        tot_unpriced = sorted({m for r in recs for m in pricing_svc.unpriced_models(r, pricing)}) if usage_res.ok else []
         c_cap = float(rule.get("cost_cap") or 0.0)
         t_cap = int(rule.get("token_cap") or 0)
         r_cap = int(rule.get("request_cap") or 0)
         scope = rule.get("scope") or "total"
-        over_t, ratio, reasons = (cap_check(tokens, requests, t_cap, r_cap, cost, c_cap) if (usage_res.ok and
-                                                                                            scope == "total")
-                                  else (False if usage_res.ok else None, None, []))
+        tot_skey = limits.cost_scope_key(limits.ALL, None, pool_metered)
+        over_t, ratio, reasons = (
+            cap_check(
+                tokens, requests, t_cap, r_cap, cost, c_cap,
+                cost_partial=cost_partial,
+                recorded_scope=rec_scopes.get(tot_skey),
+                current_unpriced_models=tot_unpriced,
+                same_period=same_period,
+                is_rolling=is_rolling,
+            )
+            if (usage_res.ok and scope == "total")
+            else (False if usage_res.ok else None, None, [])
+        )
+        recorded_now: dict[str, dict] = {}
+        if over_t and "cost" in reasons and cost is not None and tot_priced:
+            recorded_now[tot_skey] = {"cost": float(cost), "priced_models": tot_priced}
         by_proj: dict[str, dict] = {}
         for r in recs:
             for p, prec in (r.get("by_project") or {}).items():
@@ -2001,13 +2235,31 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
             agg = by_proj.get(p) or {"requests": 0, "total_tokens": 0, "recs": []}
             lim = pcaps.get(p) or ({"cost_cap": c_cap, "token_cap": t_cap, "request_cap": r_cap}
                                    if scope == "per_project" else None)
-            pc_vals = [estimate_cost(x, pricing)[0] for x in agg["recs"]] if usage_res.ok else []
-            p_cost = round(sum(c for c in pc_vals if c is not None), 6) if usage_res.ok and \
-                all(c is not None for c in pc_vals) else None
+            pc_pairs = [estimate_cost(x, pricing) for x in agg["recs"]] if usage_res.ok else []
+            p_partial = any(bool(fl) for _, fl in pc_pairs)
+            p_unavail = any(c is None and not fl for c, fl in pc_pairs)
+            if not usage_res.ok or p_unavail:
+                p_cost = None
+            elif agg["recs"] and all(c is None for c, _ in pc_pairs):
+                p_cost = None
+            else:
+                p_cost = round(sum(float(c) for c, _ in pc_pairs if c is not None), 6)
+            p_priced = sorted({m for x in agg["recs"] for m in pricing_svc.priced_models(x, pricing)}) if usage_res.ok else []
+            p_unpriced = sorted({m for x in agg["recs"] for m in pricing_svc.unpriced_models(x, pricing)}) if usage_res.ok else []
+            p_skey = limits.cost_scope_key(p, None, pool_metered)
             if lim and usage_res.ok:
-                p_over, p_ratio, p_reasons = cap_check(agg["total_tokens"], agg["requests"],
-                                                       int(lim.get("token_cap") or 0), int(lim.get("request_cap") or 0),
-                                                       p_cost, float(lim.get("cost_cap") or 0.0))
+                p_over, p_ratio, p_reasons = cap_check(
+                    agg["total_tokens"], agg["requests"],
+                    int(lim.get("token_cap") or 0), int(lim.get("request_cap") or 0),
+                    p_cost, float(lim.get("cost_cap") or 0.0),
+                    cost_partial=p_partial,
+                    recorded_scope=rec_scopes.get(p_skey),
+                    current_unpriced_models=p_unpriced,
+                    same_period=same_period,
+                    is_rolling=is_rolling,
+                )
+                if p_over and "cost" in p_reasons and p_cost is not None and p_priced:
+                    recorded_now[p_skey] = {"cost": float(p_cost), "priced_models": p_priced}
             else:
                 p_over, p_ratio, p_reasons = False, None, []
             if p_over:
@@ -2018,7 +2270,19 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
                                  "estimated_cost": p_cost, "over_cap": p_over, "over_cap_reasons": p_reasons,
                                  "utilization_pct": round(p_ratio * 100.0, 2) if p_ratio is not None else None,
                                  "limit": lim})
-        checks = _pool_checks(gid, rule, members, pricing, policy, estimate_cost, metering)
+        checks = _pool_checks(
+            gid, rule, members, pricing, policy, estimate_cost, metering,
+            recorded_scopes=rec_scopes, same_period=same_period, is_rolling=is_rolling,
+        )
+        for c_chk in checks:
+            if c_chk.dimension == "cost_cap" and c_chk.over and c_chk.value is not None and c_chk.priced_models:
+                ckey = limits.cost_scope_key(c_chk.scope, c_chk.service, c_chk.metered)
+                prev_e = recorded_now.get(ckey)
+                if prev_e is None or float(c_chk.value) >= float(prev_e["cost"]):
+                    recorded_now[ckey] = {
+                        "cost": float(c_chk.value),
+                        "priced_models": sorted(set(c_chk.priced_models) | set((prev_e or {}).get("priced_models") or ())),
+                    }
         service_checks = [c for c in checks if c.service is not None]
         ratios += [c.ratio for c in service_checks if c.ratio is not None]
         util = round(max(ratios) * 100.0, 2) if ratios else None
@@ -2028,6 +2292,7 @@ def pool_status(state: dict, usage_res, pricing, policy: dict, cap_check, estima
         out[gid] = {
             "rule": rule,
             "checks": checks,
+            "_recorded_cost_scopes": recorded_now,
             "uses_new_fields": limits.uses_new_fields(rule) or any(e.get("on_limit") for e in limits.rule_entries(rule)),
             "on_limit": limits.strongest(c.action for c in checks),
             "service_caps": [dict(c.view(), over_cap=c.over) for c in service_checks],

@@ -2,6 +2,7 @@
 *
 !Dockerfile
 !requirements.txt
+!requirements-lock.txt
 !config.yaml
 !openapi.yaml
 !src/

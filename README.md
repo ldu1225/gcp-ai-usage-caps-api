@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.11.1" src="https://img.shields.io/badge/API-1.11.1-1A73E8">
+  <img alt="API 1.12.0" src="https://img.shields.io/badge/API-1.12.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -70,7 +70,7 @@
 | **환경 사전점검** | VPC-SC, Org Policy, API 활성화, 기존 BigQuery·로그 싱크 재사용, Gemini Enterprise 앱 유무, IAM, Deny 용량 등 전수 검사 | 어떤 고객 환경에도 안전하게 설치 |
 | **멀티 프로젝트 허브** | 허브 한 곳이 프로젝트 목록 / 폴더 / 조직 단위로 관할, 사용자-프로젝트 N:M | 중앙 운영, 프로젝트별 한도 |
 | **그룹** | 사용자와 동일한 기능을 가진 정책 주체, Google Group 동기화, 예외(제외) 목록, 우선순위 | 조직도 단위 정책 |
-| **Webhook** | 23종 이벤트, HMAC-SHA256 서명 | 포털 알림·워크플로 연동 |
+| **Webhook** | 33종 이벤트, HMAC-SHA256 서명, 지수 백오프 재시도·서킷 브레이커·영구 DLQ 및 재전송, 4종 포맷(`generic`/`slack`/`google_chat`/`teams`), `PATCH` 시크릿 교체·`/test` | 포털·채팅 알림·장애 복구 워크플로 연동 |
 | **감사** | 모든 API 호출·차단·정책 변경 감사 로그 | 컴플라이언스 증적 |
 
 **설계 원칙**
@@ -272,7 +272,7 @@ curl -s "$BASE/v1/users/alice%40company.com/projects?start=2026-11-01&end=2026-1
 
 | 항목 | 내용 |
 |---|---|
-| 버킷 | `granularity=hour` (최대 31일) 또는 `day` (최대 400일), UTC. `start_time`/`end_time`(RFC 3339) 또는 `start`/`end`(날짜) |
+| 버킷 | `granularity=hour` (최대 31일), `day` (최대 400일), 또는 `month` (최대 732일), UTC. `start_time`/`end_time`(RFC 3339) 또는 `start`/`end`(날짜). 경량 월 목록은 `GET /v1/usage/months` 사용 |
 | 차원 (`group_by`, 복수 지정) | `user`, `surface`, `project`, `model`, `location`, `client`, `app`, `agent`, `traffic`, `reasoning_level` (기본 `user,surface,project,model`) |
 | 멱등 키 | `fact_id` = (granularity, 버킷, 차원 값)의 결정적 해시. 수집기는 `fact_id`로 upsert만 하면 재집계(정정)된 값이 덮어써집니다. 값이 바뀌면 `revision`도 바뀝니다 |
 | 토큰 | `requests`, `input_tokens`, `uncached_input_tokens`, `cached_tokens`, `cache_write_tokens`(+`_5m`/`_1h`), `output_tokens`, `thoughts_tokens`, `total_tokens`, `long_context_*`, `by_modality{text,image,audio,video,document}`, `by_traffic` |
@@ -456,19 +456,21 @@ curl -s "$BASE/v1/users/alice%40company.com/quota-status" -H "Authorization: Bea
 
 ## 10. Webhook
 
-HMAC-SHA256 서명(`X-Signature-256`), 이벤트별 중복 방지, 23종 이벤트:
+HMAC-SHA256 서명(`X-Signature-256`, `X-Webhook-Timestamp`), 이벤트별 중복 방지, **33종 이벤트**, 4종 페이로드 포맷(`generic`, `slack`, `google_chat`, `teams` — 호스트 자동 감지 포함), 일시 오류(`429`/`5xx`/네트워크) 시 **지수 백오프 재시도** 및 배치 **서킷 브레이커**, 실패한 주요 단발 이벤트의 **영구 GCS DLQ 조회·재전송**(`GET /v1/admin/webhooks/dlq`, `POST /v1/admin/webhooks/dlq/replay`), **`PATCH /v1/admin/webhooks/{webhook_id}`** 서명 시크릿 교체(`rotate_secret: true`), **`POST /v1/admin/webhooks/{webhook_id}/test`** 테스트 핑을 지원합니다:
 
-| 분류 | 이벤트 |
+| 분류 | 이벤트 (총 33종) |
 |---|---|
-| 캡 | `cap.threshold_reached`, `cap.exceeded`, `project_cap.enforced`, `project_cap.lifted` |
-| 사용자 | `user.blocked`, `user.unblocked`, `user.model_violation` |
-| 그룹 | `group.cap_threshold_reached`, `group.cap_exceeded`, `group.blocked`, `group.unblocked`, `group.membership_changed` |
-| 모델 | `model.access_changed`, `model.lifecycle_notice`, `model.first_seen`, `model.catalog_changed` |
-| 쿼터 | `rate_limit.threshold_reached`, `quota_request.created`, `quota_request.updated` |
-| WTU 풀 | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` |
-| 환경 | `readiness.degraded` |
+| 캡 (5) | `cap.threshold_reached`, `cap.exceeded`, `project_cap.threshold_reached`, `project_cap.enforced`, `project_cap.lifted` |
+| 사용자 (4) | `user.blocked`, `user.unblocked`, `user.model_violation`, `usage.unmetered_requests` |
+| 한도 증액 요청 (3) | `cap_request.created`, `cap_request.decided`, `cap_request.restored` |
+| 서비스 계정 보호 (2) | `protected_service_account.registered`, `protected_service_account.removed` |
+| 그룹 (5) | `group.cap_threshold_reached`, `group.cap_exceeded`, `group.blocked`, `group.unblocked`, `group.membership_changed` |
+| 모델 (4) | `model.access_changed`, `model.lifecycle_notice`, `model.first_seen`, `model.catalog_changed` |
+| 쿼터 (3) | `rate_limit.threshold_reached`, `quota_request.created`, `quota_request.updated` |
+| WTU 풀 (3) | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` |
+| 집행 · 환경 (4) | `enforcement.external_change`, `enforcement.gate_triggered`, `enforcement.failed`, `readiness.degraded` |
 
-페이로드와 서명 검증 방법은 [docs/webhooks.md](docs/webhooks.md)를 참고하세요.
+페이로드, 재시도/DLQ 운영, 포맷 및 서명 검증 방법은 [docs/webhooks.md](docs/webhooks.md)를 참고하세요.
 
 ## 11. 환경 사전점검 (Preflight)
 
@@ -554,7 +556,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **릴리스 고정 설치 (운영 권장)**: 기본값은 `main` 브랜치입니다. 운영 환경은 검증된 릴리스 태그를 고정하세요.
 
 ```bash
-CAPS_API_REF=v1.11.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.11.1/scripts/install.sh) \
+CAPS_API_REF=v1.12.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.12.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -594,7 +596,14 @@ terraform init && terraform apply
 ### 12.4 삭제
 
 `scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (모든 프로젝트의 싱크까지 정리, `--keep-log-sinks` 옵션).
-터미널에서는 프로젝트 ID 를 입력해야 진행하며 `-y`/`--yes` 로 건너뜁니다(터미널이 아닌 실행은 이전처럼 확인 없이 진행, `--dry-run` 은 묻지 않음). 실행이 끝나면 지운 것과 남긴 것(데이터세트·버킷·서비스 계정·IAM 바인딩·비밀·저장소·IAM Deny 정책 등), 조직 수준 바인딩 회수 명령을 출력합니다.
+
+- **확인 및 비대화형(CI) 안전장치**: 터미널에서는 프로젝트 ID를 입력해야 진행하며 `-y`/`--yes`로 건너뜁니다. 터미널이 없는 비대화형 실행(CI·파이프)은 기본값 **`CAPS_API_TEARDOWN_REQUIRE_YES=1`** 에 따라 `--yes` 없이 실행하면 아무것도 삭제하지 않고 종료 코드 1로 중단합니다(`--dry-run`은 묻지 않으며, 임시 레거시 자동화 호환이 필요하면 `CAPS_API_TEARDOWN_REQUIRE_YES=0` 설정).
+- **선택적 완전 정리 플래그** (기본 모드에서는 데이터와 IAM을 보존하고 수동 정리 명령을 출력):
+  - `--delete-data`: GCS 상태·빌드 버킷, Artifact Registry(`ai-usage-caps`), Caps API가 생성한 BigQuery 감사 데이터세트(설명 표식으로 소유권이 확인되고 `--reuse-dataset`을 쓰지 않은 경우에만), 부트스트랩 시크릿까지 삭제합니다.
+  - `--delete-iam`: 서비스 계정을 삭제하기 **전에** 프로젝트·폴더·조직·결제·리소스 IAM 바인딩을 모두 회수하며(하나라도 조회·회수에 실패하면 `deleted:serviceAccount:` 툼스톤 방지를 위해 해당 서비스 계정을 삭제하지 않음), Caps 관리 deny-overflow 태그(TagBindings·TagValues·TagKey), Caps 관리 IAM Deny 정책, Caps 커스텀 역할을 정리합니다.
+  - `--delete-all`: `--delete-data`와 `--delete-iam`을 모두 포함합니다.
+- **멀티 허브 fail-closed 보호**: 같은 조직에 다른 Caps API 허브가 공존하거나 조직 IAM/TagKey 정책을 읽을 수 없으면 공유 조직 TagKey·TagValues, 공유 조직 커스텀 역할, 조직 수준 IAM Deny 정책을 삭제하지 않고 보존합니다.
+
 설치와 같은 스코프 플래그(`--scope-type folder --scope-ids ID --aggregated-sink`)를 주면 집계 싱크와 스코프 아래 모든 프로젝트의
 Pub/Sub 싱크도 삭제됩니다. `PUT /v1/caps/projects/{project_id}`로 만든 Cloud Billing 지출 한도 예산(표시 이름
 `GCP AI Cap: <project>`)은 남으므로 Cloud Billing > 예산에서 삭제하세요.
@@ -671,14 +680,15 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 
 ## 14. API 엔드포인트 전체 목록
 
-전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.11.1, `GET /v1/openapi.yaml`로도 제공)
+전체 스펙: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API 버전 1.12.0, `GET /v1/openapi.yaml`로도 제공)
 
 | 영역 | 메서드 | 경로 | Scope |
 |---|---|---|---|
 | 시스템 | GET | `/v1/health` | 공개(인증 시 상세) |
-| 시스템 | GET | `/v1/openapi.yaml` | 공개 |
+| 시스템 | GET | `/v1/openapi.yaml`, `/v1/openapi.json` | 공개 |
 | 사용량 | GET | `/v1/usage/users` | `usage:read` |
 | 사용량 | GET | `/v1/usage/users/{email}` | `usage:read` |
+| 사용량 | GET | `/v1/usage/months` | `usage:read` |
 | 사용량 | GET | `/v1/users/{email}/projects` | `usage:read` |
 | WTU 풀 | GET | `/v1/users/{email}/quota-status` | `usage:read` 또는 `caps:read` |
 | WTU 풀 | GET | `/v1/wtu/pools` | `quotas:read` 또는 `caps:read` |
@@ -700,11 +710,13 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 보호된 서비스 계정 | GET | `/v1/caps/protected-service-accounts` | `caps:read` |
 | 보호된 서비스 계정 | PUT, DELETE | `/v1/caps/protected-service-accounts/{email}` | `caps:write` + `users:write` |
 | 사용자 캡 | GET | `/v1/caps/users` | `caps:read` |
+| 사용자 캡 | POST | `/v1/caps/users/batch` | `caps:write` 또는 `users:write` (항목별 검증, 최대 100건) |
 | 사용자 캡 | GET, PUT, DELETE | `/v1/caps/users/{email}` | `caps:read` / `caps:write` |
 | 사용자 캡 | POST | `/v1/caps/enforce` | `caps:write` |
 | 사용자 차단 | POST | `/v1/users/{email}/block` | `users:write` |
 | 사용자 차단 | POST | `/v1/users/{email}/unblock` | `users:write` |
 | 그룹 | GET, POST | `/v1/groups` | GET: `caps:read` 또는 `users:write` / POST: `users:write` |
+| 그룹 | GET | `/v1/groups/discover` | `caps:read` (메타데이터) / `users:write` (멤버 이메일 포함) |
 | 그룹 | GET, PATCH, DELETE | `/v1/groups/{group_id}` | GET: `caps:read` 또는 `users:write` / 변경: `users:write` |
 | 그룹 | POST | `/v1/groups/{group_id}/members` | `users:write` |
 | 그룹 | POST | `/v1/groups/{group_id}/exclusions` | `users:write` |
@@ -760,14 +772,24 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 관리 | GET, POST | `/v1/admin/api-keys` | `admin` |
 | 관리 | DELETE | `/v1/admin/api-keys/{key_id}` | `admin` |
 | 관리 | GET, POST | `/v1/admin/webhooks` | `admin` |
-| 관리 | DELETE | `/v1/admin/webhooks/{webhook_id}` | `admin` |
+| 관리 | PATCH, DELETE | `/v1/admin/webhooks/{webhook_id}` | `admin` (수정·시크릿 교체 / 삭제) |
+| 관리 | POST | `/v1/admin/webhooks/{webhook_id}/test` | `admin` |
+| 관리 | GET | `/v1/admin/webhooks/dlq` | `admin` |
+| 관리 | POST | `/v1/admin/webhooks/dlq/replay` | `admin` |
 | 내부 | POST | `/v1/internal/usage-event` | OIDC(`internal:pubsub`) 또는 `admin` |
 | 내부 | POST | `/v1/internal/pricing/sync` | OIDC(`internal:pubsub`) 또는 `admin` |
+
+> [!TIP]
+> **Workforce Identity(Entra ID / Okta) `%2F` 우회 경로**: URL 경로의 인코딩된 슬래시(`%2F`)를 차단하는 프록시·WAF·API Gateway 환경에서는 모든 `{email}` 경로에서 자리표시자 `by-subject`(또는 `_`)와 쿼리 `?subject=<principal>`(쓰기 메서드는 JSON 본문 `"subject"`도 지원)를 사용할 수 있습니다(최대 700자, 대소문자 원형 보존). 예: `GET /v1/caps/users/by-subject?subject=principal://...`, `POST /v1/users/by-subject/block?subject=...`.
 
 ## 15. 인증 · Scope
 
 * **API 키**: `gcpai_<id>_<secret>` 형식, 솔트 SHA-256 해시만 저장, Scope 분리, 만료·폐기, 발급 시 1회만 노출. `Authorization: Bearer <key>`.
+* **Cloud Run Invoker IAM 이중 헤더 (`X-Serverless-Authorization`)**: 조직 정책 `constraints/run.managed.requireInvokerIam`(`CLOUD_RUN_INVOKER_IAM=true`) 환경에서는 Cloud Run 엣지 인증용 Google OIDC ID 토큰(`roles/run.invoker`, audience = `PUBLIC_BASE_URL`)을 **`X-Serverless-Authorization: Bearer <id_token>`** 헤더로, 앱 인증용 스코프 API 키를 **`Authorization: Bearer gcpai_...`** 헤더로 함께 전송해야 합니다(`examples/python/caps_client.py`의 `id_token_provider` 지원). 보안상 `X-Serverless-Authorization`이나 `X-Goog-IAP-JWT-Assertion`이 함께 올 때 `Authorization`의 서명 제거 토큰(`SIGNATURE_REMOVED_BY_GOOGLE`)은 항상 거부됩니다.
 * **OIDC**: Cloud Scheduler, Pub/Sub, GCP 내부 서버는 Google ID 토큰으로 호출합니다(허용 서비스 계정 목록과 audience 검증).
+* **동시성·추적 헤더**: 정책 변경 시 낙관적 동시성 제어를 위한 **`If-Match: <etag>`**(`412` 불일치 거부), 모든 응답에 서버가 자동 생성해 부여하는 요청 추적 헤더 **`X-Request-Id`**(`req_<16 hex>`, 호출자 전달 값은 에코하지 않음), 그리고 인터랙티브 API 요청의 외부 대기 시간(BigQuery 쿼리·페이지 대기, Cloud Logging 대기, 병합 게이트 대기)만 제한하는 **`X-Caps-Timeout-Seconds`**(인프로세스 행 처리는 차감하지 않으므로 대형 뷰는 헤더 값보다 오래 걸릴 수 있음; Enforcer Job에서는 무시)를 지원합니다.
+* **BigQuery 보호 한도 환경변수**: `BIGQUERY_MAX_BYTES_BILLED`(쿼리당 스캔 바이트 상한, 기본 20 GB / 최소 10 MB), `BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS`(API 인터랙티브 쿼리 타임아웃), `BIGQUERY_JOB_TIMEOUT_SECONDS`(Enforcer Job 쿼리 타임아웃, 기본 60초)를 지원하며 Terraform 변수(`bigquery_max_bytes_billed`, `bigquery_interactive_timeout_seconds`, `bigquery_job_timeout_seconds`)로 API 서비스와 Enforcer Job에 함께 고정할 수 있습니다.
+* **Cloud Run 메모리·인스턴스 사이징 (`1Gi` / `max_instances=5` 기본)**: `scripts/deploy.sh`와 Terraform(`memory = "1Gi"`, `max_instances = 5`) 모두 API 서비스와 Enforcer Job에 기본 **`1Gi`**를 할당합니다(실측 피크 RSS: 100 사용자 4뷰 동시 ~94 MiB, 1,000 사용자 ~144 MiB, 10,000 사용자 x 200 프로젝트 4뷰 동시 ~602-635 MiB [v1.11.1: 2,152 MiB], Enforcer Job ~388 MiB; **`512Mi`로 수동 고정하면 10,000 사용자 4뷰 동시 조회 시 ~517 MiB로 부족하므로 기본 `1Gi` 이상 유지 필요, 초대형 여유 확보 시 `2Gi` 권장**). 런타임은 cgroup 메모리 한도(`CONTAINER_MEMORY_LIMIT_BYTES`로 오버라이드 가능)에 따라 `USAGE_CACHE_MAX_BYTES`와 `USAGE_MERGE_BUDGET_BYTES`를 자동 조정합니다. 실시간 RPM/TPM 규칙 사용 시 1 vCPU/`1Gi` 기준 `max_instances <= 20`을 권장 상한으로 유지하고(5개 ~0.037s/+8.3 MiB, 20개 ~0.20s/+32.5 MiB), 단일 플러시 피어 샤드 읽기 상한은 `64`개(Enforcer Job 백스톱 최대 `200`개)입니다([docs/operations-runbook.md §9.1.2](docs/operations-runbook.md)). `deploy.sh` 업그레이드는 기존 `512Mi` 기본값만 `1Gi`로 상향하며 `>= 1Gi` 고객 설정은 절대 낮추지 않습니다.
 * **Rate limit**: 엔드포인트 등급(`general`, `write`, `enforce`, `usage_event`)별 호출 제한.
 
 | Scope | 허용 범위 |
@@ -798,7 +820,7 @@ print(c.request("GET", "/v1/users/alice%40company.com/groups")["effective_cap_ru
 | 지출 한도 | 조직 / 프로젝트 예산 | 사용자 · 그룹(공유 풀 / 멤버별) · 전역 캡(합산 또는 프로젝트별) + 프로젝트 하드캡 |
 | 차단 | API 키 폐기(즉시) | IAM Deny v2, 프로젝트 단위 가능(**1-2분 전파**), 우회 불가 |
 | 그룹 정책 | 일부 지원 | Google Group 동기화, 예외, 우선순위, 공유 풀 |
-| Webhook | 제한적 | 23종 이벤트, HMAC 서명 |
+| Webhook | 제한적 | 33종 이벤트, HMAC 서명, 재시도·DLQ 재전송, 4종 포맷 |
 
 ## 17. 제약 사항
 

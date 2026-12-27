@@ -12,7 +12,8 @@
 # To update (security patches of the base image arrive only when this line changes):
 #   docker buildx imagetools inspect python:3.12-slim        # or: crane digest python:3.12-slim
 #   -> replace the sha256 below with the printed index digest, rebuild, run scripts/test.sh, redeploy.
-# Python packages are pinned by version in requirements.txt; hash pinning (pip --require-hashes) is not in place.
+# Python packages (direct + transitive, including tzdata for full IANA/legacy timezone coverage) are pinned by
+# exact version and SHA-256 hash in requirements-lock.txt and installed with `pip --require-hashes`.
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 \
@@ -25,8 +26,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY requirements-lock.txt /app/requirements-lock.txt
+# Install hash-locked direct + transitive runtime dependencies (including tzdata so Python's zoneinfo
+# resolves full IANA time zones and legacy aliases like US/Eastern, US/Pacific, ROK, Asia/Calcutta).
+RUN pip install --no-cache-dir --require-hashes -r /app/requirements-lock.txt
 
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid 10001 --home-dir /app --no-create-home \

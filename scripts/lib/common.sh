@@ -293,9 +293,10 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --enable-quota-writes         Opt-in: grant roles/cloudquotas.admin instead of roles/cloudquotas.viewer (for quota writes)
   --invoker-members M1,M2       Comma-separated IAM members granted roles/run.invoker on the Caps API service
                                 (e.g. serviceAccount:portal@proj.iam.gserviceaccount.com)
-  --deny-attachment projects|scope
+  --deny-attachment projects|scope|auto
   --billing-account ID          Billing account (project spend caps)   --spend-caps   Enable spend caps
-  --mode manual|auto            Default cap enforcement mode           --no-realtime  No Pub/Sub pipeline
+  --mode manual|auto            Default cap enforcement mode
+  --realtime / --no-realtime    Enable (default) or disable the real-time Pub/Sub usage event pipeline
   --vpc-network N --vpc-subnet S [--vpc-egress all-traffic|private-ranges-only]
   --worker-pool projects/P/locations/R/workerPools/W   --image IMAGE (prebuilt, skip build)
   --rebuild                     Force rebuilding the container image even when an image for this clean git commit
@@ -308,6 +309,9 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --dataset-kms-key KEY         CMEK key for the BigQuery dataset when it must differ from --kms-key (other location)
   --quota-contact-email EMAIL   Contact for quota increase requests
   --model-violation-action ACT  Default notify (block_service = opt-in model-rule IAM Deny blocks)
+  --enable-vertex-inference-logging
+                                Explicitly enable aiplatform.googleapis.com and Gemini Platform inference request
+                                metadata logging (default behavior on hub and managed projects)
   --no-vertex-inference-logging / --skip-vertex-logging
                                 Do not auto-enable aiplatform.googleapis.com or Gemini Platform inference request
                                 metadata logging (default: enabled on hub and every managed project; env
@@ -321,6 +325,7 @@ COMMON_FLAGS_HELP='Common options (accepted by prepare.sh, deploy.sh, install.sh
   --model-violation-block-scope project|all    Optional runtime settings (also read from the same-named env vars)
   --skip-preflight              Do not run the readiness preflight
   --skip-preflight-blockers     Continue even when preflight reports blockers
+  --keep-log-sinks              (teardown.sh) Keep BigQuery AI log sinks when tearing down
   --dry-run                     Print commands without changing anything
   --lang ko|en                  Language of the preflight output and the install report (default ko)
   --report-format md|json       Install report format (default md). Every install.sh/prepare.sh/deploy.sh run ends
@@ -734,6 +739,7 @@ hub_in_aggregated_scope() {
 CURRENT_SERVICE_ENV=""
 CURRENT_SERVICE_SECRETS=""
 CURRENT_SERVICE_KMS_KEY=""
+CURRENT_SERVICE_MEMORY=""
 CURRENT_SERVICE_ENV_LOADED=0
 SERVICE_SETTINGS_INHERITED=0
 EXTRA_ENV_PAIRS=()
@@ -745,6 +751,7 @@ load_current_service_env() {
   CURRENT_SERVICE_SECRETS=""
   CURRENT_SERVICE_KMS_KEY=""
   CURRENT_SERVICE_SA=""
+  CURRENT_SERVICE_MEMORY=""
   local raw line kind rest
   raw="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run services describe "$SERVICE_NAME" --project="$HUB" \
       --region="$REGION" --format=json </dev/null 2>/dev/null | python3 -c '
@@ -761,8 +768,12 @@ if isinstance(kms, str) and kms and "\n" not in kms and "\r" not in kms:
 sa = (tpl.get("spec") or {}).get("serviceAccountName")
 if isinstance(sa, str) and sa and "\n" not in sa and "\r" not in sa:
     print("SA:" + sa)
-containers = (tpl.get("spec") or {}).get("containers") or []
-for env in (containers[0].get("env") or []) if containers else []:
+containers = (tpl.get("spec") or {}).get("containers") or (svc.get("template") or {}).get("containers") or []
+c0 = containers[0] if containers and isinstance(containers[0], dict) else {}
+mem = ((c0.get("resources") or {}).get("limits") or {}).get("memory")
+if isinstance(mem, str) and mem.strip() and "\n" not in mem and "\r" not in mem:
+    print("MEM:" + mem.strip())
+for env in (c0.get("env") or []):
     if not isinstance(env, dict):
         continue
     name = env.get("name")
@@ -788,9 +799,52 @@ for env in (containers[0].get("env") or []) if containers else []:
       SEC) CURRENT_SERVICE_SECRETS="${CURRENT_SERVICE_SECRETS:+${CURRENT_SERVICE_SECRETS}$'\n'}${rest}" ;;
       KMS) CURRENT_SERVICE_KMS_KEY="$rest" ;;
       SA) CURRENT_SERVICE_SA="$rest" ;;
+      MEM) CURRENT_SERVICE_MEMORY="$rest" ;;
     esac
   done <<<"$raw"
   return 0
+}
+
+# resolve_cloud_run_memory CURRENT_MEM LABEL: returns at least 1Gi (default), upgrading a lower legacy value (such as
+# 512Mi) with a clear message and NEVER lowering a customer-configured value >= 1Gi (e.g. 2Gi, 4Gi, 1536Mi).
+resolve_cloud_run_memory() {
+  local current="${1:-}" label="${2:-Cloud Run container}" min_mem="1Gi" out status chosen
+  if [[ -z "$current" ]]; then
+    printf '%s' "$min_mem"
+    return 0
+  fi
+  out="$(python3 -c '
+import re, sys
+cur = sys.argv[1].strip()
+UNITS = {
+    "": 1,
+    "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4, "Pi": 1024**5, "Ei": 1024**6,
+    "k": 1000, "K": 1000, "M": 1000**2, "G": 1000**3, "T": 1000**4, "P": 1000**5, "E": 1000**6,
+}
+m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([A-Za-z]*)", cur)
+if not m or m.group(2) not in UNITS:
+    print("KEEP_UNKNOWN\t" + cur)
+    sys.exit(0)
+cur_bytes = int(float(m.group(1)) * UNITS[m.group(2)])
+min_bytes = 1024 ** 3  # 1Gi
+if cur_bytes < min_bytes:
+    print("RAISE\t1Gi")
+elif cur_bytes > min_bytes:
+    print("KEEP_HIGHER\t" + cur)
+else:
+    print("KEEP_SAME\t" + cur)
+' "$current" 2>/dev/null || printf 'KEEP_UNKNOWN\t%s' "$current")"
+  status="${out%%	*}"
+  chosen="${out#*	}"
+  case "$status" in
+    RAISE)
+      info "raising ${label} memory from ${current} to ${chosen} (new default for multi-view 10k-user / 200-project workloads)" >&2
+      ;;
+    KEEP_HIGHER)
+      info "keeping existing ${label} memory ${chosen} (>= 1Gi default)" >&2
+      ;;
+  esac
+  printf '%s' "$chosen"
 }
 
 # state_bucket_label NAME: value of a label of the state bucket, empty when there is none or it cannot be read.
@@ -2294,6 +2348,25 @@ caller_service_account() {
   printf '%s' "$sa"
 }
 
+# caller_iam_member -> prints IAM member ("serviceAccount:..." or "user:...") for the active gcloud identity.
+caller_iam_member() {
+  local sa acct
+  sa="$(caller_service_account)"
+  if [[ -n "$sa" ]]; then
+    printf 'serviceAccount:%s' "$sa"
+    return 0
+  fi
+  acct="$(trim "${CLOUDSDK_CORE_ACCOUNT:-}")"
+  [[ -n "$acct" ]] || acct="$(gcloud config get-value account 2>/dev/null | tail -n 1 || true)"
+  acct="$(trim "$acct")"
+  [[ -n "$acct" && "$acct" != "(unset)" && "$acct" == *"@"* ]] || return 0
+  if [[ "$acct" == *.gserviceaccount.com ]]; then
+    printf 'serviceAccount:%s' "$acct"
+  else
+    printf 'user:%s' "$acct"
+  fi
+}
+
 # use_hub_quota_project: with service-account credentials Google bills and quota-checks client-project APIs (Cloud
 # Build, Pub/Sub, Cloud Scheduler, ...) against the service account's OWN project, so an installer service account
 # that lives in a separate admin project fails with "SERVICE_DISABLED ... in project <admin project>". Once the hub
@@ -2366,6 +2439,27 @@ cloud_build_image() {
     --project="$HUB" --member="serviceAccount:${build_sa}" --role="roles/artifactregistry.writer" --quiet \
     || warn "could not grant ${build_sa} roles/artifactregistry.writer on ${AR_REPO}"
   grant_project_role "$HUB" "serviceAccount:${build_sa}" "roles/logging.logWriter"
+  # Ensure the active deployer can actAs the dedicated Cloud Build SA (required under least-privilege CI/CD
+  # deployers without project-wide roles/iam.serviceAccountUser) and ensure the Cloud Run service agent can
+  # pull the built image from Artifact Registry (required under iam.automaticIamGrantsForDefaultServiceAccounts).
+  local deployer_member pnum
+  deployer_member="$(caller_iam_member)"
+  if [[ -n "$deployer_member" && "$deployer_member" != "serviceAccount:${build_sa}" ]]; then
+    _retry_iam_grant gcloud iam service-accounts add-iam-policy-binding "$build_sa" --project="$HUB" \
+      --member="$deployer_member" --role="roles/iam.serviceAccountUser" --quiet \
+      || warn "could not grant ${deployer_member} roles/iam.serviceAccountUser on ${build_sa}"
+  fi
+  pnum="${PROJECT_NUMBER:-${PREFLIGHT_PROJECT_NUMBER:-}}"
+  if [[ ! "$pnum" =~ ^[0-9]+$ && "${DRY_RUN:-0}" != "1" ]]; then
+    pnum="$(_project_number "$HUB")"
+  fi
+  if [[ "$pnum" =~ ^[0-9]+$ || ( "${DRY_RUN:-0}" == "1" && -n "$pnum" ) ]]; then
+    [[ "${DRY_RUN:-0}" == "1" ]] || _ensure_service_identity "$pnum" run.googleapis.com
+    _retry_iam_grant gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --location="$REGION" \
+      --project="$HUB" --member="serviceAccount:service-${pnum}@serverless-robot-prod.iam.gserviceaccount.com" \
+      --role="roles/artifactregistry.reader" --quiet \
+      || warn "could not grant service-${pnum}@serverless-robot-prod.iam.gserviceaccount.com roles/artifactregistry.reader on ${AR_REPO}"
+  fi
 
   config="$(mktemp "${TMPDIR:-/tmp}/caps-cloudbuild.XXXXXX")"
   cat >"$config" <<YAML
@@ -2519,10 +2613,22 @@ CMEK_RING="ai-usage-caps"
 CMEK_KEY_ID="ai-usage-caps-cmek"
 CMEK_ROLE="roles/cloudkms.cryptoKeyEncrypterDecrypter"
 
+# bq_kms_location_for LOCATION -> Cloud KMS location corresponding to a BigQuery location (shared mapping with
+# terraform/main.tf: US -> us, EU -> europe; single regions map 1:1).
+bq_kms_location_for() {
+  local loc
+  loc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$loc" in
+    us) printf 'us' ;;
+    eu) printf 'europe' ;;
+    *)  printf '%s' "$loc" ;;
+  esac
+}
+
 # kms_key_for LOCATION -> the key used for resources in LOCATION ("" when CMEK is off).
 kms_key_for() {
   local loc
-  loc="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  loc="$(bq_kms_location_for "$1")"
   [[ -z "$KMS_KEY" ]] && return 0
   if [[ "$KMS_KEY" == "auto" ]]; then
     printf 'projects/%s/locations/%s/keyRings/%s/cryptoKeys/%s' "$HUB" "$loc" "$CMEK_RING" "$CMEK_KEY_ID"
@@ -2726,9 +2832,11 @@ ensure_cmek() {
   [[ "$rloc" == "$(printf '%s' "$REGION" | tr '[:upper:]' '[:lower:]')" ]] \
     || warn "--kms-key is in ${rloc}, the hub region is ${REGION}: Cloud Storage, Artifact Registry, Secret Manager and Cloud Run need a key in ${REGION}"
   if [[ "${USAGE_SOURCE:-auto}" != "logging" ]]; then
+    local expected_dloc
     dloc="$(kms_location "$DATASET_KMS_KEY_EFFECTIVE")"
-    [[ "$dloc" == "$(printf '%s' "$DATASET_LOCATION" | tr '[:upper:]' '[:lower:]')" ]] \
-      || die "the BigQuery dataset key is in ${dloc} but the dataset location is ${DATASET_LOCATION}: pass --dataset-kms-key with a key in ${DATASET_LOCATION} (or --kms-key auto)"
+    expected_dloc="$(bq_kms_location_for "$DATASET_LOCATION")"
+    [[ "$dloc" == "$expected_dloc" || "$dloc" == "global" ]] \
+      || die "the BigQuery dataset key is in ${dloc} but the dataset location is ${DATASET_LOCATION} (expected Cloud KMS location ${expected_dloc} or global): pass --dataset-kms-key with a key in ${expected_dloc} (or --kms-key auto)"
   fi
   num="${PREFLIGHT_PROJECT_NUMBER:-$(_project_number "$HUB")}"
   [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read the project number of ${HUB}"

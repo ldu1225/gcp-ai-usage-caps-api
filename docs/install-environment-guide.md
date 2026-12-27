@@ -16,7 +16,7 @@
 6. [오프라인 / 사내망 설치 절차](#6-오프라인--사내망-설치-절차)
 7. [재실행 · 업그레이드 · 삭제](#7-재실행--업그레이드--삭제)
 8. [보안팀 사전 승인용 요약](#8-보안팀-사전-승인용-요약)
-9. [지원하지 않는 환경과 라이브 검증 필요 항목](#9-지원하지-않는-환경과-라이브-검증-필요-항목)
+9. [지원하지 않는 환경과 실환경 검증](#9-지원하지-않는-환경과-실환경-검증)
 
 ## 1. 먼저 실행할 것: 읽기 전용 점검
 
@@ -192,12 +192,17 @@ Owner 가 아니어도 됩니다. 사전 점검 `iam.deployer.permissions` 가 `
 삭제(`scripts/teardown.sh`)
 
 ```bash
-bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-log-sinks] [--dry-run] [-y|--yes]
+bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-log-sinks] \
+  [--delete-data] [--delete-iam] [--delete-all] [--dry-run] [-y|--yes]
 ```
 
-- 터미널에서는 프로젝트 ID 를 입력해야 진행합니다. `-y`/`--yes` 로 건너뜁니다(AI Control Plane teardown 과 같은 플래그). 터미널이 아닌 실행(CI)은 기존 자동화 호환을 위해 안내 문구를 출력하고 확인 없이 진행하며, `CAPS_API_TEARDOWN_REQUIRE_YES=1` 을 설정하면 AI Control Plane 과 동일하게 `--yes` 없이 중단합니다(향후 릴리스에서 기본값 전환 예정).
-- **지우는 것**: Scheduler 작업 2개, Pub/Sub 구독·토픽, Cloud Run 서비스·Job, 실시간 로그 싱크, (`--keep-log-sinks` 가 없으면) BigQuery 로그 싱크, VPC-SC 용 프라이빗 풀과 네트워크.
-- **남기는 것**: BigQuery 데이터세트, 상태·빌드 버킷, 서비스 계정 3개, 프로젝트·폴더·조직 수준 IAM 바인딩, 부트스트랩 비밀, 이미지 저장소, 커스텀 역할, IAM Deny 정책(차단 중인 사용자는 풀리지 않음), 감사 로그 설정, 추론 요청 로깅, CMEK 키, Cloud Billing 예산. 실행이 끝나면 각각의 삭제 명령(조직 수준 바인딩 회수 명령 포함)을 출력합니다.
+- 터미널에서는 프로젝트 ID 를 입력해야 진행합니다. `-y`/`--yes` 로 건너뜁니다(AI Control Plane teardown 과 같은 플래그). 터미널이 아닌 실행(CI·파이프)은 기본값(`CAPS_API_TEARDOWN_REQUIRE_YES=1`)에 따라 `--yes` 없이 중단(exit 1)합니다(임시 기존 자동화 호환이 필요하면 `CAPS_API_TEARDOWN_REQUIRE_YES=0`).
+- **기본으로 지우는 것**: Scheduler 작업 2개, Pub/Sub 구독·토픽, Cloud Run 서비스·Job, 실시간 로그 싱크, (`--keep-log-sinks` 가 없으면) BigQuery 로그 싱크, VPC-SC 용 프라이빗 풀과 네트워크.
+- **선택 삭제 플래그**:
+  - `--delete-data`: GCS 상태·빌드 버킷, Artifact Registry(`ai-usage-caps`), Caps API가 생성한 BigQuery 데이터세트(설명 표식으로 소유권이 확인되고 `--reuse-dataset` 미사용 시에만), 부트스트랩 비밀을 함께 삭제합니다.
+  - `--delete-iam`: 서비스 계정 삭제 **전에** 프로젝트·폴더·조직·결제·리소스 IAM 바인딩을 모두 먼저 회수하며(하나라도 조회·회수에 실패하면 `deleted:serviceAccount:` 툼스톤 방지를 위해 해당 서비스 계정을 삭제하지 않음), Caps 관리 deny-overflow 태그 키·값·바인딩, Caps IAM Deny 정책, 커스텀 역할을 정리합니다. **멀티 허브 fail-closed 가드**: 조직 IAM 정책이나 공유 TagKey 정책을 읽을 수 없거나 다른 허브의 바인딩이 남아 있으면 공유 조직 TagKey·커스텀 역할·조직 Deny 정책을 보존합니다.
+  - `--delete-all`: `--delete-data`와 `--delete-iam`을 모두 포함합니다.
+- **기본으로 남기는 것**: BigQuery 데이터세트, 상태·빌드 버킷, 서비스 계정 3개, 프로젝트·폴더·조직 수준 IAM 바인딩, 부트스트랩 비밀, 이미지 저장소, 커스텀 역할, IAM Deny 정책(차단 중인 사용자는 풀리지 않음), 감사 로그 설정, 추론 요청 로깅, CMEK 키, Cloud Billing 예산. 실행이 끝나면 각각의 삭제 명령(조직 수준 바인딩 회수 명령 포함)을 출력합니다.
 
 ## 8. 보안팀 사전 승인용 요약
 
@@ -249,6 +254,6 @@ bash scripts/teardown.sh --project HUB_PROJECT [--managed-projects A,B] [--keep-
 | 없는 리전(`asia-northeast9`) | Run API 활성 시 즉시 차단(exit 2); 새 프로젝트는 `[확인 불가]` 후 `confirm_region_live` 가 API 활성화 직후 최대 90초 재확인해 차단 | 데이터세트 등 리전 리소스 0개 생성 상태에서 `region_invalid` 중단 | |
 | 최소 권한 SA 사칭 + `--grant-org-roles` | 조직 IAM 권한 부족 차단(exit 2, 담당자 조직 관리자, `--grant-org-roles` 제외 재실행 명령 제시) | `--grant-org-roles` 제외 설치 성공 | |
 | 새 프로젝트 가상 터미널(PTY, 무입력) | 프롬프트 대기 0건, 미활성 API 리소스 `info`(거짓 `[확인 불가]`/`[주의]` 제거) | 전체 설치 성공 | |
-| `teardown.sh` 비대화형 동작 | 기본 비대화형은 마이그레이션 안내 출력 후 진행(exit 0), `CAPS_API_TEARDOWN_REQUIRE_YES=1` 은 `--yes` 없이 중단(exit 1) | 일치 | |
+| `teardown.sh` 비대화형 동작 | 기본(`CAPS_API_TEARDOWN_REQUIRE_YES=1`)은 `--yes` 없이 중단(exit 1); `--yes` 또는 `CAPS_API_TEARDOWN_REQUIRE_YES=0` 지정 시 진행(exit 0) | 일치 | |
 
 실환경 검증이 남은 항목(조직 수준 경계·싱크 생성이 필요하거나 별도 환경이 필요한 항목): VPC Service Controls 경계·교차 경계·dry-run 경계, 조직 집계 싱크 중복, Shared VPC 서브넷, 타 조직 스포크, 커스텀 제약 CEL 거부 문구, 결제 계정 `testIamPermissions`(`--spend-caps`), macOS bash 3.2 실기 검증.

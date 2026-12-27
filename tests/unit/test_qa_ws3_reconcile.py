@@ -207,7 +207,7 @@ class EnforcerLeaseTests(unittest.TestCase):
         store = DocStore(MemoryBackend())
         self.assertTrue(enforce_job.acquire_lease(store, "A", now=1000))
         self.assertFalse(enforce_job.acquire_lease(store, "B", now=1001))   # held: B asks A to rerun
-        self.assertTrue(store.load(enforce_job.LEASE_DOC)[0]["rerun"])
+        self.assertTrue(store.load(enforce_job.RERUN_DOC)[0]["pending"])
         self.assertTrue(enforce_job.release_or_rerun(store, "A", now=1002))  # A runs one more cycle
         self.assertFalse(enforce_job.release_or_rerun(store, "A", now=1003))  # nothing pending: released
         self.assertTrue(enforce_job.acquire_lease(store, "B", now=1004))
@@ -237,7 +237,7 @@ class EnforcerLeaseTests(unittest.TestCase):
         code, summary = self._main(app, {"CLOUD_RUN_EXECUTION": "exec-2"})
         self.assertEqual((code, summary["result"]), (0, "coalesced"))
         self.assertFalse([c for c in gcp.rest_calls if "denypolicies" in c[1]])
-        self.assertTrue(app.store.load(enforce_job.LEASE_DOC)[0]["rerun"])
+        self.assertTrue(app.store.load(enforce_job.RERUN_DOC)[0]["pending"])
 
     def test_trigger_arriving_during_a_run_makes_the_holder_run_again(self):
         app, _ = self._app()
@@ -255,7 +255,7 @@ class EnforcerLeaseTests(unittest.TestCase):
         self.assertEqual(summary["cycles"], 2)
         lease = app.store.load(enforce_job.LEASE_DOC)[0]
         self.assertFalse(lease.get("holder"))
-        self.assertFalse(lease.get("rerun"))
+        self.assertFalse(app.store.load(enforce_job.RERUN_DOC)[0].get("pending"))
 
     def test_crashing_cycle_releases_the_lease(self):
         app, _ = self._app()

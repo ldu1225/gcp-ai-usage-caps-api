@@ -1,0 +1,78 @@
+{
+  "as_of": "2026-12-27",
+  "currency": "USD",
+  "unit": "usd_per_1m_tokens",
+  "note": "Offline fallback list prices (standard tier, global region, USD per 1M tokens) verified against official pricing pages on 2026-12-27. Immediately superseded when Cloud Billing Catalog sync succeeds. Unconfirmed models are intentionally omitted.",
+  "models": {
+    "gemini-4-carbon": {
+      "input": 4.00,
+      "output": 20.00,
+      "cached": 0.20,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "retrieved_at": "2026-12-27"
+    },
+    "gemini-4-neon": {
+      "input": 3.00,
+      "output": 15.00,
+      "cached": 0.15,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "retrieved_at": "2026-12-27"
+    },
+    "gemini-4-hydrogen": {
+      "input": 1.50,
+      "output": 7.50,
+      "cached": 0.075,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "retrieved_at": "2026-12-27"
+    },
+    "gemini-helium": {
+      "input": 1.50,
+      "output": 7.50,
+      "cached": 0.075,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "retrieved_at": "2026-12-27"
+    },
+    "gemini-4-argon": {
+      "input": 4.00,
+      "output": 20.00,
+      "cached": 0.20,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "retrieved_at": "2026-12-27",
+      "notes": "Deprecated; API requests reroute to gemini-4-carbon at Carbon rates."
+    },
+    "claude-opus-5.5": {
+      "input": 4.00,
+      "output": 20.00,
+      "cached": 0.20,
+      "cache_write_5m": 5.00,
+      "cache_write_1h": 8.00,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "secondary_source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "retrieved_at": "2026-12-27"
+    },
+    "claude-sonnet-5.5": {
+      "input": 2.00,
+      "output": 10.00,
+      "cached": 0.10,
+      "cache_write_5m": 2.50,
+      "cache_write_1h": 4.00,
+      "unit": "usd_per_1m_tokens",
+      "tier": "standard_global",
+      "source_url": "https://cloud.google.com/vertex-ai/generative-ai/pricing",
+      "secondary_source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "retrieved_at": "2026-12-27"
+    }
+  }
+}

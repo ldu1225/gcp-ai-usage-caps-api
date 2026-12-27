@@ -181,6 +181,9 @@ class Check:
     service: str | None = None   # set for a per-service amount
     value: float | None = None
     over: bool | None = None
+    partial: bool = False
+    priced_models: tuple[str, ...] = ()
+    unpriced_models: tuple[str, ...] = ()
 
     @property
     def ratio(self) -> float | None:
@@ -281,9 +284,53 @@ def build_checks(eff: dict, projects, project_defaults: dict, *, mode: str, mete
     return out
 
 
-def run_checks(checks: list[Check], rec: dict | None, *, slice_user, cost_of) -> list[Check]:
-    """Fills `value` and `over`. `slice_user(rec, services)` and `cost_of(usage) -> float|None` are injected so the
-    scheduled cycle, the preview and the real-time path measure in exactly the same way."""
+def cost_scope_key(scope: str, service: str | None = None, metered=()) -> str:
+    """Stable key identifying the exact cap scope `(project|*, service|*, sorted metered services)`."""
+    m_str = ",".join(sorted(str(s) for s in (metered or ())))
+    return "%s|%s|%s" % (scope or ALL, service or "*", m_str)
+
+
+def effective_partial_cost(
+    known_cost: float | None,
+    *,
+    cost_partial: bool,
+    recorded: dict | None = None,
+    current_unpriced_models=(),
+    same_period: bool = False,
+    is_rolling: bool = False,
+) -> float | None:
+    """Unified partial-cost evaluation rule shared across users, groups, pools, and project caps (G2E2-03/04).
+
+    - Missing pricing/FX (`known_cost is None and not cost_partial`) -> returns None (data unavailable -> hold!).
+    - Rolling windows (`is_rolling=True`): usage genuinely ages out continuously, so always evaluate current
+      `known_cost` rather than pinning an aged-out high-water mark.
+    - Calendar periods (`same_period=True`) with `cost_partial=True` and a `recorded` entry for this exact cap
+      scope: use `max(known_cost, recorded["cost"])` ONLY when at least one model in `recorded["priced_models"]`
+      currently has no price (`in current_unpriced_models`). Otherwise (price corrected, unrelated unpriced tokens,
+      period rollover, or cap raised above both) use current `known_cost`.
+    """
+    if known_cost is None and not cost_partial:
+        return None
+    known = float(known_cost) if known_cost is not None else 0.0
+    if is_rolling or not same_period or not cost_partial or not isinstance(recorded, dict):
+        return known
+    rec_cost = recorded.get("cost")
+    if not isinstance(rec_cost, (int, float)) or isinstance(rec_cost, bool) or float(rec_cost) < 0.0:
+        return known
+    rec_models = {str(m) for m in (recorded.get("priced_models") or ()) if m}
+    cur_unpriced = {str(m) for m in (current_unpriced_models or ()) if m}
+    if rec_models and (rec_models & cur_unpriced):
+        return max(known, float(rec_cost))
+    return known
+
+
+def run_checks(checks: list[Check], rec: dict | None, *, slice_user, cost_of,
+               recorded_cost_of=None, models_of=None,
+               same_period: bool = False, is_rolling: bool = False) -> list[Check]:
+    """Fills `value`, `over`, `partial`, `priced_models`, and `unpriced_models`.
+
+    Delegates partial-cost evaluation to `effective_partial_cost` so users, groups, shared pools, and project caps
+    all apply the exact same scope- and model-aware rule (G2E2-03/04)."""
     cache: dict = {}
 
     def usage(metered: frozenset, scope: str) -> dict:
@@ -292,13 +339,44 @@ def run_checks(checks: list[Check], rec: dict | None, *, slice_user, cost_of) ->
             part = slice_user(rec, metered)
             if scope != ALL:
                 part = (part.get("by_project") or {}).get(scope) or {}
-            cache[key] = {"token_cap": int(part.get("total_tokens") or 0), "request_cap": int(part.get("requests") or 0),
-                          "cost_cap": cost_of(part) if part else 0.0}
+            raw_cost = cost_of(part or {})
+            if isinstance(raw_cost, tuple):
+                c_val, c_partial = raw_cost[0], bool(raw_cost[1])
+            else:
+                c_val, c_partial = raw_cost, False
+            p_models, u_models = models_of(part or {}) if callable(models_of) else ((), ())
+            cache[key] = {
+                "token_cap": int(part.get("total_tokens") or 0),
+                "request_cap": int(part.get("requests") or 0),
+                "cost_cap": c_val,
+                "cost_partial": c_partial,
+                "priced_models": tuple(p_models or ()),
+                "unpriced_models": tuple(u_models or ()),
+            }
         return cache[key]
 
     for c in checks:
-        c.value = usage(c.metered, c.scope)[c.dimension]
-        c.over = None if c.value is None else c.value >= c.limit
+        u = usage(c.metered, c.scope)
+        c.value = u[c.dimension]
+        c.partial = bool(u["cost_partial"]) if c.dimension == "cost_cap" else False
+        if c.dimension == "cost_cap":
+            c.priced_models = u["priced_models"]
+            c.unpriced_models = u["unpriced_models"]
+            rec_info = recorded_cost_of(c) if (callable(recorded_cost_of) and c.partial) else None
+            eff = effective_partial_cost(
+                c.value,
+                cost_partial=c.partial,
+                recorded=rec_info,
+                current_unpriced_models=c.unpriced_models,
+                same_period=same_period,
+                is_rolling=is_rolling,
+            )
+            c.over = None if eff is None else (eff >= float(c.limit))
+        elif c.value is None:
+            # Data itself is unavailable (missing telemetry): indeterminate -> hold/no-new-block.
+            c.over = None
+        else:
+            c.over = c.value >= c.limit
     return checks
 
 

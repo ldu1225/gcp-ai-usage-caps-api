@@ -449,7 +449,8 @@ class ProjectCapNotifyOnlyTests(_Base):
         from tests.unit.support import make_vertex_entry
         self.gcp.log_entries.append(make_vertex_entry(user="alice@company.com", model="gemini-test-pro",
                                                       prompt=200_000, cand=100_000, project=HUB))
-        st, body = self.req("PUT", "/v1/caps/projects/%s" % HUB, {"monthly_usd": 0.10, "action": "hard_cap"})
+        st, body = self.req("PUT", "/v1/caps/projects/%s" % HUB,
+                            {"monthly_usd": 0.10, "action": "hard_cap", "confirm_service_account_impact": True})
         self.assertEqual(st, 200, body)
         self.assertEqual(body["apply_result"]["state"], "ENFORCED")
         pcap = enforcers._policy_url("cloudresourcemanager.googleapis.com/projects/%s" % HUB,  # pylint: disable=protected-access

@@ -547,6 +547,7 @@ class SpendCapsFixesTests(unittest.TestCase):
                 "monthly_usd": 100.0, "action": "hard_cap",
                 "services": ["antigravity"],
                 "exceptions": ["breakglass@company.com"],
+                "confirm_service_account_impact": True,
             }, token=TOKEN)
             self.assertEqual(st, 200)
             self.assertEqual(b1["configured"]["services"], ["antigravity"])
@@ -574,6 +575,7 @@ class SpendCapsFixesTests(unittest.TestCase):
                 "monthly_usd": 250.0, "action": "hard_cap",
                 "services": ["gemini_platform"],
                 "exceptions": [],
+                "confirm_service_account_impact": True,
             }, token=TOKEN)
             self.assertEqual(st, 200)
             self.assertEqual(b4["configured"]["services"], ["gemini_platform"])

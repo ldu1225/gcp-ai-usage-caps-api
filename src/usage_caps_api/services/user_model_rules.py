@@ -30,6 +30,7 @@ import datetime as dt
 import logging
 import math
 import secrets
+import threading
 
 from .. import config, identity, timeutil
 from ..httpkit import ApiError, iso_z, now_iso, paginate_list
@@ -50,6 +51,34 @@ MAX_VIOLATIONS = 2000
 MAX_ACTIONED = 5000
 MAX_RULE_MODELS = 200
 MAX_LIMITS = 50
+_APPLY_LOCK = threading.Lock()
+_APPLY_LOCKS_GUARD = threading.Lock()
+
+
+def _apply_lock_for(ctx) -> threading.Lock:
+    app = getattr(ctx, "app", None)
+    if app is None:
+        return _APPLY_LOCK
+    lk = getattr(app, "_model_rules_apply_lock", None)
+    if lk is not None:
+        return lk
+    with _APPLY_LOCKS_GUARD:
+        lk = getattr(app, "_model_rules_apply_lock", None)
+        if lk is None:
+            lk = threading.Lock()
+            try:
+                setattr(app, "_model_rules_apply_lock", lk)
+            except Exception:  # pylint: disable=broad-except
+                return _APPLY_LOCK
+        return lk
+
+
+class _SkipRulesWrite(Exception):
+    """Sentinel raised inside `save_rules` when another thread/instance already recorded every violation key."""
+
+
+class _SkipBlocksWrite(Exception):
+    """Sentinel raised inside `save_blocks` when active blocks in `user_caps` already cover every wanted hold."""
 
 
 def utcnow() -> dt.datetime:
@@ -244,19 +273,73 @@ def require_block_authority(ctx, rule: dict, previous: dict | None) -> None:
 # Rule resolution & pure evaluation
 # ---------------------------------------------------------------------------
 
-def load_rules(ctx) -> dict:
+def _resolve_legacy_model_rules(rules: dict, actioned: dict, observed_keys) -> tuple[dict, dict, dict[str, str]]:
+    """Resolves pre-v1.12 lowercased WIF keys in `user_model_rules` (`rules` and `actioned`) when unambiguous.
+
+    Never steals a v1.12 rule explicitly owned by a lowercase WIF user (`raw_principal` pointing to the lowercase
+    subject) and never merges two colliding case variants."""
+    obs_set: set[str] = set()
+    by_legacy: dict[str, set[str]] = {}
+    for raw_k in observed_keys or ():
+        pk = identity.cleanup_key(raw_k)
+        if not pk:
+            continue
+        obs_set.add(pk)
+        leg = identity.workforce_legacy_key(pk)
+        if leg:
+            by_legacy.setdefault(leg, set()).add(pk)
+    out_rules: dict = {}
+    aliases: dict[str, str] = {}
+    for k, v in (rules or {}).items():
+        target = k
+        if isinstance(k, str) and identity.is_workforce_key(k) and not identity.workforce_has_mixed_case(k):
+            raw_p = v.get("raw_principal") if isinstance(v, dict) else None
+            raw_k = identity.cleanup_key(raw_p) if raw_p else None
+            if raw_k and identity.workforce_legacy_key(raw_k) == k and raw_k not in rules:
+                target = raw_k
+            elif raw_k == k:
+                # Explicitly created in v1.12+ for the lowercase WIF user: never alias to mixed-case subject.
+                target = k
+            elif k not in obs_set:
+                cands = by_legacy.get(k)
+                if cands and len(cands) == 1:
+                    cand = next(iter(cands))
+                    if cand not in rules:
+                        target = cand
+        if target != k:
+            aliases[k] = target
+        out_rules[target] = v
+    out_actioned = dict(actioned or {})
+    if aliases and out_actioned:
+        remapped: dict = {}
+        for ak, av in out_actioned.items():
+            new_ak = ak
+            if isinstance(ak, str) and "|" in ak:
+                head, rest = ak.split("|", 1)
+                if head in aliases:
+                    new_ak = "%s|%s" % (aliases[head], rest)
+            remapped[new_ak] = av
+        out_actioned = remapped
+    return out_rules, out_actioned, aliases
+
+
+def load_rules(ctx, *, observed_keys=()) -> dict:
     from . import groups as groups_svc
     from . import protection
     doc, _ = ctx.store.load(RULES_DOC)
     groups = groups_svc.load_groups(ctx)
+    raw_rules = {k: v for k, v in dict_field(doc, "rules", doc_name=RULES_DOC).items() if isinstance(v, dict)}
+    raw_actioned = dict(dict_field(doc, "actioned", doc_name=RULES_DOC))
+    rules_map, actioned_map, aliases = _resolve_legacy_model_rules(raw_rules, raw_actioned, observed_keys)
     return {
         "protected": protection.load_for_run(ctx),
         "default": doc.get("default") if isinstance(doc.get("default"), dict) else None,
-        "rules": {k: v for k, v in dict_field(doc, "rules", doc_name=RULES_DOC).items() if isinstance(v, dict)},
+        "rules": rules_map,
         "group_rules": {k: v for k, v in dict_field(doc, "group_rules", doc_name=RULES_DOC).items()
                         if isinstance(v, dict) and k in groups},
-        "membership": groups_svc.membership(groups),
-        "actioned": dict(dict_field(doc, "actioned", doc_name=RULES_DOC)),
+        "membership": groups_svc.membership(groups, observed_keys=observed_keys),
+        "actioned": actioned_map,
+        "_legacy_workforce_aliases": aliases,
     }
 
 
@@ -283,7 +366,7 @@ def has_realtime_rules(ctx, person: str | None = None, *, surface: str | None = 
                        now: dt.datetime | None = None) -> bool:
     """True when active user_model_rules include at least one RPM or TPM limit (for `person`, or any rule if None)."""
     now = now or utcnow()
-    state = load_rules(ctx)
+    state = load_rules(ctx, observed_keys=(person,) if person else ())
     if not _has_rules(state):
         return False
     if person is not None:
@@ -305,6 +388,15 @@ def effective_rule(state: dict, email: str, now: dt.datetime | None = None) -> t
     if identity.is_service_account(email):
         return _service_account_rule(state, email, now)
     user = state["rules"].get(email)
+    if user is None and identity.workforce_has_mixed_case(email):
+        # Upgraded v1.11.1 fallback when caller invoked effective_rule directly without passing observed_keys.
+        leg = identity.workforce_legacy_key(email)
+        cand = state["rules"].get(leg) if leg else None
+        if isinstance(cand, dict):
+            raw_p = cand.get("raw_principal")
+            raw_k = identity.cleanup_key(raw_p) if raw_p else None
+            if raw_k is None or raw_k == email:
+                user = cand
     if user and not _expired(user, now) and user.get("mode") != "inherit":
         return user, "user"
     default = state.get("default")
@@ -335,6 +427,15 @@ def effective_rule(state: dict, email: str, now: dt.datetime | None = None) -> t
 
 def _service_account_rule(state: dict, email: str, now: dt.datetime) -> tuple[dict | None, str]:
     user = state["rules"].get(email)
+    if user is None and identity.workforce_has_mixed_case(email):
+        # Upgraded v1.11.1 fallback when caller invoked effective_rule directly without passing observed_keys.
+        leg = identity.workforce_legacy_key(email)
+        cand = state["rules"].get(leg) if leg else None
+        if isinstance(cand, dict):
+            raw_p = cand.get("raw_principal")
+            raw_k = identity.cleanup_key(raw_p) if raw_p else None
+            if raw_k is None or raw_k == email:
+                user = cand
     if user and not _expired(user, now):
         if user.get("mode") != "inherit":
             return user, "user"
@@ -487,7 +588,8 @@ def _protected(ctx, email: str, snapshot=None) -> bool:
     from . import protection
     if (snapshot or protection.load(ctx)).reason(email):
         return True
-    prot = {str(p).strip().lower() for p in (ctx.config.get("models") or {}).get("protected_principals") or [] if p}
+    prot = {identity.cleanup_key(p) or str(p).strip().lower()
+            for p in (ctx.config.get("models") or {}).get("protected_principals") or [] if p}
     hub = ctx.config.get("hub") or {}
     for key in ("runtime_service_account", "enforcer_service_account"):
         sa = str(hub.get(key) or "").strip().lower()
@@ -583,221 +685,321 @@ def apply_violations(ctx, found: list[dict], *, trigger: str, dry_run: bool = Fa
     policy = caps_svc.effective_policy(ctx)
     backend = policy.get("enforcement_backend") or "iam_deny"
     from . import protection
-    state = load_rules(ctx)
-    prot = protection.load_for_run(ctx, fresh=True)
-    actioned = state["actioned"]
-    caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
-    caps_rules = caps_svc._load_user_caps_state(ctx)["rules"]  # pylint: disable=protected-access (group-aware)
-    budget_min = max(1, int(policy.get("change_budget_min") or 10))
-    raw_ratio = policy.get("change_budget_ratio")
-    ratio = 0.2 if raw_ratio is None else float(raw_ratio)
-    budget = max(budget_min, int(math.ceil(ratio * max(1, population))))
-    to_block: dict[str, dict] = {}
-    records = []
-    deferred = []
-    for item in found:
-        email = item["email"]
-        rule = item["rule"] or {}
-        for v in item["violations"]:
-            unverified = item.get("unverified")
-            v_window_id = v.get("window_id") or item["window_id"]
-            key = _violation_key(email, v, v_window_id) + ("|unverified" if unverified else "")
-            seen = actioned.get(key)
-            count = int(v.get("requests") or v.get("observed") or 0)
-            if seen and (unverified or v["type"] not in ("model_not_allowed", "model_denied")
-                         or count <= int(seen.get("count") or 0)):
-                continue
-            action = rule.get("on_violation") or "notify"
-            reason = None
-            if action == "block_service" and prot.unreadable and identity.is_service_account(email):
-                continue    # not known whether it is protected: leave the violation for the next run
-            if unverified:
-                # The event could not be compared with the authoritative log: record + notify, never suspend.
-                action, reason = "notify", "usage event not confirmed in Cloud Logging (%s)" % unverified
-            elif action == "block_service":
-                if not blocking_enabled(ctx):
-                    action, reason = "notify", "model-rule blocking disabled (models.violation_action=notify)"
-                elif backend == "notify_only":
-                    action, reason = "notify", "enforcement_backend=notify_only"
-                elif _protected(ctx, email, prot) or (caps_rules.get(email) or {}).get("type") == "allow":
-                    action, reason = "notify", "protected principal / allow override"
-            v_projects = sorted({p for p in (v.get("projects") or []) if p and p != "unknown"})
-            rec = {
-                "object": "model_violation",
-                "id": "mv_" + secrets.token_hex(8),
-                "email": email,
-                "type": v["type"],
-                "model": v.get("model") or v.get("model_pattern"),
-                "publisher": v.get("publisher"),
-                "surface": v.get("surface"),
-                "projects": v_projects,
-                "metric": v.get("metric"),
-                "limit": v.get("limit"),
-                "observed": v.get("observed"),
-                "rule_source": item.get("rule_source"),
-                "action": action,
-                "action_note": reason,
-                "trigger": trigger,
-                "detected_at": iso_z(now),
-                "window_id": v_window_id,
-            }
-            if action == "block_service":
-                def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
-                services = rule.get("block_services") or sorted(item.get("surface_hits") or []) or def_svcs
-                until = _window_until(ctx, v, rule, now, period_win)
-                b_projects = v_projects if (_block_scope(ctx) == "project" and v_projects) else None
-                wanted_holds = ({limits.ALL: frozenset(services)} if b_projects is None
-                                else limits.normalize({p: frozenset(services) for p in b_projects}))
-                active = caps_svc.effective_block_record(
-                    dict_field(caps_doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC).get(email), now
-                )
-                if isinstance(active, dict) and _holds_covered(_holds_from_rec(active, def_svcs), wanted_holds):
-                    rec["action"], rec["action_note"] = "already_blocked", active.get("source") or "manual"
-                    records.append((key, count, rec))
+    def _run_apply(*, fresh_rules: bool = False):
+        if fresh_rules:
+            ctx.store.load(RULES_DOC, fresh=True)
+        state = load_rules(ctx)
+        actioned = state["actioned"]
+        # Fast-path before hitting GCS for protection/caps: if every violation is already recorded in `actioned`,
+        # skip all extra reads and lock contention completely.
+        any_new = False
+        for item in found:
+            email = item["email"]
+            for v in item["violations"]:
+                unverified = item.get("unverified")
+                v_window_id = v.get("window_id") or item["window_id"]
+                key = _violation_key(email, v, v_window_id) + ("|unverified" if unverified else "")
+                seen = actioned.get(key)
+                count = int(v.get("requests") or v.get("observed") or 0)
+                if not (seen and (unverified or v["type"] not in ("model_not_allowed", "model_denied")
+                                  or count <= int(seen.get("count") or 0))):
+                    any_new = True
+                    break
+            if any_new:
+                break
+        if not any_new:
+            return [], {}, []
+        prot = protection.load_for_run(ctx, fresh=True)
+        caps_doc, _ = ctx.store.load(caps_svc.USER_CAPS_DOC)
+        caps_rules = caps_svc._load_user_caps_state(ctx)["rules"]  # pylint: disable=protected-access (group-aware)
+        budget_min = max(1, int(policy.get("change_budget_min") or 10))
+        raw_ratio = policy.get("change_budget_ratio")
+        ratio = 0.2 if raw_ratio is None else float(raw_ratio)
+        budget = max(budget_min, int(math.ceil(ratio * max(1, population))))
+        to_block: dict[str, dict] = {}
+        records = []
+        deferred = []
+        for item in found:
+            email = item["email"]
+            rule = item["rule"] or {}
+            for v in item["violations"]:
+                unverified = item.get("unverified")
+                v_window_id = v.get("window_id") or item["window_id"]
+                key = _violation_key(email, v, v_window_id) + ("|unverified" if unverified else "")
+                seen = actioned.get(key)
+                count = int(v.get("requests") or v.get("observed") or 0)
+                if seen and (unverified or v["type"] not in ("model_not_allowed", "model_denied")
+                             or count <= int(seen.get("count") or 0)):
                     continue
-                cur = to_block.get(email)
-                if cur is None:
-                    if len(to_block) >= budget:
-                        deferred.append(email)
-                        rec["action"], rec["action_note"] = "deferred", "change budget (G4) reached"
+                action = rule.get("on_violation") or "notify"
+                reason = None
+                if action == "block_service" and prot.unreadable and identity.is_service_account(email):
+                    continue    # not known whether it is protected: leave the violation for the next run
+                if unverified:
+                    # The event could not be compared with the authoritative log: record + notify, never suspend.
+                    action, reason = "notify", "usage event not confirmed in Cloud Logging (%s)" % unverified
+                elif action == "block_service":
+                    if not blocking_enabled(ctx):
+                        action, reason = "notify", "model-rule blocking disabled (models.violation_action=notify)"
+                    elif backend == "notify_only":
+                        action, reason = "notify", "enforcement_backend=notify_only"
+                    elif _protected(ctx, email, prot) or (caps_rules.get(email) or {}).get("type") == "allow":
+                        action, reason = "notify", "protected principal / allow override"
+                v_projects = sorted({p for p in (v.get("projects") or []) if p and p != "unknown"})
+                rec = {
+                    "object": "model_violation",
+                    "id": "mv_" + secrets.token_hex(8),
+                    "email": email,
+                    "type": v["type"],
+                    "model": v.get("model") or v.get("model_pattern"),
+                    "publisher": v.get("publisher"),
+                    "surface": v.get("surface"),
+                    "projects": v_projects,
+                    "metric": v.get("metric"),
+                    "limit": v.get("limit"),
+                    "observed": v.get("observed"),
+                    "rule_source": item.get("rule_source"),
+                    "action": action,
+                    "action_note": reason,
+                    "trigger": trigger,
+                    "detected_at": iso_z(now),
+                    "window_id": v_window_id,
+                }
+                if action == "block_service":
+                    def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+                    services = rule.get("block_services") or sorted(item.get("surface_hits") or []) or def_svcs
+                    until = _window_until(ctx, v, rule, now, period_win)
+                    b_projects = v_projects if (_block_scope(ctx) == "project" and v_projects) else None
+                    wanted_holds = ({limits.ALL: frozenset(services)} if b_projects is None
+                                    else limits.normalize({p: frozenset(services) for p in b_projects}))
+                    active = caps_svc.effective_block_record(
+                        dict_field(caps_doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC).get(email), now
+                    )
+                    active_ak = set(active.get("action_keys") or ()) if isinstance(active, dict) else set()
+                    # If an active block already covers wanted_holds AND was NOT saved for this exact unrecorded
+                    # violation key (e.g. a prior run crashed after saving `user_caps` before recording `actioned` /
+                    # IAM / webhooks — G2E5-03), treat as already_blocked. Otherwise finish IAM + mark + webhooks!
+                    if (isinstance(active, dict)
+                            and _holds_covered(_holds_from_rec(active, def_svcs), wanted_holds)
+                            and (seen is not None or key not in active_ak)):
+                        rec["action"], rec["action_note"] = "already_blocked", active.get("source") or "manual"
+                        records.append((key, count, rec, bool(unverified)))
+                        continue
+                    cur = to_block.get(email)
+                    if cur is None:
+                        if len(to_block) >= budget:
+                            deferred.append(email)
+                            rec["action"], rec["action_note"] = "deferred", "change budget (G4) reached"
+                        else:
+                            to_block[email] = {"services": set(services), "until": until, "violations": [rec],
+                                               "projects": b_projects, "holds": dict(wanted_holds),
+                                               "action_keys": {key}}
                     else:
-                        to_block[email] = {"services": set(services), "until": until, "violations": [rec],
-                                           "projects": b_projects, "holds": dict(wanted_holds)}
-                else:
-                    cur["holds"] = limits.merge(cur["holds"], wanted_holds)
-                    cur["services"] |= set(services)
-                    cur["until"] = None if (cur["until"] is None or until is None) else max(cur["until"], until)
-                    cur["projects"] = limits.scope_projects(cur["holds"])
-                    cur["violations"].append(rec)
-                rec["block_services"] = sorted(services)
-                rec["block_projects"] = b_projects or "all"
-                rec["block_until"] = until
-            records.append((key, count, rec))
-    result = {"violations": [r for _, _, r in records if r["action"] != "already_blocked"],
-              "blocked": sorted(to_block), "deferred": sorted(set(deferred)),
-              "dry_run": dry_run}
-    if dry_run or not records:
-        return result
+                        cur["holds"] = limits.merge(cur["holds"], wanted_holds)
+                        cur["services"] |= set(services)
+                        cur["until"] = None if (cur["until"] is None or until is None) else max(cur["until"], until)
+                        cur["projects"] = limits.scope_projects(cur["holds"])
+                        cur["violations"].append(rec)
+                        cur.setdefault("action_keys", set()).add(key)
+                    rec["block_services"] = sorted(services)
+                    rec["block_projects"] = b_projects or "all"
+                    rec["block_until"] = until
+                records.append((key, count, rec, bool(unverified)))
+        return records, to_block, deferred
 
-    def save_rules(doc):
-        led = dict(dict_field(doc, "actioned", doc_name=RULES_DOC))
-        for key, count, rec in records:
-            if rec["action"] != "deferred":
-                led[key] = {"count": count, "at": rec["detected_at"]}
-        if len(led) > MAX_ACTIONED:
-            for k in list(led.keys())[:len(led) - MAX_ACTIONED]:
-                del led[k]
-        doc["actioned"] = led
-        hist = list(list_field(doc, "violations", doc_name=RULES_DOC))
-        hist.extend(r for _, _, r in records if r["action"] != "already_blocked")
-        doc["violations"] = hist[-MAX_VIOLATIONS:]
-        return doc
+    if dry_run:
+        records, to_block, deferred = _run_apply()
+        return {"violations": [r for _, _, r, _ in records if r["action"] != "already_blocked"],
+                "blocked": sorted(to_block), "deferred": sorted(set(deferred)),
+                "dry_run": True}
 
-    ctx.store.mutate(RULES_DOC, save_rules)
     enforcement = None
     applied_blocks: dict[str, dict] = {}
-    if to_block:
-        def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
-        with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
-            def save_blocks(doc):
-                applied_blocks.clear()
-                blocks = dict(dict_field(doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC))
-                for email, b in to_block.items():
-                    new_holds = limits.normalize(b["holds"])
-                    rule_sources = {r.get("rule_source") for r in b["violations"] if r.get("rule_source")}
-                    violation_ids = [r["id"] for r in b["violations"]]
-                    raw_existing = blocks.get(email)
-                    # Expired manual/model blocks are overwritten cleanly instead of preserving stale `until`.
-                    existing = caps_svc.effective_block_record(raw_existing, now)
-                    first = b["violations"][0]
-                    reason_str = "model policy violation: %s %s" % (first["type"], first.get("model") or
-                                                                    first.get("metric") or "")
-                    if isinstance(existing, dict) and existing.get("source") != "model_policy":
-                        if isinstance(raw_existing, dict) and isinstance(raw_existing.get("manual_holds"), dict):
-                            manual_holds = limits.from_public(raw_existing["manual_holds"])
-                        else:
-                            manual_holds = _holds_from_rec(existing, def_svcs)
-                        prev_ov = (raw_existing.get("model_overlay")
-                                   if (isinstance(raw_existing, dict)
-                                       and isinstance(raw_existing.get("model_overlay"), dict)
-                                       and not _expired(raw_existing.get("model_overlay"), now))
-                                   else None)
-                        ov_holds = limits.merge(limits.from_public(prev_ov.get("holds")) if prev_ov else {}, new_holds)
-                        ov_until = b["until"]
-                        if prev_ov and prev_ov.get("until") and ov_until:
-                            ov_until = max(prev_ov["until"], ov_until)
-                        ov_sources = sorted(rule_sources | {s for s in ((prev_ov or {}).get("rule_sources") or ())
-                                                            if isinstance(s, str) and s})
-                        ov_vids = list(dict.fromkeys(
-                            [vid for vid in ((prev_ov or {}).get("violation_ids") or ()) if isinstance(vid, str) and vid]
-                            + violation_ids
-                        ))[-20:]
-                        ov_svcs = [s for s in config.VALID_SERVICES if any(s in v for v in ov_holds.values())]
-                        overlay = {
-                            "holds": limits.to_public(ov_holds),
-                            "services": ov_svcs,
-                            "projects": limits.scope_projects(ov_holds),
-                            "until": ov_until,
-                            "reason": reason_str,
-                            "rule_sources": ov_sources,
-                            "violation_ids": ov_vids,
-                            "updated_at": now_iso(),
-                        }
-                        combined = limits.merge(manual_holds, ov_holds)
+    doc_for_reconcile = None
+    with _apply_lock_for(ctx):
+        records, to_block, deferred = _run_apply(fresh_rules=False)
+        if not records:
+            return {"violations": [], "blocked": [], "deferred": sorted(set(deferred)), "dry_run": False}
+
+        # Refresh RULES_DOC before mutating USER_CAPS_DOC so peer instances that already recorded this violation
+        # bail out before writing either document; then save blocks FIRST (G2E4-05) so a single storage failure on
+        # USER_CAPS_DOC never marks `actioned[key]` and silently lets the violating user through!
+        records, to_block, deferred = _run_apply(fresh_rules=True)
+        if not records:
+            return {"violations": [], "blocked": [], "deferred": sorted(set(deferred)), "dry_run": False}
+
+        if to_block:
+            def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
+            with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
+                skipped_doc_holder: dict = {"doc": None}
+
+                def save_blocks(doc):
+                    applied_blocks.clear()
+                    blocks = dict(dict_field(doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC))
+                    changed = False
+                    for email, b in to_block.items():
+                        new_holds = limits.normalize(b["holds"])
+                        rule_sources = {r.get("rule_source") for r in b["violations"] if r.get("rule_source")}
+                        violation_ids = [r["id"] for r in b["violations"]]
+                        new_ak = set(b.get("action_keys") or ())
+                        raw_existing = blocks.get(email)
+                        # Expired manual/model blocks are overwritten cleanly instead of preserving stale `until`.
+                        existing = caps_svc.effective_block_record(raw_existing, now)
+                        # Compare-and-skip inside retry loop (G2E5-02): when an active block already covers every
+                        # wanted service & project (and is not being upgraded from temporary to permanent), skip
+                        # writing `user_caps` so 20 concurrent instances produce ONE write instead of 20.
+                        if (isinstance(existing, dict)
+                                and _holds_covered(_holds_from_rec(existing, def_svcs), new_holds)
+                                and not (b["until"] is None and existing.get("until") is not None)):
+                            applied_blocks[email] = {
+                                "services": list(existing.get("services") or sorted(b["services"])),
+                                "until": existing.get("until"),
+                                "projects": existing.get("projects"),
+                            }
+                            continue
+                        changed = True
+                        first = b["violations"][0]
+                        reason_str = "model policy violation: %s %s" % (first["type"], first.get("model") or
+                                                                        first.get("metric") or "")
+                        if isinstance(existing, dict) and existing.get("source") != "model_policy":
+                            if isinstance(raw_existing, dict) and isinstance(raw_existing.get("manual_holds"), dict):
+                                manual_holds = limits.from_public(raw_existing["manual_holds"])
+                            else:
+                                manual_holds = _holds_from_rec(existing, def_svcs)
+                            prev_ov = (raw_existing.get("model_overlay")
+                                       if (isinstance(raw_existing, dict)
+                                           and isinstance(raw_existing.get("model_overlay"), dict)
+                                           and not _expired(raw_existing.get("model_overlay"), now))
+                                       else None)
+                            ov_holds = limits.merge(limits.from_public(prev_ov.get("holds")) if prev_ov else {}, new_holds)
+                            ov_until = b["until"]
+                            if prev_ov and prev_ov.get("until") and ov_until:
+                                ov_until = max(prev_ov["until"], ov_until)
+                            ov_sources = sorted(rule_sources | {s for s in ((prev_ov or {}).get("rule_sources") or ())
+                                                                if isinstance(s, str) and s})
+                            ov_vids = list(dict.fromkeys(
+                                [vid for vid in ((prev_ov or {}).get("violation_ids") or ()) if isinstance(vid, str) and vid]
+                                + violation_ids
+                            ))[-20:]
+                            ov_svcs = [s for s in config.VALID_SERVICES if any(s in v for v in ov_holds.values())]
+                            overlay = {
+                                "holds": limits.to_public(ov_holds),
+                                "services": ov_svcs,
+                                "projects": limits.scope_projects(ov_holds),
+                                "until": ov_until,
+                                "reason": reason_str,
+                                "rule_sources": ov_sources,
+                                "violation_ids": ov_vids,
+                                "updated_at": now_iso(),
+                            }
+                            combined = limits.merge(manual_holds, ov_holds)
+                            comb_svcs = [s for s in config.VALID_SERVICES if any(s in v for v in combined.values())]
+                            comb_projs = limits.scope_projects(combined)
+                            merged_entry = dict(existing)
+                            merged_entry["manual_holds"] = limits.to_public(manual_holds)
+                            merged_entry["model_overlay"] = overlay
+                            merged_entry["holds"] = limits.to_public(combined)
+                            merged_entry["services"] = comb_svcs
+                            merged_entry["projects"] = comb_projs
+                            merged_entry["action_keys"] = list(dict.fromkeys(
+                                [ak for ak in (existing.get("action_keys") or ()) if isinstance(ak, str) and ak]
+                                + sorted(new_ak)
+                            ))[-20:]
+                            blocks[email] = merged_entry
+                            applied_blocks[email] = {"services": comb_svcs, "until": ov_until, "projects": comb_projs}
+                            continue
+                        until = b["until"]
+                        combined = new_holds
+                        prev_ak: list[str] = []
+                        if isinstance(existing, dict) and existing.get("source") == "model_policy":
+                            combined = limits.merge(_holds_from_rec(existing, def_svcs), new_holds)
+                            rule_sources |= {s for s in (existing.get("rule_sources") or ()) if s}
+                            violation_ids = list(dict.fromkeys(
+                                [vid for vid in (existing.get("violation_ids") or ()) if isinstance(vid, str) and vid]
+                                + violation_ids
+                            ))
+                            prev_ak = [ak for ak in (existing.get("action_keys") or ()) if isinstance(ak, str) and ak]
+                            if existing.get("until") is None or until is None:
+                                until = None
+                            else:
+                                until = max(existing["until"], until)
                         comb_svcs = [s for s in config.VALID_SERVICES if any(s in v for v in combined.values())]
                         comb_projs = limits.scope_projects(combined)
-                        merged_entry = dict(existing)
-                        merged_entry["manual_holds"] = limits.to_public(manual_holds)
-                        merged_entry["model_overlay"] = overlay
-                        merged_entry["holds"] = limits.to_public(combined)
-                        merged_entry["services"] = comb_svcs
-                        merged_entry["projects"] = comb_projs
-                        blocks[email] = merged_entry
-                        applied_blocks[email] = {"services": comb_svcs, "until": ov_until, "projects": comb_projs}
-                        continue
-                    until = b["until"]
-                    combined = new_holds
-                    if isinstance(existing, dict) and existing.get("source") == "model_policy":
-                        combined = limits.merge(_holds_from_rec(existing, def_svcs), new_holds)
-                        rule_sources |= {s for s in (existing.get("rule_sources") or ()) if s}
-                        violation_ids = list(dict.fromkeys(
-                            [vid for vid in (existing.get("violation_ids") or ()) if isinstance(vid, str) and vid]
-                            + violation_ids
-                        ))
-                        if existing.get("until") is None or until is None:
-                            until = None
-                        else:
-                            until = max(existing["until"], until)
-                    comb_svcs = [s for s in config.VALID_SERVICES if any(s in v for v in combined.values())]
-                    comb_projs = limits.scope_projects(combined)
-                    entry = {
-                        "email": email,
-                        "services": comb_svcs,
-                        "projects": comb_projs,
-                        "holds": limits.to_public(combined),
-                        "until": until,
-                        "reason": reason_str,
-                        "source": "model_policy",
-                        "rule_sources": sorted(rule_sources),
-                        "violation_ids": violation_ids[-20:],
-                        "updated_at": now_iso(),
-                        "updated_by": "system:model-rules",
-                    }
-                    blocks[email] = entry
-                    applied_blocks[email] = {"services": comb_svcs, "until": until, "projects": comb_projs}
-                doc["blocks"] = blocks
-                return doc
-            doc = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save_blocks)
+                        entry = {
+                            "email": email,
+                            "services": comb_svcs,
+                            "projects": comb_projs,
+                            "holds": limits.to_public(combined),
+                            "until": until,
+                            "reason": reason_str,
+                            "source": "model_policy",
+                            "rule_sources": sorted(rule_sources),
+                            "violation_ids": violation_ids[-20:],
+                            "action_keys": list(dict.fromkeys(prev_ak + sorted(new_ak)))[-20:],
+                            "updated_at": now_iso(),
+                            "updated_by": "system:model-rules",
+                        }
+                        blocks[email] = entry
+                        applied_blocks[email] = {"services": comb_svcs, "until": until, "projects": comb_projs}
+                    if not changed:
+                        skipped_doc_holder["doc"] = dict(doc)
+                        raise _SkipBlocksWrite()
+                    doc["blocks"] = blocks
+                    return doc
+                try:
+                    doc_for_reconcile = ctx.store.mutate(caps_svc.USER_CAPS_DOC, save_blocks)
+                except _SkipBlocksWrite:
+                    doc_for_reconcile = skipped_doc_holder["doc"]
+
+        kept_records: list[tuple] = []
+
+        def save_rules(doc):
+            kept_records.clear()
+            led = dict(dict_field(doc, "actioned", doc_name=RULES_DOC))
+            for key, count, rec, is_unv in records:
+                seen_now = led.get(key)
+                if seen_now and (is_unv or rec["type"] not in ("model_not_allowed", "model_denied")
+                                 or count <= int(seen_now.get("count") or 0)):
+                    continue
+                kept_records.append((key, count, rec, is_unv))
+                if rec["action"] != "deferred":
+                    led[key] = {"count": count, "at": rec["detected_at"]}
+            if not kept_records:
+                raise _SkipRulesWrite()
+            if len(led) > MAX_ACTIONED:
+                for k in list(led.keys())[:len(led) - MAX_ACTIONED]:
+                    del led[k]
+            doc["actioned"] = led
+            hist = list(list_field(doc, "violations", doc_name=RULES_DOC))
+            hist.extend(r for _, _, r, _ in kept_records if r["action"] != "already_blocked")
+            doc["violations"] = hist[-MAX_VIOLATIONS:]
+            return doc
+
+        try:
+            ctx.store.mutate(RULES_DOC, save_rules)
+        except _SkipRulesWrite:
+            return {"violations": [], "blocked": [], "deferred": [], "dry_run": False}
+
+        records = kept_records
+        kept_emails = {r["email"] for _, _, r, _ in records if r["action"] == "block_service"}
+        to_block = {em: b for em, b in to_block.items() if em in kept_emails}
+        deferred = [em for em in deferred if any(r["email"] == em and r["action"] == "deferred" for _, _, r, _ in records)]
+        result = {"violations": [r for _, _, r, _ in records if r["action"] != "already_blocked"],
+                  "blocked": sorted(to_block), "deferred": sorted(set(deferred)),
+                  "dry_run": False}
+
+    if to_block and doc_for_reconcile is not None:
+        with caps_svc._WRITE_LOCK:  # pylint: disable=protected-access
             try:
                 enforcement = caps_svc._reconcile_direct_change(  # pylint: disable=protected-access
-                    ctx, policy, doc, affected_people=list(to_block))
+                    ctx, policy, doc_for_reconcile, affected_people=list(to_block))
             except Exception as err:  # pylint: disable=broad-except
                 enforcement = {"applied": False, "error": type(err).__name__}
             caps_svc._invalidate_caps_caches(ctx)  # pylint: disable=protected-access
     result["enforcement"] = enforcement
     enf_block_ok = caps_svc._enforcement_ok_for_block(policy, enforcement, require_applied=True)  # pylint: disable=protected-access
     unres_set = set((enforcement or {}).get("unresolvable_principals") or ())
-    for _, _, rec in records:
+    for _, _, rec, _ in records:
         if rec["action"] == "already_blocked":
             continue
         audit.write_audit(ctx, "user_model_rule.violation", target=rec["email"], details={
@@ -906,11 +1108,40 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
     _warm_publisher_hints(ctx, active_rules)
     need_month = any(any(k.startswith("monthly") for lim in (r or {}).get("limits") or [] for k in lim)
                      for r in active_rules)
+    need_realtime = any(any(m in lim for lim in (r or {}).get("limits") or [] for m in REALTIME_METRICS)
+                        for r in active_rules)
     month_win, month_id = _month_window(ctx, policy, period, now) if need_month else (period, day_id[:7])
     day_usage = usage_svc.collect_usage(ctx.child(params={}), day_start, now, fresh=True)
     month_usage = usage_svc.collect_usage(ctx.child(params={}), month_win["start"], now, fresh=True) if need_month else None
     pricing = pricing_svc.resolve_pricing(ctx, policy) if need_month else None
-    people = set(day_usage.users) | set((month_usage.users if month_usage else {}))
+    rpm_doc: dict = {}
+    rpm_people: set[str] = set()
+    rpm_incomplete = False
+    if need_realtime:
+        try:
+            from . import usage_events as ue_svc
+            rpm_doc = ue_svc.load_shared_rpm_window(
+                ctx, now, max_shards=ue_svc.RPM_SHARD_MAX_READ_SCHEDULED, run_gc=True, force_gc=True,
+            )
+            if isinstance(rpm_doc, dict):
+                rpm_people = (
+                    set((rpm_doc.get("u") or {}).keys()) if isinstance(rpm_doc.get("u"), dict) else set()
+                ) | (
+                    set((rpm_doc.get("b") or {}).keys()) if isinstance(rpm_doc.get("b"), dict) else set()
+                )
+                if rpm_doc.get("incomplete_peers") or rpm_doc.get("omitted_peers"):
+                    rpm_incomplete = True
+                    LOG.warning("scheduled rpm_tpm_window evaluation incomplete: unreadable_peers=%d omitted_peers=%d",
+                                int(rpm_doc.get("incomplete_peers") or 0), int(rpm_doc.get("omitted_peers") or 0))
+        except Exception as err:  # pylint: disable=broad-except
+            rpm_incomplete = True
+            LOG.warning("scheduled rpm_tpm_window backstop read failed: %s", type(err).__name__)
+    people = set(day_usage.users) | set((month_usage.users if month_usage else {})) | rpm_people
+    if any(identity.workforce_has_mixed_case(p) for p in people):
+        state = load_rules(ctx, observed_keys=people)
+        active_rules = [r for r in (state["default"], *state["rules"].values(), *state["group_rules"].values()) if r]
+        _warm_publisher_hints(ctx, active_rules)
+    rpm_normalizer = None
     found = []
     for email in sorted(people):
         if not identity.is_person_key(email):
@@ -980,12 +1211,57 @@ def evaluate_all(ctx, *, dry_run: bool = False, now: dt.datetime | None = None, 
         if month_violations:
             found.append({"email": email, "rule": rule, "rule_source": source, "violations": month_violations,
                           "surface_hits": month_hits, "window_id": month_id})
+        if need_realtime and email in rpm_people:
+            from . import usage_events as ue_svc
+            cutoff = ue_svc._epoch(now) - ue_svc.RPM_WINDOW_TTL_SECONDS  # pylint: disable=protected-access
+            rt_items = ue_svc._decode_shared_window(rpm_doc, email, cutoff)  # pylint: disable=protected-access
+            if rt_items:
+                latest_rt = max(rt_items, key=lambda it: it["ts"])
+                raw_rt_viols, _rt_kind, rt_win = _event_violations(rule, latest_rt, rt_items)
+                rt_viols = [v for v in raw_rt_viols if v.get("metric") in REALTIME_METRICS]
+                if rt_viols:
+                    unverified_rt = None
+                    if (rule.get("on_violation") or "notify") == "block_service" and blocking_enabled(ctx):
+                        if rpm_normalizer is None:
+                            rpm_normalizer = ue_svc.make_normalizer(ctx, include_directory=True)
+                        try:
+                            known_rt = ue_svc.confirm_items(
+                                ctx, [latest_rt] + [it for it in rt_win if it.get("key") != latest_rt.get("key")],
+                                rpm_normalizer, now=now,
+                            )
+                        except Exception as cerr:  # pylint: disable=broad-except
+                            known_rt, unverified_rt = {}, "source_unavailable:%s" % (str(cerr)[:40] or type(cerr).__name__)
+                        real_latest = known_rt.get(latest_rt.get("key"))
+                        if real_latest is not None:
+                            real_all, _, _ = _event_violations(
+                                rule, real_latest, [known_rt[it["key"]] for it in rt_items if it.get("key") in known_rt]
+                            )
+                            real_rt = [v for v in real_all if v.get("metric") in REALTIME_METRICS]
+                            if real_rt:
+                                rt_viols = real_rt
+                            else:
+                                unverified_rt = "not_a_violation_in_source"
+                        elif unverified_rt is None:
+                            unverified_rt = "entry_not_found"
+                        if unverified_rt and (now - latest_rt["ts"]) < ue_svc.CONFIRM_GRACE:
+                            rt_viols = []
+                    if rt_viols:
+                        rt_surfaces = {v.get("surface") for v in rt_viols if v.get("surface") in config.VALID_SERVICES}
+                        rt_win_id = day_id if unverified_rt else now.strftime("%Y-%m-%dT%H:%M")
+                        rt_entry = {
+                            "email": email, "rule": rule, "rule_source": source,
+                            "violations": rt_viols, "surface_hits": rt_surfaces, "window_id": rt_win_id,
+                        }
+                        if unverified_rt:
+                            rt_entry["action_override"] = "notify"
+                            rt_entry["unverified"] = unverified_rt
+                        found.append(rt_entry)
     res = apply_violations(ctx, found, trigger=trigger, dry_run=dry_run, period_win=month_win, population=len(people))
 
     def mark(doc):
         doc["last_eval"] = {"at": iso_z(now), "trigger": trigger, "dry_run": dry_run, "users": len(people),
                             "violations": len(res["violations"]), "blocked": len(res["blocked"]),
-                            "telemetry_ok": day_usage.ok}
+                            "telemetry_ok": day_usage.ok, "rpm_incomplete": rpm_incomplete}
         return doc
     if not dry_run:
         ctx.store.mutate(RULES_DOC, mark)
@@ -1032,10 +1308,10 @@ def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, fina
     result is `{"pending": True}` (the caller has the event redelivered); once `final`, the violation is recorded and
     notified with action `notify` (at most once per user, type, model and day) and the result carries `unverified`."""
     now = utcnow()
-    state = load_rules(ctx)
+    email = item["person"]
+    state = load_rules(ctx, observed_keys=(email,))
     if not _has_rules(state):
         return None
-    email = item["person"]
     rule, source = effective_rule(state, email, now)
     if not rule:
         return None
@@ -1048,10 +1324,24 @@ def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, fina
         dict_field(caps_doc, "blocks", doc_name=caps_svc.USER_CAPS_DOC).get(email), now
     )
     wanted_ev = ({project: frozenset([surface])} if project else {limits.ALL: frozenset([surface])})
-    if isinstance(blk, dict) and _holds_covered(_holds_from_rec(blk, config.VALID_SERVICES), wanted_ev):
+    has_unrecorded_ak = isinstance(blk, dict) and any(
+        ak not in state["actioned"] for ak in (blk.get("action_keys") or ()) if isinstance(ak, str) and ak
+    )
+    if (isinstance(blk, dict) and not has_unrecorded_ak
+            and _holds_covered(_holds_from_rec(blk, config.VALID_SERVICES), wanted_ev)):
         return None
     violations, kind, window = _event_violations(rule, item, recent_items)
     if not violations:
+        return None
+    _, day_id = _day_window(ctx, now)
+    rt_window_id = day_id if not any(v.get("metric") in REALTIME_METRICS for v in violations) else \
+        now.strftime("%Y-%m-%dT%H:%M")
+    # If every detected non-access (RPM/TPM) violation was already actioned in this minute window, return
+    # immediately without hammering Cloud Logging `entries:list` or `user_model_rules` across concurrent bursts.
+    if not kind and all(
+        state["actioned"].get(_violation_key(email, v, v.get("window_id") or rt_window_id))
+        for v in violations
+    ):
         return None
     unverified = None
     if confirm is not None and (rule.get("on_violation") or "notify") == "block_service" and blocking_enabled(ctx):
@@ -1072,7 +1362,6 @@ def check_event(ctx, item: dict, recent_items: list[dict], *, confirm=None, fina
             unverified = "entry_not_found"
         if unverified and not final:
             return {"pending": True, "unverified": unverified, "violations": [], "blocked": [], "deferred": []}
-    _, day_id = _day_window(ctx, now)
     window_id = day_id if not any(v.get("metric") in REALTIME_METRICS for v in violations) else \
         now.strftime("%Y-%m-%dT%H:%M")
     if unverified:
@@ -1522,9 +1811,11 @@ def list_user_rules(ctx) -> dict:
     """GET /v1/model-rules?email="""
     state = load_rules(ctx)
     rows = [{"object": "model_rule", "scope": "user", "email": em, "rule": r} for em, r in sorted(state["rules"].items())]
-    q = (ctx.params.get("email") or "").strip().lower()
-    if q:
-        rows = [r for r in rows if r["email"] == q]
+    q_raw = (ctx.params.get("email") or "").strip()
+    if q_raw:
+        q = identity.cleanup_key(q_raw) or q_raw.lower()
+        q_leg = identity.workforce_legacy_key(q)
+        rows = [r for r in rows if r["email"] == q or (q_leg and r["email"] == q_leg)]
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     page["default"] = state["default"]
     return page
@@ -1534,7 +1825,7 @@ def get_user_rule(ctx) -> dict:
     """GET /v1/users/{email}/model-rules: own rule, effective rule, today's per-model usage and recent violations."""
     from . import usage as usage_svc
     email = _email(ctx)
-    state = load_rules(ctx)
+    state = load_rules(ctx, observed_keys=(email,))
     rule, source = effective_rule(state, email)
     _warm_publisher_hints(ctx, (rule,))
     now = utcnow()
@@ -1571,8 +1862,20 @@ def put_user_rule(ctx) -> dict:
 
     def save(doc):
         rules = dict(dict_field(doc, "rules", doc_name=RULES_DOC))
-        require_block_authority(ctx, rule, rules.get(email))
-        rules[email] = rule
+        prev_rule = rules.get(email)
+        if prev_rule is None and identity.workforce_has_mixed_case(email):
+            leg = identity.workforce_legacy_key(email)
+            cand = rules.get(leg) if leg else None
+            if isinstance(cand, dict):
+                raw_p = cand.get("raw_principal")
+                raw_k = identity.cleanup_key(raw_p) if raw_p else None
+                if raw_k == email:
+                    prev_rule = rules.pop(leg)
+        require_block_authority(ctx, rule, prev_rule)
+        stored_rule = dict(rule)
+        if identity.is_workforce_key(email):
+            stored_rule["raw_principal"] = identity.principal_uri(email) or email
+        rules[email] = stored_rule
         doc["rules"] = rules
         return doc
     ctx.store.mutate(RULES_DOC, save)
@@ -1596,6 +1899,17 @@ def delete_user_rule(ctx) -> dict:
     def save(doc):
         rules = dict(dict_field(doc, "rules", doc_name=RULES_DOC))
         existed = rules.pop(email, None) is not None
+        if not existed and identity.workforce_has_mixed_case(email):
+            leg = identity.workforce_legacy_key(email)
+            cand = rules.get(leg) if leg else None
+            if isinstance(cand, dict):
+                raw_p = cand.get("raw_principal")
+                raw_k = identity.cleanup_key(raw_p) if raw_p else None
+                # Only remove a legacy lowercased v1.11.1 rule (unhinted or hinting this mixed-case subject);
+                # NEVER delete a v1.12 rule explicitly stamped for the lowercase WIF user (`raw_k == leg`).
+                if raw_k is None or raw_k == email:
+                    rules.pop(leg, None)
+                    existed = True
         doc["rules"] = rules
         return existed
     if not ctx.store.mutate(RULES_DOC, save):
@@ -1613,7 +1927,7 @@ def delete_user_rule(ctx) -> dict:
 def get_user_rate_limits(ctx) -> dict:
     """GET /v1/rate-limits/users/{email}: the per-model limits slice of the user's effective model rule."""
     email = _email(ctx)
-    state = load_rules(ctx)
+    state = load_rules(ctx, observed_keys=(email,))
     rule, source = effective_rule(state, email)
     return {"object": "user_rate_limits", "email": email, "limits": (rule or {}).get("limits") or [],
             "source": source, "on_violation": (rule or {}).get("on_violation")}

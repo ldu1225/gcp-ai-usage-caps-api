@@ -115,13 +115,26 @@ def _project_caps(ctx, reads: _Reads) -> dict:
         live.update(enforcers.read_project_cap_state(
             ctx, missing, fresh=True, client=enforcers.DenyPolicyClient(ctx, read_only=True, allow_stale_reuse=False)))
     exempt |= {pid for pid, st in live.items() if any(enforcers.is_account_set(x) for x in st.exceptions)}
+    org_agent_only = {
+        pid for pid, st in live.items()
+        if any(enforcers.is_org_service_agent_set(x) for x in st.exceptions) and pid not in exempt
+    }
     unread = {pid for pid, st in live.items() if st.error is not None or st.foreign}
-    if exempt:
-        return _item("project_caps_with_exempt", "unsafe",
-                     "Project hard caps exempt service accounts. 1.8.x cannot read or remove their deny policy, so a "
-                     "project that is blocked now would stay blocked, and it does not enforce the stored cap.",
-                     action="Set service_accounts to block (service accounts stop too) or delete the cap, then repeat "
-                            "this check.", affected=exempt)
+    if exempt or org_agent_only:
+        both = exempt | org_agent_only
+        if exempt and org_agent_only:
+            detail = ("Project hard caps exempt service accounts or use organization-level ServiceAgent sets. "
+                      "1.8.x/1.11.1 cannot read or lift these policies, so blocked projects would stay denied.")
+        elif org_agent_only:
+            detail = ("Active project hard caps use organization-level ServiceAgent sets (organizations/<ORG>/type/ServiceAgent). "
+                      "1.11.1 reads such a policy as foreign and cannot lift or delete it.")
+        else:
+            detail = ("Project hard caps exempt service accounts. 1.8.x cannot read or remove their deny policy, so a "
+                      "project that is blocked now would stay blocked, and it does not enforce the stored cap.")
+        return _item("project_caps_with_exempt", "unsafe", detail,
+                     action="POST /v1/caps/projects/{project_id}/lift or DELETE /v1/caps/projects/{project_id} "
+                            "(or set service_accounts to block) for each affected project, then repeat this check.",
+                     affected=both)
     if unread:
         return _item("project_caps_with_exempt", "unknown", "The deny policy of some projects could not be read.",
                      action="Repeat this check.", affected=unread)
@@ -165,6 +178,37 @@ def _strictest_group_resolution(ctx, _reads) -> dict | None:
                  action="PUT /v1/caps/policy {\"group_resolution\": \"priority\"}, then repeat this check.")
 
 
+def _mixed_case_workforce(ctx, reads: _Reads) -> dict | None:
+    """Mixed-case Workforce Identity subjects stored as case-sensitive keys cannot be lifted by v1.11.1."""
+    from . import caps, user_model_rules
+    state, _project_caps, _unreadable = reads.get()
+    live_people = (
+        set(state.services_by_person)
+        | set(state.projects_by_person())
+        | set(state.principals_by_person())
+    )
+    affected: set[str] = {p for p in live_people if identity.workforce_has_mixed_case(p)}
+    caps_doc, _ = ctx.store.load(caps.USER_CAPS_DOC, fresh=True)
+    for section in ("rules", "blocks", "suspensions"):
+        for k in dict_field(caps_doc, section, doc_name=caps.USER_CAPS_DOC):
+            if identity.workforce_has_mixed_case(k):
+                affected.add(k)
+    rules_doc, _ = ctx.store.load(user_model_rules.RULES_DOC, fresh=True)
+    for k in dict_field(rules_doc, "rules", doc_name=user_model_rules.RULES_DOC):
+        if identity.workforce_has_mixed_case(k):
+            affected.add(k)
+    if not affected:
+        return None
+    return _item(
+        "mixed_case_workforce_entries", "unsafe",
+        "Mixed-case Workforce Identity subjects are stored or denied under case-sensitive keys. "
+        "v1.11.1 lowercases Workforce subjects and cannot lift or update these entries after a rollback.",
+        action="For each affected Workforce principal: POST /v1/users/{email}/unblock and delete its cap/model "
+               "rule (or re-save after rollback), then repeat this check.",
+        affected=affected,
+    )
+
+
 def rollback_check(ctx) -> dict:
     """GET /v1/caps/rollback-check"""
     items, reads = [], _Reads(ctx)
@@ -173,7 +217,8 @@ def rollback_check(ctx) -> dict:
                           ("default_caps_on_service_accounts", _mode), ("project_caps_with_exempt", _project_caps),
                           ("rules_that_stop_blocking", _open_rules),
                           ("pending_cap_request_restores", _pending_cap_request_restores),
-                          ("group_resolution_strictest", _strictest_group_resolution)):
+                          ("group_resolution_strictest", _strictest_group_resolution),
+                          ("mixed_case_workforce_entries", _mixed_case_workforce)):
         try:
             res = step(ctx, reads)
             if res is not None:

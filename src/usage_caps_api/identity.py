@@ -113,7 +113,8 @@ def _workforce(value: str) -> Principal | None:
     if not m:
         return None
     pool, subject = m.group(1).lower(), m.group(2)
-    return Principal(WORKFORCE, "%s%s/subject/%s" % (WORKFORCE_PREFIX, pool, subject.lower()), subject)
+    # GCP IAM Deny v2 evaluates Workforce Identity subjects case-sensitively (pool IDs are lowercase).
+    return Principal(WORKFORCE, "%s%s/subject/%s" % (WORKFORCE_PREFIX, pool, subject), subject)
 
 
 def parse(value) -> Principal | None:
@@ -175,6 +176,17 @@ def workforce_has_mixed_case(value) -> bool:
     return bool(found is not None and found.kind == WORKFORCE and found.display != found.display.lower())
 
 
+def workforce_legacy_key(value) -> str | None:
+    """Returns the pre-v1.12 all-lowercase workforce key when `value` is a mixed-case workforce principal, else None."""
+    found = parse(value)
+    if found is None or found.kind != WORKFORCE:
+        return None
+    if found.display == found.display.lower():
+        return None
+    pool = found.key[len(WORKFORCE_PREFIX):].split("/subject/", 1)[0]
+    return "%s%s/subject/%s" % (WORKFORCE_PREFIX, pool, found.display.lower())
+
+
 def prefer_workforce_uri(existing: str | None, candidate: str | None, *, person: str | None = None) -> str | None:
     """Returns the canonical IAM Deny URI for a workforce principal, preserving exact subject case.
 
@@ -187,13 +199,64 @@ def prefer_workforce_uri(existing: str | None, candidate: str | None, *, person:
         return existing
     if person is not None:
         cp = parse(cand_uri)
-        if cp is None or cp.key != person:
+        if cp is None or (cp.key != person and workforce_legacy_key(cp.key) != person):
             return existing
     if not existing:
         return cand_uri
     if workforce_has_mixed_case(cand_uri) and not workforce_has_mixed_case(existing):
         return cand_uri
     return existing
+
+
+def resolve_legacy_workforce_map(mapping: dict, observed_keys, *,
+                                 raw_hint_key: str = "raw_principal") -> tuple[dict, dict[str, str]]:
+    """Resolves pre-v1.12 lowercased WIF keys in `mapping` to their canonical mixed-case WIF key when unambiguous.
+
+    A stored lowercased WIF key `k` is migrated to `target` only when:
+    1. Its own record carries an explicit `raw_principal` hint whose canonical key `target` has
+       `workforce_legacy_key(target) == k` and `target` is not already in `mapping`; OR
+    2. `k` itself is NOT present in `observed_keys` (no distinct lowercase user exists) and there is
+       EXACTLY ONE mixed-case WIF key `target` in `observed_keys` with `workforce_legacy_key(target) == k`
+       and `target` is not already in `mapping`.
+
+    Never merges two case-distinct WIF subjects (e.g. `Alice` and `alice`, or `Alice` and `ALICE`).
+    Returns `(resolved_mapping, {legacy_lower_key: canonical_mixed_key})`."""
+    if not isinstance(mapping, dict) or not mapping:
+        return (dict(mapping) if isinstance(mapping, dict) else {}), {}
+    observed_set: set[str] = set()
+    by_legacy: dict[str, set[str]] = {}
+    for raw_k in observed_keys or ():
+        pk = cleanup_key(raw_k)
+        if not pk:
+            continue
+        observed_set.add(pk)
+        leg = workforce_legacy_key(pk)
+        if leg:
+            by_legacy.setdefault(leg, set()).add(pk)
+    resolved: dict = {}
+    aliases: dict[str, str] = {}
+    for k, v in mapping.items():
+        target = k
+        if isinstance(k, str) and is_workforce_key(k) and not workforce_has_mixed_case(k):
+            hint_target = None
+            if isinstance(v, dict) and v.get(raw_hint_key):
+                hk = cleanup_key(v.get(raw_hint_key))
+                if hk and workforce_legacy_key(hk) == k and hk not in mapping:
+                    hint_target = hk
+            if hint_target is not None:
+                target = hint_target
+            elif k not in observed_set:
+                cands = by_legacy.get(k)
+                if cands and len(cands) == 1:
+                    cand = next(iter(cands))
+                    if cand not in mapping:
+                        target = cand
+        if target != k:
+            aliases[k] = target
+            if isinstance(v, dict) and v.get("email") == k:
+                v = dict(v, email=target)
+        resolved[target] = v
+    return resolved, aliases
 
 
 def is_service_account(principal) -> bool:
@@ -299,10 +362,19 @@ def deleted_principal(value) -> str | None:
     return principal_uri(m.group(1)) if m else None
 
 
+def _uid_input(email: str) -> str:
+    """Canonical string hashed for `uid`: preserves exact WIF subject case while lowercasing emails/SAs & pool IDs."""
+    found = parse(email)
+    if found is not None and found.kind == WORKFORCE:
+        return found.key
+    return (email or "").strip().lower()
+
+
 def legacy_uid_for(email: str) -> str:
-    """The unkeyed `uid` (SHA-256 of the address and a constant in this source). Anyone can compute it for an address
-    they guess, so it identifies but does not hide. Still accepted as a header label value after UID_HASH_KEY is set."""
-    return hashlib.sha256(((email or "").strip().lower() + UID_SALT).encode("utf-8")).hexdigest()[:16]
+    """The unkeyed `uid` (SHA-256 of the canonical address and a constant in this source). Anyone can compute it for an
+    address they guess, so it identifies but does not hide. Still accepted as a header label value after UID_HASH_KEY is
+    set."""
+    return hashlib.sha256((_uid_input(email) + UID_SALT).encode("utf-8")).hexdigest()[:16]
 
 
 def uid_for(email: str) -> str:
@@ -310,7 +382,7 @@ def uid_for(email: str) -> str:
     key = _STATE["uid_key"]
     if not key:
         return legacy_uid_for(email)
-    return hmac.new(key, (email or "").strip().lower().encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return hmac.new(key, _uid_input(email).encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 def uid_candidates(email: str) -> tuple[str, ...]:
@@ -319,5 +391,53 @@ def uid_candidates(email: str) -> tuple[str, ...]:
     return (cur,) if cur == old else (cur, old)
 
 
+# Punctuation permitted in Cloud Logging label values for Workforce Identity / user principals,
+# including `#` (Entra ID B2B `#EXT#`) and `|` (Okta / Auth0 subject delimiters).
+_LABEL_SAFE_PUNCT = frozenset(".-:/+=~!$&'()*,;%#|")
+LABEL_SAFE_PUNCT = _LABEL_SAFE_PUNCT
+
+
+def _escape_label_chars(text: str) -> str:
+    parts: list[str] = []
+    for ch in text:
+        if ch.isalnum() or ch in "@_":
+            parts.append(ch)
+        elif ch in _LABEL_SAFE_PUNCT:
+            parts.append("[%s]" % ch)
+        else:
+            from .gcp import GcpError
+            raise GcpError("invalid", message="unsupported principal")
+    return "".join(parts)
+
+
+def principal_label_regex(key: str) -> str:
+    """Builds a safe RE2 regex matching `key` inside a Cloud Logging double-quoted `labels.user_id=~"..."` filter.
+
+    Each punctuation character in `LABEL_SAFE_PUNCT` is wrapped in a single-character class (`[|]`, `[#]`, `[.]`, etc.)
+    so RE2 metacharacters are matched literally without backslash escaping issues inside Cloud Logging filters.
+    Workforce Identity subjects are matched case-sensitively while pool/prefix and Google emails match case-insensitively.
+    Raises `GcpError('invalid', message='unsupported principal')` on any unsafe character."""
+    if not isinstance(key, str) or not key:
+        from .gcp import GcpError
+        raise GcpError("invalid", message="unsupported principal")
+    if is_workforce_key(key):
+        m = WORKFORCE_RE.match(key)
+        if m:
+            prefix_pool = _escape_label_chars("%s%s/subject/" % (WORKFORCE_PREFIX, m.group(1).lower()))
+            subj = _escape_label_chars(m.group(2))
+            return "^(?i:%s)%s$" % (prefix_pool, subj)
+    return "(?i)^%s$" % _escape_label_chars(key)
+
+
 def sql_person_key(user_expr: str) -> str:
-    return "LOWER(REGEXP_REPLACE(TRIM(%s), r'(?i)^user:', ''))" % user_expr
+    """BigQuery SQL expression normalizing `user_expr` to `identity.person_key` (lowercasing emails & WIF pool IDs
+    while preserving exact case of Workforce Identity subjects)."""
+    trimmed = "REGEXP_REPLACE(TRIM(%s), r'(?i)^user:', '')" % user_expr
+    return (
+        "CASE WHEN REGEXP_CONTAINS(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/]+/subject/.+') "
+        "THEN CONCAT('principal://iam.googleapis.com/locations/global/workforcepools/', "
+        "LOWER(REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/([^/]+)/subject/')), "
+        "'/subject/', "
+        "REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/]+/subject/(.+)$')) "
+        "ELSE LOWER(%(t)s) END" % {"t": trimmed}
+    )

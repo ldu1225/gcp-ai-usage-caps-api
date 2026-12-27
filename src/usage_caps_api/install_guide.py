@@ -503,6 +503,20 @@ CATALOG = {
         ],
         "verify": ["gcloud resource-manager tags keys describe {tag_key} --format='value(name)'"],
     },
+    "bigquery_max_bytes_billed": {
+        "title": ("BigQuery 스캔 바이트 상한 초과", "BigQuery maximum_bytes_billed limit exceeded"),
+        "cause": ("사용량 집계 쿼리의 스캔 바이트가 BIGQUERY_MAX_BYTES_BILLED (또는 config 의 bigquery.max_bytes_billed) 상한을 초과했습니다: {message}",
+                  "A usage query exceeded BIGQUERY_MAX_BYTES_BILLED (or bigquery.max_bytes_billed in config): {message}"),
+        "impact": ("텔레메트리가 degraded 상태로 표시되며 기존 차단은 유지되고 정상 사용자는 새로 차단되지 않습니다.",
+                   "Telemetry is marked degraded; existing blocks are held and no healthy users are newly blocked."),
+        "owner": "installer",
+        "actions": [
+            "# API 서비스와 Enforcer Job 의 BIGQUERY_MAX_BYTES_BILLED 값을 워크로드에 맞게 상향 (예: 100000000000 이상)",
+            "gcloud run services update {service} --region {region} --project {project} --update-env-vars BIGQUERY_MAX_BYTES_BILLED=100000000000",
+            "# BigQuery 로그 테이블이 날짜/타임스탬프 파티셔닝되어 있는지도 함께 확인하세요.",
+        ],
+        "verify": ["# GET /v1/admin/readiness 에서 bigquery.max_bytes_billed 경고가 해소되었는지 확인"],
+    },
     "preflight_check_failed": {
         "title": ("사전 점검 실패 항목", "Preflight check failed"),
         "cause": ("{message}", "{message}"),
@@ -527,6 +541,7 @@ CATALOG = {
 
 # Caps preflight check ids -> catalog ids (prefix match, first hit wins).
 CHECK_MAP = [
+    ("bigquery.max_bytes_billed", "bigquery_max_bytes_billed"),
     ("orgpolicy.gcp.resourceLocations", "resource_location_denied"),
     ("orgpolicy.gcp.restrictNonCmekServices", "cmek_required"),
     ("orgpolicy.run.allowedIngress", "ingress_internal_only"),
@@ -651,6 +666,11 @@ def guide_for_check(c: dict, pid: str, hub: dict | None = None, lang: str = "ko"
 # ---------------------------------------------------------------------------------------------------- masking
 _SECRET_RES = [
     (re.compile(r"gcpai_[A-Za-z0-9_\-]{6,}"), "gcpai_****"),
+    (re.compile(r"whsec_[A-Za-z0-9_\-]{12,}"), "whsec_****"),
+    (re.compile(r"acp-init-[A-Za-z0-9_\-]{8,}"), "acp-init-****"),
+    (re.compile(r"acp-reset-[A-Za-z0-9_\-]{8,}"), "acp-reset-****"),
+    (re.compile(r"1//0[0-9A-Za-z_\-]{20,}"), "1//0****"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "github_pat_****"),
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "AIza****"),
     (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.****"),
     (re.compile(r"GOCSPX-[A-Za-z0-9_\-]{8,}"), "GOCSPX-****"),

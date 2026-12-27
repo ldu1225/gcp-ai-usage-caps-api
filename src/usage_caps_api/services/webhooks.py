@@ -10,6 +10,8 @@ Deliveries are signed with HMAC-SHA256:
 from __future__ import annotations
 
 import concurrent.futures
+import copy
+import datetime as dt
 import hashlib
 import http.client
 import hmac
@@ -26,14 +28,21 @@ import urllib.parse
 import urllib.request
 
 from .. import config
-from ..httpkit import ApiError, now_iso
+from ..httpkit import ApiError, iso_z, now_iso
 from ..store import dict_field, list_field
 from ..timeutil import parse_rfc3339
 
 LOG = logging.getLogger("usage_caps_api.webhooks")
 
 WEBHOOKS_DOC = "webhooks"
+WEBHOOK_DLQ_DOC = "webhook_dlq"
 WEBHOOK_ID_RE = re.compile(r"^wh_[0-9a-f]{12}\Z")
+DLQ_ID_RE = re.compile(r"^dlq_[0-9a-f]{16}\Z")
+MAX_DLQ_ENTRIES = 500
+DLQ_TTL_SECONDS = 7 * 24 * 3600
+TRANSITION_DEDUPE_FIELD = "transition_dedupe"
+TRANSITION_DEDUPE_TTL_SECONDS = 3600.0
+MAX_TRANSITION_DEDUPE = 10000
 SUPPORTED_EVENTS = (
     "cap.threshold_reached",
     "cap.exceeded",
@@ -478,7 +487,7 @@ def open_pinned_https(url: str, *, method: str = "GET", body: bytes | None = Non
         if check_status and status >= 400:
             reason, resp_headers = resp.reason, resp.headers
             resp.close()
-            raise urllib.error.HTTPError(url, status, reason, resp_headers, None)
+            raise urllib.error.HTTPError(audit_url(url), status, reason, resp_headers, None)
         return PinnedHTTPSResponse(conn, resp)
     except Exception:
         conn.close()
@@ -606,13 +615,21 @@ def _format_summary_text(event_type: str, payload: dict) -> str:
     return _sanitize_chat_text("[GCP AI Usage Caps] %s: %s." % (event_type, detail))
 
 
-def _build_raw_envelope(hook: dict, event_id: str, event_type: str, timestamp_iso: str, payload: dict) -> bytes:
+def _build_raw_envelope(hook: dict, event_id: str, event_type: str, timestamp_iso: str, payload: dict, *,
+                        replayed: bool = False, failed_at: str | None = None,
+                        replayed_at: str | None = None) -> bytes:
     envelope: dict = {
         "id": event_id,
         "event": event_type,
         "timestamp": timestamp_iso,
         "data": payload,
     }
+    if replayed:
+        envelope["replayed"] = True
+        if failed_at:
+            envelope["failed_at"] = failed_at
+        if replayed_at:
+            envelope["replayed_at"] = replayed_at
     if _effective_format(hook) != "generic":
         envelope["text"] = _format_summary_text(event_type, payload)
     return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -702,12 +719,15 @@ def _retry_sleep(attempt: int, retry_after: float | None = None) -> None:
 
 def _deliver_single_hook(hook: dict, *, deliver, event_id: str, idem_key: str | None, event_type: str,
                          ts: str, ts_iso: str, payload: dict, retries: int = 0,
-                         breaker: _CircuitBreaker | None = None) -> dict:
+                         breaker: _CircuitBreaker | None = None,
+                         replayed: bool = False, failed_at: str | None = None,
+                         replayed_at: str | None = None) -> dict:
     wid = str(hook.get("id") or "")
     if breaker is not None and wid and breaker.is_open(wid):
         return {"webhook_id": wid, "status": None, "delivered": False, "error": "circuit_open",
                 "skipped": True, "attempts": 0, "at": ts_iso}
-    raw = _build_raw_envelope(hook, event_id, event_type, ts_iso, payload)
+    raw = _build_raw_envelope(hook, event_id, event_type, ts_iso, payload,
+                              replayed=replayed, failed_at=failed_at, replayed_at=replayed_at)
     sig = sign_payload(str(hook.get("secret") or ""), ts, raw)
     headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -719,6 +739,8 @@ def _deliver_single_hook(hook: dict, *, deliver, event_id: str, idem_key: str | 
     }
     if idem_key is not None:
         headers["Idempotency-Key"] = idem_key
+    if replayed:
+        headers["X-Webhook-Replayed"] = "true"
     max_attempts = max(1, int(retries) + 1)
     last_status: int | None = None
     last_err: str | None = None
@@ -812,14 +834,428 @@ def _record_delivery_statuses(ctx, results: list[dict]) -> None:
         pass
 
 
+def _unwrap_store_and_sender(store_or_ctx, sender=None):
+    """Accepts either a `DocStore` or a request `Ctx`, returning `(store, sender)`."""
+    if hasattr(store_or_ctx, "store"):
+        ctx = store_or_ctx
+        eff_sender = sender or getattr(getattr(ctx, "app", None), "webhook_sender", None)
+        return ctx.store, eff_sender
+    return store_or_ctx, sender
+
+
+def _dlq_is_expired(entry: dict, now_ts: float) -> bool:
+    exp = entry.get("expires_at")
+    if isinstance(exp, str) and exp:
+        parsed = parse_rfc3339(exp)
+        if parsed is not None:
+            return parsed.timestamp() <= now_ts
+    failed = entry.get("failed_at")
+    if isinstance(failed, str) and failed:
+        parsed = parse_rfc3339(failed)
+        if parsed is not None:
+            return parsed.timestamp() + DLQ_TTL_SECONDS <= now_ts
+    return False
+
+
+def _make_dlq_entry(res: dict, *, event_type: str, event_id: str, idem_key: str | None,
+                    payload: dict, created_at: str | None = None,
+                    now_dt: dt.datetime | None = None) -> dict:
+    if now_dt is None:
+        try:
+            now_dt = dt.datetime.fromisoformat(str(now_iso()).replace("Z", "+00:00"))
+        except ValueError:
+            now_dt = dt.datetime.now(dt.timezone.utc)
+    exp_dt = now_dt + dt.timedelta(seconds=DLQ_TTL_SECONDS)
+    failed_iso = iso_z(now_dt)
+    return {
+        "id": "dlq_" + secrets.token_hex(8),
+        "webhook_id": str(res.get("webhook_id") or ""),
+        "event": event_type,
+        "event_id": event_id,
+        "idem_key": idem_key,
+        "payload": copy.deepcopy(payload) if isinstance(payload, dict) else {},
+        "created_at": str(created_at or failed_iso),
+        "failed_at": failed_iso,
+        "expires_at": iso_z(exp_dt),
+        "last_status": res.get("status"),
+        "last_error": res.get("error") or ("circuit_open" if res.get("skipped") else "delivery_failed"),
+        "attempts": int(res.get("attempts") or 0),
+        "replayed_attempts": 0,
+    }
+
+
+def _enqueue_dead_letters(store, entries: list[dict]) -> int:
+    """Atomically appends failed one-shot webhook deliveries into bounded `webhook_dlq` (max 500). Never raises."""
+    if not entries or store is None or not hasattr(store, "mutate"):
+        return 0
+    now_ts = time.time()
+    added = {"n": 0}
+
+    def _mut(doc):
+        added["n"] = 0
+        raw_items = list_field(doc, "items", doc_name=WEBHOOK_DLQ_DOC)
+        kept = [it for it in raw_items if isinstance(it, dict) and it.get("id") and not _dlq_is_expired(it, now_ts)]
+        existing_keys = {(str(it.get("webhook_id") or ""), str(it.get("event_id") or "")) for it in kept}
+        for ent in entries:
+            wid = str(ent.get("webhook_id") or "")
+            eid = str(ent.get("event_id") or "")
+            if not wid or not eid or (wid, eid) in existing_keys:
+                continue
+            existing_keys.add((wid, eid))
+            kept.append(dict(ent))
+            added["n"] += 1
+        if len(kept) > MAX_DLQ_ENTRIES:
+            kept = kept[-MAX_DLQ_ENTRIES:]
+        if added["n"] == 0 and len(kept) == len(raw_items):
+            raise _SkipWebhookWrite()
+        doc["items"] = kept
+        doc["updated_at"] = now_iso()
+        return doc
+
+    try:
+        store.mutate(WEBHOOK_DLQ_DOC, _mut)
+    except _SkipWebhookWrite:
+        return 0
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("webhook DLQ write failed: %s", type(err).__name__)
+        return 0
+    return added["n"]
+
+
+def _public_dlq_view(entry: dict) -> dict:
+    return {
+        "id": entry.get("id"),
+        "webhook_id": entry.get("webhook_id"),
+        "event": entry.get("event"),
+        "event_id": entry.get("event_id"),
+        "payload": entry.get("payload") if isinstance(entry.get("payload"), dict) else {},
+        "created_at": entry.get("created_at") or entry.get("failed_at"),
+        "failed_at": entry.get("failed_at"),
+        "expires_at": entry.get("expires_at"),
+        "last_status": entry.get("last_status"),
+        "last_error": entry.get("last_error"),
+        "attempts": int(entry.get("attempts") or 0),
+        "replayed_attempts": int(entry.get("replayed_attempts") or 0),
+        **({"last_replayed_at": entry.get("last_replayed_at")} if entry.get("last_replayed_at") else {}),
+    }
+
+
+def list_dead_letters(store, *, limit: int = 100, webhook_id: str | None = None,
+                      event: str | None = None) -> dict:
+    """Lists unexpired dead-letter webhook deliveries from `webhook_dlq`."""
+    real_store, _ = _unwrap_store_and_sender(store)
+    lim = max(1, min(MAX_DLQ_ENTRIES, int(limit or 100)))
+    now_ts = time.time()
+    doc, _ = real_store.load(WEBHOOK_DLQ_DOC, fresh=True)
+    items = [
+        _public_dlq_view(it)
+        for it in list_field(doc, "items", doc_name=WEBHOOK_DLQ_DOC)
+        if isinstance(it, dict) and it.get("id") and not _dlq_is_expired(it, now_ts)
+    ]
+    if webhook_id:
+        wid = str(webhook_id).strip()
+        items = [it for it in items if it.get("webhook_id") == wid]
+    if event:
+        ev = str(event).strip()
+        items = [it for it in items if it.get("event") == ev]
+    page = items[:lim]
+    return {
+        "object": "list",
+        "data": page,
+        "total": len(items),
+        "limit": lim,
+        "has_more": len(items) > lim,
+    }
+
+
+def replay_dead_letters(store, *, ids: list[str] | None = None, limit: int = 50,
+                        webhook_id: str | None = None, sender=None,
+                        retries: int = 1) -> dict:
+    """Replays queued dead-letter webhook deliveries using current webhook configs and removes succeeded/orphaned
+    entries atomically from `webhook_dlq`.
+
+    Atomically claims selected entries before delivery so concurrent replay requests never double-deliver, preserves
+    the original event creation timestamp in `envelope.timestamp`, and marks replayed deliveries with
+    `replayed=true`, `failed_at`, `replayed_at`, and header `X-Webhook-Replayed: true`."""
+    real_store, eff_sender = _unwrap_store_and_sender(store, sender=sender)
+    deliver = eff_sender or _default_sender
+    lim = max(1, min(MAX_DLQ_ENTRIES, int(limit or 50)))
+    wanted_ids = {str(i).strip() for i in ids if isinstance(i, str) and str(i).strip()} if ids is not None else None
+    wid_filter = str(webhook_id).strip() if webhook_id else None
+
+    wh_doc, _ = real_store.load(WEBHOOKS_DOC, fresh=True)
+    hooks_by_id = {
+        str(w["id"]): dict(w)
+        for w in list_field(wh_doc, "webhooks", doc_name=WEBHOOKS_DOC)
+        if isinstance(w, dict) and w.get("id")
+    }
+
+    claim_token = secrets.token_hex(8)
+    selected: list[dict] = []
+    remaining_holder = {"n": 0}
+
+    def _claim_dlq(doc):
+        selected.clear()
+        now_c = time.time()
+        raw_items = list_field(doc, "items", doc_name=WEBHOOK_DLQ_DOC)
+        live = [dict(it) for it in raw_items if isinstance(it, dict) and it.get("id") and not _dlq_is_expired(it, now_c)]
+        dirty = len(live) != len(raw_items)
+        for it in live:
+            if len(selected) >= lim:
+                break
+            iid = str(it["id"])
+            if wanted_ids is not None and iid not in wanted_ids:
+                continue
+            if wid_filter and it.get("webhook_id") != wid_filter:
+                continue
+            cexp = it.get("_claim_expires_at")
+            if isinstance(cexp, (int, float)) and cexp > now_c:
+                continue
+            it["_claim_token"] = claim_token
+            it["_claim_expires_at"] = now_c + CLAIM_TTL_SECONDS
+            selected.append(dict(it))
+            dirty = True
+        remaining_holder["n"] = len(live)
+        if not dirty:
+            raise _SkipWebhookWrite()
+        doc["items"] = live[-MAX_DLQ_ENTRIES:]
+        return doc
+
+    try:
+        real_store.mutate(WEBHOOK_DLQ_DOC, _claim_dlq)
+    except _SkipWebhookWrite:
+        pass
+
+    results: list[dict] = []
+    remove_ids: set[str] = set()
+    failed_updates: dict[str, dict] = {}
+    status_results: list[dict] = []
+    delivered_cnt = failed_cnt = dropped_cnt = 0
+    breaker = _CircuitBreaker(threshold=CIRCUIT_BREAKER_THRESHOLD)
+    claimed_ids = {str(ent["id"]) for ent in selected}
+
+    try:
+        for ent in selected:
+            dlq_id = str(ent["id"])
+            wid = str(ent.get("webhook_id") or "")
+            ev_type = str(ent.get("event") or "")
+            ev_id = str(ent.get("event_id") or ("evt_" + secrets.token_hex(8)))
+            idem_key = ent.get("idem_key") or ev_id
+            payload = ent.get("payload") if isinstance(ent.get("payload"), dict) else {}
+            orig_ts_iso = str(ent.get("created_at") or ent.get("failed_at") or now_iso())
+            failed_at_iso = str(ent.get("failed_at") or orig_ts_iso)
+            hook = hooks_by_id.get(wid)
+            if hook is None:
+                remove_ids.add(dlq_id)
+                dropped_cnt += 1
+                results.append({"id": dlq_id, "webhook_id": wid, "event": ev_type,
+                                "delivered": False, "dropped": True, "error": "webhook_deleted"})
+                continue
+            if hook.get("enabled") is False:
+                failed_cnt += 1
+                results.append({"id": dlq_id, "webhook_id": wid, "event": ev_type,
+                                "delivered": False, "skipped": True, "error": "webhook_disabled"})
+                continue
+            ts = str(int(time.time()))
+            replayed_at_iso = now_iso()
+            res = _deliver_single_hook(
+                hook, deliver=deliver, event_id=ev_id, idem_key=str(idem_key), event_type=ev_type,
+                ts=ts, ts_iso=orig_ts_iso, payload=payload, retries=retries, breaker=breaker,
+                replayed=True, failed_at=failed_at_iso, replayed_at=replayed_at_iso,
+            )
+            status_results.append(res)
+            if res.get("delivered"):
+                remove_ids.add(dlq_id)
+                delivered_cnt += 1
+                results.append({"id": dlq_id, "webhook_id": wid, "event": ev_type,
+                                "delivered": True, "status": res.get("status"), "error": None})
+            else:
+                failed_cnt += 1
+                failed_updates[dlq_id] = {
+                    "last_status": res.get("status"),
+                    "last_error": res.get("error"),
+                    "last_replayed_at": res.get("at") or replayed_at_iso,
+                    "attempts_delta": int(res.get("attempts") or 0),
+                }
+                results.append({"id": dlq_id, "webhook_id": wid, "event": ev_type,
+                                "delivered": False, "status": res.get("status"), "error": res.get("error")})
+    finally:
+        if claimed_ids or remove_ids or failed_updates:
+            def _upd_dlq(doc):
+                now_m = time.time()
+                cur_items = list_field(doc, "items", doc_name=WEBHOOK_DLQ_DOC)
+                new_items = []
+                for it in cur_items:
+                    if not isinstance(it, dict) or not it.get("id") or _dlq_is_expired(it, now_m):
+                        continue
+                    iid = str(it["id"])
+                    if iid in remove_ids:
+                        continue
+                    it = dict(it)
+                    if it.get("_claim_token") == claim_token:
+                        it.pop("_claim_token", None)
+                        it.pop("_claim_expires_at", None)
+                    if iid in failed_updates:
+                        fu = failed_updates[iid]
+                        it["last_status"] = fu["last_status"]
+                        it["last_error"] = fu["last_error"]
+                        it["last_replayed_at"] = fu["last_replayed_at"]
+                        it["replayed_attempts"] = int(it.get("replayed_attempts") or 0) + 1
+                        it["attempts"] = int(it.get("attempts") or 0) + fu["attempts_delta"]
+                    new_items.append(it)
+                doc["items"] = new_items[-MAX_DLQ_ENTRIES:]
+                doc["updated_at"] = now_iso()
+                remaining_holder["n"] = len(doc["items"])
+                return doc
+
+            try:
+                real_store.mutate(WEBHOOK_DLQ_DOC, _upd_dlq)
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+    updates = _collect_status_updates(status_results)
+    if updates:
+        def _upd_wh(doc):
+            if not _apply_delivery_statuses(doc, updates):
+                raise _SkipWebhookWrite()
+            return doc
+
+        try:
+            real_store.mutate(WEBHOOKS_DOC, _upd_wh)
+        except (_SkipWebhookWrite, Exception):  # pylint: disable=broad-except
+            pass
+
+    return {
+        "object": "webhook_dlq_replay",
+        "attempted": len(selected),
+        "delivered": delivered_cnt,
+        "failed": failed_cnt,
+        "dropped": dropped_cnt,
+        "remaining": remaining_holder["n"],
+        "results": results,
+    }
+
+
+def handle_list_dead_letters(ctx) -> dict:
+    """GET /v1/admin/webhooks/dlq?limit=&webhook_id=&event="""
+    params = ctx.params or {}
+    raw_lim = params.get("limit")
+    limit = 100
+    if raw_lim not in (None, ""):
+        try:
+            limit = int(str(raw_lim).strip())
+        except ValueError:
+            raise ApiError("bad_request", "Parameter 'limit' must be an integer between 1 and %d." % MAX_DLQ_ENTRIES)
+        if not (1 <= limit <= MAX_DLQ_ENTRIES):
+            raise ApiError("bad_request", "Parameter 'limit' must be between 1 and %d." % MAX_DLQ_ENTRIES)
+    wh_id = str(params.get("webhook_id") or "").strip() or None
+    if wh_id is not None and not WEBHOOK_ID_RE.match(wh_id):
+        raise ApiError("bad_request", "Invalid webhook_id parameter.")
+    ev = str(params.get("event") or "").strip() or None
+    if ev is not None and ev not in SUPPORTED_EVENTS_SET:
+        raise ApiError("bad_request", "Unsupported webhook event '%s'." % ev)
+    return list_dead_letters(ctx.store, limit=limit, webhook_id=wh_id, event=ev)
+
+
+def handle_replay_dead_letters(ctx) -> dict:
+    """POST /v1/admin/webhooks/dlq/replay {ids?, limit?, webhook_id?}"""
+    body = ctx.body or {}
+    if not isinstance(body, dict):
+        raise ApiError("bad_request", "Request body must be a JSON object.")
+    raw_ids = body.get("ids")
+    ids: list[str] | None = None
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list) or len(raw_ids) > MAX_DLQ_ENTRIES:
+            raise ApiError("bad_request", "Field 'ids' must be a list of up to %d dead-letter IDs." % MAX_DLQ_ENTRIES)
+        ids = []
+        for item in raw_ids:
+            s = str(item or "").strip()
+            if not DLQ_ID_RE.match(s):
+                raise ApiError("bad_request", "Invalid dead-letter id '%s'." % s[:40])
+            if s not in ids:
+                ids.append(s)
+    raw_lim = body.get("limit")
+    limit = 50
+    if raw_lim is not None:
+        if isinstance(raw_lim, bool) or not isinstance(raw_lim, int) or not (1 <= raw_lim <= MAX_DLQ_ENTRIES):
+            raise ApiError("bad_request", "Field 'limit' must be an integer between 1 and %d." % MAX_DLQ_ENTRIES)
+        limit = raw_lim
+    wh_id = body.get("webhook_id")
+    if wh_id is not None:
+        if not isinstance(wh_id, str) or not WEBHOOK_ID_RE.match(wh_id.strip()):
+            raise ApiError("bad_request", "Field 'webhook_id' must be a valid webhook id.")
+        wh_id = wh_id.strip()
+    out = replay_dead_letters(
+        ctx.store, ids=ids, limit=limit, webhook_id=wh_id,
+        sender=getattr(ctx.app, "webhook_sender", None),
+    )
+    from . import audit
+    audit.write_audit(ctx, "webhook.dlq_replayed", target=wh_id or "all", details={
+        "attempted": out["attempted"], "delivered": out["delivered"],
+        "failed": out["failed"], "dropped": out["dropped"], "remaining": out["remaining"],
+    })
+    return out
+
+
+def _prune_transition_dedupe(entries: dict, now_ts: float) -> dict:
+    kept = {
+        str(k): float(v) for k, v in (entries or {}).items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > now_ts
+    }
+    if len(kept) > MAX_TRANSITION_DEDUPE:
+        for k, _ in sorted(kept.items(), key=lambda kv: kv[1])[:len(kept) - MAX_TRANSITION_DEDUPE]:
+            kept.pop(k, None)
+    return kept
+
+
+def _claim_transition_keys(ctx, keys: list[str]) -> set[str]:
+    """Atomically claims deterministic transition dedupe keys so overlapping cycles never duplicate `user.blocked` /
+    `user.unblocked` deliveries. Returns the subset of `keys` newly claimed by this caller."""
+    uniq = list(dict.fromkeys(k for k in keys if k))
+    if not uniq or getattr(ctx, "simulation", False):
+        return set(uniq)
+    claimed: set[str] = set()
+
+    def _mut(doc):
+        claimed.clear()
+        now_ts = time.time()
+        raw = dict_field(doc, TRANSITION_DEDUPE_FIELD, doc_name=WEBHOOKS_DOC)
+        cur = _prune_transition_dedupe(raw, now_ts)
+        dirty = len(cur) != len(raw)
+        exp = now_ts + TRANSITION_DEDUPE_TTL_SECONDS
+        for k in uniq:
+            if k not in cur:
+                cur[k] = exp
+                claimed.add(k)
+                dirty = True
+        if not dirty:
+            raise _SkipWebhookWrite()
+        doc[TRANSITION_DEDUPE_FIELD] = cur
+        return doc
+
+    try:
+        ctx.store.mutate(WEBHOOKS_DOC, _mut)
+    except _SkipWebhookWrite:
+        return set()
+    except Exception as err:  # pylint: disable=broad-except
+        LOG.warning("webhook transition dedupe failed (%s); sending without dedupe", type(err).__name__)
+        return set(uniq)
+    return claimed
+
+
 def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, sender=None,
                    dedupe_key: str | None = None, retries: int = 0,
-                   breaker: _CircuitBreaker | None = None) -> list[dict]:
+                   breaker: _CircuitBreaker | None = None,
+                   meta_out: dict | None = None) -> list[dict]:
     if not hooks:
         return []
     ts = str(int(time.time()))
     ts_iso = now_iso()
     event_id, idem_key = _event_identity(event_type, dedupe_key)
+    if meta_out is not None:
+        meta_out["event_id"] = event_id
+        meta_out["idem_key"] = idem_key
+        meta_out["ts_iso"] = ts_iso
     deliver = sender or getattr(ctx.app, "webhook_sender", None) or _default_sender
 
     def _send_one(hook: dict) -> dict:
@@ -836,8 +1272,9 @@ def _deliver_hooks(ctx, hooks: list[dict], event_type: str, payload: dict, *, se
 
 
 def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None,
-                   retries: int = DEFAULT_EVENT_RETRIES) -> list[dict]:
-    """Delivers an event to every enabled webhook subscribed to `event_type` with bounded retries. Never raises."""
+                   retries: int = DEFAULT_EVENT_RETRIES, dedupe_key: str | None = None) -> list[dict]:
+    """Delivers an event to every enabled webhook subscribed to `event_type` with bounded retries and persistent DLQ
+    on failure. Never raises."""
     if getattr(ctx, "simulation", False):
         return []
     if event_type not in SUPPORTED_EVENTS_SET:
@@ -847,23 +1284,38 @@ def dispatch_event(ctx, event_type: str, payload: dict, *, sender=None,
              if isinstance(w, dict) and w.get("enabled") is not False and event_type in list_field(w, "events")]
     if not hooks:
         return []
-    results = _deliver_hooks(ctx, hooks, event_type, payload, sender=sender, retries=retries)
+    meta: dict = {}
+    results = _deliver_hooks(ctx, hooks, event_type, payload, sender=sender, dedupe_key=dedupe_key,
+                             retries=retries, meta_out=meta)
     _record_delivery_statuses(ctx, results)
+    dlq_entries = [
+        _make_dlq_entry(r, event_type=event_type, event_id=meta.get("event_id") or ("evt_" + secrets.token_hex(8)),
+                        idem_key=meta.get("idem_key"), payload=payload, created_at=meta.get("ts_iso"))
+        for r in results if isinstance(r, dict) and not r.get("delivered") and r.get("webhook_id")
+    ]
+    if dlq_entries:
+        _enqueue_dead_letters(ctx.store, dlq_entries)
     return results
 
 
-def dispatch_events_batch(ctx, events: list[tuple[str, dict]], *, sender=None,
+def dispatch_events_batch(ctx, events: list, *, sender=None,
                           retries: int = BATCH_EVENT_RETRIES,
                           breaker_threshold: int = CIRCUIT_BREAKER_THRESHOLD) -> list[list[dict]]:
-    """Concurrently dispatches a batch of `(event_type, payload)` one-shot events with bounded retries and a
-    per-webhook circuit breaker so a broken customer endpoint never stalls enforcement cycles. Never raises."""
+    """Concurrently dispatches a batch of `(event_type, payload)` or `(event_type, payload, dedupe_key)` one-shot
+    events with bounded retries, per-webhook circuit breaker, transition dedupe (when `dedupe_key` is supplied), and
+    persistent DLQ for any failed or circuit-breaker-skipped delivery. Never raises."""
     if getattr(ctx, "simulation", False) or not events:
         return []
     doc, _ = ctx.store.load(WEBHOOKS_DOC)
     hooks_cache: dict[str, list[dict]] = {}
-    tasks: list[tuple[int, int, dict, str, dict, str, str, str]] = []
+    raw_tasks: list[tuple[int, int, dict, str, dict, str, str | None, str, str, str | None]] = []
     out: list[list[dict]] = [[] for _ in events]
-    for ev_idx, (event_type, payload) in enumerate(events):
+    dedupe_claims_needed: list[str] = []
+    for ev_idx, item in enumerate(events):
+        if len(item) >= 3:
+            event_type, payload, dedupe_key = item[0], item[1], item[2]
+        else:
+            event_type, payload, dedupe_key = item[0], item[1], None
         if event_type not in SUPPORTED_EVENTS_SET:
             continue
         hooks = hooks_cache.get(event_type)
@@ -874,35 +1326,66 @@ def dispatch_events_batch(ctx, events: list[tuple[str, dict]], *, sender=None,
             continue
         ts = str(int(time.time()))
         ts_iso = now_iso()
-        event_id, _ = _event_identity(event_type, None)
+        event_id, idem_key = _event_identity(event_type, dedupe_key)
         out[ev_idx] = [None] * len(hooks)  # type: ignore[list-item]
         for h_idx, h in enumerate(hooks):
-            tasks.append((ev_idx, h_idx, h, event_type, payload, event_id, ts, ts_iso))
+            claim_key = _hook_notified_key("%s|%s" % (event_type, dedupe_key), str(h["id"])) if dedupe_key else None
+            if claim_key:
+                dedupe_claims_needed.append(claim_key)
+            raw_tasks.append((ev_idx, h_idx, h, event_type, payload, event_id, idem_key, ts, ts_iso, claim_key))
+    if not raw_tasks:
+        return out
+    claimed = _claim_transition_keys(ctx, dedupe_claims_needed) if dedupe_claims_needed else set()
+    tasks = []
+    for t in raw_tasks:
+        ev_idx, h_idx, hook, event_type, payload, event_id, idem_key, ts, ts_iso, claim_key = t
+        if claim_key is not None and claim_key not in claimed:
+            out[ev_idx][h_idx] = {
+                "webhook_id": str(hook.get("id") or ""),
+                "status": None,
+                "delivered": False,
+                "error": "deduplicated",
+                "skipped": True,
+                "deduplicated": True,
+                "attempts": 0,
+                "at": ts_iso,
+            }
+            continue
+        tasks.append((ev_idx, h_idx, hook, event_type, payload, event_id, idem_key, ts, ts_iso))
     if not tasks:
         return out
     deliver = sender or getattr(ctx.app, "webhook_sender", None) or _default_sender
     breaker = _CircuitBreaker(threshold=breaker_threshold)
 
     def _run_task(t):
-        ev_idx, h_idx, hook, event_type, payload, event_id, ts, ts_iso = t
+        ev_idx, h_idx, hook, event_type, payload, event_id, idem_key, ts, ts_iso = t
         res = _deliver_single_hook(
-            hook, deliver=deliver, event_id=event_id, idem_key=None, event_type=event_type,
+            hook, deliver=deliver, event_id=event_id, idem_key=idem_key, event_type=event_type,
             ts=ts, ts_iso=ts_iso, payload=payload, retries=retries, breaker=breaker,
         )
-        return ev_idx, h_idx, res
+        return ev_idx, h_idx, res, event_type, payload, event_id, idem_key
 
     flat_results: list[dict] = []
+    dlq_entries: list[dict] = []
     if len(tasks) == 1:
-        ei, hi, r0 = _run_task(tasks[0])
+        ei, hi, r0, ev_t, pl, eid, ik = _run_task(tasks[0])
         out[ei][hi] = r0
         flat_results.append(r0)
+        if isinstance(r0, dict) and not r0.get("delivered") and r0.get("webhook_id"):
+            dlq_entries.append(_make_dlq_entry(r0, event_type=ev_t, event_id=eid, idem_key=ik, payload=pl,
+                                               created_at=r0.get("at")))
     else:
         workers = min(MAX_DISPATCH_WORKERS, len(tasks))
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-whe") as pool:
-            for ei, hi, ri in pool.map(_run_task, tasks):
+            for ei, hi, ri, ev_t, pl, eid, ik in pool.map(_run_task, tasks):
                 out[ei][hi] = ri
                 flat_results.append(ri)
+                if isinstance(ri, dict) and not ri.get("delivered") and ri.get("webhook_id"):
+                    dlq_entries.append(_make_dlq_entry(ri, event_type=ev_t, event_id=eid, idem_key=ik, payload=pl,
+                                                       created_at=ri.get("at")))
     _record_delivery_statuses(ctx, flat_results)
+    if dlq_entries:
+        _enqueue_dead_letters(ctx.store, dlq_entries)
     return out
 
 
@@ -1187,7 +1670,9 @@ def _dispatch_once(ctx, key: str, event_type: str, payload: dict, *, active_peri
 
 def threshold_dedupe_key(email: str, period_start: str, threshold_pct: int, *,
                          project: str | None = None, service: str | None = None) -> str:
-    dedupe_key = "%s|%s|%d" % (email.lower(), period_start or "all", int(threshold_pct))
+    from .. import identity
+    norm_em = identity.cleanup_key(email) or email.lower()
+    dedupe_key = "%s|%s|%d" % (norm_em, period_start or "all", int(threshold_pct))
     if project:
         dedupe_key += "|" + project
     if service:
@@ -1199,13 +1684,18 @@ def notify_threshold_once(ctx, *, email: str, period_start: str, threshold_pct: 
                           utilization_pct: float, usage: dict, limit: dict, project: str | None = None,
                           service: str | None = None, on_limit: str | None = None,
                           principal_type: str | None = None,
-                          matched_group_id: str | None = None) -> bool:
+                          matched_group_id: str | None = None,
+                          cost_basis: str | None = None,
+                          pricing_fallback: bool = False) -> bool:
     """Emits `cap.threshold_reached` (or `cap.exceeded` at >=100%) at most once per (user, [project,] period,
     threshold). `project` is set for per-project caps (user assigned to several projects)."""
     dedupe_key = threshold_dedupe_key(email, period_start, threshold_pct, project=project, service=service)
     extra = {k: v for k, v in (("service", service), ("on_limit", on_limit),
                                ("principal_type", principal_type),
-                               ("matched_group_id", matched_group_id)) if v is not None}
+                               ("matched_group_id", matched_group_id),
+                               ("cost_basis", cost_basis)) if v is not None}
+    if pricing_fallback:
+        extra["pricing_fallback"] = True
     event_name = "cap.exceeded" if int(threshold_pct) >= 100 else "cap.threshold_reached"
     return _dispatch_once(ctx, dedupe_key, event_name, {
         "email": email,

@@ -121,10 +121,11 @@ $$
 
 ## 5. 단가 우선순위 · 계약 단가 override · 환율
 
-1. **계약 단가 override** — `config.yaml`/`config.local.yaml`의 `pricing.model_overrides: [{model, input, output, cached, cache_write, ...}]` (1M 토큰당, **캡 통화 기준**, 구분자 인식 접두사 일치: 예 `gemini-2.5-flash`는 `-001`/`-preview`/`@001`에는 일치하지만 `-lite`/`-image`/`-tts`에는 일치하지 않음). `cache_write`·모달리티 필드를 명시한 경우 그대로 보존·적용하며, 미명시 필드는 텍스트 단가(`cache_write`는 `input` 단가)를 사용합니다. `cost_basis = override`.
+1. **계약 단가 override** — `config.yaml`/`config.local.yaml`의 `pricing.model_overrides: [{model, input, output, cached, cache_write, ...}]` (1M 토큰당, **캡 통화 기준**, 구분자 인식 접두사 일치: 예 `gemini-4-hydrogen`은 `-001`/`-preview`/`@001`에는 일치하지만 `-fast`/`-lite`/`-image`에는 일치하지 않음). `cache_write`·모달리티 필드를 명시한 경우 그대로 보존·적용하며, 미명시 필드는 텍스트 단가(`cache_write`는 `input` 단가)를 사용합니다. `cost_basis = override`.
 2. **로그 행에 기록된 Google 산정액** — Antigravity 추론 로그의 `metadata.estimatedPaygCostUsd`(2026년 12월 중순 이후 배포된 클라이언트가 기록). 행에 이 값이 있으면 그 행의 비용은 토큰 × 목록가가 아니라 **이 금액**입니다. 토큰 수만으로는 알 수 없는 리전 할증(실측: `us` 위치에서 목록가의 1.10배)과 기간 한정 할인이 이미 반영돼 있기 때문입니다. 한 모델의 토큰 전부가 이 방식으로 계산되면 `cost_basis = server_reported`이고, 일부만 해당하면 나머지 행은 3번 단가로 계산해 더합니다. 값이 없거나 0 이하·숫자가 아니면 3번 단가를 씁니다. 캡 통화가 USD가 아니면 동기화된 환율로 환산하고, 환율이 없으면 3번 단가를 씁니다.
 3. **공식 SKU 목록가** — 위 3절. `cost_basis = official_sku`. 리전 할증과 기간 한정 할인은 반영되지 않습니다.
-4. 그 외 — `pricing.source: manual`일 때만 `input_price_per_million`/`output_price_per_million` 기본 단가(`default_rate`). 기본값 `auto`에서는 SKU가 없는 모델을 **추측 가격으로 채우지 않고** `unpriced` + `cost_partial=true`로 표시합니다.
+4. **내장 오프라인 폴백 단가 (`bundled_fallback`)** — 폐쇄망/VPC-SC 초기 기동처럼 Cloud Billing Catalog 동기화가 아직 한 번도 성공하지 않았고 캡 통화가 USD이며 `pricing.bundled_fallback`이 비활성화되지 않은 경우에만, `services/fallback_prices.json`의 최소 오프라인 목록가로 추정합니다(`cost_basis = bundled_fallback`, `pricing_fallback = true`, `pricing_source.bundled_fallback = true`, 경고 `pricing_bundled_fallback` 첨부). 공식 Cloud Billing Catalog 동기화가 성공하면 즉시 3번 공식 SKU 목록가로 대체됩니다.
+5. 그 외 — `pricing.source: manual`일 때만 `input_price_per_million`/`output_price_per_million` 기본 단가(`default_rate`). 기본값 `auto`에서는 SKU가 없는 모델을 **추측 가격으로 채우지 않고** `unpriced` + `cost_partial=true`로 표시합니다.
 
 > [!IMPORTANT]
 > `config.local.yaml`은 로컬 비밀 유출을 막기 위해 `.gcloudignore`·`.dockerignore`·`Dockerfile`에서 제외되어 있어 **로컬 실행에만** 적용됩니다. Cloud Run에 계약 단가(`pricing.model_overrides`)를 반영하려면 파생 이미지(`FROM <base-image>` + `COPY config.local.yaml /app/config.local.yaml`)를 API 서비스와 Enforcer Job 모두에 배포하거나 비공개 복사본의 `config.yaml`을 수정하세요(자세한 절차: [operations-runbook.md](operations-runbook.md)).
@@ -216,6 +217,8 @@ curl -s "$BASE/v1/usage/models?start=2026-11-01&end=2026-11-30&group_by=traffic"
 | `pricing_source.method` | 항상 `log_token_counts_x_official_sku_prices` |
 | `pricing_source.billing_export` | 항상 `not_used` |
 | `pricing_source.catalog_synced_at` | 마지막 SKU 동기화 시각 (24시간 이상 지났으면 Scheduler 확인) |
-| `cost_basis` | `server_reported` · `official_sku` · `override` · `default_rate` · `license` · `included_quota` · `not_token_priced` · `unpriced` · `no_tokens` |
+| `pricing_source.bundled_fallback` | `true`이면 카탈로그 동기화 전 내장 오프라인 폴백 단가(`services/fallback_prices.json`)를 사용 중 |
+| `cost_basis` | `server_reported` · `official_sku` · `bundled_fallback` · `override` · `default_rate` · `license` · `included_quota` · `not_token_priced` · `unpriced` · `no_tokens` |
+| `pricing_fallback` | `true`이면 프로젝트/사용자 비용 추정에 `bundled_fallback` 오프라인 단가가 사용됨 |
 | `cost_partial` | 일부 토큰에 단가가 없어 합계가 과소일 수 있음 |
 | `telemetry.token_sources` | 서비스별 토큰 출처: `logs` · `requests_only` · `unavailable` |

@@ -387,9 +387,18 @@ def active_project_cap_blocks_for_user(ctx, email: str, projects, *, policy: dic
         if is_sa and exempts_service_accounts(cfg_item):
             continue
         if prot_reason == identity.REASON_GOOGLE_AGENT:
+            # Org-level ServiceAgent set covers every org/cross-project Google service agent when ORG_ID is set;
+            # without ORG_ID, project and hub ServiceAgent sets cover matching project numbers.
+            if enforcers.configured_org_id(ctx.config):
+                continue
             num = _cached_project_number(ctx, pid, cfg_item, allow_rpc=allow_rpc)
             if num and _matches_project_number_in_email(email, num):
                 continue
+            hub_proj = str(((ctx.config or {}).get("workspace") or {}).get("project_id") or "").strip().lower()
+            if hub_proj and hub_proj != pid:
+                hub_num = _cached_project_number(ctx, hub_proj, stored.get(hub_proj), allow_rpc=allow_rpc)
+                if hub_num and _matches_project_number_in_email(email, hub_num):
+                    continue
         exc_raw = cfg_item.get("exceptions") or ()
         exc_uris = {str(x) for x in exc_raw if isinstance(x, str)}
         exc_keys = {identity.cleanup_key(x) for x in exc_raw if identity.cleanup_key(x)}
@@ -447,8 +456,6 @@ def exempt_identities(ctx, policy: dict, project: str, cfg_item: dict | None, us
         if project not in (rec.get("by_project") or {}):
             continue
         reason = prot.reason(em)
-        if reason == identity.REASON_GOOGLE_AGENT and (not number or not _matches_project_number_in_email(em, number)):
-            continue    # only the service agents of this project are in the exception set
         if reason:
             reasons[em] = reason
         elif exempts_service_accounts(cfg_item) and identity.is_service_account(em):
@@ -481,10 +488,10 @@ def _project_number_or_none(ctx, project: str) -> str | None:
 
 
 def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = None, prot=None,
-                          live=(), exempt_accounts: bool = False) -> frozenset[str]:
+                          live=(), exempt_accounts: bool = False, usage_res=None) -> frozenset[str]:
     """Principals exempt from `gcp-ai-caps-project-cap` (control-plane SAs, registered protected service accounts,
-    protected admins, Google-managed project Service Agents, explicit exceptions; every service account of the
-    organization with `service_accounts: exempt`)."""
+    protected admins, Google-managed project, hub, org, and observed cross-project Service Agents, explicit
+    exceptions; plus every service account of the organization with `service_accounts: exempt`)."""
     hub = ctx.config.get("hub") or {}
     candidates = [
         hub.get("runtime_service_account"),
@@ -497,9 +504,43 @@ def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = 
     out = set()
     if prot is not None:
         candidates += list(prot.registered)
-    org = enforcers.configured_org_id(ctx.config) if exempt_accounts else ""
+        candidates += list(getattr(prot, "pinned", ()))
+    org_id = enforcers.configured_org_id(ctx.config)
+    managed_projects = list(dict.fromkeys(getattr(ctx, "all_projects", None) or ()))
+    # G2E-03 (v1.11.1 rollback compatibility): v1.11.1 accepts `projects/{num}/type/ServiceAgent` and individual
+    # `serviceAccounts/{email}` exceptions, while treating `organizations/{org}/type/ServiceAgent` as foreign.
+    # Therefore:
+    # - When `exempt_accounts=True` (service_accounts='exempt', already gated by rollback-check) OR >25 workspace
+    #   projects (where per-project ServiceAgent sets do not scale) OR explicit policy opt-in: include
+    #   `organizations/{org}/type/ServiceAgent` (and rollback.py marks it unsafe before rollback).
+    # - Otherwise (default `service_accounts='block'` on <=25 projects): exempt `projects/{num}/type/ServiceAgent`
+    #   for the target project, hub project, and all managed workspace projects + observed cross-project/org Google
+    #   service agents as individual principals, so v1.11.1 can still read, raise, lift, and delete the policy!
+    use_org_agent_set = bool(
+        org_id and (
+            exempt_accounts
+            or len(managed_projects) > enforcers.MAX_PROJECT_DENY_ATTACHMENTS
+            or bool((policy or {}).get("org_service_agent_exception"))
+        )
+    )
+    if use_org_agent_set:
+        out.add(enforcers.organization_service_agents(org_id))
+    org = org_id if exempt_accounts else ""
     if org:
         out.add(enforcers.organization_service_accounts(org))
+    # Exempt observed cross-project / org-level Google-managed Service Agents (from usage_res.users when
+    # SERVICE_ACCOUNT_SUBJECTS=true, AND from usage_res.google_agents when SERVICE_ACCOUNT_SUBJECTS=false).
+    if usage_res is not None and not use_org_agent_set:
+        for em, rec in (getattr(usage_res, "users", None) or {}).items():
+            if identity.builtin_protection(em) == identity.REASON_GOOGLE_AGENT:
+                if not project or project in ((rec or {}).get("by_project") or {}):
+                    candidates.append(em)
+        obs_agents = getattr(usage_res, "google_agents", None) or {}
+        if isinstance(obs_agents, dict):
+            for agent_em in (obs_agents.get(project) or () if project else
+                             {a for s in obs_agents.values() for a in (s or ())}):
+                if identity.builtin_protection(agent_em) == identity.REASON_GOOGLE_AGENT:
+                    candidates.append(agent_em)
     for item in candidates:
         uri = identity.principal_uri(item)
         if uri:
@@ -516,6 +557,21 @@ def _protected_exceptions(ctx, policy: dict, extra=(), *, project: str | None = 
             # The number could not be read now: keep the sets that are in the policy instead of stopping their members.
             out |= {uri for uri in live or () if enforcers.is_project_set(uri)
                     and (org or not enforcers.is_account_set(uri))}
+        # Exempt managed workspace projects' Google ServiceAgent sets (hub + peer workspace projects, up to 25) so
+        # cross-project GCP managed pipelines work even when SERVICE_ACCOUNT_SUBJECTS=false or ORG_ID is unset,
+        # while staying 100% readable/liftable by v1.11.1 after a rollback.
+        if not use_org_agent_set:
+            peer_projects: list[str] = []
+            hub_proj = str(((ctx.config or {}).get("workspace") or {}).get("project_id") or "").strip().lower()
+            if hub_proj and hub_proj != project:
+                peer_projects.append(hub_proj)
+            for mp in managed_projects:
+                if mp != project and mp not in peer_projects:
+                    peer_projects.append(mp)
+            for peer in peer_projects[:enforcers.MAX_PROJECT_DENY_ATTACHMENTS]:
+                peer_num = _project_number_or_none(ctx, peer)
+                if peer_num:
+                    out.add("principalSet://cloudresourcemanager.googleapis.com/projects/%s/type/ServiceAgent" % peer_num)
     return frozenset(out)
 
 
@@ -658,7 +714,8 @@ def _counter_is_empty(rec: dict | None) -> bool:
 
 
 def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], currency: str, *,
-                               _resolved: tuple | None = None) -> dict[str, float | None]:
+                               _resolved: tuple | None = None,
+                               partial_out: set[str] | None = None) -> dict[str, float | None]:
     if not counters:
         return {}
     pricing, factor, pol_cur, cur = _resolved if _resolved is not None else _resolve_spend_pricing(ctx, policy, currency)
@@ -673,7 +730,9 @@ def _project_spend_in_currency(ctx, policy: dict, counters: dict[str, dict], cur
         if _counter_is_empty(rec):
             out[pid] = 0.0
             continue
-        est = pricing_svc.estimate_cost(rec, pricing)[0]
+        est, is_partial = pricing_svc.estimate_cost(rec, pricing)
+        if is_partial and partial_out is not None:
+            partial_out.add(pid)
         if est is None:
             out[pid] = None
         else:
@@ -730,7 +789,9 @@ def _telemetry_degraded_for(usage_res: usage_svc.UsageResult, project: str, *,
 
 def _emit_project_cap_thresholds(ctx, *, pid: str, period: str, start_utc: dt.datetime,
                                  amount: float | None, currency: str, spend: float | None,
-                                 action: str, services, policy: dict, lifted: bool = False) -> int:
+                                 action: str, services, policy: dict, lifted: bool = False,
+                                 cost_basis: str | None = None, pricing_fallback: bool = False,
+                                 cost_partial: bool = False) -> int:
     """Emits deduplicated `project_cap.threshold_reached` webhooks for warning thresholds (<100%) on BOTH
     `hard_cap` and `notify` project caps, and at >=100% for `action="notify"` project caps."""
     if lifted or amount is None or spend is None or getattr(ctx, "simulation", False):
@@ -753,7 +814,7 @@ def _emit_project_cap_thresholds(ctx, *, pid: str, period: str, start_utc: dt.da
         if thr >= 100 and action != "notify":
             continue
         dkey = "project_cap.threshold_reached|%s|%s|%s|%d|%s" % (pid, period, start_iso, int(thr), amt_tag)
-        items.append((dkey, "project_cap.threshold_reached", {
+        payload = {
             "project_id": pid,
             "mode": "log_iam_deny",
             "action": action,
@@ -765,7 +826,14 @@ def _emit_project_cap_thresholds(ctx, *, pid: str, period: str, start_utc: dt.da
             "current_spend": spend,
             "services": sorted(services),
             "period": period,
-        }))
+        }
+        if cost_basis:
+            payload["cost_basis"] = cost_basis
+        if pricing_fallback:
+            payload["pricing_fallback"] = True
+        if cost_partial:
+            payload["cost_partial"] = True
+        items.append((dkey, "project_cap.threshold_reached", payload))
     if not items:
         return 0
     done = webhooks.dispatch_batch_once(ctx, items, active_period_starts={start_iso})
@@ -773,7 +841,9 @@ def _emit_project_cap_thresholds(ctx, *, pid: str, period: str, start_utc: dt.da
 
 
 def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_map: dict[str, dict[str, float | None]],
-                         live_st: enforcers.ProjectCapPolicyState | None, backend: str) -> dict:
+                         live_st: enforcers.ProjectCapPolicyState | None, backend: str,
+                         partial_projects: set[str] | None = None,
+                         cost_basis: str | None = None, pricing_fallback: bool = False) -> dict:
     amount, cur = _cap_amount_currency(cfg_item)
     cur_map = spend_map.get(cur) or {}
     spend = cur_map[pid] if pid in cur_map else 0.0
@@ -819,6 +889,9 @@ def _format_iam_deny_cap(pid: str, cfg_item: dict | None, *, period: str, spend_
         "currency": cur if cfg_item else "USD",
         "current_spend": spend,
         "current_spend_usd": spend_usd,
+        "cost_partial": bool(partial_projects and pid in partial_projects),
+        "cost_basis": cost_basis or "unavailable",
+        "pricing_fallback": bool(pricing_fallback),
         "utilization_pct": util,
         "lifted_period": lifted_period if lifted_period == period else None,
         "enforced_at": cfg_item.get("enforced_at") if (isinstance(cfg_item, dict) and enforced_period == period) else None,
@@ -868,7 +941,15 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         usage_res = usage_svc.collect_usage(u_ctx, start_utc, end_utc, fresh=True)
     counters = _project_counters(usage_res, _services_map(stored))
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in targets if stored.get(p)}
-    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur) for cur in sorted(currencies)}
+    partial_by_cur: dict[str, set[str]] = {}
+    resolved_by_cur = {cur: _resolve_spend_pricing(ctx, policy, cur) for cur in sorted(currencies)}
+    spend_map = {}
+    for cur in sorted(currencies):
+        pset: set[str] = set()
+        spend_map[cur] = _project_spend_in_currency(
+            ctx, policy, counters, cur, _resolved=resolved_by_cur[cur], partial_out=pset,
+        )
+        partial_by_cur[cur] = pset
     central_audit = str((ctx.ws or {}).get("audit_project") or "").strip().lower()
 
     live_states = (enforcers.read_project_cap_state(ctx, targets, client=deny_client, fresh=True)
@@ -881,16 +962,63 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         amount, cur = _cap_amount_currency(cfg_item)
         cur_map = spend_map.get(cur) or {}
         spend = cur_map[pid] if pid in cur_map else 0.0
+        cost_partial = pid in (partial_by_cur.get(cur) or ())
         live_st = live_states.get(pid)
         live_exists = bool(live_st and live_st.exists and not live_st.error and not live_st.foreign)
         lifted = bool(cfg_item and cfg_item.get("lifted_period") == period)
-        prev_enforced = bool(cfg_item and cfg_item.get("enforced_period") == period)
+        prior_enf_period = str((cfg_item or {}).get("enforced_period") or "").strip()
+        prior_enf_at = (timeutil.parse_rfc3339(cfg_item.get("enforced_at"))
+                        if isinstance(cfg_item, dict) and cfg_item.get("enforced_at") else None)
+        prev_enforced = bool(prior_enf_period == period)
+        # Month-end / period rollover: an active deny policy carried over from an earlier billing period must NOT
+        # treat 0 records in the brand-new period as degraded telemetry (Catch-22 while public:all is still denied).
+        period_rolled_over = bool(
+            (prior_enf_period and prior_enf_period != period)
+            or (not prior_enf_period and prior_enf_at is not None and prior_enf_at < start_utc)
+        )
         action = (cfg_item.get("action") or "hard_cap") if cfg_item else None
         want_svcs = frozenset(cfg_item.get("services") or config.VALID_SERVICES) if cfg_item else frozenset()
-        degraded = _telemetry_degraded_for(usage_res, pid, central_audit_project=central_audit,
-                                           enforced=bool(prev_enforced or live_exists))
-        if spend is None:
+        degraded = _telemetry_degraded_for(
+            usage_res, pid, central_audit_project=central_audit,
+            enforced=bool((prev_enforced or live_exists) and not period_rolled_over),
+        )
+        # G2E-02 partial-cost rule:
+        # - Missing pricing/FX (`spend is None and not cost_partial`) -> data itself is unavailable -> degraded hold.
+        # - Pricing available with unpriced model tokens (`cost_partial=True`) -> known spend is a lower bound;
+        #   effective spend = max(known_spend, enforced_spend_same_period). Over current cap -> block/hold;
+        #   under current cap (e.g. new period or raised cap) -> release cleanly and report cost_partial=True.
+        if spend is None and not cost_partial:
             degraded = True
+        if cost_partial:
+            ctx.warn("pricing", "unpriced_models_in_project_spend",
+                     "Project '%s' has usage on unpriced model(s); estimated spend is a lower bound." % pid)
+        same_period_enforced = bool(prev_enforced and not period_rolled_over)
+        p_res = resolved_by_cur.get(cur)
+        p_pricing = p_res[0] if p_res else None
+        p_basis, p_fallback = pricing_svc.pricing_basis(p_pricing)
+        p_rec_counters = counters.get(pid) or {}
+        p_priced_models = pricing_svc.priced_models(p_rec_counters, p_pricing) if p_pricing else []
+        p_unpriced_models = pricing_svc.unpriced_models(p_rec_counters, p_pricing) if p_pricing else []
+        prev_rec_info = None
+        if same_period_enforced and isinstance(cfg_item, dict):
+            raw_prev_sp = cfg_item.get("enforced_spend")
+            prev_sp_val = (
+                float(raw_prev_sp)
+                if isinstance(raw_prev_sp, (int, float)) and not isinstance(raw_prev_sp, bool)
+                else None
+            )
+            prev_pm = [str(m) for m in (cfg_item.get("enforced_priced_models") or ()) if m]
+            if prev_sp_val is not None and prev_pm:
+                prev_rec_info = {"cost": prev_sp_val, "priced_models": prev_pm}
+        from . import limits as limits_svc
+        eff_spend = limits_svc.effective_partial_cost(
+            spend,
+            cost_partial=cost_partial,
+            recorded=prev_rec_info,
+            current_unpriced_models=p_unpriced_models,
+            same_period=same_period_enforced,
+            is_rolling=False,
+        )
 
         if cfg_item is None:
             desired_state, desired_svcs = None, frozenset()
@@ -900,7 +1028,7 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         elif lifted:
             desired_state = AWAITING_NEXT_PERIOD
             desired_svcs = frozenset()
-        elif amount is not None and spend is not None and spend >= amount:
+        elif amount is not None and eff_spend is not None and eff_spend >= amount:
             desired_state = ENFORCED
             desired_svcs = want_svcs
         elif (prev_enforced or live_exists) and degraded:
@@ -910,6 +1038,14 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         else:
             desired_state = CONFIGURED
             desired_svcs = frozenset()
+
+        if desired_svcs and not enforcers.configured_org_id(ctx.config) and not identity.service_account_subjects():
+            ctx.warn(
+                "caps", "cross_project_google_agents_limited_without_org",
+                "Project '%s' hard cap exempts managed workspace Google Service Agents, but out-of-workspace "
+                "cross-project Google Service Agents cannot be discovered without ORG_ID or SERVICE_ACCOUNT_SUBJECTS=true; "
+                "set ORG_ID or list them in 'exceptions'." % pid,
+            )
 
         live_exc = live_st.exceptions if live_st else ()
         plan_error = None
@@ -930,7 +1066,8 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
 
         exceptions = (_protected_exceptions(ctx, policy, (cfg_item or {}).get("exceptions") or (), project=pid,
                                             prot=prot, live=live_exc,
-                                            exempt_accounts=exempts_service_accounts(cfg_item))
+                                            exempt_accounts=exempts_service_accounts(cfg_item),
+                                            usage_res=usage_res)
                       if (desired_svcs and not plan_error) else frozenset())
 
         if plan_error:
@@ -944,14 +1081,19 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
             iam_op = "delete" if live_exists else "none"
         if iam_op != "none":
             needs_iam_write = True
+        degraded_hold = bool(
+            (prev_enforced or live_exists) and degraded and desired_state == ENFORCED
+            and (amount is None or eff_spend is None or eff_spend < amount)
+        )
         plans.append({
             "project": pid, "cfg": cfg_item, "amount": amount, "currency": cur, "spend": spend,
+            "eff_spend": eff_spend, "priced_models": p_priced_models,
+            "cost_partial": cost_partial, "cost_basis": p_basis, "pricing_fallback": p_fallback,
             "action": action, "lifted": lifted, "want_svcs": want_svcs,
             "state": desired_state, "services": desired_svcs, "exceptions": exceptions,
             "iam_op": iam_op, "live_st": live_st, "live": live_exists, "degraded": degraded,
             "error": plan_error, "project_number": resolved_pnum,
-            "degraded_hold": bool((prev_enforced or live_exists) and degraded and desired_svcs
-                                  and (amount is None or spend is None or spend < amount)),
+            "degraded_hold": degraded_hold,
         })
 
     if dry_run:
@@ -1008,17 +1150,37 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 if not isinstance(rec, dict):
                     continue
                 if p["state"] == ENFORCED:
-                    same_period = rec.get("enforced_period") == period
-                    enf_id = (rec.get("enforced_id") if same_period else None) or secrets.token_hex(4)
-                    enf_at = (rec.get("enforced_at") if same_period else None) or now_str
-                    rec = dict(rec, enforced_period=period, enforced_at=enf_at, enforced_id=enf_id)
-                    rec.pop("pending_action", None)
-                    notify_enf_ids[p["project"]] = enf_id
+                    if p.get("degraded_hold"):
+                        # Holding an earlier enforcement solely due to degraded telemetry/pricing: preserve prior
+                        # enforced_period/id unchanged and never emit a false re-enforcement webhook.
+                        rec = dict(rec)
+                        rec.pop("pending_action", None)
+                    else:
+                        same_period = rec.get("enforced_period") == period
+                        enf_id = (rec.get("enforced_id") if same_period else None) or secrets.token_hex(4)
+                        enf_at = (rec.get("enforced_at") if same_period else None) or now_str
+                        rec = dict(rec, enforced_period=period, enforced_at=enf_at, enforced_id=enf_id)
+                        if p.get("eff_spend") is not None:
+                            prev_sp = rec.get("enforced_spend") if same_period else None
+                            cur_sp = float(p["eff_spend"])
+                            rec["enforced_spend"] = (
+                                max(float(prev_sp), cur_sp) if isinstance(prev_sp, (int, float)) else cur_sp
+                            )
+                        if p.get("priced_models"):
+                            prev_pm = rec.get("enforced_priced_models") if same_period else ()
+                            rec["enforced_priced_models"] = sorted(set(prev_pm or ()) | set(p["priced_models"]))
+                        if p.get("amount") is not None:
+                            rec["enforced_amount"] = float(p["amount"])
+                        rec.pop("pending_action", None)
+                        notify_enf_ids[p["project"]] = enf_id
                 else:
                     rec = dict(rec)
                     rec.pop("enforced_period", None)
                     rec.pop("enforced_at", None)
                     rec.pop("enforced_id", None)
+                    rec.pop("enforced_spend", None)
+                    rec.pop("enforced_priced_models", None)
+                    rec.pop("enforced_amount", None)
                     rec.pop("pending_action", None)
                 projs[p["project"]] = rec
             d["projects"] = projs
@@ -1032,8 +1194,10 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                     amount=p["amount"], currency=p["currency"], spend=p["spend"],
                     action=p.get("action") or "hard_cap", services=p.get("want_svcs") or (),
                     policy=policy, lifted=bool(p.get("lifted")),
+                    cost_basis=p.get("cost_basis"), pricing_fallback=bool(p.get("pricing_fallback")),
+                    cost_partial=bool(p.get("cost_partial")),
                 )
-            if p["state"] == ENFORCED:
+            if p["state"] == ENFORCED and not p.get("degraded_hold"):
                 enf_id = notify_enf_ids.get(p["project"]) or "0"
                 webhooks.notify_once(ctx, "project_cap|%s|%s|%s|%s" % (p["project"], period, start_iso, enf_id),
                                      "project_cap.enforced", {
@@ -1178,11 +1342,19 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 enforced_now.add(pid)
             else:
                 cleared_now.add(pid)
-        if p["state"] == ENFORCED and st in ("applied", "pending", "unchanged"):
+        if p["state"] == ENFORCED and not p.get("degraded_hold") and st in ("applied", "pending", "unchanged"):
             enforced_notify.append((p, st))
-        items.append(dict(res, state=p["state"], amount=p["amount"], currency=p["currency"], current_spend=p["spend"]))
+        items.append(dict(
+            res, state=p["state"], amount=p["amount"], currency=p["currency"], current_spend=p["spend"],
+            cost_partial=bool(p.get("cost_partial")), cost_basis=p.get("cost_basis") or "unavailable",
+            pricing_fallback=bool(p.get("pricing_fallback")),
+        ))
 
     pnum_by_pid = {p["project"]: p["project_number"] for p in plans if p.get("project_number")}
+    degraded_hold_pids = {p["project"] for p in plans if p.get("degraded_hold")}
+    eff_spend_by_pid = {p["project"]: p.get("eff_spend") for p in plans if p.get("eff_spend") is not None}
+    priced_models_by_pid = {p["project"]: list(p.get("priced_models") or ()) for p in plans if p.get("priced_models")}
+    amount_by_pid = {p["project"]: p.get("amount") for p in plans if p.get("amount") is not None}
 
     def persist(d):
         enforced_ids.clear()
@@ -1191,10 +1363,28 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
         for pid in enforced_now:
             active.add(pid)
             if isinstance(projs.get(pid), dict):
+                if pid in degraded_hold_pids:
+                    # Degraded hold: keep original enforced_period/enforced_id intact so recovery rolls over cleanly
+                    # and never emits a false re-enforcement webhook with $0 spend.
+                    rec = dict(projs[pid])
+                    if pnum_by_pid.get(pid):
+                        rec["project_number"] = pnum_by_pid[pid]
+                    rec.pop("pending_action", None)
+                    projs[pid] = rec
+                    continue
                 same_period = projs[pid].get("enforced_period") == period
                 enf_id = (projs[pid].get("enforced_id") if same_period else None) or secrets.token_hex(4)
                 enf_at = (projs[pid].get("enforced_at") if same_period else None) or now_str
                 rec = dict(projs[pid], enforced_period=period, enforced_at=enf_at, enforced_id=enf_id)
+                if pid in eff_spend_by_pid:
+                    prev_sp = rec.get("enforced_spend") if same_period else None
+                    cur_sp = float(eff_spend_by_pid[pid])
+                    rec["enforced_spend"] = max(float(prev_sp), cur_sp) if isinstance(prev_sp, (int, float)) else cur_sp
+                if pid in priced_models_by_pid:
+                    prev_pm = rec.get("enforced_priced_models") if same_period else ()
+                    rec["enforced_priced_models"] = sorted(set(prev_pm or ()) | set(priced_models_by_pid[pid]))
+                if pid in amount_by_pid:
+                    rec["enforced_amount"] = float(amount_by_pid[pid])
                 if pnum_by_pid.get(pid):
                     rec["project_number"] = pnum_by_pid[pid]
                 rec.pop("pending_action", None)
@@ -1207,6 +1397,9 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 rec.pop("enforced_period", None)
                 rec.pop("enforced_at", None)
                 rec.pop("enforced_id", None)
+                rec.pop("enforced_spend", None)
+                rec.pop("enforced_priced_models", None)
+                rec.pop("enforced_amount", None)
                 rec.pop("pending_action", None)
                 projs[pid] = rec
         d["projects"] = projs
@@ -1222,17 +1415,25 @@ def enforce_project_caps(ctx, *, dry_run: bool = False, trigger: str = "api", no
                 amount=p["amount"], currency=p["currency"], spend=p["spend"],
                 action=p.get("action") or "hard_cap", services=p.get("want_svcs") or (),
                 policy=policy, lifted=bool(p.get("lifted")),
+                cost_basis=p.get("cost_basis"), pricing_fallback=bool(p.get("pricing_fallback")),
+                cost_partial=bool(p.get("cost_partial")),
             )
     for p, _st in enforced_notify:
         pid = p["project"]
         enf_id = enforced_ids.get(pid) or (p.get("cfg") or {}).get("enforced_id") or "0"
-        webhooks.notify_once(ctx, "project_cap|%s|%s|%s|%s" % (pid, period, start_iso, enf_id),
-                             "project_cap.enforced", {
+        enf_payload = {
             "project_id": pid, "mode": "log_iam_deny", "policy_id": enforcers.PROJECT_CAP_POLICY_ID,
             "enforcement_status": "enforced",
             "amount": p["amount"], "currency": p["currency"], "current_spend": p["spend"],
             "services": sorted(p["services"]), "period": period,
-        })
+            "cost_basis": p.get("cost_basis") or "unavailable",
+        }
+        if p.get("pricing_fallback"):
+            enf_payload["pricing_fallback"] = True
+        if p.get("cost_partial"):
+            enf_payload["cost_partial"] = True
+        webhooks.notify_once(ctx, "project_cap|%s|%s|%s|%s" % (pid, period, start_iso, enf_id),
+                             "project_cap.enforced", enf_payload)
     if failed_cnt:
         caps_svc._notify_enforcement_failed(  # pylint: disable=protected-access
             ctx, trigger=trigger, now=now or dt.datetime.now(dt.timezone.utc),
@@ -1487,8 +1688,13 @@ def list_project_caps(ctx) -> dict:
     counters = _project_counters(usage_res, _services_map(stored))
     currencies = {"USD"} | {_cap_amount_currency(stored.get(p))[1] for p in ws_projects if stored.get(p)}
     resolved_by_cur = {cur: _resolve_spend_pricing(ctx, policy, cur) for cur in sorted(currencies)}
-    spend_map = {cur: _project_spend_in_currency(ctx, policy, counters, cur, _resolved=resolved_by_cur[cur])
-                 for cur in sorted(currencies)}
+    partial_by_cur: dict[str, set[str]] = {}
+    spend_map = {}
+    for cur in sorted(currencies):
+        pset: set[str] = set()
+        spend_map[cur] = _project_spend_in_currency(ctx, policy, counters, cur,
+                                                    _resolved=resolved_by_cur[cur], partial_out=pset)
+        partial_by_cur[cur] = pset
     iam_targets = [p for p in ws_projects if p in stored or p in {
         x for x in list_field(doc, "active_deny_projects", doc_name=PROJECT_CAPS_DOC) if isinstance(x, str)}]
     live_iam = (enforcers.read_project_cap_state(ctx, iam_targets, fresh=fresh,
@@ -1502,15 +1708,20 @@ def list_project_caps(ctx) -> dict:
         if isinstance(cfg_item, dict):
             cfg_item = dict(cfg_item, service_accounts=cfg_item.get("service_accounts") or "block")
         live_item = (live.get("items") or {}).get(pid)
-        iam_view = (_format_iam_deny_cap(pid, cfg_item, period=period, spend_map=spend_map,
-                                         live_st=live_iam.get(pid), backend=backend)
-                    if pid in set(ctx.all_projects) else None)
         _, item_cur = _cap_amount_currency(cfg_item)
         item_resolved = resolved_by_cur.get(item_cur)
+        item_basis, item_fallback = pricing_svc.pricing_basis(item_resolved[0] if item_resolved else None)
+        iam_view = (_format_iam_deny_cap(pid, cfg_item, period=period, spend_map=spend_map,
+                                         live_st=live_iam.get(pid), backend=backend,
+                                         partial_projects=partial_by_cur.get(item_cur),
+                                         cost_basis=item_basis, pricing_fallback=item_fallback)
+                    if pid in set(ctx.all_projects) else None)
         rows.append({
             "project_id": pid,
             "in_workspace": pid in set(ctx.all_projects),
             "configured": cfg_item,
+            "cost_basis": item_basis,
+            "pricing_fallback": item_fallback,
             "exempt_identities": exempt_identities(ctx, policy, pid, cfg_item, usage_res, prot,
                                                    _resolved_pricing=item_resolved),
             # Successful Gemini Platform calls without a token count: not in `current_spend`.
@@ -1523,6 +1734,8 @@ def list_project_caps(ctx) -> dict:
                 "state": live_item["output_state"],
             } if live_item else None,
         })
+    default_res = resolved_by_cur.get("USD")
+    top_basis, top_fallback = pricing_svc.pricing_basis(default_res[0] if default_res else None)
     return {
         "object": "list",
         "enforcement_mode": "cloud_billing" if use_billing else "log_iam_deny",
@@ -1533,6 +1746,8 @@ def list_project_caps(ctx) -> dict:
         "sync_error": live.get("error") if use_billing else None,
         "billing_sync": _billing_sync_view(ctx, live),
         "period": period,
+        "cost_basis": top_basis,
+        "pricing_fallback": top_fallback,
         "data": rows,
         "total": len(rows),
     }
@@ -1546,7 +1761,7 @@ def _warn_service_accounts_stop(ctx, project: str) -> None:
              "service accounts (SERVICE_ACCOUNT_SUBJECTS=false)." % project)
 
 
-@sa_exposure.asks_first()
+@sa_exposure.asks_first(always_check_project_caps=True)
 def put_project_cap(ctx) -> dict:
     """PUT /v1/caps/projects/{project_id} {monthly_usd | amount+currency, action?, services?, exceptions?, apply?, dryRun?}
 

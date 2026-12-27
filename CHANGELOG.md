@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.12.0] - 2026-12-27
+*대규모 10,000 사용자 스트리밍 집계·`1Gi` 메모리 기본값·신규 배치/월별/웹훅 DLQ API·WIF 대소문자 보존·공급망 및 CMEK/IaC 하드닝 / 10,000-user streaming usage aggregation, `1Gi` default memory, new batch/monthly/webhook-DLQ APIs, case-sensitive WIF preservation, and supply-chain & CMEK/IaC hardening*
+
+**업그레이드·롤백 전에 읽을 것 (호환성 주의 / Breaking API Hardening)**
+
+- **프로젝트 하드캡 `confirm_service_account_impact: true` 확인 필수화 (`PUT /v1/caps/projects/{project_id}`)**: `action: "hard_cap"` 및 `service_accounts: "block"`(기본값)으로 프로젝트 하드캡을 신규 생성하거나 더 엄격하게 변경(한도 하향, 차단 서비스 추가, 예외·면제·일시 해제 제거)하는 요청은 `SERVICE_ACCOUNT_SUBJECTS=false` 환경에서도 `public:all` IAM Deny가 프로젝트의 모든 고객 서비스 계정을 중단시키므로 이제 **HTTP `409 service_account_confirmation_required`**를 반환합니다. 호출자는 요청 JSON 본문에 `"confirm_service_account_impact": true`를 포함해 재요청해야 하며, 확인된 응답에도 기존 `hard_cap_stops_service_accounts` 경고는 계속 포함됩니다. 기존 설정을 그대로 반복 저장하거나 한도를 상향하는 요청은 확인 없이 `200`으로 통과합니다.
+- **25개 이하 프로젝트 워크스페이스의 외부 프로젝트 Google 서비스 에이전트**: 관리 프로젝트가 25개 이하인 환경에서는 `ORG_ID`가 설정되어 있어도 워크스페이스 외부 프로젝트에 속한 Google 서비스 에이전트는 실제 사용량 로그에서 관측된 뒤에만 프로젝트 하드캡에서 자동 면제됩니다. 사전에 면제가 필요하면 예외(`exempt_principals`)에 명시적으로 등록하세요.
+- **v1.11.1로 롤백하기 전 `GET /v1/caps/rollback-check` 필수 실행**: `v1.12.0`에서 `v1.11.1`로 되돌리기 전에 반드시 `GET /v1/caps/rollback-check`를 호출해 `safe: true`를 확인하세요. 관리 프로젝트가 **25개를 초과**하는 환경에서 `organizations/{org}/type/ServiceAgent` 예외를 쓰는 프로젝트 하드캡이나 **대소문자가 섞인 Workforce Identity(`principal://...`) 차단/규칙**이 남아 있으면 `v1.11.1`이 해제하지 못하므로 롤백 전에 먼저 해제해야 합니다.
+- **`X-Caps-Timeout-Seconds` 대기 전용 타임아웃 의미 (`gcp.py`, `usage.py`, `openapi.yaml`)**: `X-Caps-Timeout-Seconds`(및 `BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS` / `BIGQUERY_JOB_TIMEOUT_SECONDS`)는 외부 대기 시간(BigQuery 작업·페이지 대기, Cloud Logging 대기, 병합 게이트 대기)만 차감하고 인프로세스 행 처리는 차감하지 않습니다. 따라서 초대형 뷰(예: 990,000행)는 헤더 값보다 오래 걸리더라도 정상 완료될 수 있으며, 실제로 응답 없는 쿼리·페이지는 즉시 타임아웃 및 작업 취소됩니다. Enforcer Job은 자체 `BIGQUERY_JOB_TIMEOUT_SECONDS`(기본 60초, 최대 300초)를 사용하며 `X-Caps-Timeout-Seconds` 헤더를 무시합니다.
+
+**신규 API 경로 및 기능**
+
+- **월별 사용량 집계 (`GET /v1/usage/months`, `GET /v1/usage?granularity=month`)**: 월 단위 롤업 엔드포인트와 `granularity=month` 옵션을 추가해 장기 비용·토큰 추이를 적은 페이로드로 조회할 수 있습니다.
+- **사용자 캡 배치 저장 (`PUT /v1/caps/users/batch`)**: 한 번의 요청으로 최대 100명의 사용자 캡을 적용하며 부분 성공 시 HTTP `207`로 항목별 결과를 반환합니다.
+- **웹훅 영구 DLQ 조회·재전송 (`GET /v1/admin/webhooks/dlq`, `POST /v1/admin/webhooks/dlq/replay`)**: 재시도·서킷 브레이커 후 실패한 이벤트를 GCS DLQ에 영구 보관하고 최대 500건까지 재전송합니다. 재전송 시 원본 이벤트 생성 `timestamp`를 보존하고 봉투 최상위에 `replayed: true`, `failed_at`, `replayed_at` 및 헤더 `X-Webhook-Replayed: true`를 포함합니다. 수신 측은 봉투 `id` 기준으로 중복 제거해야 합니다.
+- **Workforce Identity `%2F` 우회 경로 및 대소문자 보존 (`identity.py`, `app.py`, `enforcers.py`, `caps.py`)**: 모든 `{email}` 경로에서 `by-subject`(또는 `_`) + `?subject=<principal>`(쓰기 요청은 JSON 본문 `"subject"` 포함)를 지원해 `%2F`를 차단하는 기업 프록시·WAF 뒤에서도 최대 700자 혼합 대소문자 Entra ID / Okta WIF 주체를 원형 보존·차단·해제할 수 있습니다.
+
+**성능·메모리·신뢰성·보안·인프라 개선**
+
+- **Cloud Run 기본 메모리 `1Gi` 상향 및 스트리밍 집계 (`terraform/variables.tf`, `scripts/deploy.sh`, `usage.py`, `gcp.py`)**: API 서비스와 Enforcer Job 모두 기본 메모리를 **`1Gi`**로 상향했습니다(`deploy.sh` 업그레이드 시 기존 `512Mi` 기본값만 `1Gi`로 자동 상향하고 `>= 1Gi` 고객 설정은 무손상 유지). BigQuery 페이지 스트리밍 집계와 cgroup 메모리 한도 기반 동적 캐시·병합 예산(`CONTAINER_MEMORY_LIMIT_BYTES`, `USAGE_CACHE_MAX_BYTES`, `USAGE_MERGE_BUDGET_BYTES`)으로 10,000 사용자 4개 뷰 동시 조회 피크 RSS를 ~2,152 MiB(v1.11.1)에서 ~602-635 MiB로 대폭 절감했습니다(`512Mi`로 수동 고정하면 ~517 MiB로 부족하므로 기본 `1Gi` 이상 유지 필요).
+- **GCS 상태 버킷 30일/500버전 RPO + RPM 샤드 1일 정리 및 기존 버킷 안전 병합 (`terraform/main.tf`, `scripts/deploy.sh`)**: 상태 버킷 비활성 버전 보존을 `age: 30` + `numNewerVersions: 500`으로 상향하고, 고빈도 실시간 RPM/TPM 인스턴스 샤드(`<prefix>/rpm_tpm_window_`) 전용 비활성 버전 1일 정리(`daysSinceNoncurrentTime: 1`, 버전 수 하한 없음) 규칙을 추가했습니다(구버전 `rpm_tpm_window.json` 및 다른 상태 문서는 기존 30일/500버전 규칙 유지). 기존 버킷 업그레이드 시 `gcloud storage buckets describe --format=json`의 `lifecycle_config`를 읽어 레거시 50버전·기존 단일 규칙만 안전 업그레이드하며 고객의 모든 `Delete` 수명 주기 규칙(접두사·`isLive` 유무 불문)은 무손상 보존합니다.
+- **실시간 집행·엔진 하드닝 (`usage_events.py`, `enforce_job.py`, `user_model_rules.py`, `caps.py`)**: 인스턴스별 RPM/TPM 샤드 분리 및 미래/위조 이벤트 타임스탬프 경계 방어, `enforcer_rerun` 신호와 `enforcer_lease` 분리, `save_rules` 실패 후 재시도 정합성 및 지연 도착 거부 모델 로그에 대한 `user.model_violation` 1회 발송 보장, 10,000 사용자 x 200 프로젝트 집행 성능 유지를 반영했습니다.
+- **내장 오프라인 폴백 단가 표시 (`pricing.py`, `spend_caps.py`, `openapi.yaml`, `docs/cost-methodology.md`)**: 폐쇄망/VPC-SC 초기 기동에서 Cloud Billing Catalog 동기화 전 `services/fallback_prices.json` 오프라인 목록가가 적용될 때 응답·웹훅에 `cost_basis: "bundled_fallback"`, `pricing_fallback: true`, `pricing_source.bundled_fallback: true`를 명시합니다.
+- **공급망·Terraform·BigQuery 가드레일·문서 정합성 (`Dockerfile`, `requirements-lock.txt`, `.github/workflows/ci.yml`, `terraform/`, `scripts/`, `openapi.yaml`, `docs/`)**: `requirements-lock.txt` SHA-256 해시 고정(`tzdata`·`google-cloud-bigquery` 포함) 및 GitHub Actions 40자 커밋 SHA 고정, Cloud Scheduler 지역 CMEK(`terraform_data.scheduler_cmek_config`), BigQuery CMEK 다중 리전(`US`↔`us`, `EU`↔`europe`, `global`) 위치 매핑 검증, `reuse_dataset` 정규식 및 도메인 프로젝트 슬라이싱 수정, `trusted_proxy_hops >= 2` 인그레스 제한 precondition, BigQuery 보호 한도 Terraform 변수(`bigquery_max_bytes_billed`, `bigquery_interactive_timeout_seconds`, `bigquery_job_timeout_seconds`), `X-Serverless-Authorization` 이중 헤더·33개 웹훅 이벤트·`teardown.sh` 안전 가드 문서화를 완료했습니다.
+
 ## [1.11.1] - 2026-12-27
 *고객 인도 직전 전수 실환경 검증 후속 패치: 사전 점검 위임 신원·빈 프로젝트 CRM API 분류·비공개 Cloud Run 안내 배너·Quickstart 버전 정합성 개선 / Pre-customer-handover live verification polish: impersonated caller identity in preflight reports, blank-project CRM API disabled classification, Invoker IAM curl banner, and quickstart pin alignment*
 

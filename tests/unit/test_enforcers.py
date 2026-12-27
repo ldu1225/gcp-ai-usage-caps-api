@@ -45,7 +45,7 @@ class EnforcersTests(unittest.TestCase):
         self.assertEqual(by_person["alice@company.com"], frozenset(["antigravity"]))
         self.assertEqual(by_person["bob@company.com"], frozenset(["antigravity", "gemini_platform"]))
         self.assertEqual(
-            by_person["principal://iam.googleapis.com/locations/global/workforcepools/corp-pool/subject/user-42"],
+            by_person["principal://iam.googleapis.com/locations/global/workforcepools/corp-pool/subject/User-42"],
             frozenset(["antigravity", "gemini_platform", "gemini_enterprise"]),
         )
 

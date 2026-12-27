@@ -35,6 +35,8 @@ LOG = logging.getLogger("usage_caps_api.model_registry")
 
 CATALOG_DOC = "model_catalog"
 PUBLISHER_MODELS_URL = "https://aiplatform.googleapis.com/v1beta1/publishers/%s/models"
+REGIONAL_PUBLISHER_MODELS_URL = "https://%s-aiplatform.googleapis.com/v1beta1/publishers/%s/models"
+_REGIONAL_ENDPOINT_RE = re.compile(r"^https://([a-z][a-z0-9\-]{1,30})-aiplatform\.googleapis\.com(?:/|\Z)")
 MAX_PUBLISHER_PAGES = 10
 MAX_OBSERVED = 5000
 MAX_OBSERVED_PROJECTS = 100
@@ -195,6 +197,43 @@ def publishers_to_scan(ctx, doc: dict | None = None) -> list[str]:
     return out
 
 
+def publisher_models_url(ctx, publisher: str) -> str:
+    """Returns the regional Vertex AI endpoint when a non-global catalog location (or regional Vertex endpoint) is
+    configured, falling back to global `aiplatform.googleapis.com` only when configured as `global`."""
+    cfg = getattr(ctx, "config", None) or {}
+    models_cfg = cfg.get("models") or {}
+    raw_loc = str(models_cfg.get("catalog_location") or "").strip().lower()
+    if raw_loc and raw_loc != "global" and config.LOCATION_RE.match(raw_loc):
+        return REGIONAL_PUBLISHER_MODELS_URL % (raw_loc, publisher)
+    if not raw_loc:
+        # Empty catalog_location: honour regional vertex_logging_endpoint or hub.region if non-global.
+        v_ep = str((cfg.get("caps") or {}).get("vertex_logging_endpoint") or "").strip().lower()
+        m = _REGIONAL_ENDPOINT_RE.match(v_ep)
+        if m:
+            return REGIONAL_PUBLISHER_MODELS_URL % (m.group(1), publisher)
+        hub_reg = str((cfg.get("hub") or {}).get("region") or "").strip().lower()
+        if hub_reg and hub_reg != "global" and config.LOCATION_RE.match(hub_reg):
+            return REGIONAL_PUBLISHER_MODELS_URL % (hub_reg, publisher)
+    else:
+        # Even when catalog_location defaults to "global", if the operator explicitly configured a regional
+        # vertex_logging_endpoint (e.g. under constraints/gcp.restrictEndpointUsage), respect that region.
+        v_ep = str((cfg.get("caps") or {}).get("vertex_logging_endpoint") or "").strip().lower()
+        m = _REGIONAL_ENDPOINT_RE.match(v_ep)
+        if m:
+            return REGIONAL_PUBLISHER_MODELS_URL % (m.group(1), publisher)
+    return PUBLISHER_MODELS_URL % publisher
+
+
+def _fallback_regional_url(ctx, publisher: str, primary_url: str) -> str | None:
+    """Regional fallback when global `aiplatform.googleapis.com` is blocked (e.g. gcp.restrictEndpointUsage)."""
+    if primary_url != (PUBLISHER_MODELS_URL % publisher):
+        return None
+    hub_reg = str(((getattr(ctx, "config", None) or {}).get("hub") or {}).get("region") or "").strip().lower()
+    if hub_reg and hub_reg != "global" and config.LOCATION_RE.match(hub_reg):
+        return REGIONAL_PUBLISHER_MODELS_URL % (hub_reg, publisher)
+    return None
+
+
 def discover(ctx) -> dict:
     """Fetches the live Model Garden catalog for every known publisher. Never raises; returns a summary."""
     doc0, _ = ctx.store.load(CATALOG_DOC)
@@ -202,12 +241,20 @@ def discover(ctx) -> dict:
     tasks = {}
     for pub in publishers:
         def fetch(p=pub):
+            url = publisher_models_url(ctx, p)
             items, token = [], None
-            for _ in range(MAX_PUBLISHER_PAGES):
+            for page_idx in range(MAX_PUBLISHER_PAGES):
                 params = {"pageSize": 200, "listAllVersions": "false"}
                 if token:
                     params["pageToken"] = token
-                payload = ctx.rest("GET", PUBLISHER_MODELS_URL % p, params=params, timeout=20) or {}
+                try:
+                    payload = ctx.rest("GET", url, params=params, timeout=20) or {}
+                except GcpError as err:
+                    fb = _fallback_regional_url(ctx, p, url) if (page_idx == 0 and err.kind in ("denied", "invalid")) else None
+                    if not fb:
+                        raise
+                    url = fb
+                    payload = ctx.rest("GET", url, params=params, timeout=20) or {}
                 items.extend(payload.get("publisherModels") or [])
                 token = payload.get("nextPageToken")
                 if not token:
@@ -270,6 +317,31 @@ def _iso(v):
     return v.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(v, dt.datetime) else v
 
 
+class _SkipCatalogWrite(Exception):
+    """Raised inside `record_observed` when a fresh read shows another instance already recorded all observations."""
+
+
+def _needs_observed_write(doc: dict, seen: dict, parse_rfc3339) -> bool:
+    if doc.get("observed") is None:
+        return True
+    observed = dict_field(doc, "observed", doc_name=CATALOG_DOC)
+    for model, m in seen.items():
+        cur = observed.get(model)
+        if not isinstance(cur, dict):
+            return True
+        raw_last = cur.get("last_seen")
+        last = parse_rfc3339(raw_last) if isinstance(raw_last, str) and raw_last else None
+        if isinstance(m.get("last_seen"), dt.datetime) and (last is None or m["last_seen"] - last > OBSERVE_WRITE_INTERVAL):
+            return True
+        cur_svcs = [s for s in list_field(cur, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
+        if not set(m.get("surfaces") or ()) <= set(cur_svcs):
+            return True
+        cur_projs = [p for p in list_field(cur, "projects", doc_name=CATALOG_DOC) if isinstance(p, str)]
+        if not set(m.get("projects") or ()) <= set(cur_projs) and len(cur_projs) < MAX_OBSERVED_PROJECTS:
+            return True
+    return False
+
+
 def record_observed(ctx, usage) -> list[str]:
     """Persists every model seen in usage logs; fires `model.first_seen` for models never seen before."""
     from ..timeutil import parse_rfc3339
@@ -278,33 +350,15 @@ def record_observed(ctx, usage) -> list[str]:
         return []
     doc, _ = ctx.store.load(CATALOG_DOC)
     baseline = doc.get("observed") is None   # first observation after install: record silently (no webhook storm)
-    observed = dict_field(doc, "observed", doc_name=CATALOG_DOC)
-    need = baseline
-    for model, m in seen.items():
-        cur = observed.get(model)
-        if not isinstance(cur, dict):
-            need = True
-            break
-        raw_last = cur.get("last_seen")
-        last = parse_rfc3339(raw_last) if isinstance(raw_last, str) and raw_last else None
-        if isinstance(m.get("last_seen"), dt.datetime) and (last is None or m["last_seen"] - last > OBSERVE_WRITE_INTERVAL):
-            need = True
-            break
-        cur_svcs = [s for s in list_field(cur, "surfaces", doc_name=CATALOG_DOC) if isinstance(s, str)]
-        if not set(m.get("surfaces") or ()) <= set(cur_svcs):
-            need = True
-            break
-        cur_projs = [p for p in list_field(cur, "projects", doc_name=CATALOG_DOC) if isinstance(p, str)]
-        if not set(m.get("projects") or ()) <= set(cur_projs) and len(cur_projs) < MAX_OBSERVED_PROJECTS:
-            need = True
-            break
-    if not need:
+    if not _needs_observed_write(doc, seen, parse_rfc3339):
         return []
     new_models: list[dict] = []
     is_baseline = [baseline]
     now = now_iso()
 
     def save(d):
+        if not _needs_observed_write(d, seen, parse_rfc3339):
+            raise _SkipCatalogWrite()
         new_models.clear()
         is_baseline[0] = d.get("observed") is None
         obs = {k: v for k, v in dict_field(d, "observed", doc_name=CATALOG_DOC).items() if isinstance(v, dict)}
@@ -343,7 +397,10 @@ def record_observed(ctx, usage) -> list[str]:
         d["observed"] = obs
         return d
 
-    ctx.store.mutate(CATALOG_DOC, save)
+    try:
+        ctx.store.mutate(CATALOG_DOC, save)
+    except _SkipCatalogWrite:
+        return []
     if new_models and is_baseline[0]:
         from . import audit
         audit.write_audit(ctx, "model.observed_baseline", target="catalog",

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GCP AI Usage & Spend Caps API
-  version: 1.11.1
+  version: 1.12.0
   description: |
     Headless M2M REST API for enterprise AI management portals to query per-user Google Cloud AI
     usage & estimated costs (Antigravity, Gemini Platform,
@@ -12,8 +12,24 @@ info:
     - **Scoped API Key**: `Authorization: Bearer gcpai_<id>_<secret>` (salted SHA-256 hashed at rest).
       Scopes: `usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `models:write`,
       `quotas:read`, `quotas:write`, `admin` (admin implies all).
+    - **Cloud Run Invoker IAM Dual-Header Auth (`X-Serverless-Authorization`)**: When deployed behind Cloud Run
+      with `constraints/run.managed.requireInvokerIam` (`CLOUD_RUN_INVOKER_IAM=true`), callers must send a Google
+      OIDC ID token (for a principal holding `roles/run.invoker`, with audience matching `PUBLIC_BASE_URL`) in
+      `X-Serverless-Authorization: Bearer <id_token>` alongside their scoped API key in
+      `Authorization: Bearer gcpai_<id>_<secret>`. Cloud Run validates `X-Serverless-Authorization` at the edge and
+      forwards `Authorization` unmodified to the API. For security (SEC-P0-01), stripped OIDC signatures in
+      `Authorization` are strictly rejected whenever `X-Serverless-Authorization` or `X-Goog-IAP-JWT-Assertion` is
+      present.
     - **GCP Service Account OIDC**: `Authorization: Bearer <RS256 Google OIDC ID Token>` with
       audience matching `PUBLIC_BASE_URL` (used by Cloud Scheduler, Pub/Sub push, and internal GCP callers).
+
+    ### Request Headers & Enterprise Proxy Compatibility
+    - **`If-Match`**: Optional ETag precondition header on policy updates for optimistic concurrency control (`412` on mismatch).
+    - **`X-Request-Id`**: Every response includes a server-generated correlation ID (`req_<16 hex>`) for server-log tracing (caller-supplied `X-Request-Id` headers are not echoed).
+    - **`X-Caps-Timeout-Seconds`**: Optional positive integer hint on interactive API requests that bounds external wait time only (BigQuery job/page waits, Cloud Logging waits, and merge-gate waits — not in-process row processing, so a large view can take longer than the header value; clamped to `[5, 120]` seconds; falls back to `BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS` / default 60s when omitted; ignored by the Enforcer Job).
+    - **Workforce Identity (`%2F`-free subject fallback)**: Every per-user `{email}` route accepts path placeholder
+      `by-subject` (or `_`) combined with query parameter `?subject=<principal>` (or JSON body field `"subject"` on
+      write methods), supporting mixed-case Entra ID / Okta WIF URIs up to 700 characters without `%2F` path encoding.
 
     ### Operational Notes (differences from other AI vendor admin APIs)
     - **IAM Deny v2 Propagation**: Block/unblock changes are eventually consistent and typically
@@ -50,6 +66,8 @@ servers:
 
 security:
   - BearerApiKey: []
+  - BearerApiKey: []
+    ServerlessInvokerAuth: []
   - GoogleOidcBearer: []
 
 tags:
@@ -95,7 +113,7 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   service: { type: string, example: gcp-ai-usage-caps-api }
-                  version: { type: string, example: 1.11.1 }
+                  version: { type: string, example: 1.12.0 }
                   timestamp: { type: string, format: date-time }
                   workspace_configured: { type: boolean, description: "Included when authenticated" }
                   workspace_timezone: { type: string, example: "Asia/Seoul", description: "Effective workspace IANA time zone used for usage date ranges and reports (included when authenticated)" }
@@ -134,7 +152,7 @@ paths:
                   capabilities:
                     type: array
                     items: { type: string }
-                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. Includes: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests, rollback_check, group_resolution, user_warning_thresholds, cap_requests, usage_source, blocking_layers"
+                    description: "Features of this version. Decide from this list, not from the version: older versions ignore unknown fields. Includes: service_account_caps, policy_preview, protected_service_accounts, rule_actions, rule_metered_services, service_caps, group_service_account_action, project_cap_service_accounts, policy_revision, block_batch_prediction, unmetered_requests, rollback_check, group_resolution, user_warning_thresholds, cap_requests, usage_source, blocking_layers, usage_months, user_caps_batch, webhook_dlq, wif_subject_query"
                   service_account_subjects: { type: boolean, description: "Whether service accounts are metered and can have limits (SERVICE_ACCOUNT_SUBJECTS)" }
                   service_account_caps: { type: string, enum: [explicit_only, inherit] }
                   enforcer: { $ref: "#/components/schemas/EnforcerStatus" }
@@ -367,18 +385,92 @@ paths:
                   next_cursor: { type: ["string", "null"] }
                   total: { type: integer }
 
+  /v1/usage/months:
+    get:
+      tags: [Usage & Billing]
+      summary: List distinct active usage months (lightweight SQL aggregation)
+      description: |
+        Requires scope `usage:read`. Runs a lightweight month-granularity BigQuery SQL query (distinct `YYYY-MM`
+        buckets per surface) instead of materializing full hourly/minute rows in memory.
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 730, default: 365 }
+          description: "Trailing lookback window in UTC days when `start` and `end` are omitted."
+        - name: start
+          in: query
+          schema: { type: string, format: date }
+          description: "UTC start date (inclusive, `YYYY-MM-DD`; max span 732 days with `end`)."
+        - name: end
+          in: query
+          schema: { type: string, format: date }
+          description: "UTC end date (inclusive, `YYYY-MM-DD`)."
+        - name: surface
+          in: query
+          schema: { type: string, enum: [all, antigravity, gemini_platform, gemini_enterprise], default: all }
+        - name: project
+          in: query
+          schema: { type: string }
+        - name: fresh
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Distinct active usage months across governed surfaces
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [usage_months] }
+                  months:
+                    type: array
+                    items: { type: string, example: "2026-12" }
+                    description: "Distinct `YYYY-MM` months with activity, sorted newest first."
+                  by_surface:
+                    type: object
+                    properties:
+                      antigravity: { type: array, items: { type: string } }
+                      gemini_platform: { type: array, items: { type: string } }
+                      gemini_enterprise: { type: array, items: { type: string } }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        month: { type: string, example: "2026-12" }
+                        surfaces: { type: array, items: { type: string } }
+                  range:
+                    type: object
+                    properties:
+                      start: { type: string, format: date }
+                      end: { type: string, format: date }
+                      days: { type: integer }
+                      timezone: { type: string, example: UTC }
+                  telemetry:
+                    type: object
+                    properties:
+                      token_sources: { type: object, additionalProperties: { type: string } }
+                      telemetry_ok: { type: boolean }
+                      degraded_sources: { type: array, items: { type: string } }
+                      cache_hit: { type: boolean }
+                  data_refreshed_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
   /v1/usage/facts:
     get:
       tags: [Usage & Billing]
-      summary: Hour / day usage facts by any dimensions (upsert-safe ledger rows)
+      summary: Hour / day / month usage facts by any dimensions (upsert-safe ledger rows)
       description: |
         Requires scope `usage:read`. Same sources, attribution and pricing as `/v1/usage/users` (logs only; list or
-        contract price x log token counts), sliced into UTC hour or day buckets and grouped by any combination of
-        dimensions. `fact_id` is deterministic for (granularity, bucket, grouped dimension values): store rows keyed
-        by `fact_id` and overwrite on every pull - re-aggregated (restated) buckets replace older values, and
-        `revision` changes whenever a fact's numbers change. Rows without a person (Gemini Platform calls with neither
-        a user header nor a same-minute audit caller) are returned with `email: null` and
-        `attribution.unattributed`, so totals reconcile with project usage.
+        contract price x log token counts), sliced into UTC hour, day, or month buckets and grouped by any combination
+        of dimensions (pushing granularity and filters into BigQuery SQL). `fact_id` is deterministic for (granularity,
+        bucket, grouped dimension values): store rows keyed by `fact_id` and overwrite on every pull - re-aggregated
+        (restated) buckets replace older values, and `revision` changes whenever a fact's numbers change. Rows without
+        a person (Gemini Platform calls with neither a user header nor a same-minute audit caller) are returned with
+        `email: null` and `attribution.unattributed`, so totals reconcile with project usage.
       parameters:
         - name: start_time
           in: query
@@ -394,7 +486,7 @@ paths:
           schema: { type: string, format: date, description: "UTC date (inclusive). Default: today" }
         - name: granularity
           in: query
-          schema: { type: string, enum: [hour, day], default: day, description: "hour: window up to 31 days; day: up to 400 days" }
+          schema: { type: string, enum: [hour, day, month], default: day, description: "hour: window up to 31 days; day: up to 400 days; month: up to 732 days" }
         - name: group_by
           in: query
           schema:
@@ -444,7 +536,7 @@ paths:
                     properties:
                       start_time: { type: string, format: date-time }
                       end_time: { type: string, format: date-time }
-                      granularity: { type: string, enum: [hour, day] }
+                      granularity: { type: string, enum: [hour, day, month] }
                       timezone: { type: string, enum: [UTC] }
                   group_by: { type: array, items: { type: string } }
                   currency: { type: ["string", "null"] }
@@ -768,6 +860,8 @@ paths:
                   next_cursor: { type: ["string", "null"] }
                   total: { type: integer }
                   period: { type: object }
+                  cost_basis: { type: string, description: "Pricing basis used for cap spend evaluation (official_sku | override | bundled_fallback | server_reported | mixed | unavailable)" }
+                  pricing_fallback: { type: boolean, description: "true when bundled offline fallback prices were used because live/synced Cloud Billing Catalog prices were unavailable" }
                   summary:
                     type: object
                     properties:
@@ -788,6 +882,89 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Warning" }
         "403": { description: "`project` is not managed by this hub", $ref: "#/components/responses/Error" }
+
+  /v1/caps/users/batch:
+    post:
+      tags: [Spend Caps]
+      summary: Apply per-user spend caps or block/unblock actions in a single atomic batch
+      description: |
+        Requires scope `caps:write` or `users:write` (consumes 1 `write` rate-limit token and performs 1 GCS CAS
+        transaction for up to 100 items). Per-item scopes are enforced inside the handler: cap rule mutations require
+        `caps:write` (plus `users:write` for `block`/`allow` overrides or replacing existing overrides), and
+        `block`/`unblock` actions require `users:write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [email, action]
+                    properties:
+                      email: { type: string, description: "User email, service account email, or mixed-case Workforce Identity principal URI (up to 700 chars)." }
+                      action:
+                        type: string
+                        enum: [put_cap, delete_cap, block, unblock, block_with_rule, allow_with_rule, clear_rule]
+                      type: { type: string, enum: [limit, allow, block] }
+                      cost_cap: { type: number, minimum: 0 }
+                      token_cap: { type: integer, minimum: 0 }
+                      request_cap: { type: integer, minimum: 0 }
+                      project_caps:
+                        type: object
+                        additionalProperties: { $ref: "#/components/schemas/ProjectLimitEntry" }
+                      services:
+                        type: array
+                        items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
+                      projects:
+                        type: array
+                        items: { type: string }
+                      on_limit: { $ref: "#/components/schemas/OnLimit" }
+                      metered_services:
+                        type: array
+                        items: { type: string, enum: [antigravity, gemini_platform, gemini_enterprise] }
+                      until: { type: ["string", "null"], format: date-time }
+                      reason: { type: string, maxLength: 300 }
+                      note: { type: string, maxLength: 200 }
+                dry_run: { type: boolean, default: false }
+                reconcile: { type: boolean, default: true, description: "Trigger IAM Deny reconciliation after applying batch changes." }
+                confirm_service_account_impact: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Batch execution results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [user_cap_batch] }
+                  total: { type: integer }
+                  applied: { type: integer }
+                  skipped: { type: integer }
+                  failed: { type: integer }
+                  dry_run: { type: boolean }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        email: { type: string }
+                        action: { type: string }
+                        status: { type: string, enum: [applied, skipped, failed] }
+                        code: { type: ["string", "null"] }
+                        message: { type: string }
+                  enforcement: { type: ["object", "null"] }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
 
   /v1/caps/users/{email}:
     get:
@@ -1602,6 +1779,8 @@ paths:
                   sync_error: { type: ["string", "null"] }
                   billing_sync: { $ref: "#/components/schemas/BillingSync" }
                   period: { type: string, example: "2026-11" }
+                  cost_basis: { type: string, description: "Pricing basis used for project cap spend evaluation (official_sku | bundled_fallback | override | manual | unavailable)" }
+                  pricing_fallback: { type: boolean, description: "true when spend evaluation used bundled offline fallback prices instead of live/synced Cloud Billing Catalog SKUs" }
                   data:
                     type: array
                     items: { $ref: "#/components/schemas/ProjectSpendCapRow" }
@@ -1646,7 +1825,7 @@ paths:
                   enum: [block, exempt]
                   default: block
                   description: "What the hard cap does to service accounts. exempt = every service account of this deployment's organization keeps working when the cap is reached (needs ORG_ID); so do the project's Agent Engines, whichever identity they use. Service accounts of other organizations are not covered. With block, service accounts stop, and so do Agent Engines with their own service account or an agent identity; Agent Engines on the default Google service agent keep working in both cases. Omitted on update preserves the stored value"
-                confirm_service_account_impact: { type: boolean, default: false, description: "Required when the cap would stop service accounts that use the project, also when only an exception, a lift or an exemption is removed. With SERVICE_ACCOUNT_SUBJECTS=false nothing is asked; the response then carries the warning `hard_cap_stops_service_accounts`, because the service accounts of the project stop too and it is unknown which ones" }
+                confirm_service_account_impact: { type: boolean, default: false, description: "Required (HTTP 409 service_account_confirmation_required otherwise) when creating or tightening a hard cap that stops service accounts (service_accounts=block), including when removing an exception, lift, or exemption. Enforced even when SERVICE_ACCOUNT_SUBJECTS=false because public:all project hard caps still stop customer service accounts; repeating an unchanged PUT or raising the cap returns 200 without re-confirmation, and confirmed writes with SERVICE_ACCOUNT_SUBJECTS=false also emit the warning `hard_cap_stops_service_accounts`" }
                 reset_lift: { type: boolean, default: false, description: "Clear an active current-month lift" }
                 apply: { type: boolean, default: true }
                 dryRun: { type: boolean, default: false }
@@ -1976,6 +2155,109 @@ paths:
           description: Invalid webhook id
         "404":
           description: Webhook not found
+
+  /v1/admin/webhooks/dlq:
+    get:
+      tags: [Admin]
+      summary: List dead-lettered webhook deliveries
+      description: |
+        Requires scope `admin`. Lists failed critical one-shot webhook deliveries persisted in the bounded GCS
+        dead-letter queue (DLQ) for operational inspection and replay.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: webhook_id
+          in: query
+          schema: { type: string }
+          description: "Filter dead letters by webhook subscription ID (`wh_...`)."
+        - name: event
+          in: query
+          schema: { type: string }
+          description: "Filter dead letters by event name (e.g. `user.blocked`, `project_cap.enforced`)."
+      responses:
+        "200":
+          description: Paginated list of dead-lettered webhook deliveries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [list] }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        webhook_id: { type: string }
+                        event: { type: string }
+                        event_id: { type: string }
+                        payload: { type: object }
+                        created_at: { type: string, format: date-time, description: "Original event creation timestamp preserved on replay" }
+                        failed_at: { type: string, format: date-time }
+                        last_error: { type: ["string", "null"] }
+                        last_status: { type: ["integer", "null"] }
+                        attempts: { type: integer }
+                        replayed_attempts: { type: integer }
+                        last_replayed_at: { type: ["string", "null"], format: date-time }
+                        expires_at: { type: ["string", "null"], format: date-time }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  has_more: { type: boolean }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /v1/admin/webhooks/dlq/replay:
+    post:
+      tags: [Admin]
+      summary: Replay dead-lettered webhook deliveries
+      description: |
+        Requires scope `admin`. Re-attempts signed delivery of persisted dead-letter entries (filtered by `ids`,
+        `webhook_id`, or oldest entries up to `limit`), removing entries that succeed or reference deleted webhooks,
+        and writes a `webhook.dlq_replayed` audit log entry. Replayed deliveries preserve the original event creation
+        timestamp in `envelope.timestamp`, add top-level `replayed: true`, `failed_at`, and `replayed_at` fields to
+        the signed JSON envelope, and send header `X-Webhook-Replayed: true` (while `X-Webhook-Timestamp` carries
+        the replay signing Unix timestamp for HMAC freshness checks). Receivers must deduplicate on envelope `id`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  items: { type: string }
+                  description: "Specific DLQ entry IDs to replay (omit to replay oldest entries up to `limit`)."
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 500
+                  default: 50
+                webhook_id:
+                  type: string
+                  description: "Restrict replay to entries belonging to this webhook subscription ID (`wh_...`)."
+      responses:
+        "200":
+          description: Dead-letter replay summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, enum: [webhook_dlq_replay] }
+                  attempted: { type: integer }
+                  delivered: { type: integer }
+                  failed: { type: integer }
+                  dropped: { type: integer }
+                  remaining: { type: integer }
+                  results:
+                    type: array
+                    items: { type: object }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
 
   # ===========================================================================
   # Models (catalog, usage, access decision)
@@ -2897,16 +3179,38 @@ components:
     ScopeType: { name: scope_type, in: path, required: true, schema: { type: string, enum: [projects, folders, organizations] } }
     ScopeId: { name: scope_id, in: path, required: true, schema: { type: string }, example: team-a-prod }
     AppId: { name: app_id, in: path, required: true, schema: { type: string }, example: "my-project~global~corp-assistant" }
-    Email: { name: email, in: path, required: true, schema: { type: string }, example: "alice%40company.com" }
+    Email:
+      name: email
+      in: path
+      required: true
+      schema: { type: string, maxLength: 700 }
+      example: "alice%40company.com"
+      description: "URL-encoded email, service account email, or mixed-case Workforce Identity principal URI (up to 700 chars). Enterprise proxies/WAFs that block `%2F` path segments can pass literal `by-subject` (or `_`) in the path with `?subject=<principal>` (or JSON body `\"subject\"` on write methods)."
     ProjectId: { name: project_id, in: path, required: true, schema: { type: string } }
     GroupId: { name: group_id, in: path, required: true, schema: { type: string, pattern: "^[a-z][a-z0-9-]{1,62}$" }, example: eng-platform }
     LimitId: { name: limit_id, in: path, required: true, schema: { type: string, pattern: "^rl_[0-9a-f]{16}$" } }
+
+  headers:
+    X-Request-Id:
+      description: "Request correlation ID echoed from caller header `X-Request-Id` or generated per request."
+      schema: { type: string }
+    X-Webhook-Timestamp:
+      description: "Unix epoch seconds sent on outbound webhook deliveries and signed in `X-Signature-256`."
+      schema: { type: string }
+    X-Signature-256:
+      description: "Outbound webhook HMAC-SHA256 signature (`sha256=<hex>` over `{X-Webhook-Timestamp}.{raw_body}`)."
+      schema: { type: string }
 
   securitySchemes:
     BearerApiKey:
       type: http
       scheme: bearer
       bearerFormat: "gcpai_<id>_<secret>"
+    ServerlessInvokerAuth:
+      type: apiKey
+      in: header
+      name: X-Serverless-Authorization
+      description: "Cloud Run Invoker IAM dual-header token (`Bearer <Google OIDC ID token>` with audience = PUBLIC_BASE_URL). Mandatory alongside `Authorization: Bearer gcpai_...` when `CLOUD_RUN_INVOKER_IAM=true` (`constraints/run.managed.requireInvokerIam`)."
     GoogleOidcBearer:
       type: http
       scheme: bearer
@@ -3123,7 +3427,7 @@ components:
               model: { type: string }
               publisher: { type: ["string", "null"] }
               surface: { type: string }
-              cost_basis: { type: string, description: "official_sku | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens" }
+              cost_basis: { type: string, description: "official_sku | bundled_fallback | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens" }
               by_traffic: { type: object }
               requests: { type: integer }
               failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
@@ -3350,6 +3654,8 @@ components:
         source: { type: ["string", "null"] }
         catalog_synced_at: { type: ["string", "null"] }
         official_sku_models: { type: integer }
+        bundled_fallback: { type: boolean, description: "true when Day-1 offline bundled fallback USD list prices were used because live/synced Cloud Billing Catalog prices were unavailable" }
+        fallback_models: { type: integer, description: "Number of model entries loaded from the bundled offline fallback price table" }
         override_models: { type: integer }
         provisioned_throughput: { type: ["string", "null"], enum: [on_demand, zero, null] }
         exclude_included_quota: { type: boolean }
@@ -3362,7 +3668,7 @@ components:
         model: { type: string, description: "Canonical model ID matching GET /v1/models (falls back to model_key when unobserved)" }
         model_key: { type: string, description: "Normalized Cloud Billing SKU model key" }
         model_ids: { type: array, items: { type: string }, description: "All catalog and observed model IDs mapped to this SKU key" }
-        source: { type: ["string", "null"], description: "cloud_billing_catalog | override" }
+        source: { type: ["string", "null"], description: "cloud_billing_catalog | bundled_fallback | override" }
         input: { type: ["number", "null"] }
         output: { type: ["number", "null"] }
         cached: { type: ["number", "null"] }
@@ -3390,6 +3696,8 @@ components:
         project_id: { type: string }
         in_workspace: { type: boolean }
         configured: { type: ["object", "null"], description: "Includes service_accounts: block | exempt" }
+        cost_basis: { type: string, description: "Pricing basis used for this project cap (official_sku | bundled_fallback | override | manual | unavailable)" }
+        pricing_fallback: { type: boolean, description: "true when this project cap was evaluated with bundled offline fallback prices" }
         exempt_identities:
           type: array
           description: "Identities the hard cap does not stop, with their spend in the period. It counts towards the cap but is not limited by it"
@@ -3416,6 +3724,9 @@ components:
             currency: { type: ["string", "null"] }
             current_spend: { type: number }
             current_spend_usd: { type: number }
+            cost_partial: { type: boolean }
+            cost_basis: { type: string, description: "official_sku | bundled_fallback | override | manual | unavailable" }
+            pricing_fallback: { type: boolean, description: "true when spend was computed with bundled offline fallback prices" }
             utilization_pct: { type: ["number", "null"] }
             lifted_period: { type: ["string", "null"] }
             enforced_at: { type: ["string", "null"], format: date-time }
@@ -3532,7 +3843,7 @@ components:
         list_cost: { type: ["number", "null"] }
         cost_partial: { type: boolean }
         currency: { type: ["string", "null"] }
-        cost_basis: { type: string, description: "official_sku | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
+        cost_basis: { type: string, description: "official_sku | bundled_fallback | override | server_reported | default_rate | license | included_quota | not_token_priced | unpriced | no_tokens | mixed" }
         quota_type: { type: ["string", "null"], enum: [included_quota, overage, mixed, null], description: "Antigravity quota classification for this fact (null for non-Antigravity rows)" }
         quota_breakdown: { $ref: "#/components/schemas/QuotaBreakdown" }
         billing: { type: array, items: { $ref: "#/components/schemas/CostLine" } }
@@ -4098,6 +4409,8 @@ components:
         dormant_records: { type: array, items: { type: string }, description: "Stored rules or blocks without effect while protected" }
         unmetered_requests: { $ref: "#/components/schemas/UnmeteredRequests" }
         amount_incomplete: { type: boolean, description: "There are calls whose cost is unknown: the amounts are a lower bound" }
+        cost_basis: { type: string, description: "Pricing basis used for this identity's spend evaluation (official_sku | override | bundled_fallback | server_reported | mixed | unavailable)" }
+        pricing_fallback: { type: boolean, description: "true when this identity's spend estimate used bundled offline fallback prices" }
         utilization_pct: { type: ["number", "null"] }
         limit: { type: object }
         usage: { type: object }
@@ -4346,7 +4659,7 @@ components:
         unattributed_tokens: { type: integer }
         failed_requests: { type: integer, description: "Failed Antigravity calls (never included in requests, tokens, or cost)" }
         provider_metering: { $ref: "#/components/schemas/ProviderMetering" }
-        cost_basis: { type: string, enum: [official_sku, override, server_reported, default_rate, license, included_quota, not_token_priced, unpriced, no_tokens] }
+        cost_basis: { type: string, enum: [official_sku, bundled_fallback, override, server_reported, default_rate, license, included_quota, not_token_priced, unpriced, no_tokens] }
         catalog_status: { type: string, enum: [model_garden, observed_only] }
         first_seen_in_range: { type: [string, "null"] }
         last_seen: { type: [string, "null"] }

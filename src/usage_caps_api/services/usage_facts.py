@@ -31,15 +31,17 @@ from ..httpkit import ApiError, RawResponse, paginate_list
 from ..schema import expr, quote_ident
 from . import pricing as pricing_svc
 from . import usage
-from .base import AGY_SINK, GE_ACTIVITY, GE_MESSAGE, iso, to_int
+from .base import AGY_SINK, AUDIT_DATA_ACCESS, GE_ACTIVITY, GE_MESSAGE, VERTEX_INFERENCE_SINK, iso, to_int
 
 LOG = logging.getLogger("usage_caps_api.usage_facts")
 
 DIMENSIONS = ("user", "surface", "project", "model", "location", "client", "app", "agent", "traffic", "reasoning_level")
 DEFAULT_GROUP_BY = ("user", "surface", "project", "model")
 EXPORT_GROUP_BY = DIMENSIONS
-GRANULARITIES = {"hour": dt.timedelta(hours=1), "day": dt.timedelta(days=1)}
-MAX_WINDOW = {"hour": dt.timedelta(days=31), "day": dt.timedelta(days=400)}
+GRANULARITIES = {"hour": dt.timedelta(hours=1), "day": dt.timedelta(days=1), "month": None}
+MAX_WINDOW = {"hour": dt.timedelta(days=31), "day": dt.timedelta(days=400), "month": dt.timedelta(days=732)}
+YM_RE = re.compile(r"^(20\d{2})-(0[1-9]|1[0-2])\Z")
+MONTHS_MAX_DAYS = 730
 SETTLE_DELAY = dt.timedelta(minutes=15)       # Cloud Logging -> BigQuery sink delivery delay we treat as "not final"
 EXPORT_MAX_AGE_DAYS = 400
 EXPORT_ID_RE = re.compile(r"^usage-facts-hourly-(\d{4}-\d{2}-\d{2})\Z")
@@ -55,14 +57,25 @@ UTC = dt.timezone.utc
 
 def _floor(ts: dt.datetime, granularity: str) -> dt.datetime:
     ts = ts.astimezone(UTC)
+    if granularity == "month":
+        return ts.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     if granularity == "day":
         return ts.replace(hour=0, minute=0, second=0, microsecond=0)
     return ts.replace(minute=0, second=0, microsecond=0)
 
 
+def _next_bucket(ts: dt.datetime, granularity: str) -> dt.datetime:
+    ts = ts.astimezone(UTC)
+    if granularity == "month":
+        if ts.month == 12:
+            return ts.replace(year=ts.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        return ts.replace(month=ts.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return ts + GRANULARITIES[granularity]
+
+
 def _ceil(ts: dt.datetime, granularity: str) -> dt.datetime:
     fl = _floor(ts, granularity)
-    return fl if fl == ts.astimezone(UTC) else fl + GRANULARITIES[granularity]
+    return fl if fl == ts.astimezone(UTC) else _next_bucket(fl, granularity)
 
 
 def _parse_time(params: dict, key: str) -> dt.datetime | None:
@@ -143,7 +156,7 @@ def _reasoning(experience) -> str | None:
 
 def _atom(ts, surface: str, person: str | None, attribution: str, counts: dict, *, project=None, model=None,
           publisher=None, location=None, client=None, client_version=None, app=None, agent=None, agent_name=None,
-          traffic=None, reasoning=None, sessions=None) -> dict | None:
+          traffic=None, reasoning=None, sessions=None, sessions_count: int = 0) -> dict | None:
     if not isinstance(ts, dt.datetime):
         return None
     return {"ts": _floor(ts, "hour"), "surface": surface, "person": person, "attribution": attribution,
@@ -151,10 +164,12 @@ def _atom(ts, surface: str, person: str | None, attribution: str, counts: dict, 
             "location": (str(location).strip().lower() or None) if location else None,
             "client": client or None, "client_version": client_version or None, "app": app or None,
             "agent": agent or None, "agent_name": agent_name or None, "traffic": traffic,
-            "reasoning_level": reasoning, "sessions": set(sessions or ())}
+            "reasoning_level": reasoning, "sessions": set(sessions or ()),
+            "sessions_count": int(sessions_count or 0)}
 
 
-def _agy_bq_one(ctx, src, start, end) -> list[dict]:
+def _agy_bq_one(ctx, src, start, end, *, granularity: str = "hour", group_by: tuple[str, ...] | None = None,
+                filters: dict | None = None) -> list[dict]:
     s = src.schema
     f = usage.agy_fields(src)
     if not f["user"]:
@@ -167,15 +182,67 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
         "experience": expr("t", s, *usage.payload_paths(s, "experience"), cast="STRING"),
         "trajectory": expr("t", s, "labels.trajectory_id", cast="STRING"),
     }
+    gb = set(group_by) if group_by is not None else set(DIMENSIONS)
+    flt = filters or {}
+    need_user = ("user" in gb) or bool(flt.get("email"))
+    need_project = ("project" in gb) or bool(flt.get("project"))
+    need_client = "client" in gb
+    need_location = "location" in gb
+    need_reasoning = "reasoning_level" in gb
+    use_session_arr = ("user" in gb) or ("client" in gb) or ("reasoning_level" in gb) or (
+        (end - start) <= dt.timedelta(days=31)
+    )
+    trunc_unit = {"hour": "HOUR", "day": "DAY", "month": "MONTH"}.get(granularity, "HOUR")
     prompt_sql = "IFNULL(%s, 0) + IFNULL(%s, 0)" % (f["prompt"] or "0", f["tool_prompt"] or "0")
     included_sql = usage.included_quota_sql(s, "t", usage.agy_included_quota_values(ctx))
     row_out = "GREATEST(COALESCE(total, 0) - prompt, cand + thoughts, 0)"
+    proj_expr = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null
+
+    params = dict(usage._window_params(start, end), long_ctx=usage._long_threshold(ctx))  # pylint: disable=protected-access
+    pre_where = ["%s IS NOT NULL" % f["user"]]
+    u_where = ["%s IS NOT NULL" % f["user"]]
+    if not need_user:
+        u_where.append(usage.subject_sql(f["user"], include_service_accounts=identity.service_account_subjects()))
+    if flt.get("email"):
+        params["filter_email"] = identity.person_key(flt["email"]) or flt["email"].lower()
+        pre_where.append("%s = @filter_email" % f["user"])
+        u_where.append("%s = @filter_email" % f["user"])
+    if flt.get("project") and lname:
+        params["filter_project"] = flt["project"].lower()
+        pre_where.append("LOWER(IFNULL(%s, @default_agy_project)) = @filter_project" % proj_expr)
+        params["default_agy_project"] = (src.project or "").lower()
+    if flt.get("model") and f["model"]:
+        params["filter_model"] = flt["model"].lower()
+        pre_where.append("%s = @filter_model" % usage.sql_norm_model(f["model"]))
+
+    grp_cols = ["hour", "model", "included", "failed", "metered"]
+    sel_email = "email" if need_user else "CAST(NULL AS STRING) AS email"
+    sel_proj = "project" if need_project else "CAST(NULL AS STRING) AS project"
+    sel_client = "client" if need_client else "CAST(NULL AS STRING) AS client"
+    sel_cv = "client_version" if need_client else "CAST(NULL AS STRING) AS client_version"
+    sel_loc = "location" if need_location else "CAST(NULL AS STRING) AS location"
+    sel_exp = "experience" if need_reasoning else "CAST(NULL AS STRING) AS experience"
+    if need_user:
+        grp_cols.append("email")
+    if need_project:
+        grp_cols.append("project")
+    if need_client:
+        grp_cols.extend(["client", "client_version"])
+    if need_location:
+        grp_cols.append("location")
+    if need_reasoning:
+        grp_cols.append("experience")
+    sess_sel = (
+        "ARRAY_AGG(DISTINCT trajectory IGNORE NULLS LIMIT 5000) AS sessions, 0 AS sessions_count"
+        if use_session_arr
+        else "ARRAY<STRING>[] AS sessions, COUNT(DISTINCT trajectory) AS sessions_count"
+    )
     sql = (
         "WITH %s,\nu AS (SELECT %s AS ts, %s AS email, %s AS principal, %s AS model, IFNULL(%s, 0) AS total, "
         "%s AS prompt, IFNULL(%s, 0) AS cand, IFNULL(%s, 0) AS cached, IFNULL(%s, 0) AS thoughts, %s AS project, "
         "%s AS client, %s AS client_version, LOWER(%s) AS location, %s AS experience, %s AS trajectory, "
-        "%s AS included, %s AS cost_nano, %s AS wtu, %s AS failed FROM s t WHERE %s IS NOT NULL)\n"
-        "SELECT TIMESTAMP_TRUNC(ts, HOUR) AS hour, email, model, project, client, client_version, location, experience, "
+        "%s AS included, %s AS cost_nano, %s AS wtu, %s AS failed FROM s t WHERE %s)\n"
+        "SELECT TIMESTAMP_TRUNC(ts, %s) AS hour, %s, model, %s, %s, %s, %s, %s, "
         "included, failed, cost_nano > 0 AS metered, SUM(cost_nano) AS cost_nano, SUM(wtu) AS wtu, "
         "COUNT(*) AS requests, SUM(prompt + %s) AS tokens, SUM(prompt) AS prompt_tokens, "
         "SUM(cand) AS candidate_tokens, SUM(cached) AS cached_tokens, SUM(thoughts) AS thoughts_tokens, "
@@ -183,28 +250,31 @@ def _agy_bq_one(ctx, src, start, end) -> list[dict]:
         "COUNTIF(prompt > @long_ctx) AS long_requests, "
         "SUM(IF(prompt > @long_ctx, prompt, 0)) AS long_input_tokens, "
         "SUM(IF(prompt > @long_ctx, %s, 0)) AS long_output_tokens, "
-        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, ANY_VALUE(principal) AS principal, "
-        "ARRAY_AGG(DISTINCT trajectory IGNORE NULLS LIMIT 5000) AS sessions, MAX(ts) AS last_ts\n"
-        "FROM u GROUP BY hour, email, model, project, client, client_version, location, experience, included, "
-        "failed, metered"
-        % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["user"], f["principal"] or null, f["model"] or null,
-           f["total"] or "0", prompt_sql, f["candidates"] or "0", f["cached"] or "0", f["thoughts"] or "0",
-           "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null, f["client"] or null,
+        "SUM(IF(prompt > @long_ctx, cached, 0)) AS long_cached_tokens, %s AS principal, "
+        "%s, MAX(ts) AS last_ts\n"
+        "FROM u GROUP BY %s"
+        % (src.cte("s", start="w_start", end="w_end", extra_where=pre_where), f["ts"], f["user"],
+           f["principal"] or null, f["model"] or null, f["total"] or "0", prompt_sql, f["candidates"] or "0",
+           f["cached"] or "0", f["thoughts"] or "0", proj_expr, f["client"] or null,
            cols["client_version"] or null, cols["location"] or null, cols["experience"] or null,
-           cols["trajectory"] or null, included_sql, *usage.agy_outcome_sql(f), f["user"], row_out, row_out, row_out)
+           cols["trajectory"] or null, included_sql, *usage.agy_outcome_sql(f), " AND ".join(u_where),
+           trunc_unit, sel_email, sel_proj, sel_client, sel_cv, sel_loc, sel_exp,
+           row_out, row_out, row_out, usage._prefer_mixed_case_sql("principal"), sess_sel, ", ".join(grp_cols))  # pylint: disable=protected-access
     )
-    rows = ctx.query(sql, dict(usage._window_params(start, end), long_ctx=usage._long_threshold(ctx)), "usage")  # pylint: disable=protected-access
+    rows = ctx.query(sql, params, "usage")
     out = []
     for r in rows:
-        person = identity.person_key(r.get("email"))
-        if person is None:
+        person = identity.person_key(r.get("email")) if need_user else None
+        if need_user and person is None:
             continue
         pub, model = usage.clean_model(r.get("model"))
         counts = usage.agy_row_counts(r, included=r.get("included") is True)
         a = _atom(r.get("hour") or r.get("last_ts"), "antigravity", person, "log_identity", counts,
-                  project=r.get("project") or src.project, model=model or "unspecified", publisher=pub,
+                  project=(r.get("project") or src.project) if need_project else src.project,
+                  model=model or "unspecified", publisher=pub,
                   location=r.get("location"), client=r.get("client"), client_version=r.get("client_version"),
-                  reasoning=_reasoning(r.get("experience")), sessions=r.get("sessions") or ())
+                  reasoning=_reasoning(r.get("experience")), sessions=r.get("sessions") or (),
+                  sessions_count=to_int(r.get("sessions_count")))
         if a:
             out.append(a)
     return out
@@ -264,15 +334,20 @@ def _agy_logging(ctx, ranges: dict, *, ok_out: set | None = None) -> tuple[list[
     return out, truncated
 
 
-def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], bool, str]:
+def antigravity_atoms(ctx, start, end, *, fresh: bool = False, granularity: str = "hour",
+                      group_by: tuple[str, ...] | None = None, filters: dict | None = None) -> tuple[list[dict], bool, str]:
     """(atoms, truncated, token_source) - BigQuery sink first (with Cloud Logging tail when fresh), else Cloud Logging."""
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     skip_log = usage._skip_logging_fanout(ctx)  # pylint: disable=protected-access
     src = ctx.audit_source(AGY_SINK, optional=True, fresh=fresh) if mode in ("auto", "bigquery") else None
     if src is not None:
         parts = usage._sources_of(src)  # pylint: disable=protected-access
-        res = ctx.run({s.label: (lambda one=s: _agy_bq_one(ctx, one, start, end)) for s in parts})
-        atoms, any_ok = [], False
+        res = ctx.run({
+            s.label: (lambda one=s: _agy_bq_one(ctx, one, start, end, granularity=granularity,
+                                                group_by=group_by, filters=filters))
+            for s in parts
+        })
+        atoms, any_ok, had_cost_limit = [], False, False
         ok_projects: set[str] = set()
         for s in parts:
             ok, val = res.get(s.label, (False, None))
@@ -282,7 +357,9 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
                 atoms.extend(val)
                 ctx.add_source(s.label)
             else:
-                ctx.warn_error(s.label, val, "Antigravity BigQuery usage facts")
+                if getattr(val, "kind", None) in ("cost_limit", "timeout"):
+                    had_cost_limit = True
+                usage.warn_bq_error(ctx, s.label, val, "Antigravity BigQuery usage facts")
         if any_ok:
             tail_trunc = False
             if mode == "auto" and not skip_log:
@@ -319,7 +396,7 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
                     except GcpError as err:
                         ctx.warn_error("api:logging.entries", err, "Antigravity Cloud Logging usage facts")
             return atoms, tail_trunc, "logs"
-        if mode == "bigquery":
+        if mode == "bigquery" or had_cost_limit:
             return [], False, "unavailable"
     if mode == "logging" or (mode == "auto" and not skip_log):
         if mode == "logging":
@@ -333,9 +410,16 @@ def antigravity_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dic
     return [], False, "unavailable"
 
 
-def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], bool, str]:
+def vertex_atoms(ctx, start, end, *, fresh: bool = False, granularity: str = "hour",
+                 group_by: tuple[str, ...] | None = None, filters: dict | None = None) -> tuple[list[dict], bool, str]:
+    streamed_atoms, streamed_trunc, streamed_src = usage.stream_vertex_facts(
+        ctx, start, end, granularity=granularity, group_by=(group_by or DIMENSIONS),
+        filters=filters, fresh=fresh,
+    )
+    if streamed_atoms is not None:
+        return streamed_atoms, streamed_trunc, streamed_src
     inf_rows, audit_rows, truncated = usage._fetch_vertex_raw(ctx, start, end, fresh=fresh)  # pylint: disable=protected-access
-    atoms: list[dict] = []
+    atoms = []
     if not inf_rows:
         if audit_rows:
             for r in audit_rows:
@@ -377,13 +461,23 @@ def vertex_atoms(ctx, start, end, *, fresh: bool = False) -> tuple[list[dict], b
     return atoms, truncated, "logs"
 
 
-def _ge_bq_one(ctx, src, is_activity: bool, start, end) -> list[dict]:
+def _ge_bq_one(ctx, src, is_activity: bool, start, end, *, granularity: str = "hour",
+               group_by: tuple[str, ...] | None = None, filters: dict | None = None,
+               force_project: bool = False) -> list[dict]:
     s = src.schema
     user_col = (expr("t", s, "jsonPayload.useriamprincipal", "jsonPayload.userIamPrincipal", cast="STRING")
                 if is_activity else expr("t", s, "jsonPayload.user", cast="STRING"))
     if not user_col:
         return []
     null = "CAST(NULL AS STRING)"
+    gb = set(group_by) if group_by is not None else set(DIMENSIONS)
+    flt = filters or {}
+    need_user = ("user" in gb) or bool(flt.get("email"))
+    need_project = force_project or ("project" in gb) or bool(flt.get("project"))
+    need_agent = "agent" in gb
+    need_app = "app" in gb
+    need_location = "location" in gb
+    trunc_unit = {"hour": "HOUR", "day": "DAY", "month": "MONTH"}.get(granularity, "HOUR")
     model_col = expr("t", s, "jsonPayload.response.modelInfo.model", "jsonPayload.model", "jsonPayload.modelId",
                      "jsonPayload.model_id", "jsonPayload.modelName", "jsonPayload.llmModel", cast="STRING")
     agent_cols = [c for c in (
@@ -402,31 +496,70 @@ def _ge_bq_one(ctx, src, is_activity: bool, start, end) -> list[dict]:
     location = expr("t", s, "resource.labels.location", cast="STRING") or null
     lname = expr("t", s, "logName", cast="STRING")
     proj_sql = "REGEXP_EXTRACT(%s, r'^projects/([^/]+)/')" % lname if lname else null
+    norm_user = usage.sql_norm_principal(user_col)
+    params = dict(usage._window_params(start, end))  # pylint: disable=protected-access
+    pre_where = ["%s IS NOT NULL" % user_col]
+    g_where = ["email IS NOT NULL", usage.subject_sql("email")]
+    if flt.get("email"):
+        params["filter_email"] = identity.person_key(flt["email"]) or flt["email"].lower()
+        pre_where.append("%s = @filter_email" % norm_user)
+        g_where.append("email = @filter_email")
+    if flt.get("project") and lname:
+        params["filter_project"] = flt["project"].lower()
+        params["default_ge_project"] = (src.project or "").lower()
+        g_where.append("LOWER(IFNULL(project, @default_ge_project)) = @filter_project")
+    if flt.get("model") and model_col:
+        params["filter_model"] = flt["model"].lower()
+        g_where.append("%s = @filter_model" % usage.sql_norm_model("model"))
+
+    grp_cols = ["hour", "model"]
+    sel_email = "email" if need_user else "CAST(NULL AS STRING) AS email"
+    sel_proj = "project" if need_project else "CAST(NULL AS STRING) AS project"
+    sel_agent = "agent" if need_agent else "CAST(NULL AS STRING) AS agent"
+    sel_agent_name = "ANY_VALUE(agent_name) AS agent_name" if need_agent else "CAST(NULL AS STRING) AS agent_name"
+    sel_app = "app" if need_app else "CAST(NULL AS STRING) AS app"
+    sel_loc = "location" if need_location else "CAST(NULL AS STRING) AS location"
+    if need_user:
+        grp_cols.append("email")
+    if need_project:
+        grp_cols.append("project")
+    if need_agent:
+        grp_cols.append("agent")
+    if need_app:
+        grp_cols.append("app")
+    if need_location:
+        grp_cols.append("location")
+
     sql = (
-        "WITH %s,\ng AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS model, %s AS project, %s AS agent, "
+        "WITH %s,\ng AS (SELECT %s AS ts, %s AS email, %s AS model, %s AS project, %s AS agent, "
         "%s AS agent_name, %s AS app, LOWER(%s) AS location FROM ge_src t)\n"
-        "SELECT TIMESTAMP_TRUNC(ts, HOUR) AS hour, email, model, project, agent, ANY_VALUE(agent_name) AS agent_name, "
-        "app, location, COUNT(*) AS requests FROM g WHERE email IS NOT NULL AND %s "
-        "GROUP BY hour, email, model, project, agent, app, location"
-        % (src.cte("ge_src", start="w_start", end="w_end"), "t.%s" % quote_ident(src.time_column()), user_col,
-           model_col or null, proj_sql, agent_sql, agent_name, app_sql, location, usage.subject_sql("email"))
+        "SELECT TIMESTAMP_TRUNC(ts, %s) AS hour, %s, model, %s, %s, %s, "
+        "%s, %s, COUNT(*) AS requests FROM g WHERE %s "
+        "GROUP BY %s"
+        % (src.cte("ge_src", start="w_start", end="w_end", extra_where=pre_where),
+           "t.%s" % quote_ident(src.time_column()), norm_user, model_col or null, proj_sql, agent_sql,
+           agent_name, app_sql, location, trunc_unit, sel_email, sel_proj, sel_agent, sel_agent_name,
+           sel_app, sel_loc, " AND ".join(g_where), ", ".join(grp_cols))
     )
     out = []
-    for r in ctx.query(sql, usage._window_params(start, end), "usage"):  # pylint: disable=protected-access
-        person = identity.person_key(r.get("email"))
-        if not person:
+    for r in ctx.query(sql, params, "usage"):
+        person = identity.person_key(r.get("email")) if need_user else None
+        if need_user and not person:
             continue
         pub, model = usage.clean_model(r.get("model"))
         counts = usage.token_counts(prompt=0, cand=0, cached=0, total=0, requests=to_int(r.get("requests")))
         a = _atom(r.get("hour"), "gemini_enterprise", person, "log_identity", counts,
-                  project=r.get("project") or src.project, model=model, publisher=pub, location=r.get("location"),
+                  project=(r.get("project") or src.project) if need_project else src.project,
+                  model=model, publisher=pub, location=r.get("location"),
                   app=r.get("app"), agent=_agent_id(r.get("agent")), agent_name=r.get("agent_name"))
         if a:
             out.append(a)
     return out
 
 
-def gemini_enterprise_atoms(ctx, start, end) -> tuple[list[dict], str]:
+def gemini_enterprise_atoms(ctx, start, end, *, granularity: str = "hour",
+                            group_by: tuple[str, ...] | None = None,
+                            filters: dict | None = None) -> tuple[list[dict], str]:
     mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
     if mode == "logging":
         return [], "unavailable"
@@ -438,7 +571,11 @@ def gemini_enterprise_atoms(ctx, start, end) -> tuple[list[dict], str]:
         (one, False) for one in msg_sources if one.project not in seen_src]
     if not chosen:
         return [], "unavailable"
-    res = ctx.run({one.label: (lambda s=one, a=act: _ge_bq_one(ctx, s, a, start, end)) for one, act in chosen})
+    res = ctx.run({
+        one.label: (lambda s=one, a=act: _ge_bq_one(ctx, s, a, start, end, granularity=granularity,
+                                                    group_by=group_by, filters=filters, force_project=is_central))
+        for one, act in chosen
+    })
     atoms, any_ok = [], False
     act_projects: set[str] = set()
     for one, is_act in chosen:
@@ -453,7 +590,7 @@ def gemini_enterprise_atoms(ctx, start, end) -> tuple[list[dict], str]:
             atoms.extend(val)
             ctx.add_source(one.label)
         else:
-            ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
+            usage.warn_bq_error(ctx, one.label, val, "Gemini Enterprise activity logs")
     for one, is_act in chosen:
         if is_act:
             continue
@@ -466,19 +603,23 @@ def gemini_enterprise_atoms(ctx, start, end) -> tuple[list[dict], str]:
                 atoms.extend(val)
             ctx.add_source(one.label)
         else:
-            ctx.warn_error(one.label, val, "Gemini Enterprise activity logs")
+            usage.warn_bq_error(ctx, one.label, val, "Gemini Enterprise activity logs")
     return atoms, ("requests_only" if any_ok else "unavailable")
 
 
-def collect_atoms(ctx, start, end, *, surfaces=None, fresh: bool = False) -> dict:
+def collect_atoms(ctx, start, end, *, surfaces=None, fresh: bool = False, granularity: str = "hour",
+                  group_by: tuple[str, ...] | None = None, filters: dict | None = None) -> dict:
     wanted = set(surfaces or ("antigravity", "gemini_platform", "gemini_enterprise"))
     tasks = {}
     if "antigravity" in wanted:
-        tasks["antigravity"] = lambda: antigravity_atoms(ctx, start, end, fresh=fresh)
+        tasks["antigravity"] = lambda: antigravity_atoms(ctx, start, end, fresh=fresh, granularity=granularity,
+                                                         group_by=group_by, filters=filters)
     if "gemini_platform" in wanted:
-        tasks["gemini_platform"] = lambda: vertex_atoms(ctx, start, end, fresh=fresh)
+        tasks["gemini_platform"] = lambda: vertex_atoms(ctx, start, end, fresh=fresh, granularity=granularity,
+                                                        group_by=group_by, filters=filters)
     if "gemini_enterprise" in wanted:
-        tasks["gemini_enterprise"] = lambda: gemini_enterprise_atoms(ctx, start, end)
+        tasks["gemini_enterprise"] = lambda: gemini_enterprise_atoms(ctx, start, end, granularity=granularity,
+                                                                     group_by=group_by, filters=filters)
     res = ctx.run(tasks)
     atoms, token_sources, truncated = [], {}, False
     for name in ("antigravity", "gemini_platform", "gemini_enterprise"):
@@ -535,8 +676,8 @@ def aggregate(atoms: list[dict], granularity: str, group_by: tuple[str, ...]) ->
         f = facts.get(key)
         if f is None:
             f = {"bucket": bucket, "dims": {d: _dim_value(a, d) for d in group_by}, "counts": usage._new_counters(),  # pylint: disable=protected-access
-                 "extra": {}, "by_model": {}, "sessions": set(), "attribution": {}, "surfaces": set(),
-                 "client_versions": set(), "agent_names": set()}
+                 "extra": {}, "by_model": {}, "sessions": set(), "sessions_count": 0,
+                 "attribution": {}, "surfaces": set(), "client_versions": set(), "agent_names": set()}
             facts[key] = f
         c = a["counts"]
         usage._add(f["counts"], c)  # pylint: disable=protected-access
@@ -546,6 +687,7 @@ def aggregate(atoms: list[dict], granularity: str, group_by: tuple[str, ...]) ->
         f["attribution"][a["attribution"]] = f["attribution"].get(a["attribution"], 0) + req
         f["surfaces"].add(a["surface"])
         f["sessions"] |= a["sessions"]
+        f["sessions_count"] += int(a.get("sessions_count") or 0)
         if a.get("client_version"):
             f["client_versions"].add(a["client_version"])
         if a.get("agent_name"):
@@ -571,7 +713,7 @@ def format_fact(f: dict, granularity: str, pricing, *, computed_at: str, include
     c = f["counts"]
     person = dims.get("user")
     row: dict = {"object": "usage_fact", "fact_id": fact_id(granularity, f["bucket"], dims),
-                 "bucket_start": iso(f["bucket"]), "bucket_end": iso(f["bucket"] + GRANULARITIES[granularity]),
+                 "bucket_start": iso(f["bucket"]), "bucket_end": iso(_next_bucket(f["bucket"], granularity)),
                  "granularity": granularity}
     if "user" in dims:
         row.update(email=person, uid=identity.uid_for(person) if person else None,
@@ -606,7 +748,8 @@ def format_fact(f: dict, granularity: str, pricing, *, computed_at: str, include
     row["by_traffic"] = usage.traffic_view(c)
     samples = int(ex.get("latency_samples") or 0)
     row["latency_ms_avg"] = int(round(ex.get("latency_ms_sum", 0) / samples)) if samples else None
-    row["sessions"] = len(f["sessions"]) if f["sessions"] else None
+    sess_n = len(f["sessions"]) if f["sessions"] else int(f.get("sessions_count") or 0)
+    row["sessions"] = sess_n if sess_n > 0 else None
     row["attribution"] = dict(sorted(f["attribution"].items()))
     # Gemini Enterprise (per-seat licence) buckets carry no tokens and no list cost; anything with tokens is priced.
     priced_models = {m: rec for m, rec in f["by_model"].items()
@@ -655,8 +798,9 @@ def _filters(ctx) -> dict:
     elif surface not in ("antigravity", "gemini_platform", "gemini_enterprise"):
         raise ApiError("bad_request", "Parameter 'surface' must be one of: all, antigravity, gemini_platform, "
                        "gemini_enterprise.")
-    email = (p.get("email") or "").strip().lower()
-    if email and not identity.is_person_key(email):
+    raw_email = (p.get("email") or "").strip()
+    email = (identity.person_key(raw_email) or raw_email.lower()) if raw_email else ""
+    if raw_email and not identity.is_person_key(email):
         raise ApiError("bad_request", "Parameter 'email' must be a valid email or workforce principal.")
     return {"surface": surface, "email": email, "project": (p.get("project") or "").strip().lower(),
             "model": (p.get("model") or "").strip().lower()}
@@ -672,22 +816,30 @@ def compute_facts(ctx, start, end, granularity: str, group_by: tuple[str, ...], 
     def compute():
         ran.append(True)
         sub = ctx.child()
-        got = collect_atoms(sub, start, end, surfaces=surfaces, fresh=fresh)
+        got = collect_atoms(sub, start, end, surfaces=surfaces, fresh=fresh,
+                            granularity=granularity, group_by=group_by, filters=filters)
         got["degraded"] = sorted(sub.degraded)
         got["ok"] = any(v != "unavailable" for v in (got.get("token_sources") or {}).values())
         return got, set(sub.sources), list(sub.warnings), iso(dt.datetime.now(UTC))
 
     ckey = ("usage_facts_atoms", ctx.version, tuple(ctx.projects), iso(start), iso(end),
-            tuple(sorted(surfaces or ())), usage.agy_included_quota_values(ctx))
+            granularity, tuple(sorted(group_by)),
+            tuple(sorted(surfaces or ())), filters.get("email") or "", filters.get("project") or "",
+            filters.get("model") or "", usage.agy_included_quota_values(ctx))
     cache = getattr(ctx.app, "cache", None)
     ttl = usage._usage_cache_ttl(ctx)  # pylint: disable=protected-access
     if cache is not None and ttl > 0 and not fresh:
-        (got, sources, warnings, computed_at), _ = cache.get_or_compute(
+        (got, sources, warnings, computed_at), cached = cache.get_or_compute(
             ckey, ttl, compute, cacheable=lambda item: bool(item[0].get("ok")) and not bool(item[0].get("degraded")))
+        if cached:
+            usage._heavy_budget_for(cache).touch(ckey)  # pylint: disable=protected-access
+        elif got.get("ok") and not got.get("degraded"):
+            usage._track_heavy_cache_entry(ctx, cache, ckey, usage._estimate_facts_atoms_bytes(got))  # pylint: disable=protected-access
     else:
         got, sources, warnings, computed_at = compute()
         if cache is not None and ttl > 0 and got.get("ok") and not got.get("degraded"):
             cache.set(ckey, (got, sources, warnings, computed_at), ttl)
+            usage._track_heavy_cache_entry(ctx, cache, ckey, usage._estimate_facts_atoms_bytes(got))  # pylint: disable=protected-access
     for s in sources:
         ctx.add_source(s)
     for w in warnings:
@@ -750,7 +902,7 @@ def list_facts(ctx) -> dict:
     """GET /v1/usage/facts"""
     granularity = (ctx.params.get("granularity") or "day").strip().lower()
     if granularity not in GRANULARITIES:
-        raise ApiError("bad_request", "Parameter 'granularity' must be 'hour' or 'day'.")
+        raise ApiError("bad_request", "Parameter 'granularity' must be 'hour', 'day', or 'month'.")
     start, end = parse_window(ctx.params, granularity)
     group_by = parse_group_by(ctx.params.get("group_by"))
     include = {p.strip().lower() for p in str(ctx.params.get("include") or "billing").split(",") if p.strip()}
@@ -759,6 +911,227 @@ def list_facts(ctx) -> dict:
     page = paginate_list(res.pop("rows"), ctx.params, default_limit=500, max_limit=1000)
     page.update(res)
     return page
+
+
+# ---------------------------------------------------------------------------
+# Lightweight distinct-months discovery: GET /v1/usage/months (L1-01)
+# ---------------------------------------------------------------------------
+
+def _bq_distinct_months_table(ctx, src, start: dt.datetime, end: dt.datetime, *,
+                              extra_where: str | None = None, extra_cols: tuple[str, ...] = ()) -> set[str]:
+    """Runs a tiny DISTINCT YYYY-MM query in BigQuery (no QUALIFY, minimal columns, <= 24 rows)."""
+    tcol = src.time_column()
+    cols = (tcol, "logName") + tuple(extra_cols)
+    sql = (
+        "WITH %s\n"
+        "SELECT DISTINCT FORMAT_TIMESTAMP('%%Y-%%m', t.%s) AS ym FROM m_src t"
+        % (src.cte("m_src", start="w_start", end="w_end", extra_where=extra_where, columns=cols, dedup=False),
+           quote_ident(tcol))
+    )
+    rows = ctx.query(sql, usage._window_params(start, end), "usage")  # pylint: disable=protected-access
+    months: set[str] = set()
+    for r in rows:
+        ym = str(r.get("ym") or "").strip()
+        if YM_RE.match(ym):
+            months.add(ym)
+    return months
+
+
+def _surface_months_bq(ctx, surface: str, start: dt.datetime, end: dt.datetime, *, fresh: bool = False) -> tuple[set[str], str]:
+    sources: list[tuple] = []
+    if surface == "antigravity":
+        for s in usage._sources_of(ctx.audit_source(AGY_SINK, optional=True, fresh=fresh)):  # pylint: disable=protected-access
+            sources.append((s, None, ()))
+    elif surface == "gemini_platform":
+        inf_srcs = usage._sources_of(ctx.audit_source(VERTEX_INFERENCE_SINK, optional=True, fresh=fresh))  # pylint: disable=protected-access
+        for s in inf_srcs:
+            sources.append((s, None, ()))
+        if not inf_srcs:
+            for s in usage._sources_of(ctx.audit_source(AUDIT_DATA_ACCESS, optional=True, fresh=fresh)):  # pylint: disable=protected-access
+                svc_col = expr("t", s.schema, "protopayload_auditlog.serviceName", cast="STRING")
+                extra = ("%s = 'aiplatform.googleapis.com'" % svc_col) if svc_col else None
+                sources.append((s, extra, ("protopayload_auditlog",)))
+    elif surface == "gemini_enterprise":
+        for s in usage._sources_of(ctx.audit_source(GE_ACTIVITY, optional=True, fresh=fresh)):  # pylint: disable=protected-access
+            sources.append((s, None, ()))
+        for s in usage._sources_of(ctx.audit_source(GE_MESSAGE, optional=True, fresh=fresh)):  # pylint: disable=protected-access
+            sources.append((s, None, ()))
+    if not sources:
+        return set(), "unavailable"
+    tasks = {
+        s.label: (lambda one=s, ew=extra, ec=ecols: _bq_distinct_months_table(ctx, one, start, end,
+                                                                              extra_where=ew, extra_cols=ec))
+        for s, extra, ecols in sources
+    }
+    res = ctx.run(tasks)
+    months: set[str] = set()
+    any_ok = False
+    had_cost_limit = False
+    for s, _, _ in sources:
+        ok, val = res.get(s.label, (False, None))
+        if ok:
+            any_ok = True
+            months.update(val)
+            ctx.add_source(s.label)
+        else:
+            if getattr(val, "kind", None) in ("cost_limit", "timeout"):
+                had_cost_limit = True
+            usage.warn_bq_error(ctx, s.label, val, "%s active months" % surface)
+    if not any_ok:
+        return set(), ("cost_limit" if had_cost_limit else "unavailable")
+    return months, ("requests_only" if surface == "gemini_enterprise" else "logs")
+
+
+def _surface_months_logging(ctx, surface: str, start: dt.datetime, end: dt.datetime) -> tuple[set[str], str]:
+    months: set[str] = set()
+    if surface == "antigravity":
+        atoms, _ = _agy_logging(ctx, {p: (start, end) for p in ctx.projects})
+        for a in atoms:
+            if isinstance(a.get("ts"), dt.datetime):
+                months.add(a["ts"].astimezone(UTC).strftime("%Y-%m"))
+        ctx.add_source("api:logging.entries")
+        return months, "logs"
+    if surface == "gemini_platform":
+        inf, aud, _ = usage._logging_vertex(ctx, start, end, need_audit=True)  # pylint: disable=protected-access
+        for r in (inf or ()):
+            ts = r.get("log_ts") or r.get("ts")
+            if isinstance(ts, dt.datetime):
+                months.add(ts.astimezone(UTC).strftime("%Y-%m"))
+        for r in (aud or ()):
+            ts = r.get("ts") or r.get("minute")
+            if isinstance(ts, dt.datetime) and not r.get("failed"):
+                months.add(ts.astimezone(UTC).strftime("%Y-%m"))
+        ctx.add_source("api:logging.entries")
+        return months, "logs"
+    return set(), "unavailable"
+
+
+def _parse_months_window(params: dict, now: dt.datetime | None = None) -> tuple[dt.date, dt.date, dt.datetime, dt.datetime]:
+    now = (now or dt.datetime.now(UTC)).astimezone(UTC)
+    d0, d1 = _parse_date(params, "start"), _parse_date(params, "end")
+    raw_days = (params.get("days") or "").strip()
+    if d0 is not None or d1 is not None:
+        end_d = d1 or now.date()
+        start_d = d0 or (end_d - dt.timedelta(days=364))
+        if end_d < start_d:
+            raise ApiError("bad_request", "The time window is empty (end must be on or after start).")
+        if (end_d - start_d).days + 1 > 732:
+            raise ApiError("bad_request", "The time window is limited to 732 days.")
+    else:
+        days = 365
+        if raw_days:
+            try:
+                days = int(raw_days)
+            except ValueError:
+                raise ApiError("bad_request", "Parameter 'days' must be an integer between 1 and %d." % MONTHS_MAX_DAYS)
+            if days < 1 or days > MONTHS_MAX_DAYS:
+                raise ApiError("bad_request", "Parameter 'days' must be between 1 and %d." % MONTHS_MAX_DAYS)
+        end_d = now.date()
+        start_d = end_d - dt.timedelta(days=days - 1)
+    start_ts = dt.datetime.combine(start_d, dt.time.min, tzinfo=UTC)
+    end_ts = dt.datetime.combine(end_d + dt.timedelta(days=1), dt.time.min, tzinfo=UTC)
+    return start_d, end_d, start_ts, end_ts
+
+
+def list_months(ctx) -> dict:
+    """GET /v1/usage/months: lightweight distinct active YYYY-MM months per AI surface."""
+    surface = (ctx.params.get("surface") or "").strip().lower()
+    if surface in ("", "all"):
+        wanted = ("antigravity", "gemini_platform", "gemini_enterprise")
+    elif surface in ("antigravity", "gemini_platform", "gemini_enterprise"):
+        wanted = (surface,)
+    else:
+        raise ApiError("bad_request", "Parameter 'surface' must be one of: all, antigravity, gemini_platform, "
+                       "gemini_enterprise.")
+    start_d, end_d, start_ts, end_ts = _parse_months_window(ctx.params)
+    fresh = _bool(ctx.params.get("fresh"), False)
+    mode = (ctx.config.get("caps") or {}).get("usage_source") or "auto"
+    skip_log = usage._skip_logging_fanout(ctx)  # pylint: disable=protected-access
+
+    ran = []
+
+    def compute():
+        ran.append(True)
+        sub = ctx.child()
+        by_surface: dict[str, set[str]] = {s: set() for s in ("antigravity", "gemini_platform", "gemini_enterprise")}
+        token_sources: dict[str, str] = {}
+
+        def _one(surf: str):
+            if mode in ("auto", "bigquery"):
+                m, kind = _surface_months_bq(sub, surf, start_ts, end_ts, fresh=fresh)
+                if kind == "cost_limit":
+                    return set(), "unavailable"
+                if kind != "unavailable" or mode == "bigquery" or skip_log:
+                    return m, kind
+            if mode == "logging" or (mode == "auto" and not skip_log):
+                try:
+                    return _surface_months_logging(sub, surf, start_ts, end_ts)
+                except GcpError as err:
+                    sub.warn_error("api:logging.entries", err, "%s active months" % surf)
+            return set(), "unavailable"
+
+        res = sub.run({s: (lambda sf=s: _one(sf)) for s in wanted})
+        for surf in wanted:
+            ok, val = res.get(surf, (False, None))
+            if ok:
+                mset, kind = val
+                by_surface[surf] = set(mset)
+                token_sources[surf] = kind
+            else:
+                sub.warn_error(surf, val, "%s active months" % surf)
+                token_sources[surf] = "unavailable"
+        degraded = sorted(sub.degraded)
+        ok_any = any(v != "unavailable" for v in token_sources.values())
+        return ({
+            "by_surface": {k: sorted(v, reverse=True) for k, v in by_surface.items()},
+            "token_sources": token_sources,
+            "ok": ok_any,
+            "degraded": degraded,
+        }, set(sub.sources), list(sub.warnings), iso(dt.datetime.now(UTC)))
+
+    ckey = ("usage_months", ctx.version, tuple(ctx.projects), start_d.isoformat(), end_d.isoformat(), wanted)
+    cache = getattr(ctx.app, "cache", None)
+    ttl = max(usage._usage_cache_ttl(ctx), 600.0)  # pylint: disable=protected-access
+    if cache is not None and ttl > 0 and not fresh:
+        (got, sources, warnings, computed_at), _ = cache.get_or_compute(
+            ckey, ttl, compute, cacheable=lambda item: bool(item[0].get("ok")) and not bool(item[0].get("degraded")),
+        )
+    else:
+        got, sources, warnings, computed_at = compute()
+        if cache is not None and ttl > 0 and got.get("ok") and not got.get("degraded"):
+            cache.set(ckey, (got, sources, warnings, computed_at), ttl)
+    for s in sources:
+        ctx.add_source(s)
+    for w in warnings:
+        ctx.warn(w["source"], w["code"], w["message"])
+    if hasattr(ctx, "degraded"):
+        ctx.degraded |= set(got.get("degraded") or ())
+
+    by_surf_out = got["by_surface"]
+    month_surfaces: dict[str, set[str]] = {}
+    for surf, mlist in by_surf_out.items():
+        for ym in mlist:
+            month_surfaces.setdefault(ym, set()).add(surf)
+    all_months = sorted(month_surfaces.keys(), reverse=True)
+    return {
+        "object": "usage_months",
+        "months": all_months,
+        "by_surface": by_surf_out,
+        "data": [{"month": ym, "surfaces": sorted(month_surfaces[ym])} for ym in all_months],
+        "range": {
+            "start": start_d.isoformat(),
+            "end": end_d.isoformat(),
+            "days": (end_d - start_d).days + 1,
+            "timezone": "UTC",
+        },
+        "telemetry": {
+            "token_sources": got["token_sources"],
+            "telemetry_ok": bool(got.get("ok")),
+            "degraded_sources": list(got.get("degraded") or ()),
+            "cache_hit": not ran,
+        },
+        "data_refreshed_at": computed_at,
+    }
 
 
 # -- Daily JSONL exports -------------------------------------------------------

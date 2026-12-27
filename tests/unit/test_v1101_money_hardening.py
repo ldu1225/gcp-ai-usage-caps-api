@@ -16,7 +16,7 @@ from tests.unit.support import (
     make_test_config,
     make_vertex_entry,
 )
-from usage_caps_api import auth, schema, timeutil
+from usage_caps_api import auth, identity, schema, timeutil
 from usage_caps_api.gcp import GcpError
 from usage_caps_api.services import (
     base as svc_base,
@@ -40,7 +40,7 @@ SPOKE = "test-spoke-project"
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 WIF_MIXED = "principal://iam.googleapis.com/locations/global/workforcePools/pool-a/subject/Alice.Smith"
-WIF_LOW = WIF_MIXED.lower()
+WIF_LOW = identity.person_key(WIF_MIXED)
 
 
 def _caller(scopes=("internal:pubsub", "admin")) -> auth.Caller:
@@ -151,7 +151,7 @@ class TestSharedRpmTpmWindow(unittest.TestCase):
         t_later = t0 + dt.timedelta(seconds=125)
         recent = usage_events._record_shared_rpm_tpm(ctx, _mk(1, t_later, tok=250), t_later)  # pylint: disable=protected-access
         self.assertEqual([it["key"] for it in recent], ["k-1"])
-        doc, _ = app.store.load(usage_events.RPM_WINDOW_DOC)
+        doc, _ = app.store.load(usage_events.TRACKER.rpm_doc_name)
         self.assertNotIn("k-0", (doc.get("u") or {}).get(ALICE, {}))
 
         # Overflow rolls oldest entries into compact epoch-second buckets while preserving exact counts.
@@ -162,7 +162,7 @@ class TestSharedRpmTpmWindow(unittest.TestCase):
         total_tok = sum(int(it.get("total_tokens") or 0) for it in recent)
         self.assertEqual(total_req, 6)
         self.assertEqual(total_tok, 250 + 5 * 50)
-        doc2, _ = app.store.load(usage_events.RPM_WINDOW_DOC)
+        doc2, _ = app.store.load(usage_events.TRACKER.rpm_doc_name)
         self.assertLessEqual(len(doc2["u"][ALICE]), 3)
         self.assertTrue(doc2.get("b", {}).get(ALICE))
 
@@ -205,7 +205,7 @@ class TestSharedRpmTpmWindow(unittest.TestCase):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
             list(ex.map(write_one, range(12)))
-        doc, _ = store2.load(usage_events.RPM_WINDOW_DOC)
+        doc, _ = store2.load(usage_events.TRACKER.rpm_doc_name)
         self.assertEqual(len(doc["u"][BOB]), 12)
 
 

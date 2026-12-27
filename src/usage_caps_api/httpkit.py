@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import decimal
+import ipaddress
 import json
 import logging
 import math
@@ -69,6 +70,8 @@ ERROR_TYPE = {
 
 MAX_BODY_BYTES = 256 * 1024
 MAX_QUERY_FIELDS = 64
+MAX_QUERY_VALUE_LEN = 700
+MAX_PATH_SEGMENT_LEN = 700
 ALLOWED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 BOOL_TRUE_VALUES = frozenset(("1", "true", "yes", "on"))
 BOOL_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
@@ -199,6 +202,8 @@ def security_headers(https: bool, request_id: str | None = None):
         ("X-Frame-Options", "DENY"),
         ("Referrer-Policy", "no-referrer"),
         ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"),
+        ("Cross-Origin-Resource-Policy", "same-origin"),
     ]
     if request_id:
         headers.append(("X-Request-Id", request_id))
@@ -214,7 +219,7 @@ def parse_query(query: str) -> dict[str, str]:
         raise ApiError("bad_request", "Too many query parameters.")
     out: dict[str, str] = {}
     for key, value in pairs:
-        if len(key) > 64 or len(value) > 512:
+        if len(key) > 64 or len(value) > MAX_QUERY_VALUE_LEN:
             raise ApiError("bad_request", "Query parameter is too long.")
         out.setdefault(key, value)
     return out
@@ -350,7 +355,7 @@ class _Route:
         for raw, (is_param, expected) in zip(raw_segments, self.segments):
             if is_param:
                 val = urllib.parse.unquote(raw)
-                if not val or len(val) > 600 or _CONTROL_RE.search(val):
+                if not val or len(val) > MAX_PATH_SEGMENT_LEN or _CONTROL_RE.search(val):
                     return None
                 params[expected] = val
             else:
@@ -475,10 +480,22 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (AttributeError, IndexError, TypeError):
             return ""
 
+    @staticmethod
+    def _valid_ip_literal(raw: str) -> str | None:
+        text = str(raw or "").strip()
+        if not text or len(text) > 64:
+            return None
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+        try:
+            return str(ipaddress.ip_address(text))
+        except ValueError:
+            return None
+
     def rate_ip(self, environ=None, *, trusted_proxy_hops: int | None = None) -> str:
         """Client IP for rate limiting. On Cloud Run, Google Front End (and optionally an upstream
         External Cloud ALB) appends trusted hops to the right of X-Forwarded-For; `TRUSTED_PROXY_HOPS`
-        (default 1 direct Cloud Run, 2 behind GCLB) selects `parts[-hops]`."""
+        (default 1 direct Cloud Run, 2 behind GCLB) selects `parts[-hops]`, validated with ipaddress."""
         env = os.environ if environ is None else environ
         if env.get("K_SERVICE"):
             hdrs = getattr(self, "headers", None)
@@ -488,11 +505,22 @@ class BaseHandler(BaseHTTPRequestHandler):
                     raw = ",".join(str(v) for v in (get_all("X-Forwarded-For") or ()) if v)
                 else:
                     raw = hdrs.get("X-Forwarded-For") or ""
-                parts = [p.strip() for p in raw.split(",") if p.strip()]
+                parts = [p.strip() for p in raw[-4096:].split(",") if p.strip()]
                 if parts:
                     hops = _trusted_proxy_hops(env, trusted_proxy_hops)
-                    return parts[-hops] if len(parts) >= hops else parts[0]
-        return self.client_ip() or "unknown"
+                    cand = parts[-hops] if len(parts) >= hops else parts[0]
+                    valid = self._valid_ip_literal(cand)
+                    if valid is not None:
+                        return valid
+                    for fallback in reversed(parts[-hops:]):
+                        valid = self._valid_ip_literal(fallback)
+                        if valid is not None:
+                            return valid
+        peer = self.client_ip()
+        valid_peer = self._valid_ip_literal(peer)
+        if valid_peer is not None:
+            return valid_peer
+        return (peer[:64] if isinstance(peer, str) and peer else "unknown")
 
     def _dispatch(self, method: str):
         self._t0 = time.monotonic()

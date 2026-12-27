@@ -98,7 +98,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
                     openapi_ops.add((m.upper(), path))
         router_ops = set(ROUTER.routes()) | {("GET", "/v1/openapi.yaml"), ("GET", "/v1/openapi.json")}
         self.assertEqual(router_ops, openapi_ops, "Router and openapi.yaml operation drift detected!")
-        self.assertEqual(len(router_ops), 119)  # +2 /v1/admin/webhooks PATCH & /test (v1.10.4)
+        self.assertEqual(len(router_ops), 123)  # +4 /v1/usage/months, /v1/caps/users/batch, /v1/admin/webhooks/dlq{,/replay}
 
         # Create one scoped key per non-admin scope
         scope_keys = {}
@@ -121,7 +121,7 @@ class DeliveryRbacAndParityTests(unittest.TestCase):
             # Iterate every single route in ROUTER
             all_routes = list(ROUTER._exact.items()) + [((rt.method, rt.pattern), (rt.fn, rt.opts))
                                                         for rt in ROUTER._dynamic]
-            self.assertEqual(len(all_routes), 117)  # +2 /v1/admin/webhooks PATCH & /test (v1.10.4)
+            self.assertEqual(len(all_routes), 121)  # +4 /v1/usage/months, /v1/caps/users/batch, /v1/admin/webhooks/dlq{,/replay}
             for (method, pattern), (_fn, opts) in all_routes:
                 path = _sample_path(pattern)
                 if opts.get("public"):

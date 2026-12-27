@@ -166,6 +166,11 @@ if args[:3] == ["run", "services", "describe"]:
     if sf and os.path.isfile(sf):
         print(open(sf, encoding="utf-8").read()); sys.exit(0)
     sys.exit(1)
+if args[:3] == ["run", "jobs", "describe"]:
+    jf = os.environ.get("FAKE_JOB_FILE", "")
+    if jf and os.path.isfile(jf):
+        print(open(jf, encoding="utf-8").read()); sys.exit(0)
+    sys.exit(1)
 if args[:3] == ["run", "services", "get-iam-policy"]:
     if os.environ.get("FAKE_RUN_IAM_FAIL") == "1":
         sys.stderr.write("PERMISSION_DENIED: run.services.getIamPolicy\n"); sys.exit(1)
@@ -204,7 +209,22 @@ if args[:3] == ["storage", "buckets", "create"]:
         sys.stderr.write(msg + "\n"); sys.exit(1)
     sys.exit(0)
 if args[:3] == ["storage", "buckets", "describe"]:
-    sys.exit(0 if os.environ.get("FAKE_BUCKETS_EXIST") == "1" else 1)
+    if os.environ.get("FAKE_BUCKETS_EXIST") != "1":
+        sys.exit(1)
+    fmt = flag_val("--format")
+    if fmt == "json":
+        if os.environ.get("FAKE_BUCKET_LIFECYCLE_FAIL") == "1":
+            sys.stderr.write("PERMISSION_DENIED: storage.buckets.get\n"); sys.exit(1)
+        default_doc = '{"name":"hub-proj-gcp-ai-usage-caps-api-state","storage_url":"gs://hub-proj-gcp-ai-usage-caps-api-state/"}'
+        print(os.environ.get("FAKE_BUCKET_LIFECYCLE_JSON", default_doc))
+    elif "lifecycle" in fmt and "lifecycle_config" not in fmt and "--raw" not in args:
+        # Mirror real gcloud storage buckets describe (SDK 596.x): non-raw field is lifecycle_config, so json(lifecycle) prints null.
+        print("null")
+    elif "lifecycle_config" in fmt:
+        if os.environ.get("FAKE_BUCKET_LIFECYCLE_FAIL") == "1":
+            sys.stderr.write("PERMISSION_DENIED: storage.buckets.get\n"); sys.exit(1)
+        print(os.environ.get("FAKE_BUCKET_LIFECYCLE_JSON", "null"))
+    sys.exit(0)
 if args[:3] == ["artifacts", "repositories", "describe"]:
     sys.exit(0 if os.environ.get("FAKE_AR_EXISTS") == "1" else 1)
 if args[:2] == ["secrets", "describe"]:
@@ -456,7 +476,10 @@ class InvokerIamAndSupplyChainTests(unittest.TestCase):
             self.assertNotIn(f"--push-auth-token-audience={run_url}/v1/", calls)
             self.assertIn("CLOUD_RUN_INVOKER_IAM=false", calls)
             lc = json.loads(_rt(lc_dump))
-            self.assertEqual(lc, {"rule": [{"action": {"type": "Delete"}, "condition": {"numNewerVersions": 50, "isLive": False}}]})
+            self.assertEqual(lc, {"rule": [
+                {"action": {"type": "Delete"}, "condition": {"age": 30, "numNewerVersions": 500, "isLive": False}},
+                {"action": {"type": "Delete"}, "condition": {"daysSinceNoncurrentTime": 1, "isLive": False, "matchesPrefix": ["gcp-ai-usage-caps-api/rpm_tpm_window_"]}},
+            ]})
             # Secret + deploy both retried once for KMS propagation
             self.assertGreaterEqual(calls.count("gcloud secrets create "), 2)
             self.assertGreaterEqual(calls.count("gcloud run deploy "), 2)
@@ -1323,7 +1346,7 @@ class TerraformAndHygieneTests(unittest.TestCase):
         ])
         client._session = lambda: sess_get
         with mock.patch("usage_caps_api.gcp.time.sleep") as m_sleep:
-            res, _ = client.request("GET", "https://iam.googleapis.com/v2/policies/p/denypolicies/d")
+            res, _ = client.request("GET", "https://cloudresourcemanager.googleapis.com/v3/projects/p")
         self.assertEqual(res, {"name": "ok"})
         self.assertEqual(len(calls), 3)
         self.assertEqual(m_sleep.call_count, 2)

@@ -85,7 +85,11 @@ class ProjectCapTests(_Base):
     def test_subjects_off_warns_that_accounts_stop_and_that_they_are_unknown(self):
         env = self.make(subjects=False)
         env.use(ALICE, requests=1)
-        self.cap(env)()
+        # L4-13: arming a public:all hard cap that stops all SAs requires explicit 409 confirmation even with subjects=False.
+        with self.assertRaises(ApiError) as cm:
+            self.cap(env)()
+        self.assertEqual(cm.exception.code, "service_account_confirmation_required")
+        self.cap(env)(**CONFIRM)
         warning = [w for w in env.last.warnings if w["code"] == "hard_cap_stops_service_accounts"]
         self.assertEqual(len(warning), 1)
         self.assertIn("unknown", warning[0]["message"])

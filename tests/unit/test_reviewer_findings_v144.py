@@ -295,7 +295,8 @@ class New02ProjectCapServicesTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
                                       body={"monthly_usd": 0.30, "action": "hard_cap",
-                                            "services": ["gemini_platform"]}, token=TOKEN)
+                                            "services": ["gemini_platform"],
+                                            "confirm_service_account_impact": True}, token=TOKEN)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["state"], "CONFIGURED")
             self.assertEqual(body["apply_result"]["current_spend"], 0.0)
@@ -308,7 +309,8 @@ class New02ProjectCapServicesTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
                                       body={"monthly_usd": 0.30, "action": "hard_cap",
-                                            "services": ["antigravity"]}, token=TOKEN)
+                                            "services": ["antigravity"],
+                                            "confirm_service_account_impact": True}, token=TOKEN)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["state"], "ENFORCED")
             self.assertAlmostEqual(body["apply_result"]["current_spend"], AGY_COST, places=6)

@@ -1275,7 +1275,7 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
             self.assertEqual(fake.write_log, [])
 
         # 2. Mixed-case Google emails normalize to canonical deny URIs; Workforce pool IDs normalize to lowercase while
-        #    person_key normalizes mixed-case Workforce subjects for deduplicated logical matching.
+        #    Workforce subjects preserve exact case (GCP IAM Deny v2 matches WIF subjects case-sensitively).
         self.assertEqual(
             identity.deny_principal("Alice.Smith@Corp.EXAMPLE"),
             identity.deny_principal("alice.smith@corp.example"),
@@ -1284,8 +1284,12 @@ class AuditP0P1P2RegressionTests(unittest.TestCase):
             identity.deny_principal("principal://iam.googleapis.com/locations/global/workforcePools/CORP/subject/oid-1"),
             identity.deny_principal("principal://iam.googleapis.com/locations/global/workforcePools/corp/subject/oid-1"),
         )
-        self.assertEqual(
+        self.assertNotEqual(
             identity.person_key(WF + "AbCd-0001"),
+            identity.person_key(WF + "abcd-0001"),
+        )
+        self.assertEqual(
+            identity.workforce_legacy_key(WF + "AbCd-0001"),
             identity.person_key(WF + "abcd-0001"),
         )
 

@@ -170,7 +170,9 @@ class ExemptSetTests(unittest.TestCase):
         found = self.exceptions(env)
         base = "principalSet://cloudresourcemanager.googleapis.com/"
         self.assertEqual({x for x in found if x.startswith("principalSet://")}, {
-            base + "organizations/%s/type/ServiceAccount" % ORG, base + "projects/%s/type/ServiceAgent" % NUMBER,
+            base + "organizations/%s/type/ServiceAccount" % ORG,
+            base + "organizations/%s/type/ServiceAgent" % ORG,
+            base + "projects/%s/type/ServiceAgent" % NUMBER,
             AGENTS + NUMBER})
         original = spend_caps.project_number
         self.addCleanup(setattr, spend_caps, "project_number", original)

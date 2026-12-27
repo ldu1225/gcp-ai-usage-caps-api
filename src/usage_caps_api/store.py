@@ -13,6 +13,7 @@ Documents stored under `<prefix>/<name>.json`:
 from __future__ import annotations
 
 import copy
+import email.utils
 import json
 import logging
 import os
@@ -23,11 +24,12 @@ import threading
 import time
 import urllib.parse
 
-from . import config
+from . import config, timeutil
 
 LOG = logging.getLogger("usage_caps_api.store")
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}\Z")
+PREFIX_RE = re.compile(r"^[a-z][a-z0-9_]{0,48}\Z")
 READ_TTL_SECONDS = 15.0
 # Generation probes (cheap metadata reads) are reused this long; status caches key on them so a write on ANY
 # instance invalidates every instance's cached status within ~this many seconds.
@@ -68,6 +70,20 @@ def list_field(doc, key: str, *, doc_name: str = "") -> list:
     return val
 
 
+def _parse_http_date(headers) -> float:
+    if not isinstance(headers, dict):
+        return 0.0
+    for k, v in headers.items():
+        if str(k).lower() == "date" and isinstance(v, str) and v.strip():
+            try:
+                parsed = email.utils.parsedate_to_datetime(v.strip())
+                if parsed is not None:
+                    return float(parsed.timestamp())
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+    return 0.0
+
+
 class StoreConflict(Exception):
     pass
 
@@ -83,6 +99,7 @@ class MemoryBackend:
     def __init__(self):
         self._lock = threading.Lock()
         self._docs: dict[str, tuple[dict, int]] = {}
+        self._updated: dict[str, float] = {}
 
     @property
     def location(self) -> str:
@@ -103,7 +120,34 @@ class MemoryBackend:
             if cur != generation:
                 raise StoreConflict()
             self._docs[name] = (copy.deepcopy(doc), generation + 1)
+            self._updated[name] = time.time()
             return generation + 1
+
+    def list_prefix(self, prefix: str, *, max_results: int = 200) -> list[dict]:
+        if not PREFIX_RE.match(prefix):
+            raise ValueError("invalid document prefix")
+        cap = max(1, int(max_results))
+        with self._lock:
+            out = [
+                {"name": name, "generation": gen, "updated": float(self._updated.get(name, 0.0))}
+                for name, (_, gen) in self._docs.items()
+                if name.startswith(prefix) and NAME_RE.match(name)
+            ]
+        out.sort(key=lambda r: (-r["updated"], r["name"]))
+        return out[:cap]
+
+    def delete(self, name: str, *, generation: int | None = None) -> bool:
+        if not NAME_RE.match(name):
+            raise ValueError("invalid document name")
+        with self._lock:
+            cur = self._docs.get(name)
+            if cur is None:
+                return False
+            if generation is not None and cur[1] != generation:
+                raise StoreConflict()
+            del self._docs[name]
+            self._updated.pop(name, None)
+            return True
 
 
 class FileBackend:
@@ -140,7 +184,10 @@ class FileBackend:
                 doc = json.load(fh)
         except (OSError, ValueError) as err:
             raise StoreError("store file unreadable: %s" % type(err).__name__)
-        return (doc if isinstance(doc, dict) else {}), gen
+        if not isinstance(doc, dict):
+            raise StoreError("store document '%s' is corrupt: expected JSON object, got %s"
+                             % (name, type(doc).__name__))
+        return doc, gen
 
     def generation(self, name: str) -> int:
         return self._generation(self._path(name))
@@ -167,6 +214,51 @@ class FileBackend:
                 raise
             return self._generation(path)
 
+    def list_prefix(self, prefix: str, *, max_results: int = 200) -> list[dict]:
+        if not PREFIX_RE.match(prefix):
+            raise ValueError("invalid document prefix")
+        cap = max(1, int(max_results))
+        if not os.path.isdir(self.directory):
+            return []
+        out: list[dict] = []
+        try:
+            with os.scandir(self.directory) as it:
+                for entry in it:
+                    fname = entry.name
+                    if not fname.endswith(".json") or fname.startswith("."):
+                        continue
+                    stem = fname[:-5]
+                    if not stem.startswith(prefix) or not NAME_RE.match(stem):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    gen = ((st.st_mtime_ns << 32) ^ st.st_ino) or 1
+                    out.append({"name": stem, "generation": gen, "updated": float(st.st_mtime)})
+        except FileNotFoundError:
+            return []
+        except OSError as err:
+            raise StoreError("store directory unreadable: %s" % type(err).__name__) from err
+        out.sort(key=lambda r: (-r["updated"], r["name"]))
+        return out[:cap]
+
+    def delete(self, name: str, *, generation: int | None = None) -> bool:
+        path = self._path(name)
+        with self._lock:
+            cur = self._generation(path)
+            if not cur:
+                return False
+            if generation is not None and cur != generation:
+                raise StoreConflict()
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                return False
+            except OSError as err:
+                raise StoreError("store file delete failed: %s" % type(err).__name__) from err
+            return True
+
 
 class GcsBackend:
     backend = "gcs"
@@ -178,6 +270,17 @@ class GcsBackend:
         self.prefix = (prefix or "gcp-ai-usage-caps-api").strip("/")
         self.quota_project_fn = quota_project_fn
         self._bucket_ok = False
+        self.last_server_time: float = 0.0
+
+    def _record_server_time(self, headers, payload=None) -> float:
+        cand = _parse_http_date(headers)
+        if isinstance(payload, dict) and payload.get("updated"):
+            upd_dt = timeutil.parse_rfc3339(payload.get("updated"))
+            if upd_dt is not None:
+                cand = max(cand, float(upd_dt.timestamp()))
+        if cand > self.last_server_time:
+            self.last_server_time = cand
+        return cand
 
     def _check_bucket(self):
         """A 404 for an object is normal on day one; a 404 for the bucket is a configuration error."""
@@ -224,12 +327,16 @@ class GcsBackend:
                 self._check_bucket()
                 return {}, 0
             raise StoreError("GCS object unreadable (%s)" % err.kind)
+        self._record_server_time(headers)
         gen = int(headers.get("x-goog-generation") or 0)
         try:
             doc = json.loads(content.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise StoreError("GCS object is not valid JSON")
-        return (doc if isinstance(doc, dict) else {}), gen
+        if not isinstance(doc, dict):
+            raise StoreError("GCS document '%s' is corrupt: expected JSON object, got %s"
+                             % (name, type(doc).__name__))
+        return doc, gen
 
     def generation(self, name: str) -> int:
         """Object generation from a metadata-only GET (no body download)."""
@@ -252,7 +359,7 @@ class GcsBackend:
         url = "https://storage.googleapis.com/upload/storage/v1/b/%s/o" % urllib.parse.quote(self.bucket, safe="")
         body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
         try:
-            payload, _ = self.gcp.request(
+            payload, headers = self.gcp.request(
                 "POST", url, quota_project=self.quota_project_fn(),
                 params={"uploadType": "media", "name": obj, "ifGenerationMatch": str(generation)},
                 data=body, headers={"Content-Type": "application/json"},
@@ -261,7 +368,87 @@ class GcsBackend:
             if err.kind == "precondition" or err.status == 429:
                 raise StoreConflict()
             raise StoreError("GCS object write failed (%s)" % err.kind)
+        self._record_server_time(headers, payload)
         return int(payload.get("generation") or 0)
+
+    def list_prefix(self, prefix: str, *, max_results: int = 200) -> list[dict]:
+        from .gcp import GcpError
+        if not PREFIX_RE.match(prefix):
+            raise ValueError("invalid document prefix")
+        cap = max(1, int(max_results))
+        obj_prefix = "%s/%s" % (self.prefix, prefix) if self.prefix else prefix
+        strip_head = (self.prefix + "/") if self.prefix else ""
+        url = "https://storage.googleapis.com/storage/v1/b/%s/o" % urllib.parse.quote(self.bucket, safe="")
+        out: list[dict] = []
+        token = None
+        for _ in range(5):
+            params = {
+                "prefix": obj_prefix,
+                "fields": "items(name,generation,updated),nextPageToken",
+                "maxResults": str(min(1000, max(cap - len(out), 1))),
+            }
+            if token:
+                params["pageToken"] = token
+            try:
+                payload, headers = self.gcp.request(
+                    "GET", url, quota_project=self.quota_project_fn(),
+                    params=params, allow_not_found=True,
+                )
+            except GcpError as err:
+                if err.kind == "not_found":
+                    self._check_bucket()
+                    return []
+                raise StoreError("GCS object list failed (%s)" % err.kind) from err
+            self._record_server_time(headers)
+            for item in (payload or {}).get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_name = str(item.get("name") or "")
+                if strip_head and not raw_name.startswith(strip_head):
+                    continue
+                rel = raw_name[len(strip_head):]
+                if not rel.endswith(".json"):
+                    continue
+                doc_name = rel[:-5]
+                if not doc_name.startswith(prefix) or not NAME_RE.match(doc_name):
+                    continue
+                try:
+                    gen = int(item.get("generation") or 0)
+                except (TypeError, ValueError):
+                    gen = 0
+                upd_dt = timeutil.parse_rfc3339(item.get("updated")) if item.get("updated") else None
+                upd = float(upd_dt.timestamp()) if upd_dt is not None else 0.0
+                if upd > self.last_server_time:
+                    self.last_server_time = upd
+                out.append({"name": doc_name, "generation": gen, "updated": upd})
+                if len(out) >= cap:
+                    break
+            token = (payload or {}).get("nextPageToken")
+            if not token or len(out) >= cap:
+                break
+        out.sort(key=lambda r: (-r["updated"], r["name"]))
+        return out[:cap]
+
+    def delete(self, name: str, *, generation: int | None = None) -> bool:
+        from .gcp import GcpError
+        obj = self._obj(name)
+        url = "https://storage.googleapis.com/storage/v1/b/%s/o/%s" % (
+            urllib.parse.quote(self.bucket, safe=""),
+            urllib.parse.quote(obj, safe=""),
+        )
+        params = {"ifGenerationMatch": str(generation)} if generation is not None else {}
+        try:
+            self.gcp.request(
+                "DELETE", url, quota_project=self.quota_project_fn(),
+                params=params, expect_json=False, allow_not_found=True,
+            )
+        except GcpError as err:
+            if err.kind == "not_found":
+                return False
+            if err.kind == "precondition" or err.status == 429:
+                raise StoreConflict()
+            raise StoreError("GCS object delete failed (%s)" % err.kind) from err
+        return True
 
 
 class DocStore:
@@ -366,7 +553,77 @@ class DocStore:
                 if self._epoch(name) == start_epoch:
                     self._cache[name] = (copy.deepcopy(doc), gen, now)
                     self._gens[name] = (gen, now)
+                    self._evict_cache_locked()
             return copy.deepcopy(doc), gen
+
+    def server_time(self) -> float:
+        """Latest authoritative storage-server epoch timestamp (from GCS Date/updated metadata), or 0.0 if unknown."""
+        val = getattr(self.backend, "last_server_time", 0.0)
+        return float(val) if isinstance(val, (int, float)) and val > 0 else 0.0
+
+    def _evict_cache_locked(self) -> None:
+        if len(self._cache) > 512:
+            oldest = sorted(self._cache.items(), key=lambda kv: kv[1][2])[:len(self._cache) - 256]
+            for old_k, _ in oldest:
+                self._cache.pop(old_k, None)
+                self._gens.pop(old_k, None)
+        # Bound cached ephemeral RPM shard docs so high autoscaling churn never retains hundreds of shards in RAM.
+        shard_keys = [(k, v[2]) for k, v in self._cache.items() if k.startswith("rpm_tpm_window_")]
+        if len(shard_keys) > 80:
+            shard_keys.sort(key=lambda kv: kv[1])
+            for old_k, _ in shard_keys[:len(shard_keys) - 64]:
+                self._cache.pop(old_k, None)
+                self._gens.pop(old_k, None)
+
+    def load_at_generation(self, name: str, known_generation: int | None = None, *,
+                           copy_doc: bool = True) -> tuple[dict, int]:
+        """Returns cached doc when its GCS/file generation already equals `known_generation` (>0); else loads fresh.
+
+        Callers that treat the returned dict as strictly read-only may pass `copy_doc=False` to avoid deep-copying
+        large shard documents on every flush (G2E4-03)."""
+        if not NAME_RE.match(name):
+            raise ValueError("invalid document name: %s" % name)
+        if known_generation and known_generation > 0 and self.kind != "memory":
+            with self._lock:
+                hit = self._cache.get(name)
+            if hit is not None and hit[1] == known_generation:
+                return (copy.deepcopy(hit[0]) if copy_doc else hit[0]), hit[1]
+        if copy_doc:
+            return self.load(name, fresh=True)
+        with self._key_lock(name):
+            now = time.monotonic()
+            with self._lock:
+                hit = self._cache.get(name)
+                start_epoch = self._epoch(name)
+            if known_generation and known_generation > 0 and self.kind != "memory" and hit is not None and hit[1] == known_generation:
+                return hit[0], hit[1]
+            doc, gen = self.backend.load(name)
+            with self._lock:
+                if self._epoch(name) == start_epoch:
+                    self._cache[name] = (doc, gen, now)
+                    self._gens[name] = (gen, now)
+                    self._evict_cache_locked()
+            return doc, gen
+
+    def list_prefix(self, prefix: str, *, max_results: int = 200) -> list[dict]:
+        """Lists `{name, generation, updated}` entries for all stored documents starting with `prefix`."""
+        if not PREFIX_RE.match(prefix):
+            raise ValueError("invalid document prefix: %s" % prefix)
+        fn = getattr(self.backend, "list_prefix", None)
+        if not callable(fn):
+            return []
+        return list(fn(prefix, max_results=max_results))
+
+    def delete(self, name: str, *, generation: int | None = None) -> bool:
+        """Deletes document `name` (optionally gated on `ifGenerationMatch=generation`); returns True if removed."""
+        if not NAME_RE.match(name):
+            raise ValueError("invalid document name: %s" % name)
+        fn = getattr(self.backend, "delete", None)
+        if not callable(fn):
+            return False
+        deleted = bool(fn(name, generation=generation))
+        self.clear_cache(name)
+        return deleted
 
     def mutate(self, name: str, fn, attempts: int = 8):
         """Loads fresh doc, calls fn(doc), and saves with optimistic concurrency retry and jittered backoff."""

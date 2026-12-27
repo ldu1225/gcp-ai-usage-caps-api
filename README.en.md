@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="openapi.yaml"><img alt="OpenAPI 3.1" src="https://img.shields.io/badge/OpenAPI-3.1-0B1F3A"></a>
-  <img alt="API 1.11.1" src="https://img.shields.io/badge/API-1.11.1-1A73E8">
+  <img alt="API 1.12.0" src="https://img.shields.io/badge/API-1.12.0-1A73E8">
   <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-0B1F3A">
   <img alt="Cloud Run" src="https://img.shields.io/badge/runtime-Cloud%20Run-1A73E8">
   <img alt="Terraform" src="https://img.shields.io/badge/IaC-Terraform-0B1F3A">
@@ -70,7 +70,7 @@
 | **Environment preflight** | VPC-SC, Org Policy, enabled APIs, reuse of existing BigQuery datasets and log sinks, presence of Gemini Enterprise apps, IAM, Deny capacity and more | Safe installation in any customer environment |
 | **Multi-project hub** | One hub governs a project list, a folder or an organization; users and projects are N:M | Central operations with per-project limits |
 | **Groups** | Policy subjects with the same capabilities as users, Google Group sync, exclusions, priority | Policies that follow the org chart |
-| **Webhooks** | 23 event types, HMAC-SHA256 signed | Portal notifications and workflows |
+| **Webhooks** | 33 event types, HMAC-SHA256 signed, exponential-backoff retries, circuit breaker, persistent DLQ & replay, 4 formats (`generic`/`slack`/`google_chat`/`teams`), `PATCH` secret rotation & `/test` | Portal & chat notifications plus failure-recovery workflows |
 | **Audit** | Every API call, block and policy change is audited | Compliance evidence |
 
 **Design principles**
@@ -273,7 +273,7 @@ same as `/v1/usage/users`, and totals for the same window match exactly.
 
 | Item | Details |
 |---|---|
-| Buckets | `granularity=hour` (up to 31 days) or `day` (up to 400 days), UTC. `start_time`/`end_time` (RFC 3339) or `start`/`end` (dates) |
+| Buckets | `granularity=hour` (up to 31 days), `day` (up to 400 days), or `month` (up to 732 days), UTC. `start_time`/`end_time` (RFC 3339) or `start`/`end` (dates). Use `GET /v1/usage/months` for lightweight active-month discovery |
 | Dimensions (`group_by`, any combination) | `user`, `surface`, `project`, `model`, `location`, `client`, `app`, `agent`, `traffic`, `reasoning_level` (default `user,surface,project,model`) |
 | Idempotency key | `fact_id` = deterministic hash of (granularity, bucket, dimension values). Upsert by `fact_id`; restated buckets overwrite older values, and `revision` changes when numbers change |
 | Tokens | `requests`, `input_tokens`, `uncached_input_tokens`, `cached_tokens`, `cache_write_tokens` (+`_5m`/`_1h`), `output_tokens`, `thoughts_tokens`, `total_tokens`, `long_context_*`, `by_modality{text,image,audio,video,document}`, `by_traffic` |
@@ -452,18 +452,21 @@ No new permissions are needed (`roles/monitoring.viewer` is already granted by t
 
 ## 10. Webhooks
 
-HMAC-SHA256 signatures (`X-Signature-256`), per-event deduplication, 23 event types:
+HMAC-SHA256 signatures (`X-Signature-256`, `X-Webhook-Timestamp`), per-event deduplication, **33 event types**, 4 payload formats (`generic`, `slack`, `google_chat`, `teams`, with automatic host detection), **exponential-backoff retries** on transient failures (`429`/`5xx`/network) with a per-webhook batch **circuit breaker**, a **persistent GCS Dead-Letter Queue (DLQ)** with inspection and replay (`GET /v1/admin/webhooks/dlq`, `POST /v1/admin/webhooks/dlq/replay`), **`PATCH /v1/admin/webhooks/{webhook_id}`** secret rotation (`rotate_secret: true`), and **`POST /v1/admin/webhooks/{webhook_id}/test`** live ping testing:
 
-| Category | Events |
+| Category | Events (33 total) |
 |---|---|
-| Caps | `cap.threshold_reached`, `cap.exceeded`, `project_cap.enforced`, `project_cap.lifted` |
-| Users | `user.blocked`, `user.unblocked`, `user.model_violation` |
-| Groups | `group.cap_threshold_reached`, `group.cap_exceeded`, `group.blocked`, `group.unblocked`, `group.membership_changed` |
-| Models | `model.access_changed`, `model.lifecycle_notice`, `model.first_seen`, `model.catalog_changed` |
-| Quotas | `rate_limit.threshold_reached`, `quota_request.created`, `quota_request.updated` |
-| Environment | `readiness.degraded` |
+| Caps (5) | `cap.threshold_reached`, `cap.exceeded`, `project_cap.threshold_reached`, `project_cap.enforced`, `project_cap.lifted` |
+| Users (4) | `user.blocked`, `user.unblocked`, `user.model_violation`, `usage.unmetered_requests` |
+| Cap requests (3) | `cap_request.created`, `cap_request.decided`, `cap_request.restored` |
+| Protected SAs (2) | `protected_service_account.registered`, `protected_service_account.removed` |
+| Groups (5) | `group.cap_threshold_reached`, `group.cap_exceeded`, `group.blocked`, `group.unblocked`, `group.membership_changed` |
+| Models (4) | `model.access_changed`, `model.lifecycle_notice`, `model.first_seen`, `model.catalog_changed` |
+| Quotas (3) | `rate_limit.threshold_reached`, `quota_request.created`, `quota_request.updated` |
+| WTU pools (3) | `wtu.pool_threshold_reached`, `wtu.pool_exhaustion_forecast`, `wtu.pool_reset` |
+| Enforcement & environment (4) | `enforcement.external_change`, `enforcement.gate_triggered`, `enforcement.failed`, `readiness.degraded` |
 
-See [docs/webhooks.md](docs/webhooks.md) for payloads and signature verification.
+See [docs/webhooks.md](docs/webhooks.md) for payloads, retry/DLQ semantics, chat formats, and signature verification.
 
 ## 11. Environment preflight
 
@@ -548,7 +551,7 @@ curl -s "$BASE/v1/admin/readiness" -H "Authorization: Bearer $ADMIN"
 **Pin a release (recommended for production)**: the default is the `main` branch. Production installs should pin a verified release tag.
 
 ```bash
-CAPS_API_REF=v1.11.1 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.11.1/scripts/install.sh) \
+CAPS_API_REF=v1.12.0 bash <(curl -fsSL https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/v1.12.0/scripts/install.sh) \
   --project HUB_PROJECT --grant-org-roles
 ```
 
@@ -587,7 +590,15 @@ Main variables: `managed_projects`, `central_dataset`, `reuse_dataset`, `enable_
 
 ### 12.4 Uninstall
 
-`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them). In a terminal it asks for the project id; `-y`/`--yes` skips the question (non-interactive runs proceed as before, `--dry-run` never asks). It ends with what was removed, what is kept and the commands to remove the rest, including organization-level bindings.
+`scripts/teardown.sh --project HUB_PROJECT --managed-projects ...` (cleans up sinks in every project; `--keep-log-sinks` keeps them).
+
+- **Confirmation and non-interactive (CI) safety**: In a terminal it asks you to type the hub project ID (`-y`/`--yes` skips the prompt; `--dry-run` never asks). Without a terminal (CI, pipes), **`CAPS_API_TEARDOWN_REQUIRE_YES=1` (default)** refuses to delete and exits with status 1 unless `--yes` is passed (set `CAPS_API_TEARDOWN_REQUIRE_YES=0` only for temporary legacy automation compatibility).
+- **Optional full-cleanup flags** (by default data and IAM are preserved and manual cleanup commands are printed):
+  - `--delete-data`: Also deletes GCS state/build buckets, the Artifact Registry repository (`ai-usage-caps`), the BigQuery audit dataset (only if its description confirms it was created by Caps API and `--reuse-dataset` was not used), and the bootstrap secret.
+  - `--delete-iam`: Removes all project/folder/organization/billing/resource IAM bindings BEFORE deleting service accounts (refusing to delete an SA if any binding cannot be verified or removed, preventing `deleted:serviceAccount:` tombstones), plus Caps-managed org deny-overflow TagBindings/TagValues/TagKey, Caps-managed IAM Deny policies, and Caps custom roles.
+  - `--delete-all`: Implies both `--delete-data` and `--delete-iam`.
+- **Multi-hub fail-closed safety guards**: If the organization IAM policy or shared TagKey IAM policy is unreadable, or another Caps API hub/principal still holds bindings on the organization, teardown preserves shared org TagKeys/TagValues, shared org custom roles, and org-level IAM Deny policies so sibling hubs are never disrupted.
+
 Use the same scope flags as the install (`--scope-type folder --scope-ids ID --aggregated-sink`) so the aggregated sink and the
 Pub/Sub sinks of every project under the scope are removed too. Cloud Billing spend cap budgets created by
 `PUT /v1/caps/projects/{project_id}` (display name `GCP AI Cap: <project>`) are kept; delete them in Cloud Billing > Budgets.
@@ -665,14 +676,15 @@ Error format: `{"error": {"type": "invalid_request_error", "code": "lockout_prev
 
 ## 14. Full endpoint reference
 
-Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.11.1, also served at `GET /v1/openapi.yaml`)
+Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.12.0, also served at `GET /v1/openapi.yaml`)
 
 | Area | Method | Path | Scope |
 |---|---|---|---|
 | System | GET | `/v1/health` | Public (details when authenticated) |
-| System | GET | `/v1/openapi.yaml` | Public |
+| System | GET | `/v1/openapi.yaml`, `/v1/openapi.json` | Public |
 | Usage | GET | `/v1/usage/users` | `usage:read` |
 | Usage | GET | `/v1/usage/users/{email}` | `usage:read` |
+| Usage | GET | `/v1/usage/months` | `usage:read` |
 | Usage | GET | `/v1/users/{email}/projects` | `usage:read` |
 | WTU pools | GET | `/v1/users/{email}/quota-status` | `usage:read` or `caps:read` |
 | WTU pools | GET | `/v1/wtu/pools` | `quotas:read` or `caps:read` |
@@ -694,11 +706,13 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.1
 | Protected service accounts | GET | `/v1/caps/protected-service-accounts` | `caps:read` |
 | Protected service accounts | PUT, DELETE | `/v1/caps/protected-service-accounts/{email}` | `caps:write` + `users:write` |
 | User caps | GET | `/v1/caps/users` | `caps:read` |
+| User caps | POST | `/v1/caps/users/batch` | `caps:write` or `users:write` (per-item checks, up to 100 items) |
 | User caps | GET, PUT, DELETE | `/v1/caps/users/{email}` | `caps:read` / `caps:write` |
 | User caps | POST | `/v1/caps/enforce` | `caps:write` |
 | User blocks | POST | `/v1/users/{email}/block` | `users:write` |
 | User blocks | POST | `/v1/users/{email}/unblock` | `users:write` |
 | Groups | GET, POST | `/v1/groups` | GET: `caps:read` or `users:write` / POST: `users:write` |
+| Groups | GET | `/v1/groups/discover` | `caps:read` (metadata) / `users:write` (includes member emails) |
 | Groups | GET, PATCH, DELETE | `/v1/groups/{group_id}` | GET: `caps:read` or `users:write` / changes: `users:write` |
 | Groups | POST | `/v1/groups/{group_id}/members` | `users:write` |
 | Groups | POST | `/v1/groups/{group_id}/exclusions` | `users:write` |
@@ -754,14 +768,24 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.1
 | Admin | GET, POST | `/v1/admin/api-keys` | `admin` |
 | Admin | DELETE | `/v1/admin/api-keys/{key_id}` | `admin` |
 | Admin | GET, POST | `/v1/admin/webhooks` | `admin` |
-| Admin | DELETE | `/v1/admin/webhooks/{webhook_id}` | `admin` |
+| Admin | PATCH, DELETE | `/v1/admin/webhooks/{webhook_id}` | `admin` (update / rotate secret, or delete) |
+| Admin | POST | `/v1/admin/webhooks/{webhook_id}/test` | `admin` |
+| Admin | GET | `/v1/admin/webhooks/dlq` | `admin` |
+| Admin | POST | `/v1/admin/webhooks/dlq/replay` | `admin` |
 | Internal | POST | `/v1/internal/usage-event` | OIDC (`internal:pubsub`) or `admin` |
 | Internal | POST | `/v1/internal/pricing/sync` | OIDC (`internal:pubsub`) or `admin` |
+
+> [!TIP]
+> **Workforce Identity (Entra ID / Okta) `%2F`-free path fallback**: Behind enterprise proxies, WAFs, or API Gateways that block encoded `%2F` slashes in URL path segments, every `{email}` route accepts the literal placeholder `by-subject` (or `_`) paired with query parameter `?subject=<principal>` (or JSON body field `"subject"` on write methods), supporting mixed-case WIF URIs up to 700 characters. Example: `GET /v1/caps/users/by-subject?subject=principal://...`, `POST /v1/users/by-subject/block?subject=...`.
 
 ## 15. Authentication and scopes
 
 * **API keys**: `gcpai_<id>_<secret>`, only a salted SHA-256 hash is stored, scoped, expirable and revocable, shown once at creation. `Authorization: Bearer <key>`.
+* **Cloud Run Invoker IAM dual-header auth (`X-Serverless-Authorization`)**: Under `constraints/run.managed.requireInvokerIam` (`CLOUD_RUN_INVOKER_IAM=true`), callers using API keys must send a Google OIDC ID token (for a principal holding `roles/run.invoker`, with audience matching `PUBLIC_BASE_URL`) in **`X-Serverless-Authorization: Bearer <id_token>`** alongside **`Authorization: Bearer gcpai_...`** (`examples/python/caps_client.py` supports this via `id_token_provider`). For security (SEC-P0-01), stripped OIDC signatures (`SIGNATURE_REMOVED_BY_GOOGLE`) in `Authorization` are strictly rejected whenever `X-Serverless-Authorization` or `X-Goog-IAP-JWT-Assertion` is present.
 * **OIDC**: Cloud Scheduler, Pub/Sub and in-cloud servers call with Google ID tokens (allowed service-account list and audience are verified).
+* **Concurrency, tracing & timeout headers**: Policy writes support **`If-Match: <etag>`** optimistic concurrency (`412` on mismatch), every response carries a server-generated **`X-Request-Id`** (`req_<16 hex>`) correlation header (caller-supplied values are not echoed), and interactive API calls accept **`X-Caps-Timeout-Seconds`** to bound external waiting time only (BigQuery job/page waits, Cloud Logging waits, and merge-gate waits — not in-process row processing, so a large view can take longer than the header value; ignored by the Enforcer Job).
+* **BigQuery guardrails**: `BIGQUERY_MAX_BYTES_BILLED` (per-query byte cap, default 20 GB / min 10 MB), `BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS` (interactive API timeout), and `BIGQUERY_JOB_TIMEOUT_SECONDS` (Enforcer Job timeout, default 60 s) can be tuned on both the Cloud Run API service and Enforcer Job or pinned via Terraform variables (`bigquery_max_bytes_billed`, `bigquery_interactive_timeout_seconds`, `bigquery_job_timeout_seconds`).
+* **Cloud Run memory & instance sizing (`1Gi` / `max_instances=5` defaults)**: Both `scripts/deploy.sh` and Terraform (`memory = "1Gi"`, `max_instances = 5`) default to **`1Gi`** for the Cloud Run API service and the Enforcer Job (measured peak RSS for 4 concurrent views on `1Gi`: 100 users ~94 MiB, 1,000 users ~144 MiB, 10,000 users x 200 projects ~602-635 MiB [v1.11.1: 2,152 MiB], Enforcer Job ~388 MiB; **manually overriding memory down to `512Mi` is still too small for 10,000 users with 4 concurrent views (~517 MiB peak), so keep at least the `1Gi` default — or `2Gi` for extra headroom — on large workspaces**). The runtime auto-scales `USAGE_CACHE_MAX_BYTES` and `USAGE_MERGE_BUDGET_BYTES` from the container cgroup limit (overridable via `CONTAINER_MEMORY_LIMIT_BYTES`). When real-time per-user RPM/TPM rules are active on 1 vCPU / `1Gi`, up to 20 saturated instances run comfortably within the 1.2s flush cadence (5 inst: ~0.037s CPU / +8.3 MiB; 20 inst: ~0.20s CPU / +32.5 MiB), and per-flush peer shard reads cap at `64` (scheduled Enforcer Job backstop reads up to `200` — see [docs/operations-runbook.md §9.1.2](docs/operations-runbook.md)). `deploy.sh` upgrades raise legacy `512Mi` defaults to `1Gi` with a clear log message and never lower customer settings `>= 1Gi`.
 * **Rate limits**: per endpoint class (`general`, `write`, `enforce`, `usage_event`).
 
 | Scope | Grants |
@@ -792,7 +816,7 @@ Full specification: [`openapi.yaml`](openapi.yaml) (OpenAPI 3.1, API version 1.1
 | Spend limits | Organization / project budgets | User, group (shared pool or per member) and global caps (total or per project) + project hard caps |
 | Blocking | Revoke API key (immediate) | IAM Deny v2, per project possible (**1-2 min propagation**), non-bypassable |
 | Group policies | Partial | Google Group sync, exclusions, priority, shared pools |
-| Webhooks | Limited | 23 event types, HMAC-signed |
+| Webhooks | Limited | 33 event types, HMAC-signed, retries, DLQ replay, 4 formats |
 
 ## 17. Limitations
 

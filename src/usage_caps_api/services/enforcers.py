@@ -314,14 +314,17 @@ def resolve_attachment_points(ctx, *, prefetched: dict | None = None, meta: dict
         selected = keep[:MAX_PROJECT_DENY_ATTACHMENTS] if keep else raw_projects[:MAX_PROJECT_DENY_ATTACHMENTS]
         omitted = len(raw_projects) - len(selected)
         if omitted > 0:
+            selected_set = set(selected)
+            omitted_ids = [p for p in raw_projects if p not in selected_set]
             LOG.warning("deny_attachment=%s covers %d of %d workspace projects (%d omitted); "
-                        "grant org IAM Deny roles and use DENY_ATTACHMENT=auto for organization-wide enforcement",
+                        "grant org IAM Deny roles and use DENY_ATTACHMENT=auto or scope for organization-wide enforcement",
                         mode, len(selected), len(raw_projects), omitted)
             if meta is not None:
                 meta["incomplete_coverage"] = True
                 meta["total_projects"] = len(raw_projects)
                 meta["selected_projects"] = len(selected)
                 meta["omitted_projects"] = omitted
+                meta["omitted_project_ids"] = omitted_ids[:25]
             warn_fn = getattr(ctx, "warn", None)
             if callable(warn_fn):
                 warn_fn("iam_deny", "incomplete_deny_coverage",
@@ -563,14 +566,22 @@ def by_service_map(desired_by_principal: dict[str, frozenset[str]]) -> dict[str,
 # IAM v2 Client
 # ---------------------------------------------------------------------------
 
+class LeaseLostError(GcpError):
+    """Raised immediately before an IAM Deny write when the execution has lost its enforcer lease."""
+
+    def __init__(self, message: str = "Enforcer lease lost; halting IAM Deny write."):
+        super().__init__("lease_lost", status=409, message=message)
+
+
 class DenyPolicyClient:
     def __init__(self, ctx, *, sleep=time.sleep, polls: int = DEFAULT_POLLS, quota_waits=None, read_only: bool = False,
-                 allow_stale_reuse: bool = True):
+                 allow_stale_reuse: bool = True, lease_lost=None):
         self.ctx = ctx
         self.sleep = sleep
         self.polls = max(0, int(polls))
         self.read_only = bool(read_only)
         self.allow_stale_reuse = bool(allow_stale_reuse)
+        self.lease_lost = lease_lost
         self.stale_reads: list[str] = []   # attachment points served from the last good read (429)
         self.withheld: set[str] = set()    # principals removed from a write by the protection guard
         self.batch: bool | None = None     # write Gemini Platform rules with the batch permission (set by apply)
@@ -691,13 +702,20 @@ class DenyPolicyClient:
     def _guarded(self, ap: str, pid: str, policy: dict) -> dict:
         return self._guarded_info(ap, pid, policy)[0]
 
+    def _check_lease(self) -> None:
+        ev = self.lease_lost if self.lease_lost is not None else getattr(self.ctx, "lease_lost", None)
+        if ev is not None and (ev.is_set() if hasattr(ev, "is_set") else bool(ev() if callable(ev) else ev)):
+            raise LeaseLostError()
+
     def create(self, ap: str, pid: str, policy: dict) -> dict:
+        self._check_lease()
         policy, removed = self._guarded_info(ap, pid, policy)
         if not policy.get("rules"):
             out = {"name": None, "done": True, "error": None, "response": None, "written_policy": policy}
             if removed:
                 out["guarded_removed"] = sorted(removed)
             return out
+        self._check_lease()
         self._cache_drop(ap, pid)
         op = self.ctx.rest("POST", _collection_url(ap), json_body=policy,
                            params={"policyId": _checked_id(pid)}, timeout=REQUEST_TIMEOUT)
@@ -710,6 +728,7 @@ class DenyPolicyClient:
         return res
 
     def update(self, ap: str, pid: str, policy: dict) -> dict:
+        self._check_lease()
         had_rules = bool(policy.get("rules"))
         policy, removed = self._guarded_info(ap, pid, policy)
         if had_rules and not policy.get("rules"):
@@ -719,6 +738,7 @@ class DenyPolicyClient:
             if removed:
                 dres["guarded_removed"] = sorted(removed)
             return dres
+        self._check_lease()
         self._cache_drop(ap, pid)
         res = self.wait(self.ctx.rest("PUT", _policy_url(ap, pid), json_body=policy, timeout=REQUEST_TIMEOUT))
         if res["done"] and res["error"] is None and isinstance(res["response"], dict) and res["response"].get("etag"):
@@ -729,6 +749,7 @@ class DenyPolicyClient:
         return res
 
     def delete(self, ap: str, pid: str, etag: str | None = None) -> dict:
+        self._check_lease()
         self._cache_drop(ap, pid)
         params = {"etag": etag} if etag else None
         res = self.wait(self.ctx.rest("DELETE", _policy_url(ap, pid), params=params, timeout=REQUEST_TIMEOUT))
@@ -794,6 +815,7 @@ class DenyState:
     # True when >25 managed projects were truncated because org IAM Deny was unavailable/unset.
     incomplete_coverage: bool = False
     omitted_projects: int = 0
+    omitted_project_ids: tuple = field(default_factory=tuple)
 
     def _usable(self) -> list[AttachmentState]:
         return [st for st in self.attachments if st.error is None and not st.foreign]
@@ -1026,7 +1048,8 @@ def read_state(ctx, *, attachments=None, client: DenyPolicyClient | None = None,
         ctx.add_source(SOURCE)
     out = DenyState(states, physical=(reuse_phys if reuse_phys else None),
                     incomplete_coverage=bool(resolve_meta.get("incomplete_coverage")),
-                    omitted_projects=int(resolve_meta.get("omitted_projects") or 0))
+                    omitted_projects=int(resolve_meta.get("omitted_projects") or 0),
+                    omitted_project_ids=tuple(resolve_meta.get("omitted_project_ids") or ()))
     try:
         from . import deny_capacity
         out = deny_capacity.augment(ctx, out, client, fresh=fresh)
@@ -1107,7 +1130,8 @@ def _merge_states(ctx, state: DenyState, extra_atts, skipped, more: DenyState) -
     (a project view depends on overflow rules held by ancestors)."""
     merged = DenyState(list(state.attachments) + list(extra_atts), skipped,
                        incomplete_coverage=bool(state.incomplete_coverage or more.incomplete_coverage),
-                       omitted_projects=max(int(state.omitted_projects or 0), int(more.omitted_projects or 0)))
+                       omitted_projects=max(int(state.omitted_projects or 0), int(more.omitted_projects or 0)),
+                       omitted_project_ids=tuple(state.omitted_project_ids or more.omitted_project_ids or ()))
     if state.physical is None and more.physical is None:
         return merged
     physical = dict(state.physical or {})
@@ -1465,6 +1489,12 @@ def apply(ctx, state: DenyState, desired_by_principal: dict[str, frozenset[str]]
 
 def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]], *, dry_run: bool,
            client: DenyPolicyClient, attachments, per_attachment: dict | None) -> dict:
+    if not dry_run:
+        try:
+            client._check_lease()  # pylint: disable=protected-access
+        except LeaseLostError:
+            return {"items": [{"op": "none", "status": "failed", "error": "lease_lost"}],
+                    "applied": False, "violations": [], "missing": []}
     try:
         from . import deny_capacity
         if deny_capacity.needs_layout(ctx, state, per_attachment, desired):
@@ -1485,6 +1515,11 @@ def _apply(ctx, state: DenyState, cfg: dict, desired: dict[str, frozenset[str]],
         return {"items": refused, "applied": False, "violations": violations, "missing": []}
     if dry_run:
         return {"items": [_done(i, "skipped", i["error"]) for i in items], "applied": False,
+                "violations": [], "missing": []}
+    try:
+        client._check_lease()  # pylint: disable=protected-access
+    except LeaseLostError:
+        return {"items": [_done(i, "failed", "lease_lost") for i in items], "applied": False,
                 "violations": [], "missing": []}
     pid = policy_id(cfg)
     by_ap = state.by_attachment
@@ -1708,7 +1743,7 @@ class ProjectCapPolicyState:
 
 
 _SERVICE_AGENT_SET_RE = re.compile(
-    r"^principalSet://cloudresourcemanager\.googleapis\.com/projects/[0-9]{1,30}/type/ServiceAgent$"
+    r"^principalSet://cloudresourcemanager\.googleapis\.com/(?:projects|organizations)/[0-9]{1,30}/type/ServiceAgent$"
 )
 
 
@@ -1723,8 +1758,24 @@ _AGENT_IDENTITY_SET_RE = re.compile(
 )
 
 
+_ORG_SERVICE_AGENT_SET_RE = re.compile(
+    r"^principalSet://cloudresourcemanager\.googleapis\.com/organizations/[0-9]{1,30}/type/ServiceAgent$"
+)
+
+
 def is_service_agent_set(value) -> bool:
     return isinstance(value, str) and bool(_SERVICE_AGENT_SET_RE.fullmatch(value))
+
+
+def is_org_service_agent_set(value) -> bool:
+    """True for `organizations/{org}/type/ServiceAgent`, which v1.11.1 does not recognise as a managed exception."""
+    return isinstance(value, str) and bool(_ORG_SERVICE_AGENT_SET_RE.fullmatch(value))
+
+
+def organization_service_agents(org_id: str) -> str:
+    """Every Google-managed service agent in the organization (org-level and cross-project), dynamically managed
+    by GCP IAM Deny v2."""
+    return "principalSet://cloudresourcemanager.googleapis.com/organizations/%s/type/ServiceAgent" % org_id
 
 
 def is_agent_identity_set(value) -> bool:
@@ -1848,6 +1899,10 @@ def build_project_cap_policy(services, exceptions=(), etag: str | None = None, *
     return pol
 
 
+PROJECT_CAP_MAX_POLICY_BYTES = 50000
+PROJECT_CAP_WARN_EXCEPTIONS = 400
+
+
 def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bool = False,
                       client: DenyPolicyClient | None = None) -> dict:
     """Creates, updates, or deletes `gcp-ai-caps-project-cap` on ONE managed project."""
@@ -1877,10 +1932,33 @@ def apply_project_cap(ctx, project: str, services, exceptions=(), *, dry_run: bo
         return dict(base, status="failed", error=st.error or "foreign_policy")
     if op == "none":
         return dict(base, status="unchanged" if st.exists else "skipped", error=None)
+    from . import deny_capacity
+    if want_svcs:
+        if len(want_exc) >= PROJECT_CAP_WARN_EXCEPTIONS:
+            warn_fn = getattr(ctx, "warn", None)
+            if callable(warn_fn):
+                warn_fn(
+                    "iam_deny", "project_cap_exceptions_near_limit",
+                    "Project cap policy on '%s' has %d exception principals; use service_accounts='exempt' or "
+                    "group/principalSet exemptions instead of listing hundreds of individual principals."
+                    % (pid, len(want_exc)),
+                )
+        cand_pol = build_project_cap_policy(want_svcs, want_exc, batch=batch)
+        cand_bytes = deny_capacity.dl.json_size(cand_pol)
+        if len(want_exc) + 1 > DENY_PRINCIPAL_LIMIT or cand_bytes > PROJECT_CAP_MAX_POLICY_BYTES:
+            LOG.warning(
+                "project cap policy on %s exceeds single-policy limits (exceptions=%d, bytes=%d); "
+                "use service_accounts=exempt / principalSet grouping instead of individual exceptions",
+                pid, len(want_exc), cand_bytes,
+            )
+            return dict(
+                base, status="failed", error="project_cap_exception_limit_exceeded",
+                remediation="Reduce individual exceptionPrincipals or set service_accounts='exempt' to use "
+                            "organization-level principalSet grouping.",
+            )
     if dry_run:
         return dict(base, status="dry_run", error=None)
 
-    from . import deny_capacity
     dropped_exc: list[str] = []
     rate_limit_tries = 0
     non_rl_tries = 0

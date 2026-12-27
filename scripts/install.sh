@@ -25,7 +25,7 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${CAPS_API_REPO_URL:-https://github.com/ldu1225/gcp-ai-usage-caps-api.git}"
 INSTALL_DIR="${CAPS_API_INSTALL_DIR:-$HOME/gcp-ai-usage-caps-api}"
-# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.11.1
+# Branch or release tag to install. Production installs should pin a release: CAPS_API_REF=v1.12.0
 REPO_REF="${CAPS_API_REF:-main}"
 
 show_help() {
@@ -40,14 +40,49 @@ Installer options:
                             report with every blocker, its owner and request mail drafts: exit 0 ready, 1 warnings,
                             2 blocked (needs someone), 3 could not run. Failures the installer fixes itself (APIs, sinks,
                             grants) are listed as handled automatically, not as blockers
-  --report-format md|json   Install report format (default md); --lang ko|en its language (default ko)
-  --spend-caps / --billing-account ID   (checked by the preflight too: Billing Budgets API, billing-account grant)
   --prepare-only            Only enable APIs, create/adopt the dataset, sinks, Data Access logs and Gemini Platform
                             inference request metadata logging (--skip-vertex-logging / --no-vertex-inference-logging to skip)
   --rebuild                 Force rebuilding the container image even when an image for this clean git commit already
                             exists in Artifact Registry (env FORCE_REBUILD=1)
+  --report-format md|json   Install report format (default md); --lang ko|en its language (default ko)
 
-Run scripts/prepare.sh --help for every common option (scope, datasets, adoption, VPC, org roles, ...).
+Common options (self-contained for zero-clone curl runs; also accepted by prepare.sh / deploy.sh):
+  --project HUB                 Hub (main) project hosting the API, Enforcer Job, state, Pub/Sub, Scheduler
+  --managed-projects A,B        Managed (spoke) projects governed by the hub (alias: --link-projects; "none" clears)
+  --scope-type folder|organization --scope-ids ID[,ID] [--aggregated-sink]
+                                Govern every project under folders or an organization
+  --region REGION               Hub region (default asia-northeast3)
+  --timezone TZ                 IANA time zone (default inferred from --region, e.g. Asia/Seoul)
+  --service-name NAME           Cloud Run service name (default gcp-ai-usage-caps-api)
+  --dataset NAME [--dataset-location LOC] [--central-dataset|--per-project-datasets|--audit-project P]
+  --reuse-dataset P:D           Adopt an existing BigQuery dataset; --reuse-sinks adopts existing log sinks
+  --usage-source auto|bigquery|logging
+                                Usage log source (default auto; logging = No-BigQuery mode, <=15 projects)
+  --enable-data-access-logs / --skip-data-access-logs (--no-data-access-logs)
+  --enable-vertex-inference-logging / --no-vertex-inference-logging (--skip-vertex-logging)
+  --org-id ID                   Organization ID (default: auto-detected)
+  --grant-org-roles             Grant org-level roles (Deny Admin/Reviewer; folder/org roles)
+  --grant-org-policy-admin      Opt-in: also grant roles/orgpolicy.policyAdmin on the organization
+  --enable-quota-writes         Opt-in: grant roles/cloudquotas.admin instead of roles/cloudquotas.viewer
+  --invoker-members M1,M2       Additional IAM members granted roles/run.invoker on the Caps API service
+  --deny-attachment projects|scope|auto
+  --enforcement-backend iam_deny|notify_only
+  --mode manual|auto            Default cap enforcement mode
+  --realtime / --no-realtime    Enable (default) or disable the real-time Pub/Sub usage event pipeline
+  --spend-caps --billing-account ID
+                                Enable project-level Cloud Billing hard spend caps (also checked by preflight)
+  --vpc-network N --vpc-subnet S [--vpc-egress all-traffic|private-ranges-only]
+  --worker-pool projects/P/locations/R/workerPools/W
+  --image IMAGE                 Prebuilt container image URI (skips build)
+  --kms-key auto|projects/P/locations/L/keyRings/R/cryptoKeys/K [--dataset-kms-key KEY]
+  --quota-contact-email EMAIL   Contact email for Cloud Quotas increase requests
+  --model-violation-action notify|block_service
+  --cap-scope total|per_project --metered-surfaces A,B --vertex-user-header-label L
+  --model-violation-block-scope project|all
+  --skip-preflight / --skip-preflight-blockers / --dry-run
+  -h, --help
+
+Full option and environment details: README.md (section 12) and docs/install-environment-guide.md
 HELP
   exit "${1:-0}"
 }

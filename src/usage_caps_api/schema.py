@@ -248,8 +248,57 @@ class TableSource:
                 return node.name
         return self.schema.first_timestamp() or "timestamp"
 
+    def _partition_filter_sql(self, time_col: str, start: str, end: str) -> str | None:
+        """Partition pruning predicate for column-partitioned BigQuery tables (`partition_field`)."""
+        pfield = getattr(self.schema, "partition_field", None)
+        if not pfield or not COLUMN_SEGMENT_RE.match(pfield):
+            return None
+        pnode = self.schema.node(pfield)
+        col_name = pnode.name if pnode is not None else pfield
+        ptype = pnode.type if pnode is not None else "TIMESTAMP"
+        pf = quote_ident(col_name)
+        if ptype == "DATE":
+            return (
+                "((t.%s >= DATE_SUB(DATE(@%s), INTERVAL 1 DAY) "
+                "AND t.%s <= DATE_ADD(DATE(@%s), INTERVAL 2 DAY)) OR t.%s IS NULL)"
+                % (pf, start, pf, end, pf)
+            )
+        if ptype == "DATETIME":
+            return (
+                "((t.%s >= DATETIME_SUB(DATETIME(@%s), INTERVAL 1 DAY) "
+                "AND t.%s < DATETIME_ADD(DATETIME(@%s), INTERVAL 3 DAY)) OR t.%s IS NULL)"
+                % (pf, start, pf, end, pf)
+            )
+        if col_name.lower() == time_col.lower():
+            return None
+        return (
+            "((t.%s >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@%s, DAY), INTERVAL 1 DAY) "
+            "AND t.%s < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)) OR t.%s IS NULL)"
+            % (pf, start, pf, end, pf)
+        )
+
+    def _projection_sql(self, columns: list[str] | tuple[str, ...] | None) -> str:
+        if not columns:
+            return "*"
+        out: list[str] = []
+        seen: set[str] = set()
+        for col in columns:
+            if not isinstance(col, str) or not COLUMN_SEGMENT_RE.match(col):
+                continue
+            node = self.schema.node(col)
+            if node is None:
+                continue
+            key = node.name.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append("t.%s" % quote_ident(node.name))
+        return ", ".join(out) if out else "*"
+
     def _select_sql(self, *, start: str = "start_ts", end: str = "end_ts",
-                    sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
+                    sfx_start: str = "sfx_start", sfx_end: str = "sfx_end",
+                    extra_where: str | list[str] | tuple[str, ...] | None = None,
+                    columns: list[str] | tuple[str, ...] | None = None,
+                    dedup: bool = True) -> str:
         ref = table_ref(self.project, self.dataset, self.table + "_*" if self.sharded else self.table)
         time_col = self.time_column()
         ts = quote_ident(time_col)
@@ -262,18 +311,32 @@ class TableSource:
                 "AND _PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)) OR _PARTITIONTIME IS NULL)"
                 % (start, end)
             )
+        else:
+            pcol_filt = self._partition_filter_sql(time_col, start, end)
+            if pcol_filt:
+                clauses.append(pcol_filt)
         pfilt = project_filter_sql(self.schema, self.filter_projects, alias="t",
                                    exclude_projects=self.exclude_projects)
         if pfilt:
             clauses.append(pfilt)
-        qualify = dedup_qualify_sql(self.schema, time_col, alias="t")
+        if extra_where:
+            extras = [extra_where] if isinstance(extra_where, str) else list(extra_where)
+            for pred in extras:
+                if isinstance(pred, str) and pred.strip():
+                    clauses.append("(%s)" % pred.strip())
+        qualify = dedup_qualify_sql(self.schema, time_col, alias="t") if dedup else ""
         q_clause = (" " + qualify) if qualify else ""
-        return "SELECT * FROM %s t WHERE %s%s" % (ref, " AND ".join(clauses), q_clause)
+        proj = self._projection_sql(columns)
+        return "SELECT %s FROM %s t WHERE %s%s" % (proj, ref, " AND ".join(clauses), q_clause)
 
     def cte(self, name: str, *, start: str = "start_ts", end: str = "end_ts",
-            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
+            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end",
+            extra_where: str | list[str] | tuple[str, ...] | None = None,
+            columns: list[str] | tuple[str, ...] | None = None,
+            dedup: bool = True) -> str:
         return "%s AS (%s)" % (quote_ident(name), self._select_sql(
-            start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end))
+            start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end,
+            extra_where=extra_where, columns=columns, dedup=dedup))
 
 
 class MultiTableSource:
@@ -312,12 +375,17 @@ class MultiTableSource:
         return self.sources[0].time_column()
 
     def cte(self, name: str, *, start: str = "start_ts", end: str = "end_ts",
-            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end") -> str:
+            sfx_start: str = "sfx_start", sfx_end: str = "sfx_end",
+            extra_where: str | list[str] | tuple[str, ...] | None = None,
+            columns: list[str] | tuple[str, ...] | None = None,
+            dedup: bool = True) -> str:
         if len(self.sources) == 1:
-            return self.sources[0].cte(name, start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end)
+            return self.sources[0].cte(name, start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end,
+                                       extra_where=extra_where, columns=columns, dedup=dedup)
         parts = []
         for src in self.sources:
-            sel = src._select_sql(start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end)  # pylint: disable=protected-access
+            sel = src._select_sql(start=start, end=end, sfx_start=sfx_start, sfx_end=sfx_end,
+                                  extra_where=extra_where, columns=columns, dedup=dedup)  # pylint: disable=protected-access
             parts.append("(%s)" % sel if "QUALIFY " in sel else sel)
         return "%s AS (%s)" % (quote_ident(name), "\nUNION ALL ".join(parts))
 
@@ -347,9 +415,11 @@ class SchemaRegistry:
     def __init__(self, gcp):
         self.gcp = gcp
         self._cache = TTLCache(512)
+        self._vertex_schema_refresh_at: dict = {}
 
     def clear(self):
         self._cache.clear()
+        self._vertex_schema_refresh_at.clear()
 
     def list_tables(self, project: str, dataset: str, *, quota_project: str, max_bytes: int,
                     fresh: bool = False) -> dict:

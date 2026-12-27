@@ -16,8 +16,10 @@ excludes credits, committed-use discounts and taxes - see README "비용 산정 
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -62,6 +64,89 @@ TRAFFIC_TO_TIER = {"flex": "flex", "priority": "priority", "batch": "batch"}
 # billed at SKU list price by default (exclude_included_quota=False) or waived at $0 when exclude_included_quota=True.
 INCLUDED_QUOTA_TRAFFIC = "included_quota"
 OVERAGE_TRAFFIC = "overage"
+
+_DATE_YYYY_MM_DD_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+
+def validate_fallback_catalog(raw) -> tuple[str, dict[str, dict[str, float]], dict[str, dict]]:
+    """Validates `services/fallback_prices.json` schema strictly.
+
+    Every model row MUST declare `source_url` (`https://...`), `retrieved_at` (`YYYY-MM-DD`),
+    `unit == 'usd_per_1m_tokens'`, non-empty `tier`, and positive numeric `input` and `output` prices.
+    Raises ValueError on any missing provenance or invalid price so unsourced/invented prices are never loaded."""
+    if not isinstance(raw, dict):
+        raise ValueError("fallback_prices.json root must be a JSON object")
+    as_of = str(raw.get("as_of") or "").strip()
+    if not _DATE_YYYY_MM_DD_RE.match(as_of):
+        raise ValueError("fallback_prices.json missing valid top-level 'as_of' (YYYY-MM-DD)")
+    models_raw = raw.get("models")
+    if not isinstance(models_raw, dict):
+        raise ValueError("fallback_prices.json 'models' must be a JSON object")
+    prices: dict[str, dict[str, float]] = {}
+    meta: dict[str, dict] = {}
+    for k, v in models_raw.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, dict):
+            raise ValueError("invalid model entry %r in fallback_prices.json" % (k,))
+        src_url = str(v.get("source_url") or "").strip()
+        if not src_url.startswith("https://") or len(src_url) < 12:
+            raise ValueError("fallback price '%s' missing valid https:// source_url" % k)
+        ret_at = str(v.get("retrieved_at") or "").strip()
+        if not _DATE_YYYY_MM_DD_RE.match(ret_at):
+            raise ValueError("fallback price '%s' missing valid retrieved_at (YYYY-MM-DD)" % k)
+        unit = str(v.get("unit") or "").strip()
+        if unit != "usd_per_1m_tokens":
+            raise ValueError("fallback price '%s' must have unit='usd_per_1m_tokens'" % k)
+        tier = str(v.get("tier") or "").strip()
+        if not tier:
+            raise ValueError("fallback price '%s' missing non-empty 'tier'" % k)
+        pin = to_float(v.get("input"))
+        pout = to_float(v.get("output"))
+        if pin is None or pin <= 0 or pout is None or pout <= 0:
+            raise ValueError("fallback price '%s' must have positive input and output rates" % k)
+        entry = {d: float(v[d]) for d in DIRECTIONS if to_float(v.get(d)) is not None}
+        mkey = k.strip().lower()
+        prices[mkey] = entry
+        meta[mkey] = {
+            "source_url": src_url,
+            "secondary_source_url": str(v.get("secondary_source_url") or "").strip() or None,
+            "retrieved_at": ret_at,
+            "unit": unit,
+            "tier": tier,
+        }
+    return as_of, prices, meta
+
+
+# Minimal offline fallback list prices (USD per 1M tokens) loaded from services/fallback_prices.json for Day-1
+# air-gapped / VPC-SC deployments before Cloud Billing Catalog sync succeeds. Tagged `source="bundled_fallback"`
+# and immediately superseded as soon as live or synced catalog prices are available.
+def _load_bundled_fallback() -> tuple[str, dict[str, dict[str, float]], dict[str, dict]]:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fallback_prices.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return validate_fallback_catalog(raw)
+    except (OSError, ValueError, TypeError) as err:
+        LOG.error("Refusing to load invalid fallback_prices.json: %s", err)
+        return "unknown", {}, {}
+
+
+BUNDLED_FALLBACK_AS_OF, BUNDLED_FALLBACK_PRICES, BUNDLED_FALLBACK_METADATA = _load_bundled_fallback()
+
+
+def pricing_basis(pricing: "Pricing | None") -> tuple[str, bool]:
+    """Returns `(cost_basis, is_fallback_estimate)` for API responses and webhooks."""
+    if pricing is None or not pricing.configured:
+        return "unavailable", False
+    if pricing.source == "auto" and pricing.table is not None:
+        if pricing.table.fallback:
+            return "bundled_fallback", True
+        if pricing.table.prices:
+            return "official_sku", False
+    if pricing.models:
+        return "override", False
+    if pricing.input_per_million > 0 or pricing.output_per_million > 0:
+        return "manual", False
+    return "unavailable", False
 
 
 def credit_eligible(model: str, prefixes=CREDIT_MODEL_PREFIXES) -> bool:
@@ -251,6 +336,7 @@ class PriceTable:
     counts: dict = field(default_factory=dict)
     aliases: dict = field(default_factory=dict)
     synced_at: str | None = None
+    fallback: bool = False
 
     def lookup(self, model: str | None) -> dict | None:
         key = mc.normalize_model_id(str(model or ""))
@@ -386,6 +472,8 @@ class Pricing:
                 if not pout and hit.get("audio_output") and not hit.get("image_output"):
                     pout = float(hit["audio_output"])
                 return pin, pout, bool(pin and pout)
+            if self.input_per_million > 0 or self.output_per_million > 0:
+                return self.input_per_million, self.output_per_million, True
             return 0.0, 0.0, False
         has_def = self.input_per_million > 0 or self.output_per_million > 0
         return self.input_per_million, self.output_per_million, has_def
@@ -776,6 +864,46 @@ def estimate_cost(rec: dict, pricing: Pricing | None) -> tuple[float | None, boo
     return round(total, 6), partial
 
 
+def unpriced_models(rec: dict | None, pricing: Pricing | None) -> list[str]:
+    """Sorted list of token-bearing models in `rec` that could not be priced under `pricing`."""
+    if not isinstance(rec, dict):
+        return []
+    parts = list((rec.get("by_model") or {}).items())
+    if not parts:
+        return []
+    out: list[str] = []
+    for model, agg in parts:
+        if not model or mc.is_non_token_model(model):
+            continue
+        if pricing is None or not pricing.can_price_record(agg, model):
+            if to_int((agg or {}).get("total_tokens")) > 0:
+                out.append(str(model))
+            continue
+        _cost, priced, tokens = model_cost(model, agg, pricing)
+        if not priced and tokens > 0:
+            out.append(str(model))
+    return sorted(set(out))
+
+
+def priced_models(rec: dict | None, pricing: Pricing | None) -> list[str]:
+    """Sorted list of token-bearing models in `rec` that had a valid price under `pricing`."""
+    if not isinstance(rec, dict) or pricing is None:
+        return []
+    parts = list((rec.get("by_model") or {}).items())
+    if not parts:
+        return []
+    out: list[str] = []
+    for model, agg in parts:
+        if not model or mc.is_non_token_model(model):
+            continue
+        if not pricing.can_price_record(agg, model):
+            continue
+        _cost, priced, tokens = model_cost(model, agg, pricing)
+        if priced and tokens > 0:
+            out.append(str(model))
+    return sorted(set(out))
+
+
 def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
     agg = agg or {}
     tokens = to_int(agg.get("total_tokens"))
@@ -808,8 +936,11 @@ def cost_basis(model: str | None, agg: dict, pricing: Pricing | None) -> str:
         if tokens <= 0:
             return "no_tokens"
         _, priced, _ = _cost_plan(model, agg, pricing)
-        return "official_sku" if priced else "unpriced"
-    if pricing.source != "auto" and (pricing.input_per_million or pricing.output_per_million):
+        if not priced:
+            return "unpriced"
+        ent = pricing.entry(model) or {}
+        return "bundled_fallback" if ent.get("source") == "bundled_fallback" else "official_sku"
+    if pricing.input_per_million or pricing.output_per_million:
         return "default_rate"
     return "unpriced" if to_int((agg or {}).get("total_tokens")) > 0 else "no_tokens"
 
@@ -1025,6 +1156,8 @@ def source_summary(pricing: Pricing | None) -> dict:
         "source": pricing.source if pricing else None,
         "catalog_synced_at": table.synced_at if table else None,
         "official_sku_models": (table.counts or {}).get("catalog", 0) if table else 0,
+        "bundled_fallback": bool(table and getattr(table, "fallback", False)),
+        "fallback_models": (table.counts or {}).get("fallback", 0) if table else 0,
         "override_models": len(pricing.models) if pricing else 0,
         "provisioned_throughput": pricing.provisioned if pricing else None,
         "exclude_included_quota": excl,
@@ -1115,10 +1248,22 @@ def build_price_table(ctx, currency: str | None = None) -> PriceTable:
         except GcpError as err:
             ctx.warn_error("api:cloudbilling.services.skus", err, "Cloud Billing Catalog prices")
     prices = {k: dict(v, source="official_sku") for k, v in (catalog or {}).items()}
+    using_fallback = False
+    if not prices and cap_currency == "USD" and p_cfg.get("bundled_fallback", True) is not False:
+        prices = {k: dict(v, source="bundled_fallback") for k, v in BUNDLED_FALLBACK_PRICES.items()}
+        using_fallback = True
+        ctx.add_source("pricing:bundled_fallback")
+        if hasattr(ctx, "warn"):
+            ctx.warn("pricing", "pricing_bundled_fallback",
+                     "Cloud Billing Catalog prices have not synced yet; using bundled offline fallback rates "
+                     "(as of %s) until POST /v1/internal/pricing/sync succeeds." % BUNDLED_FALLBACK_AS_OF)
     fx = ({"from": "USD", "to": cap_currency, "rate": round(usd_rate, 6), "as_of": effective}
           if (usd_rate and cap_currency != "USD") else None)
-    table = PriceTable(currency=cap_currency, prices=prices, fx=fx, synced_at=synced_at,
-                       counts={"catalog": len(prices)})
+    table = PriceTable(
+        currency=cap_currency, prices=prices, fx=fx, synced_at=synced_at,
+        counts={"catalog": 0 if using_fallback else len(prices), "fallback": len(prices) if using_fallback else 0},
+        fallback=using_fallback,
+    )
     aliases = {}
     for item in p_cfg.get("model_aliases") or []:
         left, _, right = str(item).partition("=")

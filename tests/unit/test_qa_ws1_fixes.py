@@ -301,7 +301,7 @@ class WS118EnforcerLeaseDeduplicationTests(unittest.TestCase):
         # Cloud Run Jobs :run was NOT called!
         self.assertFalse([c for c in gcp.rest_calls if ":run" in c[1]])
         # Holder was asked to run one more cycle.
-        self.assertTrue(app.store.load(enforce_job.LEASE_DOC)[0]["rerun"])
+        self.assertTrue(app.store.load(enforce_job.RERUN_DOC)[0]["pending"])
 
     def test_coalesced_noop_rerun_does_not_duplicate_caps_enforce_audit_log(self):
         cfg = make_test_config(caps={"enforcement_mode": "auto"})

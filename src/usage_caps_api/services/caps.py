@@ -17,6 +17,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+import secrets
 import threading
 
 from .. import __version__, config, identity, timeutil
@@ -827,7 +829,7 @@ def _policy_trial(sim) -> None:
     policy_preview._apply_policy(sim, body)  # pylint: disable=protected-access
 
 
-@sa_exposure.asks_first(_policy_trial, freeze=False)
+@sa_exposure.asks_first(_policy_trial, freeze=False, always_check_project_caps=True)
 def update_policy(ctx) -> dict:
     """PUT /v1/caps/policy"""
     from . import sa_impact
@@ -936,10 +938,20 @@ def _invalidate_caps_caches(ctx):
 # ---------------------------------------------------------------------------
 
 def cap_check(tokens: int, requests: int, token_cap: int, request_cap: int,
-              cost: float | None = None, cost_cap: float = 0.0) -> tuple[bool, float | None, list[str]]:
-    """Returns (over_cap, utilization_ratio, reasons). Caps of 0 are disabled."""
+              cost: float | None = None, cost_cap: float = 0.0, *,
+              cost_partial: bool = False,
+              recorded_scope: dict | None = None,
+              current_unpriced_models=(),
+              same_period: bool = False,
+              is_rolling: bool = False) -> tuple[bool | None, float | None, list[str]]:
+    """Returns (over_cap, utilization_ratio, reasons). Caps of 0 are disabled.
+
+    Delegates cost evaluation to `limits.effective_partial_cost` so users, groups, shared pools, and project caps
+    apply the exact same scope- and model-aware partial-cost rule (G2E2-03/04) while keeping L2-02 missing
+    pricing/FX protection intact."""
     reasons = []
     ratios = [0.0]
+    cost_indeterminate = False
     if token_cap > 0:
         ratios.append(tokens / float(token_cap))
         if tokens >= token_cap:
@@ -949,13 +961,25 @@ def cap_check(tokens: int, requests: int, token_cap: int, request_cap: int,
         if requests >= request_cap:
             reasons.append("requests")
     if cost_cap and cost_cap > 0:
-        if cost is not None:
-            ratios.append(cost / float(cost_cap))
-            if cost >= cost_cap:
+        eff = limits.effective_partial_cost(
+            cost,
+            cost_partial=cost_partial,
+            recorded=recorded_scope,
+            current_unpriced_models=current_unpriced_models,
+            same_period=same_period,
+            is_rolling=is_rolling,
+        )
+        if eff is None:
+            cost_indeterminate = True
+        else:
+            ratios.append(eff / float(cost_cap))
+            if eff >= cost_cap:
                 reasons.append("cost")
-        elif token_cap <= 0 and request_cap <= 0:
-            return False, None, []
-    return bool(reasons), round(max(ratios), 4), reasons
+    if reasons:
+        return True, round(max(ratios), 4), reasons
+    if cost_indeterminate:
+        return None, (round(max(ratios), 4) if len(ratios) > 1 else None), []
+    return False, round(max(ratios), 4), []
 
 
 def _rule_expired(rule: dict | None, now: dt.datetime) -> bool:
@@ -1089,17 +1113,26 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
     # G1: Deny policy readability, ownership, and coverage at all attachment points
     incomplete_cov = bool(deny_meta.get("incomplete_coverage"))
     omitted_projs = int(deny_meta.get("omitted_projects") or 0)
+    omitted_ids = list(deny_meta.get("omitted_project_ids") or ())
+    strict_cov = bool(policy.get("strict_coverage"))
     g1_ok = True if backend == "notify_only" else bool(deny_readable)
+    g1_remediation = None
     if backend == "notify_only":
         g1_status, g1_detail = "pass", "Notify-only mode: no IAM policy read or written."
     elif not g1_ok:
         g1_status, g1_detail = "fail", "Managed IAM Deny v2 policy could not be read or a foreign policy was detected."
     elif incomplete_cov and omitted_projs > 0:
-        g1_status = "warn"
+        g1_status = "fail" if strict_cov else "warn"
+        g1_remediation = (
+            "Switch to DENY_ATTACHMENT=auto or scope with organization/folder IAM Deny roles so all managed "
+            "projects are enforced, or shard into multiple hubs of <=%d projects each."
+            % enforcers.MAX_PROJECT_DENY_ATTACHMENTS
+        )
         g1_detail = (
             "Managed IAM Deny v2 policies read at %d attachment point(s), but %d managed project(s) are omitted "
-            "(limit %d project-level attachments without org-level IAM Deny)."
-            % (len(deny_meta.get("attachments") or []), omitted_projs, enforcers.MAX_PROJECT_DENY_ATTACHMENTS)
+            "(limit %d project-level attachments without org-level IAM Deny). %s"
+            % (len(deny_meta.get("attachments") or []), omitted_projs,
+               enforcers.MAX_PROJECT_DENY_ATTACHMENTS, g1_remediation)
         )
     else:
         g1_status = "pass"
@@ -1108,6 +1141,10 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
     if backend != "notify_only" and incomplete_cov:
         g1_entry["incomplete_coverage"] = True
         g1_entry["omitted_projects"] = omitted_projs
+        if omitted_ids:
+            g1_entry["omitted_project_ids"] = omitted_ids[:25]
+        if g1_remediation:
+            g1_entry["remediation"] = g1_remediation
     gates.append(g1_entry)
 
     # G2: Determinate population check
@@ -1239,11 +1276,20 @@ def evaluate_gates_and_plan(users: list[dict], *, deny_readable: bool, telemetry
         elif currently_denied and over is not True:
             # No record of any kind (block, block rule, suspension) justifies the live entry (WS3-07: a rule left at a
             # project point by a race / lost record): it is not a usage-based suspension, so G3 never withholds it.
+            # Rolling-window suspensions whose window aged out to zero usage (telemetry healthy, not truncated) safely
+            # auto-restore so rolling mode never deadlocks at records == 0.
+            rolling_aged = bool(
+                over is False and telemetry_ok and not telemetry_truncated
+                and _rolling_aged_out(susp, policy, now)
+            )
             if (u.get("expired_block") or _suspension_ended(susp, now) or susp is None
                     or (over is False and g3_ok) or u.get("uncapped")
-                    or (u.get("suspension_period_ended") and over is False)):
+                    or (u.get("suspension_period_ended") and over is False)
+                    or rolling_aged):
                 restore_list.append(email)
-            elif not g3_ok:
+            else:
+                # Hold restore whenever telemetry is unhealthy (G3) OR cost evaluation is indeterminate (over is None
+                # due to missing pricing/FX or partial unpriced model usage).
                 withheld_restores = True
 
     severity = {u["email"]: float(u.get("utilization_pct") or 0.0) for u in users}
@@ -1370,7 +1416,83 @@ def _norm_rec(rec):
     return rec
 
 
-def _load_user_caps_state(ctx, *, policy: dict | None = None, now: dt.datetime | None = None) -> dict:
+def migrate_legacy_workforce_in_doc(
+    doc: dict,
+    canonical_key: str,
+    *,
+    sections: tuple[str, ...] = ("rules", "blocks", "suspensions", "exemptions"),
+    remove_legacy_only: bool = False,
+    allow_unhinted: bool = False,
+    warn_ctx=None,
+) -> str | None:
+    """Migrates or removes a pre-v1.12 lowercased WIF entry in `doc` for `canonical_key`.
+
+    Safe against case-colliding WIF subjects (e.g. distinct `alice` and `Alice` in the same pool):
+    - If `sec[legacy]` carries `raw_principal`, touch it ONLY when `raw_principal` resolves to `canonical_key`.
+    - If `sec[legacy]` has no `raw_principal` (unhinted pre-v1.12 entry), touch it ONLY when `allow_unhinted=True`
+      (which callers pass only after live observed identities prove no lowercase subject exists). Otherwise leave
+      `sec[legacy]` intact and emit a warning on `warn_ctx` if supplied.
+    Returns the legacy key if any section migrated/removed it, else None."""
+    legacy = identity.workforce_legacy_key(canonical_key)
+    if not legacy or not isinstance(doc, dict):
+        return None
+    found_legacy = False
+    warned_unhinted = False
+    for name in sections:
+        raw_sec = doc.get(name)
+        if not isinstance(raw_sec, dict) or legacy not in raw_sec:
+            continue
+        rec = raw_sec.get(legacy)
+        raw_hint = rec.get("raw_principal") if isinstance(rec, dict) else None
+        if raw_hint:
+            if identity.cleanup_key(raw_hint) != canonical_key:
+                continue
+            explicit_match = True
+        else:
+            explicit_match = False
+            if not allow_unhinted:
+                if warn_ctx is not None and not warned_unhinted:
+                    warned_unhinted = True
+                    try:
+                        warn_ctx.warn(
+                            "caps", "legacy_lowercase_wif_present",
+                            "Found an unhinted lowercased workforce entry '%s' while modifying '%s'; left "
+                            "untouched to avoid colliding with a distinct lowercase identity."
+                            % (legacy, canonical_key),
+                        )
+                    except Exception:  # pylint: disable=broad-except
+                        pass
+                continue
+        if canonical_key in raw_sec and not explicit_match:
+            continue
+        sec = dict(raw_sec)
+        popped = sec.pop(legacy)
+        found_legacy = True
+        if not remove_legacy_only and canonical_key not in sec:
+            if isinstance(popped, dict) and popped.get("email") == legacy:
+                popped = dict(popped, email=canonical_key)
+            sec[canonical_key] = popped
+        doc[name] = sec
+    return legacy if found_legacy else None
+
+
+def _resolve_legacy_workforce_in_doc(doc: dict, observed_keys) -> tuple[dict, dict[str, str]]:
+    """Resolves pre-v1.12 lowercased WIF keys across `rules`, `blocks`, `suspensions` using unambiguous live
+    `observed_keys` and stored `raw_principal` hints. Returns `(resolved_doc, {legacy_lower: canonical_mixed})`."""
+    out = dict(doc) if isinstance(doc, dict) else {}
+    aliases: dict[str, str] = {}
+    for section in ("rules", "blocks", "suspensions"):
+        raw = out.get(section)
+        if isinstance(raw, dict) and raw:
+            res, sec_aliases = identity.resolve_legacy_workforce_map(raw, observed_keys)
+            if sec_aliases:
+                out[section] = res
+                aliases.update(sec_aliases)
+    return out, aliases
+
+
+def _load_user_caps_state(ctx, *, policy: dict | None = None, now: dt.datetime | None = None,
+                          observed_keys=()) -> dict:
     """User-caps state with group rules / blocks materialized per effective member (see services/groups.py).
 
     Read-only: if a stored temporary `period_end` cap-request rule has expired before `prepare_cycle` runs
@@ -1384,7 +1506,15 @@ def _load_user_caps_state(ctx, *, policy: dict | None = None, now: dt.datetime |
         overlaid = cap_requests.overlay_expired_restores(ctx, raw_rules, now)
         if overlaid is not raw_rules:
             doc = dict(doc, rules=overlaid)
-    return groups_svc.expand_state(ctx, _state_from_doc(doc), now=now, policy=policy)
+    raw_state = _state_from_doc(doc)
+    raw_state, aliases = _resolve_legacy_workforce_in_doc(raw_state, observed_keys)
+    expanded = groups_svc.expand_state(ctx, raw_state, now=now, policy=policy, observed_keys=observed_keys)
+    pool_susps = dict_field(doc, "pool_suspensions", doc_name=USER_CAPS_DOC)
+    if pool_susps:
+        expanded = dict(expanded, _pool_suspensions=pool_susps)
+    if aliases:
+        expanded = dict(expanded, _legacy_workforce_aliases=aliases)
+    return expanded
 
 
 def _state_from_doc(doc: dict) -> dict:
@@ -1835,6 +1965,15 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
 
     deny_by_person = deny_state.services_by_person if backend == "iam_deny" else {}
     deny_projects = deny_state.projects_by_person() if backend == "iam_deny" else {}
+    # Resolve pre-v1.12 lowercased WIF keys in user_caps / groups against unambiguous live mixed-case WIF subjects
+    # (never merging two distinct case variants when both exist).
+    real_observed = (
+        set(usage_res.users)
+        | set(metering.extra_users())
+        | {k for k in deny_by_person if identity.workforce_has_mixed_case(k)}
+    )
+    if any(identity.workforce_has_mixed_case(k) for k in real_observed):
+        state = _load_user_caps_state(ctx, policy=policy, now=now, observed_keys=real_observed)
     active_rules = {em: r for em, r in state["rules"].items() if isinstance(r, dict) and not _rule_expired(r, now)}
     active_blocks = {}
     for em, b in state["blocks"].items():
@@ -1844,7 +1983,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
     suspensions = state["suspensions"]
     member_of = state.get("_membership") or {}
     pools = groups_svc.pool_status(state, usage_res, pricing, policy, cap_check, pricing_svc.estimate_cost,
-                                   metering=metering)
+                                   metering=metering, win=win, now=now)
     pool_people = {p for pool in pools.values() for p in pool["members"]}
     prot = protection.of_state(state)
     mode = policy.get("enforcement_mode") or "manual"
@@ -1863,6 +2002,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                         pool_people | set(lifts.keys()) | extra_people | set(live_points.keys()))
     def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
     currency = pricing.currency
+    p_cost_basis, p_pricing_fallback = pricing_svc.pricing_basis(pricing)
 
     rows = []
     for email in all_people:
@@ -1914,9 +2054,20 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         scope = eff_limits["scope"]
         user_pcaps = eff_limits["project_caps"]
         src_meta = policy_source_metadata(email, rule, mblock, eff_limits, policy, state)
+        same_period_susp, is_rolling_win, rec_scopes = _same_period_recorded_scopes(susp, policy, win, now)
+        tot_unpriced = pricing_svc.unpriced_models(urec, pricing) if u_ok else []
+        tot_priced = pricing_svc.priced_models(urec, pricing) if u_ok else []
+        tot_scope_key = limits.cost_scope_key(limits.ALL, None, row_metered)
 
         if u_ok and scope == "total":
-            over_t, ratio_t, reasons = cap_check(urec["total_tokens"], urec["requests"], t_cap, r_cap, est_cost, c_cap)
+            over_t, ratio_t, reasons = cap_check(
+                urec["total_tokens"], urec["requests"], t_cap, r_cap, est_cost, c_cap,
+                cost_partial=cost_partial,
+                recorded_scope=rec_scopes.get(tot_scope_key),
+                current_unpriced_models=tot_unpriced,
+                same_period=same_period_susp,
+                is_rolling=is_rolling_win,
+            )
         elif u_ok:
             over_t, ratio_t, reasons = False, None, []
         else:
@@ -1971,15 +2122,26 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 proj_names | set((metering.full_record(email).get("by_project") or {})) - {"unknown"}, mode=mode,
                 policy=policy, pricing=pricing, metering=metering, exempt=exempt,
                 pool_checks=[] if (prot_reason or pool_exempt) else
-                [c for g in my_pools for c in groups_svc.pool_checks_for(pools[g], email, mode)])
+                [c for g in my_pools for c in groups_svc.pool_checks_for(pools[g], email, mode)],
+                recorded_cost_of=(
+                    (lambda c, _rs=rec_scopes: _rs.get(limits.cost_scope_key(c.scope, c.service, c.metered)))
+                    if rec_scopes else None
+                ),
+                same_period=same_period_susp,
+                is_rolling=is_rolling_win)
             proj_names |= {c.scope for c in ev["checks"] if c.over and c.scope != limits.ALL}
             over_t, ratio_t, reasons = ev["over_total"], ev["ratio_total"], ev["reasons_total"]
         project_rows, over_projects, ratios = [], [], [ratio_t] if ratio_t is not None else []
         personal_proj_capped: set[str] = set()
         personal_proj_over: dict[str, list[str]] = {}
+        priced_models_by_proj: dict[str, list[str]] = {}
         for p in sorted(proj_names):
             prec = (urec.get("by_project") or {}).get(p) or {"requests": 0, "total_tokens": 0, "by_model": {}}
             p_cost, p_partial = pricing_svc.estimate_cost(prec, pricing) if u_ok else (None, False)
+            if u_ok:
+                pm_p = pricing_svc.priced_models(prec, pricing)
+                if pm_p:
+                    priced_models_by_proj[p] = pm_p
             if p in user_pcaps:
                 lim_src = user_pcaps[p]
                 pc = float(lim_src["cost_cap"])
@@ -2002,8 +2164,15 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             if ev is not None:
                 p_over, p_ratio, p_reasons = ev["project"](p)
             elif lim_origin and u_ok:
-                p_over, p_ratio, p_reasons = cap_check(int(prec.get("total_tokens") or 0), int(prec.get("requests") or 0),
-                                                       pt, pr, p_cost, pc)
+                p_skey = limits.cost_scope_key(p, None, row_metered)
+                p_over, p_ratio, p_reasons = cap_check(
+                    int(prec.get("total_tokens") or 0), int(prec.get("requests") or 0),
+                    pt, pr, p_cost, pc, cost_partial=p_partial,
+                    recorded_scope=rec_scopes.get(p_skey),
+                    current_unpriced_models=pricing_svc.unpriced_models(prec, pricing),
+                    same_period=same_period_susp,
+                    is_rolling=is_rolling_win,
+                )
             else:
                 p_over, p_ratio, p_reasons = (False if u_ok else None), None, []
             if p_over:
@@ -2061,8 +2230,12 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             over = True if (over_t or over_projects or ev["over_any"]) else (None if ev["unknown"] else False)
         elif not usage_res.ok:
             over = None
+        elif over_t is True or bool(over_projects):
+            over = True
+        elif over_t is None or any(pr_["over_cap"] is None for pr_ in project_rows):
+            over = None
         else:
-            over = bool(over_t) or bool(over_projects)
+            over = False
         over_scope = "all" if over_t else (sorted(over_projects) if over_projects else None)
         ratio_val = max(ratios) if ratios else None
         util_pct = round(ratio_val * 100.0, 2) if ratio_val is not None else None
@@ -2173,6 +2346,9 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
                 isinstance(raw_susp, dict)
                 and not _suspension_ended(raw_susp, now)
                 and not (over is False and _period_over(raw_susp, policy, win))
+                and not (over is False and usage_res.ok and not usage_res.truncated
+                         and not getattr(usage_res, "degraded", None)
+                         and _rolling_aged_out(raw_susp, policy, now))
             )
             if has_active_susp:
                 raw_holds = limits.record_holds(raw_susp)
@@ -2292,6 +2468,8 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "limit": _limit_view(c_cap, t_cap, r_cap, currency) if scope == "total" else
                      dict(_limit_view(c_cap, t_cap, r_cap, currency), applies="per_project"),
             "usage": _usage_view(urec, est_cost, cost_partial, currency),
+            "cost_basis": p_cost_basis,
+            "pricing_fallback": p_pricing_fallback,
             "quota_breakdown": (pricing_svc.quota_breakdown(urec, pricing) if u_ok
                                 else pricing_svc.empty_quota_breakdown(
                                     exclude_included_quota=bool(pricing.exclude_included_quota))),
@@ -2325,6 +2503,9 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "_checks": ev["checks"] if ev is not None else None,
             "_blocking_sources": blocking_sources,
             "_suspend_services": sorted(eff_limits["services"] or (rule or {}).get("services") or def_svcs),
+            "_priced_models_total": tot_priced,
+            "_priced_models_by_project": priced_models_by_proj,
+            "_row_metered": list(row_metered),
             "_exact": None if (ev is None or backend != "iam_deny") else {
                 "target": ev["target"], "target_degraded": ev["target_degraded"], "healthy": ev["healthy"],
                 "review": ev["review"], "had_record": isinstance(suspensions.get(email), dict)},
@@ -2338,6 +2519,7 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
         "foreign": sum(1 for st in deny_state.attachments if st.foreign),
         "incomplete_coverage": bool(getattr(deny_state, "incomplete_coverage", False)),
         "omitted_projects": int(getattr(deny_state, "omitted_projects", 0) or 0),
+        "omitted_project_ids": list(getattr(deny_state, "omitted_project_ids", None) or ()),
     }
     gates, plan = evaluate_gates_and_plan(
         rows,
@@ -2361,12 +2543,15 @@ def _compute_caps_status_uncached(ctx, *, fresh: bool = False, now: dt.datetime 
             "timezone": win["timezone"],
         },
         "users": rows,
-        "group_pools": [{k: v for k, v in pool.items() if k not in ("members", "rule", "checks", "uses_new_fields")}
+        "group_pools": [{k: v for k, v in pool.items()
+                         if k not in ("members", "rule", "checks", "uses_new_fields", "_recorded_cost_scopes")}
                         for _, pool in sorted(pools.items())],
         "gates": gates,
         "plan": plan,
         "last_run": state.get("last_run"),
         "telemetry": usage_svc.usage_meta(usage_res),
+        "cost_basis": p_cost_basis,
+        "pricing_fallback": p_pricing_fallback,
         "incomplete_coverage": deny_meta["incomplete_coverage"],
         "omitted_projects": deny_meta["omitted_projects"],
     }
@@ -2455,15 +2640,21 @@ class Metering:
 
 
 def evaluate_checks(eff: dict, record: dict | None, projects, *, mode: str, policy: dict, pricing, metering: Metering,
-                    pool_checks=(), exempt: bool = False) -> dict:
+                    pool_checks=(), exempt: bool = False, recorded_cost_of=None,
+                    same_period: bool = False, is_rolling: bool = False) -> dict:
     """Evaluates every limit of one identity separately (limits.py). Used by the cycle, the preview and the real-time
     path, so all three agree."""
     checks: list[limits.Check] = []
     if not exempt:
         checks = limits.build_checks(eff, projects, eff.get("project_defaults") or {}, mode=mode,
                                      metered=metering.metered, default_services=policy.get("default_block_services"))
-        limits.run_checks(checks, record, slice_user=usage_svc.slice_user,
-                          cost_of=lambda rec: pricing_svc.estimate_cost(rec, pricing)[0])
+        limits.run_checks(
+            checks, record, slice_user=usage_svc.slice_user,
+            cost_of=lambda rec: pricing_svc.estimate_cost(rec, pricing),
+            recorded_cost_of=recorded_cost_of,
+            models_of=lambda part: (pricing_svc.priced_models(part, pricing), pricing_svc.unpriced_models(part, pricing)),
+            same_period=same_period, is_rolling=is_rolling,
+        )
         for c in checks:
             if not metering.ok(c.metered):
                 c.value = c.over = None
@@ -2481,18 +2672,21 @@ def evaluate_checks(eff: dict, record: dict | None, projects, *, mode: str, poli
     def project(p: str):
         mine = [c for c in checks if c.scope == p and not c.source.startswith("pool:")]
         rs = [c.ratio for c in mine if c.ratio is not None]
-        return (any(c.over for c in mine), round(max(rs), 4) if rs else None,
+        over_p = True if any(c.over for c in mine) else (None if any(c.over is None for c in mine) else False)
+        return (over_p, round(max(rs), 4) if rs else None,
                 sorted({limits.REASON_OF[c.dimension] for c in mine if c.over}))
 
+    # Pricing/FX unavailability or partial unpriced-model cost (c.over is None on a blocking check) MUST mark
+    # healthy=False so existing cost-cap suspensions are held instead of fail-open auto-unblocked.
     return {
         "checks": checks,
         "want": limits.normalize(want),
         "holdable": limits.normalize(holdable),
         "review": any(c.over and c.action == "review" for c in checks),
-        "healthy": all(metering.healthy(c.metered) for c in checks if c.action == "block"),
-        "unknown": any(not metering.ok(c.metered) for c in checks),
+        "healthy": all(metering.healthy(c.metered) and c.over is not None for c in checks if c.action == "block"),
+        "unknown": any(not metering.ok(c.metered) or c.over is None for c in checks),
         "over_any": any(c.over for c in checks),
-        "over_total": any(c.over for c in total),
+        "over_total": (True if any(c.over for c in total) else (None if any(c.over is None for c in total) else False)),
         "ratio_total": round(max(ratios), 4) if ratios else None,
         "reasons_total": [r for r in ("tokens", "requests", "cost")
                           if any(c.over and limits.REASON_OF[c.dimension] == r for c in total)],
@@ -2500,10 +2694,62 @@ def evaluate_checks(eff: dict, record: dict | None, projects, *, mode: str, poli
     }
 
 
+def _rolling_window_days(policy: dict) -> int | None:
+    if (policy.get("window") or "calendar") != "rolling":
+        return None
+    period = policy.get("period") or "monthly"
+    if period == "all":
+        return None
+    return {"daily": 1, "weekly": 7, "monthly": 30, "custom": timeutil.cycle_length(policy.get("cycle_days"))}.get(period)
+
+
+def _rolling_aged_out(susp, policy: dict, now: dt.datetime) -> bool:
+    """True when a rolling-window suspension has aged out past the full window duration (preventing permanent
+    deadlock at records == 0 while still holding recent suspensions during telemetry drops)."""
+    if not isinstance(susp, dict):
+        return False
+    days = _rolling_window_days(policy)
+    if days is None:
+        return False
+    raw_since = susp.get("since") or susp.get("blocked_at")
+    if not raw_since:
+        return False
+    since = timeutil.parse_rfc3339(raw_since)
+    if since is None:
+        return False
+    return (now - since) >= dt.timedelta(days=days)
+
+
 def _period_over(susp, policy: dict, win: dict) -> bool:
-    since = timeutil.parse_rfc3339(susp.get("since")) if isinstance(susp, dict) and susp.get("since") else None
-    return bool(since and (policy.get("window") or "calendar") == "calendar"
+    raw_since = (susp.get("since") or susp.get("blocked_at")) if isinstance(susp, dict) else None
+    since = timeutil.parse_rfc3339(raw_since) if raw_since else None
+    w = policy.get("window") or "calendar"
+    return bool(since and w in ("calendar", "rolling")
                 and isinstance(win.get("start"), dt.datetime) and since < win["start"])
+
+
+def _same_period_recorded_scopes(susp, policy: dict, win: dict, now: dt.datetime) -> tuple[bool, bool, dict[str, dict]]:
+    """Returns `(same_period, is_rolling, {scope_key: {cost, priced_models}})` for an active suspension.
+
+    - Rolling windows (`is_rolling=True`): returns `(False, True, {})` because usage continuously ages out (G2E2-03).
+    - Expired suspensions or rolled-over calendar periods: returns `(False, False, {})`.
+    - Active same-period calendar suspensions: returns per-scope `{cost, priced_models}` map."""
+    is_rolling = (policy.get("window") or "calendar") == "rolling"
+    if is_rolling or not isinstance(susp, dict):
+        return False, is_rolling, {}
+    if _suspension_ended(susp, now) or _period_over(susp, policy, win):
+        return False, False, {}
+    raw_scopes = susp.get("recorded_cost_scopes")
+    clean: dict[str, dict] = {}
+    if isinstance(raw_scopes, dict):
+        for skey, entry in raw_scopes.items():
+            if not isinstance(entry, dict):
+                continue
+            cval = entry.get("cost")
+            pmods = [str(m) for m in (entry.get("priced_models") or ()) if m]
+            if isinstance(cval, (int, float)) and not isinstance(cval, bool) and float(cval) >= 0.0 and pmods:
+                clean[str(skey)] = {"cost": float(cval), "priced_models": sorted(set(pmods))}
+    return True, False, clean
 
 
 def _suspended_services(susp: dict, wanted: set, blocked_global: set, blocked_projects: dict, policy: dict, *,
@@ -2759,6 +3005,11 @@ def compute_caps_status(ctx, *, fresh: bool = False, now: dt.datetime | None = N
             cache.set(ckey, (pl, intr, sources, warnings), _ttl_for((pl, intr)))
     else:
         (pl, intr, sources, warnings), _ = cache.get_or_compute(ckey, _ttl_for, _compute, cacheable=_is_cacheable)
+        win_end = ((intr.get("window") or {}).get("period_end") if isinstance(intr, dict) else None)
+        if isinstance(win_end, dt.datetime) and utcnow() >= win_end:
+            pl, intr, sources, warnings = _compute()
+            if _is_cacheable((pl, intr, sources, warnings)):
+                cache.set(ckey, (pl, intr, sources, warnings), _ttl_for((pl, intr)))
 
     for s in sources:
         ctx.add_source(s)
@@ -2778,7 +3029,8 @@ def _public_user_cap(row: dict) -> dict:
     out.pop("_service_change", None)
     if isinstance(out.get("rule"), dict):
         out["rule"] = rule_view(out["rule"], out.get("_mode"))
-    for key in ("_mode", "_checks", "_blocking_sources", "_suspend_services"):
+    for key in ("_mode", "_checks", "_blocking_sources", "_suspend_services",
+                "_priced_models_total", "_priced_models_by_project", "_row_metered"):
         out.pop(key, None)
     out.pop("suspension", None)
     out.pop("manual_block", None)
@@ -3480,7 +3732,8 @@ def list_user_caps(ctx) -> dict:
     rows = list(all_rows)
     if status_f:
         rows = [r for r in rows if r["status"] == status_f]
-    email_f = (ctx.params.get("email") or "").strip().lower()
+    raw_email_f = (ctx.params.get("email") or "").strip()
+    email_f = (identity.cleanup_key(raw_email_f) or raw_email_f.lower()) if raw_email_f else ""
     if email_f:
         rows = [r for r in rows if r["email"] == email_f]
     if project_f and project_f != "all":
@@ -3489,6 +3742,8 @@ def list_user_caps(ctx) -> dict:
         rows = [r for r in rows if r.get("multi_project")]
     page = paginate_list(rows, ctx.params, default_limit=100, max_limit=500)
     page["period"] = payload["period"]
+    page["cost_basis"] = payload.get("cost_basis") or "unavailable"
+    page["pricing_fallback"] = bool(payload.get("pricing_fallback"))
     page["deny_read"] = payload.get("deny_read") or {"stale": False, "stale_attachments": []}
     page["summary"] = {
         "total": len(all_rows),
@@ -3606,6 +3861,8 @@ def get_user_cap_snapshot(ctx, email: str, *, fresh: bool = False, now: dt.datet
             "total_tokens": 0, "estimated_cost": 0.0, "cost_partial": False,
             "currency": currency, "last_active": None,
         },
+        "cost_basis": payload.get("cost_basis") or "unavailable",
+        "pricing_fallback": bool(payload.get("pricing_fallback")),
         "quota_breakdown": pricing_svc.empty_quota_breakdown(
             exclude_included_quota=bool(pol.get("exclude_included_quota", False)),
         ),
@@ -3796,13 +4053,15 @@ def freeze_service_account_rules(ctx, *, hold=(), hold_projects=None, policy: di
 
 
 def _raw_workforce_for_target(ctx, email: str) -> str | None:
+    """Returns the canonical Workforce Identity URI for EVERY WIF subject (both mixed-case and lowercase) so
+    all v1.12 writes stamp `raw_principal` and can never be confused with unhinted pre-v1.12 records."""
     if not identity.is_workforce_key(email):
         return None
     raw = str((ctx.path_params or {}).get("email") or "").strip()
     uri = identity.principal_uri(raw) if raw else None
-    if uri and identity.workforce_has_mixed_case(uri) and identity.cleanup_key(uri) == email:
+    if uri and identity.cleanup_key(uri) == email:
         return uri
-    return None
+    return identity.principal_uri(email)
 
 
 def _require_override_scope(ctx, detail: str) -> None:
@@ -3888,6 +4147,7 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
     prev: dict = {}
 
     def save(doc):
+        migrate_legacy_workforce_in_doc(doc, email, sections=("rules",), warn_ctx=ctx)
         rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
         cur_raw = rules.get(email)
         cur_decoded = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else None
@@ -3911,7 +4171,7 @@ def put_user_cap(ctx, *, expected_updated_at=_UNSET, expected_fingerprint=_UNSET
         encoded = limits.encode_rule(rule)
         if identity.is_workforce_key(email):
             prev_raw = cur_raw.get("raw_principal") if isinstance(cur_raw, dict) else None
-            keep_raw = raw_wif or (prev_raw if identity.workforce_has_mixed_case(prev_raw) else None)
+            keep_raw = raw_wif or prev_raw or identity.principal_uri(email)
             if keep_raw:
                 encoded = dict(encoded, raw_principal=keep_raw)
         rules[email] = encoded
@@ -3991,6 +4251,8 @@ def delete_user_cap(ctx) -> dict:
     holder: dict = {}
 
     def remove(doc):
+        migrated_legacy = migrate_legacy_workforce_in_doc(doc, email, sections=("rules",), warn_ctx=ctx)
+        holder["migrated_legacy"] = migrated_legacy
         rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
         cur_raw = rules.get(email)
         old_r = limits.decode_rule(cur_raw) if isinstance(cur_raw, dict) else {}
@@ -4000,7 +4262,8 @@ def delete_user_cap(ctx) -> dict:
         holder["rule"] = rules.pop(email, None)
         doc["rules"] = rules
         if old_r.get("type") == "block":
-            _prune_applied_denies_in_doc(doc, people=(email,))
+            prune_people = tuple(p for p in (email, migrated_legacy) if p)
+            _prune_applied_denies_in_doc(doc, people=prune_people)
         return doc
 
     enforcement = None
@@ -4133,6 +4396,11 @@ def _desired_by_attachment(ctx, policy: dict, state: dict, deny_state: enforcers
                 preferred = identity.prefer_workforce_uri(logged_principals.get(pkey), rec["raw_principal"], person=pkey)
                 if preferred:
                     logged_principals[pkey] = preferred
+    for pkey, uri in (state.get("_group_raw_principals") or {}).items():
+        if identity.is_workforce_key(pkey):
+            preferred = identity.prefer_workforce_uri(logged_principals.get(pkey), uri, person=pkey)
+            if preferred:
+                logged_principals[pkey] = preferred
     for src_map in ((usage_res.principals if usage_res is not None else None), extra_principals):
         for pkey, uri in (src_map or {}).items():
             if identity.is_workforce_key(pkey):
@@ -4357,12 +4625,13 @@ def block_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) ->
         }
 
         def save(doc):
+            migrate_legacy_workforce_in_doc(doc, email, sections=("blocks",), warn_ctx=ctx)
             blocks = dict(dict_field(doc, "blocks", doc_name=USER_CAPS_DOC))
             prev_blk = blocks.get(email)
             new_blk = dict(blk)
             if identity.is_workforce_key(email):
                 prev_raw = prev_blk.get("raw_principal") if isinstance(prev_blk, dict) else None
-                keep_raw = raw_wif or (prev_raw if identity.workforce_has_mixed_case(prev_raw) else None)
+                keep_raw = raw_wif or prev_raw or identity.principal_uri(email)
                 if keep_raw:
                     new_blk["raw_principal"] = keep_raw
             blocks[email] = new_blk
@@ -4550,6 +4819,10 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
                         removed_projects.add(p.strip().lower())
 
         def save(doc):
+            migrated_legacy = migrate_legacy_workforce_in_doc(
+                doc, email, sections=("blocks", "suspensions", "rules"), warn_ctx=ctx,
+            )
+            remaining_holder["migrated_legacy"] = migrated_legacy
             blocks = dict(dict_field(doc, "blocks", doc_name=USER_CAPS_DOC))
             rules = dict(dict_field(doc, "rules", doc_name=USER_CAPS_DOC))
             susps = dict(dict_field(doc, "suspensions", doc_name=USER_CAPS_DOC))
@@ -4625,17 +4898,19 @@ def unblock_user(ctx, *, deny_client: enforcers.DenyPolicyClient | None = None) 
 
         doc = ctx.store.mutate(USER_CAPS_DOC, save)
         extra_proj_set = set(removed_projects) | set(target_projects or ()) | set(remaining_holder["projects"] or ())
+        migrated_leg = remaining_holder.get("migrated_legacy")
+        affected_unblock = tuple(p for p in (email, migrated_leg) if p)
         if target_projects is not None and target_services is None:
             enforcement = _reconcile_direct_change(ctx, policy, doc, deny_client=deny_client,
                                                    restore_projects={email: target_projects},
                                                    extra_projects=extra_proj_set,
-                                                   affected_people=(email,))
+                                                   affected_people=affected_unblock)
         else:
             enforcement = _reconcile_direct_change(
                 ctx, policy, doc, deny_client=deny_client,
-                force_unblock=email if not remaining_holder["any"] else None,
+                force_unblock=affected_unblock if not remaining_holder["any"] else None,
                 extra_projects=extra_proj_set or None,
-                affected_people=(email,),
+                affected_people=affected_unblock,
             )
         expanded = _load_user_caps_state(ctx, policy=policy)
         group_left = []
@@ -5805,7 +6080,9 @@ def _restores_of(plan: dict) -> dict:
 
 
 def _collect_check_threshold_events(email: str, checks, *, thresholds, period_start: str,
-                                    currency: str, matched_group_id: str | None = None) -> list[tuple[str, str, dict]]:
+                                    currency: str, matched_group_id: str | None = None,
+                                    cost_basis: str | None = None,
+                                    pricing_fallback: bool = False) -> list[tuple[str, str, dict]]:
     out: list[tuple[str, str, dict]] = []
     if not thresholds:
         return out
@@ -5834,6 +6111,10 @@ def _collect_check_threshold_events(email: str, checks, *, thresholds, period_st
                     "principal_type": identity.principal_type(email),
                     "matched_group_id": matched_group_id,
                 }
+                if cost_basis:
+                    payload["cost_basis"] = cost_basis
+                if pricing_fallback:
+                    payload["pricing_fallback"] = True
                 if service:
                     payload["service"] = service
                 if on_lim:
@@ -5843,12 +6124,14 @@ def _collect_check_threshold_events(email: str, checks, *, thresholds, period_st
 
 
 def notify_check_thresholds(ctx, email: str, checks, *, thresholds, period_start: str, currency: str,
-                            matched_group_id: str | None = None) -> None:
+                            matched_group_id: str | None = None, cost_basis: str | None = None,
+                            pricing_fallback: bool = False) -> None:
     """`cap.threshold_reached` / `cap.exceeded` for limits evaluated check by check: one event per scope, service and
     threshold, naming what happens at the limit."""
     events = _collect_check_threshold_events(email, checks, thresholds=thresholds,
                                              period_start=period_start, currency=currency,
-                                             matched_group_id=matched_group_id)
+                                             matched_group_id=matched_group_id,
+                                             cost_basis=cost_basis, pricing_fallback=pricing_fallback)
     if events:
         webhooks.dispatch_batch_once(ctx, events,
                                      active_period_starts={period_start} if period_start and period_start != "all" else None)
@@ -6053,7 +6336,7 @@ def _notify_enforcement_gates(ctx, gates: list[dict], plan: dict, *, trigger: st
                     and not plan.get("withheld_restores")):
                 continue
         dkey = "enforcement.gate_triggered|%s|%s|%s" % (gid, st, day)
-        items.append((dkey, "enforcement.gate_triggered", {
+        ev_payload = {
             "gate": gid,
             "status": st,
             "detail": g.get("detail") or "",
@@ -6065,7 +6348,15 @@ def _notify_enforcement_gates(ctx, gates: list[dict], plan: dict, *, trigger: st
             "capacity_held": len(plan.get("capacity_held") or ()),
             "withheld_restores": bool(plan.get("withheld_restores")),
             "at": iso(now),
-        }))
+        }
+        if g.get("incomplete_coverage"):
+            ev_payload["incomplete_coverage"] = True
+            ev_payload["omitted_projects"] = int(g.get("omitted_projects") or 0)
+            if g.get("omitted_project_ids"):
+                ev_payload["omitted_project_ids"] = list(g["omitted_project_ids"])
+            if g.get("remediation"):
+                ev_payload["remediation"] = g["remediation"]
+        items.append((dkey, "enforcement.gate_triggered", ev_payload))
     if items:
         webhooks.dispatch_batch_once(ctx, items)
 
@@ -6106,6 +6397,7 @@ def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
     policy = internal["policy"]
     mode = policy.get("enforcement_mode") or "manual"
     period_s = win["start_iso"] or "all"
+    p_cost_basis, p_pricing_fallback = pricing_svc.pricing_basis(internal.get("pricing"))
     pending_events: list[tuple[str, str, dict]] = []
     for gid, pool in sorted((internal.get("group_pools") or {}).items()):
         pending_events.extend(collect_group_pool_threshold_events(
@@ -6126,7 +6418,8 @@ def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
             pending_events.extend(_collect_check_threshold_events(
                 u["email"], u["_checks"], thresholds=thresholds,
                 period_start=period_s, currency=internal["pricing"].currency,
-                matched_group_id=u.get("matched_group_id")))
+                matched_group_id=u.get("matched_group_id"),
+                cost_basis=p_cost_basis, pricing_fallback=p_pricing_fallback))
             continue
         u_ptype = u.get("principal_type") or identity.principal_type(u["email"])
         u_on_limit = u.get("on_limit") or ("block" if mode == "auto" else "review")
@@ -6146,14 +6439,19 @@ def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
             for thr in thresholds:
                 if total_pct is not None and total_pct >= thr:
                     ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                    ev_body = {
+                        "email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                        "utilization_pct": round(total_pct, 2), "scope": "total", "project": None,
+                        "usage": u["usage"], "limit": u["limit"],
+                        "principal_type": u_ptype, "on_limit": u_on_limit,
+                        "matched_group_id": u_matched_gid, "cost_basis": p_cost_basis,
+                    }
+                    if p_pricing_fallback:
+                        ev_body["pricing_fallback"] = True
                     pending_events.append((
                         webhooks.threshold_dedupe_key(u["email"], period_s, thr),
                         ev_name,
-                        {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
-                         "utilization_pct": round(total_pct, 2), "scope": "total", "project": None,
-                         "usage": u["usage"], "limit": u["limit"],
-                         "principal_type": u_ptype, "on_limit": u_on_limit,
-                         "matched_group_id": u_matched_gid},
+                        ev_body,
                     ))
         for prow in u.get("projects") or []:
             ppct = prow.get("utilization_pct")
@@ -6162,14 +6460,19 @@ def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
             for thr in thresholds:
                 if ppct >= thr:
                     ev_name = "cap.exceeded" if int(thr) >= 100 else "cap.threshold_reached"
+                    pev_body = {
+                        "email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
+                        "utilization_pct": round(ppct, 2), "scope": "project", "project": prow["project"],
+                        "usage": prow["usage"], "limit": prow["limit"],
+                        "principal_type": u_ptype, "on_limit": u_on_limit,
+                        "matched_group_id": u_matched_gid, "cost_basis": p_cost_basis,
+                    }
+                    if p_pricing_fallback:
+                        pev_body["pricing_fallback"] = True
                     pending_events.append((
                         webhooks.threshold_dedupe_key(u["email"], period_s, thr, project=prow["project"]),
                         ev_name,
-                        {"email": u["email"], "period_start": period_s, "threshold_pct": int(thr),
-                         "utilization_pct": round(ppct, 2), "scope": "project", "project": prow["project"],
-                         "usage": prow["usage"], "limit": prow["limit"],
-                         "principal_type": u_ptype, "on_limit": u_on_limit,
-                         "matched_group_id": u_matched_gid},
+                        pev_body,
                     ))
     if pending_events:
         webhooks.dispatch_batch_once(
@@ -6178,14 +6481,28 @@ def _dispatch_cycle_threshold_webhooks(ctx, payload: dict, internal: dict, *,
         )
 
 
+MAX_DIRECT_CYCLES = 3
+
+
+def _lease_is_lost(ctx, lease_lost=None) -> bool:
+    for ev in (lease_lost, getattr(ctx, "lease_lost", None)):
+        if ev is not None and hasattr(ev, "is_set") and ev.is_set():
+            return True
+    return False
+
+
 def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                   deny_client: enforcers.DenyPolicyClient | None = None,
                   use_job_if_configured: bool = False, restore_only: bool = False,
-                  skip_noop_audit: bool = False) -> dict:
+                  skip_noop_audit: bool = False, lease_held: bool = False,
+                  lease_lost=None) -> dict:
     """Evaluates policy, fires threshold webhooks, checks G1-G7 gates, and applies IAM Deny v2.
 
     `restore_only=True` (immediate reconcile after an admin relaxed / removed a cap) applies only the restores of the
-    plan; new suspensions / blocks are left to the scheduled cycle."""
+    plan; new suspensions / blocks are left to the scheduled cycle.
+    Direct apply cycles (when no Cloud Run Enforcer Job is configured and `lease_held=False`) acquire a short-TTL
+    (90s) `enforcer_lease` with heartbeat renewal and `release_or_rerun` follow-up so overlapping invocations never
+    race or drop a requested cap-change reconcile, and crashed holders recover within 90s."""
     now = utcnow()
     # Delegate to Cloud Run Enforcer Job immediately BEFORE prepare_cycle/evaluate_cycle/webhooks so the API service
     # does not burn IAM read quota twice, race on webhooks, or abort on API-SA 429s before starting the Job.
@@ -6211,6 +6528,93 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 "plan": {},
                 "changes": [],
             }
+    if not dry_run and not lease_held and not getattr(ctx, "simulation", False) and hasattr(ctx.store, "mutate"):
+        from .. import enforce_job as ej
+        local_holder = "direct-%d-%s" % (os.getpid(), secrets.token_hex(4))
+        ttl = ej.DIRECT_LEASE_TTL_SECONDS
+        is_admin_trigger = (trigger != "usage_event")
+        if not ej.acquire_lease(ctx.store, local_holder, ttl_seconds=ttl,
+                                admin=is_admin_trigger, reason=trigger):
+            policy = effective_policy(ctx)
+            return {
+                "object": "enforcement_run",
+                "trigger": trigger,
+                "mode": "apply",
+                "backend": policy.get("enforcement_backend") or "iam_deny",
+                "enforcement_mode": policy.get("enforcement_mode"),
+                "executed": False,
+                "result": "coalesced",
+                "gates": [],
+                "plan": {},
+                "changes": [],
+            }
+        released = False
+        prev_ctx_lost = getattr(ctx, "lease_lost", None)
+        try:
+            with ej._LeaseHeartbeat(  # pylint: disable=protected-access
+                ctx.store, local_holder, interval=ej.DIRECT_LEASE_RENEW_SECONDS, ttl_seconds=ttl,
+            ) as hb:
+                ctx.lease_lost = hb.lost
+                res = None
+                cycle_idx = 0
+                while True:
+                    cycle_now = now if cycle_idx == 0 else utcnow()
+                    res = _enforce_cycle_body(
+                        ctx, now=cycle_now, trigger=trigger, dry_run=False, deny_client=deny_client,
+                        use_job_if_configured=use_job_if_configured,
+                        restore_only=(restore_only if cycle_idx == 0 else False),
+                        skip_noop_audit=(skip_noop_audit if cycle_idx == 0 else True),
+                        lease_lost=hb.lost,
+                    )
+                    cycle_idx += 1
+                    if hb.lost.is_set() or (isinstance(res, dict) and res.get("result") == "lease_lost"):
+                        break
+                    rr_peek = ej.peek_rerun(ctx.store)
+                    is_admin_pending = bool(rr_peek.get("admin"))
+                    can_continue = (
+                        cycle_idx < MAX_DIRECT_CYCLES
+                        or (is_admin_pending and cycle_idx < ej.MAX_ADMIN_DIRECT_CYCLES)
+                    )
+                    if can_continue:
+                        if not ej.release_or_rerun(ctx.store, local_holder, ttl_seconds=ttl):
+                            released = True
+                            break
+                        _invalidate_caps_caches(ctx)
+                        continue
+                    # Reached loop ceiling: release lease and verify no admin change is stranded (G2E2-05).
+                    ej.release_lease(ctx.store, local_holder)
+                    released = True
+                    tail_rr = ej.peek_rerun(ctx.store)
+                    if tail_rr.get("pending") and tail_rr.get("admin"):
+                        if ej.acquire_lease(ctx.store, local_holder, ttl_seconds=ttl, admin=True, reason="admin_tail"):
+                            released = False
+                            ej.consume_rerun_doc(ctx.store)
+                            _invalidate_caps_caches(ctx)
+                            res = _enforce_cycle_body(
+                                ctx, now=utcnow(), trigger=trigger, dry_run=False, deny_client=deny_client,
+                                use_job_if_configured=use_job_if_configured, restore_only=False,
+                                skip_noop_audit=True, lease_lost=hb.lost,
+                            )
+                            ej.release_lease(ctx.store, local_holder)
+                            released = True
+                    break
+                return res
+        finally:
+            ctx.lease_lost = prev_ctx_lost
+            if not released:
+                ej.release_lease(ctx.store, local_holder)
+    return _enforce_cycle_body(
+        ctx, now=now, trigger=trigger, dry_run=dry_run, deny_client=deny_client,
+        use_job_if_configured=use_job_if_configured, restore_only=restore_only,
+        skip_noop_audit=skip_noop_audit, lease_lost=lease_lost,
+    )
+
+
+def _enforce_cycle_body(ctx, *, now: dt.datetime, trigger: str, dry_run: bool,
+                        deny_client: enforcers.DenyPolicyClient | None,
+                        use_job_if_configured: bool, restore_only: bool,
+                        skip_noop_audit: bool, lease_lost=None) -> dict:
+    eff_lost = lease_lost if lease_lost is not None else getattr(ctx, "lease_lost", None)
     if not dry_run:
         prepare_cycle(ctx, now)
     # Never hold `_WRITE_LOCK` for dry_run=True or across network I/O / 429 sleeps; GCS CAS + the enforcer lease
@@ -6223,7 +6627,27 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
     backend = policy.get("enforcement_backend") or "iam_deny"
     incomplete_cov = bool(payload.get("incomplete_coverage"))
     omitted_projs = int(payload.get("omitted_projects") or 0)
+    p_cost_basis, p_pricing_fallback = pricing_svc.pricing_basis(internal.get("pricing"))
+
+    def _lease_lost_result() -> dict:
+        return {
+            "object": "enforcement_run",
+            "trigger": trigger,
+            "mode": "apply",
+            "backend": backend,
+            "enforcement_mode": policy.get("enforcement_mode"),
+            "executed": False,
+            "result": "lease_lost",
+            "gates": gates,
+            "plan": plan,
+            "changes": [],
+            "incomplete_coverage": incomplete_cov,
+            "omitted_projects": omitted_projs,
+        }
+
     if backend == "iam_deny" and not dry_run:
+        if _lease_is_lost(ctx, eff_lost):
+            return _lease_lost_result()
         _arm_notify_only_release(ctx)
 
     # Thresholds are dispatched AFTER IAM Deny apply (NTF-P1-07) so slow/broken customer webhooks never delay
@@ -6263,7 +6687,13 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                                             usage_res=internal["usage"], restores=bg_all,
                                             restore_projects=bg_proj, group_restores=bg_groups,
                                             extra_principals=extra_principals)
+            if _lease_is_lost(ctx, eff_lost):
+                return _lease_lost_result()
             apply_res = enforcers.apply(ctx, bg_deny, {}, dry_run=False, client=deny_client, per_attachment=per_ap)
+            if _lease_is_lost(ctx, eff_lost) or any(
+                isinstance(it, dict) and it.get("error") == "lease_lost" for it in (apply_res.get("items") or ())
+            ):
+                return _lease_lost_result()
             ok_bg = not apply_res["violations"] and all(
                 it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"])
             if ok_bg:
@@ -6416,7 +6846,15 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 "on %s. One project must belong to one hub (exclude it from one of them) or each hub must use "
                 "a different DENY_POLICY_ID." % (det_people_n, ", ".join(det_aps_s)),
             )
+    if _lease_is_lost(ctx, eff_lost):
+        return _lease_lost_result()
+    if ext_client is not None and eff_lost is not None and getattr(ext_client, "lease_lost", None) is None:
+        ext_client.lease_lost = eff_lost
     apply_res = enforcers.apply(ctx, deny_state, {}, dry_run=False, client=ext_client, per_attachment=per_ap)
+    if _lease_is_lost(ctx, eff_lost) or any(
+        isinstance(it, dict) and it.get("error") == "lease_lost" for it in (apply_res.get("items") or ())
+    ):
+        return _lease_lost_result()
     stale_aps |= set(getattr(ext_client, "stale_reads", None) or ())
     ok_apply = not apply_res["violations"] and all(
         it.get("status") in ("applied", "pending", "skipped") for it in apply_res["items"]
@@ -6462,9 +6900,71 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
 
     def _with_raw_wif(em: str, rec: dict, prev: dict | None) -> dict:
         if identity.is_workforce_key(em):
-            raw_u = known_wif_uris.get(em) or ((prev or {}).get("raw_principal") if isinstance(prev, dict) else None)
-            if raw_u and identity.workforce_has_mixed_case(raw_u):
+            raw_u = (
+                known_wif_uris.get(em)
+                or ((prev or {}).get("raw_principal") if isinstance(prev, dict) else None)
+                or identity.principal_uri(em)
+            )
+            if raw_u:
                 rec["raw_principal"] = raw_u
+        return rec
+
+    def _with_recorded_costs(u: dict, rec: dict, prev: dict | None) -> dict:
+        if (policy.get("window") or "calendar") == "rolling":
+            return rec
+        same_p = bool(isinstance(prev, dict) and not _period_over(prev, policy, win))
+        scopes: dict[str, dict] = {}
+        if same_p and isinstance(prev, dict) and isinstance(prev.get("recorded_cost_scopes"), dict):
+            for skey, sval in prev["recorded_cost_scopes"].items():
+                if isinstance(sval, dict) and isinstance(sval.get("cost"), (int, float)) and sval.get("priced_models"):
+                    scopes[str(skey)] = {
+                        "cost": float(sval["cost"]),
+                        "priced_models": sorted({str(m) for m in sval["priced_models"] if m}),
+                    }
+
+        def _merge_scope(skey: str, cost_v, pmodels) -> None:
+            if not isinstance(cost_v, (int, float)) or isinstance(cost_v, bool) or float(cost_v) < 0.0:
+                return
+            pm_list = sorted({str(m) for m in (pmodels or ()) if m})
+            if not pm_list:
+                return
+            cur_e = scopes.get(skey)
+            if cur_e is None:
+                scopes[skey] = {"cost": float(cost_v), "priced_models": pm_list}
+            else:
+                scopes[skey] = {
+                    "cost": max(float(cur_e["cost"]), float(cost_v)),
+                    "priced_models": sorted(set(cur_e["priced_models"]) | set(pm_list)),
+                }
+
+        checks_u = u.get("_checks")
+        if checks_u:
+            for c_chk in checks_u:
+                if (c_chk.dimension == "cost_cap" and c_chk.over
+                        and not str(c_chk.source or "").startswith("pool:")):
+                    _merge_scope(
+                        limits.cost_scope_key(c_chk.scope, c_chk.service, c_chk.metered),
+                        c_chk.value, c_chk.priced_models,
+                    )
+        else:
+            row_m = u.get("_row_metered") or ()
+            if "cost" in (u.get("over_cap_reasons") or ()):
+                _merge_scope(
+                    limits.cost_scope_key(limits.ALL, None, row_m),
+                    (u.get("usage") or {}).get("estimated_cost"),
+                    u.get("_priced_models_total") or (),
+                )
+            pm_by_p = u.get("_priced_models_by_project") or {}
+            for pr_ in u.get("projects") or ():
+                if isinstance(pr_, dict) and pr_.get("project") and "cost" in (pr_.get("over_cap_reasons") or ()):
+                    pk = str(pr_["project"])
+                    _merge_scope(
+                        limits.cost_scope_key(pk, None, row_m),
+                        (pr_.get("usage") or {}).get("estimated_cost"),
+                        pm_by_p.get(pk) or (),
+                    )
+        if scopes:
+            rec["recorded_cost_scopes"] = scopes
         return rec
 
     run_summary = {
@@ -6529,7 +7029,7 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 }
                 if susp_sh_n:
                     rec_n["source_holds"] = susp_sh_n
-                susps[em] = _with_raw_wif(em, rec_n, prev)
+                susps[em] = _with_recorded_costs(u, _with_raw_wif(em, rec_n, prev), prev)
             for em, change in (plan.get("service_changes") or {}).items():
                 if isinstance(susps.get(em), dict):
                     if restore_only:
@@ -6557,9 +7057,51 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 }
                 if susp_sh_t:
                     rec_t["source_holds"] = susp_sh_t
-                susps[em] = _with_raw_wif(em, rec_t, prev)
+                susps[em] = _with_recorded_costs(u, _with_raw_wif(em, rec_t, prev), prev)
             for em in plan["restore"]:
                 susps.pop(em, None)
+            # Upgrade persisted legacy v1.11.1 lowercased WIF keys that were unambiguously resolved this cycle
+            # against live observed identities so stale lowercase suspensions/rules/blocks do not linger on disk.
+            for leg_k, canon_k in (internal["state"].get("_legacy_workforce_aliases") or {}).items():
+                if leg_k in susps and (canon_k in susps or canon_k in plan["restore"] or canon_k in targets):
+                    susps.pop(leg_k, None)
+                migrate_legacy_workforce_in_doc(doc, canon_k, sections=("rules", "blocks"), allow_unhinted=True)
+            # Persist per-scope recorded block costs for shared group pools (calendar periods only, G2E2-04).
+            pool_susps = dict(dict_field(doc, "pool_suspensions", doc_name=USER_CAPS_DOC))
+            cur_p_start = win.get("start_iso")
+            is_roll_p = (policy.get("window") or "calendar") == "rolling"
+            for gid, pool in (internal.get("group_pools") or {}).items():
+                if is_roll_p or not cur_p_start:
+                    pool_susps.pop(gid, None)
+                    continue
+                new_ps = pool.get("_recorded_cost_scopes") or {}
+                if new_ps:
+                    prev_ps = pool_susps.get(gid) if isinstance(pool_susps.get(gid), dict) else None
+                    merged_ps: dict[str, dict] = {}
+                    if prev_ps and prev_ps.get("period_start") == cur_p_start and isinstance(prev_ps.get("scopes"), dict):
+                        for sk, sv in prev_ps["scopes"].items():
+                            if isinstance(sv, dict) and isinstance(sv.get("cost"), (int, float)) and sv.get("priced_models"):
+                                merged_ps[str(sk)] = {
+                                    "cost": float(sv["cost"]),
+                                    "priced_models": sorted({str(m) for m in sv["priced_models"] if m}),
+                                }
+                    for sk, sv in new_ps.items():
+                        cur_e = merged_ps.get(sk)
+                        if cur_e is None:
+                            merged_ps[sk] = {"cost": float(sv["cost"]), "priced_models": sorted(sv["priced_models"])}
+                        else:
+                            merged_ps[sk] = {
+                                "cost": max(float(cur_e["cost"]), float(sv["cost"])),
+                                "priced_models": sorted(set(cur_e["priced_models"]) | set(sv["priced_models"])),
+                            }
+                    pool_susps[gid] = {"period_start": cur_p_start, "scopes": merged_ps}
+                elif not (pool.get("over_all") or pool.get("over_projects")
+                          or any(c.over for c in (pool.get("checks") or ()))):
+                    pool_susps.pop(gid, None)
+            if pool_susps:
+                doc["pool_suspensions"] = pool_susps
+            else:
+                doc.pop("pool_suspensions", None)
         doc["suspensions"] = susps
         doc["applied_denies"] = _next_applied_denies(
             doc, ctx, internal["state"], per_ap, apply_res,
@@ -6578,6 +7120,8 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         doc["last_run"] = summary_for_doc
         return doc
 
+    if _lease_is_lost(ctx, eff_lost):
+        return _lease_lost_result()
     ctx.store.mutate(USER_CAPS_DOC, persist)
     ext_changes = ext_holder["summary"]
     if ext_changes is not None:
@@ -6614,29 +7158,42 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
         _mark_external_notified(ctx, notified_aps, iso(now))
     if ok_apply:
         def_svcs = list(policy.get("default_block_services") or config.VALID_SERVICES)
-        cycle_events: list[tuple[str, dict]] = []
+        period_tag = win["start_iso"] or "all"
+        cycle_events: list[tuple[str, dict, str]] = []
         for em in plan["suspend"]:
             if em in unresolvable_set:
                 continue
             u_row = users_by_email.get(em) or {}
             denied = limits.from_public((targets.get(em) or {}).get("denied"))
-            cycle_events.append(("user.blocked", {
+            projs = (plan.get("suspend_projects") or {}).get(em) or "all"
+            projs_tag = ",".join(sorted(projs)) if isinstance(projs, list) else str(projs)
+            lm = u_row.get("_lift_marker")
+            lift_tag = str(lm.get("at") or "") if isinstance(lm, dict) else str(lm or "")
+            dkey = "cycle_block|%s|%s|%s|%s" % (identity.cleanup_key(em) or em.lower(), period_tag, projs_tag, lift_tag)
+            blk_ev_body = {
                 "email": em,
                 "principal_type": u_row.get("principal_type") or identity.principal_type(em),
                 "matched_group_id": u_row.get("matched_group_id"),
                 "trigger": "auto_cap",
                 "services": sorted(set().union(*denied.values())) if denied else def_svcs,
-                "projects": (plan.get("suspend_projects") or {}).get(em) or "all",
+                "projects": projs,
                 "until": win["next_reset_iso"],
                 "reasons": u_row.get("over_cap_reasons") or [],
                 "enforcement_applied": True,
                 "enforcement_mode": "direct",
-            }))
+                "cost_basis": p_cost_basis,
+            }
+            if p_pricing_fallback:
+                blk_ev_body["pricing_fallback"] = True
+            cycle_events.append(("user.blocked", blk_ev_body, dkey))
         for em in plan["restore"]:
             u_row = users_by_email.get(em) or {}
             reason = _service_account_release(u_row)
             if reason:
                 audit.write_audit(ctx, "service_account.released", target=em, details=reason)
+            prev_susp = u_row.get("suspension") if isinstance(u_row.get("suspension"), dict) else {}
+            prev_since = str(prev_susp.get("since") or "none")
+            dkey = "cycle_unblock|%s|%s|%s" % (identity.cleanup_key(em) or em.lower(), period_tag, prev_since)
             cycle_events.append(("user.unblocked", dict({
                 "email": em,
                 "principal_type": u_row.get("principal_type") or identity.principal_type(em),
@@ -6644,7 +7201,7 @@ def enforce_cycle(ctx, *, trigger: str = "api", dry_run: bool = False,
                 "trigger": "service_account_policy" if reason else "auto_reset",
                 "enforcement_applied": True,
                 "enforcement_mode": "direct",
-            }, **(reason or {}))))
+            }, **(reason or {})), dkey))
         if cycle_events:
             webhooks.dispatch_events_batch(ctx, cycle_events)
 

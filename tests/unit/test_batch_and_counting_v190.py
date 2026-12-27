@@ -156,7 +156,8 @@ class ProjectCapTests(_Base):
         env = self.make()
         env.use(ALICE, requests=5)
         other = AGENT.replace("123456789012", "999999999999")
-        env.use(other, requests=1)      # a service agent of another project: not exempt before, not exempt now
+        env.use(other, requests=1)      # L4-13: cross-project Google-managed service agents are unconditionally exempt
+        env.use(APP, requests=1)        # customer SA stays blocked under legacy 1.8.2 record (no service_accounts key)
         env.store.mutate(spend_caps.PROJECT_CAPS_DOC, lambda d: d.update(projects={HUB: {
             "project_id": HUB, "monthly_usd": 1.0, "amount": 1.0, "currency": "USD", "action": "hard_cap",
             "services": [PLATFORM], "exceptions": [], "updated_at": "2026-12-01T00:00:00Z"}}))
@@ -164,9 +165,11 @@ class ProjectCapTests(_Base):
         deny = self.policy_of(env)["rules"][0]["denyRule"]
         self.assertEqual(deny["deniedPrincipals"], ["principalSet://goog/public:all"])
         self.assertNotIn("type/ServiceAccount", str(deny))
-        self.assertNotIn(other, str(deny))
+        self.assertNotIn(APP, str(deny))
+        self.assertIn(other, str(deny))
         row = next(r for r in spend_caps.list_project_caps(env.ctx())["data"] if r["project_id"] == HUB)
-        self.assertNotIn(other, [i["email"] for i in row["exempt_identities"]])
+        self.assertIn(other, [i["email"] for i in row["exempt_identities"]])
+        self.assertNotIn(APP, [i["email"] for i in row["exempt_identities"]])
         self.assertEqual(deny["deniedPermissions"], [PREDICT_PERM])
 
 

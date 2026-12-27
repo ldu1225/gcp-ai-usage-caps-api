@@ -242,16 +242,11 @@ fi
 
 log "5/9 GCS state bucket & bootstrap Admin API key"
 BATCH_LABEL="caps-block-batch-prediction"
+_state_bucket_created=0
 if ! probe gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HUB"; then
   run gcloud storage buckets create "gs://${STATE_BUCKET}" --project="$HUB" --location="$REGION" \
     --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
-  run gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning
-  _state_lc="$(mktemp "${TMPDIR:-/tmp}/caps-state-lifecycle.XXXXXX")"
-  printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"numNewerVersions":50,"isLive":false}}]}' >"$_state_lc"
-  run_quiet gcloud storage buckets update "gs://${STATE_BUCKET}" --lifecycle-file="$_state_lc" \
-    || warn "could not set 50-version noncurrent lifecycle rule on gs://${STATE_BUCKET}"
-  rm -f "$_state_lc"
-  unset _state_lc
+  _state_bucket_created=1
   # A new installation also blocks batch prediction for people blocked on Gemini Platform. The label keeps this decision
   # for a later run: one that finishes an interrupted first install, or cannot read the running service. An upgrade of an
   # installation from before 1.9.0 has no label and stays as it is.
@@ -263,6 +258,150 @@ if ! probe gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HU
 elif [[ -z "$BLOCK_BATCH_PREDICTION" && "$(state_bucket_label "$BATCH_LABEL")" == "on" ]]; then
   BLOCK_BATCH_PREDICTION="true"
 fi
+# Ensure object versioning and noncurrent lifecycle retention on BOTH newly created and pre-existing state buckets:
+#   1) age >= 30 days AND >= 500 newer versions for durable state docs (e.g. 5-min user_caps.json -> >= 30d RPO)
+#   2) daysSinceNoncurrentTime >= 1 (no version floor) ONLY on <prefix>/rpm_tpm_window_ (trailing underscore) so
+#      high-frequency 1.2s per-instance RPM/TPM shards and finished revisions do not accumulate GBs of archived
+#      versions while leaving legacy v1.11.1 rpm_tpm_window.json and every other state document untouched.
+# On pre-existing buckets, inspect existing lifecycle rules first so customer-defined rules are NEVER silently
+# overwritten: upgrade legacy Caps 50-version-only (or prior single-rule 30d/500v) configs, merge alongside non-Delete
+# customer rules (such as SetStorageClass), and preserve any customer-defined Delete rule (with or without
+# isLive/matchesPrefix) untouched (or fail closed with a warning if unreadable).
+_state_prefix="${SETTINGS_GCS_PREFIX:-$(current_service_env SETTINGS_GCS_PREFIX)}"
+_state_prefix="${_state_prefix#/}"
+_state_prefix="${_state_prefix%/}"
+[[ -n "$_state_prefix" ]] || _state_prefix="gcp-ai-usage-caps-api"
+_rpm_prefix="${_state_prefix}/rpm_tpm_window_"
+_target_state_lc="$(python3 -c 'import json,sys; p=sys.argv[1]; print(json.dumps({"rule":[{"action":{"type":"Delete"},"condition":{"age":30,"numNewerVersions":500,"isLive":False}},{"action":{"type":"Delete"},"condition":{"daysSinceNoncurrentTime":1,"isLive":False,"matchesPrefix":[p]}}]}, separators=(",",":")))' "$_rpm_prefix")"
+if [[ "$_state_bucket_created" == "1" ]]; then
+  run gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning
+  _state_lc="$(mktemp "${TMPDIR:-/tmp}/caps-state-lifecycle.XXXXXX")"
+  printf '%s' "$_target_state_lc" >"$_state_lc"
+  run_quiet gcloud storage buckets update "gs://${STATE_BUCKET}" --lifecycle-file="$_state_lc" \
+    || warn "could not set state bucket lifecycle rules (30d/500v + 1d noncurrent on ${_rpm_prefix}) on gs://${STATE_BUCKET}"
+  rm -f "$_state_lc"
+  unset _state_lc
+else
+  run_quiet gcloud storage buckets update "gs://${STATE_BUCKET}" --versioning \
+    || warn "could not verify/enable object versioning on pre-existing bucket gs://${STATE_BUCKET}"
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[dry-run] inspect lifecycle rules on pre-existing gs://${STATE_BUCKET} and apply/merge 30-day / 500-version + 1-day ${_rpm_prefix} noncurrent rules (preserving customer rules)"
+  else
+    _lc_desc=""
+    _lc_desc_rc=0
+    # gcloud storage buckets describe names the field `lifecycle_config` (not `lifecycle`); `--format=json` returns a
+    # JSON object even when no lifecycle rules exist (whereas `--format='json(lifecycle_config)'` prints `null`).
+    _lc_desc="$(gcloud storage buckets describe "gs://${STATE_BUCKET}" --project="$HUB" --format=json </dev/null 2>/dev/null)" || _lc_desc_rc=$?
+    if [[ $_lc_desc_rc -ne 0 ]]; then
+      warn "could not read existing lifecycle rules on pre-existing bucket gs://${STATE_BUCKET}; skipping --lifecycle-file to avoid overwriting customer rules"
+    else
+      _lc_plan="$(printf '%s' "$_lc_desc" | python3 -c '
+import json, sys
+
+rpm_prefix = sys.argv[1]
+raw = sys.stdin.read().strip()
+if not raw:
+    print("UNREADABLE")
+    sys.exit(0)
+try:
+    doc = json.loads(raw)
+except Exception:
+    print("UNREADABLE")
+    sys.exit(0)
+if not isinstance(doc, dict):
+    print("UNREADABLE")
+    sys.exit(0)
+
+if "lifecycle_config" in doc:
+    lc = doc.get("lifecycle_config")
+elif "lifecycle" in doc:
+    lc = doc.get("lifecycle")
+else:
+    lc = None
+if lc is None:
+    rules = []
+elif isinstance(lc, dict):
+    rules = lc.get("rule") or []
+else:
+    print("UNREADABLE")
+    sys.exit(0)
+if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+    print("UNREADABLE")
+    sys.exit(0)
+
+target_state = {"action": {"type": "Delete"}, "condition": {"age": 30, "numNewerVersions": 500, "isLive": False}}
+target_rpm = {"action": {"type": "Delete"}, "condition": {"daysSinceNoncurrentTime": 1, "isLive": False, "matchesPrefix": [rpm_prefix]}}
+legacy_50 = {"action": {"type": "Delete"}, "condition": {"numNewerVersions": 50, "isLive": False}}
+caps_targets = [target_state, target_rpm]
+caps_known = [legacy_50, target_state, target_rpm]
+
+def is_customer_delete(r):
+    # Any customer Delete rule (with or without isLive, matchesPrefix, matchesSuffix, etc.) could be overlapped or
+    # shortened by adding a bucket-wide 30-day or prefix-scoped Delete rule (omitting isLive matches both live & noncurrent).
+    act = r.get("action") or {}
+    if not isinstance(act, dict):
+        return False
+    return str(act.get("type") or "").strip().lower() == "delete"
+
+if not rules:
+    print("APPLY\t" + json.dumps({"rule": caps_targets}, separators=(",", ":")))
+    sys.exit(0)
+
+if len(rules) == len(caps_targets) and all(t in rules for t in caps_targets):
+    print("KEEP_ALREADY")
+    sys.exit(0)
+
+non_caps = [r for r in rules if r not in caps_known]
+if not non_caps:
+    # Only Caps-managed rules exist (e.g. legacy 50v or prior 30d/500v without 1d RPM rule): safe to upgrade.
+    print("APPLY\t" + json.dumps({"rule": caps_targets}, separators=(",", ":")))
+    sys.exit(0)
+
+if any(is_customer_delete(r) for r in non_caps):
+    # Customer defines their own Delete lifecycle policy (bucket-wide or prefix-scoped): never add an overlapping rule.
+    print("KEEP_CUSTOMER_RETENTION")
+    sys.exit(0)
+
+if all(t in rules for t in caps_targets) and legacy_50 not in rules:
+    print("KEEP_ALREADY")
+    sys.exit(0)
+
+# Customer has only non-Delete rules (e.g. SetStorageClass, AbortIncompleteMultipartUpload): preserve all and merge.
+merged = list(non_caps)
+merged.extend(caps_targets)
+print("MERGE\t" + json.dumps({"rule": merged}, separators=(",", ":")))
+' "$_rpm_prefix" 2>/dev/null || printf 'UNREADABLE')"
+      _lc_action="${_lc_plan%%	*}"
+      _lc_json=""
+      [[ "$_lc_plan" == *$'\t'* ]] && _lc_json="${_lc_plan#*	}"
+      case "$_lc_action" in
+        APPLY|MERGE)
+          _state_lc="$(mktemp "${TMPDIR:-/tmp}/caps-state-lifecycle.XXXXXX")"
+          printf '%s' "$_lc_json" >"$_state_lc"
+          if run_quiet gcloud storage buckets update "gs://${STATE_BUCKET}" --lifecycle-file="$_state_lc"; then
+            [[ "$_lc_action" == "MERGE" ]] && info "merged 30-day / 500-version + 1-day ${_rpm_prefix} noncurrent lifecycle rules with existing customer lifecycle rule(s) on gs://${STATE_BUCKET}"
+          else
+            warn "could not set state bucket lifecycle rules (30d/500v + 1d noncurrent on ${_rpm_prefix}) on gs://${STATE_BUCKET}"
+          fi
+          rm -f "$_state_lc"
+          unset _state_lc
+          ;;
+        KEEP_ALREADY)
+          info "pre-existing bucket gs://${STATE_BUCKET} already has the 30-day / 500-version and 1-day ${_rpm_prefix} noncurrent lifecycle rules"
+          ;;
+        KEEP_CUSTOMER_RETENTION)
+          warn "pre-existing bucket gs://${STATE_BUCKET} already defines custom Delete lifecycle retention rule(s); preserving existing lifecycle policy unchanged (verify >= 30-day / 500-version RPO for user_caps.json and 1-day noncurrent expiry on ${_rpm_prefix})"
+          ;;
+        *)
+          warn "could not parse existing lifecycle rules on pre-existing bucket gs://${STATE_BUCKET}; skipping --lifecycle-file to avoid overwriting customer rules"
+          ;;
+      esac
+      unset _lc_plan _lc_action _lc_json
+    fi
+    unset _lc_desc _lc_desc_rc
+  fi
+fi
+unset _target_state_lc _state_bucket_created _state_prefix _rpm_prefix
 for member in "$API_MEMBER" "$ENFORCER_MEMBER"; do
   _retry_iam_grant gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="$member" \
     --role="roles/storage.objectAdmin" || die "could not grant ${member} roles/storage.objectAdmin on gs://${STATE_BUCKET}"
@@ -517,13 +656,14 @@ elif [[ "${CLEAR_VPC_NETWORK:-0}" == "1" ]] && probe gcloud run services describ
 fi
 
 log "7/9 Cloud Run API service & Enforcer Job"
+API_MEMORY="$(resolve_cloud_run_memory "${CURRENT_SERVICE_MEMORY:-}" "Cloud Run API service ${SERVICE_NAME}")"
 _deploy_caps_service() {
   gcloud run deploy "$SERVICE_NAME" \
     --project="$HUB" --region="$REGION" --image="$DEPLOY_IMAGE" \
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="$SECRETS_SPEC" \
-    --cpu=1 --memory=512Mi --max-instances=5 --quiet
+    --cpu=1 --memory="$API_MEMORY" --max-instances=5 --quiet
 }
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
   run gcloud run deploy "$SERVICE_NAME" \
@@ -531,7 +671,7 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
     --service-account="$API_SA" "${RUN_FLAGS[@]}" ${SERVICE_VPC_FLAGS[@]+"${SERVICE_VPC_FLAGS[@]}"} \
     --set-env-vars="$ENV_VARS" \
     --set-secrets="$SECRETS_SPEC" \
-    --cpu=1 --memory=512Mi --max-instances=5 --quiet
+    --cpu=1 --memory="$API_MEMORY" --max-instances=5 --quiet
 else
   _deploy_err="$(mktemp "${TMPDIR:-/tmp}/caps-deploy.XXXXXX")"
   _deploy_attempt=1
@@ -628,7 +768,30 @@ if [[ "${DRY_RUN:-0}" != "1" ]]; then
   fi
 fi
 JOB_VERB="create"
-probe gcloud run jobs describe "$ENFORCER_JOB" --region="$REGION" --project="$HUB" && JOB_VERB="update"
+CURRENT_JOB_MEMORY=""
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  probe gcloud run jobs describe "$ENFORCER_JOB" --region="$REGION" --project="$HUB" && JOB_VERB="update"
+else
+  _job_desc=""
+  if _job_desc="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run jobs describe "$ENFORCER_JOB" --region="$REGION" --project="$HUB" --format=json </dev/null 2>/dev/null)"; then
+    JOB_VERB="update"
+    CURRENT_JOB_MEMORY="$(printf '%s' "$_job_desc" | python3 -c '
+import json, sys
+try:
+    j = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+containers = ((((j.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") \
+    or ((j.get("template") or {}).get("template") or {}).get("containers") or []
+c0 = containers[0] if containers and isinstance(containers[0], dict) else {}
+mem = ((c0.get("resources") or {}).get("limits") or {}).get("memory")
+if isinstance(mem, str) and mem.strip() and "\n" not in mem and "\r" not in mem:
+    print(mem.strip())
+' 2>/dev/null || true)"
+  fi
+  unset _job_desc
+fi
+JOB_MEMORY="$(resolve_cloud_run_memory "${CURRENT_JOB_MEMORY:-}" "Cloud Run Enforcer Job ${ENFORCER_JOB}")"
 JOB_FLAGS=()
 JOB_VPC_FLAGS=(${VPC_FLAGS[@]+"${VPC_FLAGS[@]}"})
 if [[ -z "$VPC_NETWORK" && "${CLEAR_VPC_NETWORK:-0}" == "1" && "$JOB_VERB" == "update" ]]; then
@@ -641,6 +804,7 @@ run gcloud run jobs "$JOB_VERB" "$ENFORCER_JOB" \
   --project="$HUB" --region="$REGION" --image="$DEPLOY_IMAGE" \
   --service-account="$ENFORCER_SA" --command="python3" --args="-m,usage_caps_api.enforce_job" \
   ${JOB_VPC_FLAGS[@]+"${JOB_VPC_FLAGS[@]}"} ${JOB_FLAGS[@]+"${JOB_FLAGS[@]}"} \
+  --cpu=1 --memory="$JOB_MEMORY" \
   --set-env-vars="${ENV_VARS}|PYTHONPATH=/app/src" --max-retries=0 --task-timeout=600s --quiet
 for role in roles/run.jobsExecutor roles/run.viewer; do
   _retry_iam_grant gcloud run jobs add-iam-policy-binding "$ENFORCER_JOB" --region="$REGION" --project="$HUB" \

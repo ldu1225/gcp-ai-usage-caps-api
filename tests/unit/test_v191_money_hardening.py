@@ -321,7 +321,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         app, gcp = build_test_app(cfg=cfg)
         gcp.log_entries.append(make_vertex_entry(user="alice@company.com", prompt=500_000, cand=100_000))
         with mock.patch.object(spend_caps, "project_number", side_effect=GcpError("unavailable", 503, "crm down")):
-            res = spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "action": "hard_cap"},
+            res = spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "action": "hard_cap",
+                                                             "confirm_service_account_impact": True},
                                                   project_id="test-ai-project"))
         self.assertEqual(res["apply_result"]["status"], "failed")
         self.assertEqual(res["apply_result"]["error"], "project_number_unavailable")
@@ -402,7 +403,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
                                       "enforcement_job": "projects/test-proj-1/locations/us-central1/jobs/enforcer-job"})
         app2, gcp2 = build_test_app(cfg=cfg2)
         gcp2.log_entries.append(make_vertex_entry(user="alice@company.com", prompt=500_000, cand=100_000))
-        spend_caps.put_project_cap(_ctx(app2, body={"monthly_usd": 0.01, "apply": False}, project_id="test-ai-project"))
+        spend_caps.put_project_cap(_ctx(app2, body={"monthly_usd": 0.01, "apply": False,
+                                                    "confirm_service_account_impact": True}, project_id="test-ai-project"))
         with mock.patch.object(caps, "_trigger_enforcer_job", side_effect=GcpError("unavailable", 503, "boom")):
             with self.assertRaises(GcpError):
                 spend_caps.enforce_project_caps(_ctx(app2), use_job_if_configured=True)
@@ -415,7 +417,8 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
                                      "enforcement_job": "projects/test-proj-1/locations/us-central1/jobs/enforcer-job"})
         app, gcp = build_test_app(cfg=cfg)
         gcp.log_entries.append(make_vertex_entry(user="alice@company.com", prompt=500_000, cand=100_000))
-        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "apply": False}, project_id="test-ai-project"))
+        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "apply": False,
+                                                   "confirm_service_account_impact": True}, project_id="test-ai-project"))
         app.store.mutate(spend_caps.PROJECT_CAPS_DOC, lambda d: d.update(active_deny_projects=["already-active"]) or d)
 
         def concurrent_add_then_fail(_ctx_arg):
@@ -490,8 +493,10 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         # test-ai-project exceeds its cap (iam_op="create"); proj-b stays well under cap (iam_op="none").
         gcp.log_entries.append(make_vertex_entry(user="alice@company.com", project="test-ai-project",
                                                  prompt=500_000, cand=100_000))
-        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "apply": False}, project_id="test-ai-project"))
-        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 9999.0, "apply": False}, project_id="proj-b"))
+        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 0.01, "apply": False,
+                                                   "confirm_service_account_impact": True}, project_id="test-ai-project"))
+        spend_caps.put_project_cap(_ctx(app, body={"monthly_usd": 9999.0, "apply": False,
+                                                   "confirm_service_account_impact": True}, project_id="proj-b"))
 
         def concurrent_run_b_then_fail(_ctx_arg):
             def run_b(d):
@@ -601,7 +606,11 @@ class SpendCapsAndWtuHardeningTests(unittest.TestCase):
         self.assertEqual(by_em.get("padmin@company.com"), "protected_admin")
         self.assertEqual(by_em.get("bg@company.com"), "breakglass_admin")
         self.assertIn("service-123@gcp-sa-aiplatform.iam.gserviceaccount.com", by_em)
-        self.assertNotIn("service-91234@gcp-sa-aiplatform.iam.gserviceaccount.com", by_em)
+        # L4-13: cross-project Google-managed service agents are now explicitly exempted too, while exact project-number
+        # matching still refuses substring collisions ('123' must not match '91234').
+        self.assertIn("service-91234@gcp-sa-aiplatform.iam.gserviceaccount.com", by_em)
+        self.assertTrue(spend_caps._matches_project_number_in_email("service-123@gcp-sa-aiplatform.iam.gserviceaccount.com", "123"))  # pylint: disable=protected-access
+        self.assertFalse(spend_caps._matches_project_number_in_email("service-91234@gcp-sa-aiplatform.iam.gserviceaccount.com", "123"))  # pylint: disable=protected-access
 
 
 import threading

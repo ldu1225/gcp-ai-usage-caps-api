@@ -53,15 +53,24 @@ data "google_project" "this" {
 }
 
 locals {
-  api_sa_member               = "serviceAccount:${google_service_account.api_sa.email}"
-  enforcer_sa_member          = "serviceAccount:${google_service_account.enforcer_sa.email}"
-  quota_project               = var.quota_project_id != "" ? var.quota_project_id : var.project_id
-  settings_bucket_raw         = lower(replace(replace("${var.project_id}-${var.service_name}-state", ":", "-"), ".", "-"))
-  settings_bucket_auto        = length(local.settings_bucket_raw) <= 63 ? local.settings_bucket_raw : "${trim(substr(local.settings_bucket_raw, 0, 54), "-")}-${substr(md5(local.settings_bucket_raw), 0, 8)}"
-  settings_bucket             = var.settings_bucket_name != "" ? var.settings_bucket_name : local.settings_bucket_auto
-  bootstrap_secret            = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
-  dataset_location            = var.dataset_location != "" ? var.dataset_location : var.region
-  dataset_kms_key_eff         = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
+  api_sa_member        = "serviceAccount:${google_service_account.api_sa.email}"
+  enforcer_sa_member   = "serviceAccount:${google_service_account.enforcer_sa.email}"
+  quota_project        = var.quota_project_id != "" ? var.quota_project_id : var.project_id
+  settings_bucket_raw  = lower(replace(replace("${var.project_id}-${var.service_name}-state", ":", "-"), ".", "-"))
+  settings_bucket_auto = length(local.settings_bucket_raw) <= 63 ? local.settings_bucket_raw : "${trim(substr(local.settings_bucket_raw, 0, 54), "-")}-${substr(md5(local.settings_bucket_raw), 0, 8)}"
+  settings_bucket      = var.settings_bucket_name != "" ? var.settings_bucket_name : local.settings_bucket_auto
+  bootstrap_secret     = var.bootstrap_admin_key_secret != "" ? var.bootstrap_admin_key_secret : "${var.service_name}-bootstrap-key"
+  dataset_location     = var.dataset_location != "" ? var.dataset_location : var.region
+  dataset_kms_key_eff  = var.dataset_kms_key != "" ? var.dataset_kms_key : var.kms_key
+  # Official BigQuery dataset location -> Cloud KMS multi-region location mapping (Google Cloud CMEK docs).
+  # Single regions map 1:1 (e.g. asia-northeast3 -> asia-northeast3); BigQuery API/Terraform also accepts `global`.
+  bq_kms_location_map = {
+    "us" = "us"
+    "eu" = "europe"
+  }
+  dataset_kms_expected_loc    = lookup(local.bq_kms_location_map, lower(local.dataset_location), lower(local.dataset_location))
+  dataset_kms_key_loc         = local.dataset_kms_key_eff != "" ? lower(regex("/locations/([^/]+)/", local.dataset_kms_key_eff)[0]) : ""
+  dataset_kms_location_ok     = local.dataset_kms_key_eff == "" || local.dataset_kms_key_loc == "global" || local.dataset_kms_key_loc == local.dataset_kms_expected_loc
   manage_kms_iam              = var.manage_kms_iam && var.kms_key != ""
   manage_ds_kms_iam           = var.manage_kms_iam && local.use_bigquery && local.dataset_kms_key_eff != ""
   kms_key_in_hub              = (var.kms_key != "" && startswith(var.kms_key, "projects/${var.project_id}/")) || (local.use_bigquery && local.dataset_kms_key_eff != "" && startswith(local.dataset_kms_key_eff, "projects/${var.project_id}/"))
@@ -84,9 +93,9 @@ locals {
   sink_projects    = concat([var.project_id], local.managed_projects)
   reuse            = local.use_bigquery && var.reuse_dataset != ""
   reuse_parts      = local.reuse ? split(":", var.reuse_dataset) : ["", ""]
-  dataset_id       = local.reuse ? local.reuse_parts[1] : var.audit_dataset_id
+  dataset_id       = local.reuse ? local.reuse_parts[length(local.reuse_parts) - 1] : var.audit_dataset_id
   central          = local.reuse || var.central_dataset
-  audit_project    = local.use_bigquery ? (local.reuse ? local.reuse_parts[0] : (var.central_dataset ? (var.audit_project_id != "" ? var.audit_project_id : var.project_id) : "")) : ""
+  audit_project    = local.use_bigquery ? (local.reuse ? join(":", slice(local.reuse_parts, 0, length(local.reuse_parts) - 1)) : (var.central_dataset ? (var.audit_project_id != "" ? var.audit_project_id : var.project_id) : "")) : ""
   # Projects whose dataset this configuration creates (none when an existing dataset is adopted or usage_source=logging).
   dataset_projects = local.use_bigquery && var.create_audit_sink && !local.reuse ? (local.central ? [local.audit_project] : local.sink_projects) : []
   sink_destination = { for p in local.sink_projects : p => (local.central ? local.audit_project : p) }
@@ -277,6 +286,12 @@ locals {
     SERVICE_ACCOUNT_SUBJECTS       = var.service_account_subjects ? "true" : "false"
     SERVICE_ACCOUNT_CAPS           = var.service_account_caps
     BLOCK_BATCH_PREDICTION         = local.block_batch_prediction ? "true" : "false"
+    TRUSTED_PROXY_HOPS             = var.trusted_proxy_hops > 1 ? tostring(var.trusted_proxy_hops) : ""
+
+    # Optional BigQuery scan/timeout guardrails (applied to both API service and Enforcer Job).
+    BIGQUERY_MAX_BYTES_BILLED            = var.bigquery_max_bytes_billed != null ? tostring(var.bigquery_max_bytes_billed) : ""
+    BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS = var.bigquery_interactive_timeout_seconds != null ? tostring(var.bigquery_interactive_timeout_seconds) : ""
+    BIGQUERY_JOB_TIMEOUT_SECONDS         = var.bigquery_job_timeout_seconds != null ? tostring(var.bigquery_job_timeout_seconds) : ""
   }
 
   # On for an installation created with 1.9.0 or later, unchanged (off) for one that is upgraded: the label is written
@@ -305,8 +320,8 @@ resource "google_project_service" "managed_apis" {
 }
 
 # 1b. Optional CMEK service identities and CryptoKey Encrypter/Decrypter IAM grants (when manage_kms_iam = true and
-# kms_key is set). Note: Cloud Scheduler per-location CMEK config is configured separately via
-# `gcloud scheduler cmek-config update` when cloudscheduler.googleapis.com requires CMEK.
+# kms_key is set). Cloud Scheduler per-location CMEK config is configured by terraform_data.scheduler_cmek_config
+# below when var.kms_key != "" and var.manage_scheduler_cmek = true.
 resource "google_project_service_identity" "cmek" {
   for_each = local.manage_kms_iam ? toset([
     "secretmanager.googleapis.com",
@@ -553,10 +568,28 @@ resource "google_storage_bucket" "state" {
     ignore_changes = [labels["caps-block-batch-prediction"]]
   }
 
+  # Retain noncurrent versions for at least 30 days AND at least 500 newer versions so 5-minute user_caps.json
+  # writes preserve >= 30 days of RPO (instead of ~4.1 hours under a 50-version-only rule).
   lifecycle_rule {
     condition {
-      num_newer_versions = 50
+      age                = 30
+      num_newer_versions = 500
       with_state         = "ARCHIVED"
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
+  # Expire noncurrent versions of ephemeral per-instance RPM/TPM window shards (`rpm_tpm_window_<16hex>.json`)
+  # after 1 day without a version-count floor so 1.2s flushes and finished revisions do not accumulate GBs of
+  # archived versions. Trailing underscore keeps legacy v1.11.1 `rpm_tpm_window.json` and all other state docs
+  # under the normal 30-day / 500-version retention rule.
+  lifecycle_rule {
+    condition {
+      days_since_noncurrent_time = 1
+      matches_prefix             = ["gcp-ai-usage-caps-api/rpm_tpm_window_"]
+      with_state                 = "ARCHIVED"
     }
     action {
       type = "Delete"
@@ -605,6 +638,12 @@ resource "google_bigquery_dataset" "audit" {
     for_each = local.dataset_kms_key_eff != "" ? [1] : []
     content {
       kms_key_name = local.dataset_kms_key_eff
+    }
+  }
+  lifecycle {
+    precondition {
+      condition     = local.dataset_kms_location_ok
+      error_message = "BigQuery CMEK key location (${local.dataset_kms_key_loc}) does not match dataset_location (${local.dataset_location}; expected Cloud KMS location ${local.dataset_kms_expected_loc} or global). Set dataset_kms_key to a Cloud KMS key in ${local.dataset_kms_expected_loc}."
     }
   }
   depends_on = [
@@ -911,6 +950,14 @@ resource "google_cloud_run_v2_service" "api" {
       condition     = (var.vpc_network == "") == (var.vpc_subnet == "")
       error_message = "vpc_network and vpc_subnet must both be set or both be empty."
     }
+    precondition {
+      condition     = var.trusted_proxy_hops <= 1 || var.ingress != "INGRESS_TRAFFIC_ALL"
+      error_message = "trusted_proxy_hops >= 2 (TRUSTED_PROXY_HOPS >= 2) requires restricting ingress (for example INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER) so direct *.run.app clients cannot spoof X-Forwarded-For."
+    }
+    precondition {
+      condition     = !local.use_bigquery || (local.reuse && var.dataset_location == "") || local.dataset_kms_location_ok
+      error_message = "BigQuery CMEK key location (${local.dataset_kms_key_loc}) does not match dataset_location (${local.dataset_location}; expected Cloud KMS location ${local.dataset_kms_expected_loc} or global). Set dataset_kms_key to a Cloud KMS key in ${local.dataset_kms_expected_loc}."
+    }
   }
 
   depends_on = [
@@ -1110,7 +1157,7 @@ resource "google_service_account_iam_member" "pubsub_token_creator" {
   count              = var.realtime_enforcement ? 1 : 0
   service_account_id = google_service_account.api_sa.name
   role               = "roles/iam.serviceAccountTokenCreator"
-  member             = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-pubsub.iam.gserviceaccount.com"
+  member             = "serviceAccount:${google_project_service_identity.pubsub[0].email}"
   depends_on         = [google_project_service.apis, google_project_service_identity.pubsub]
 }
 
@@ -1142,7 +1189,115 @@ resource "google_pubsub_subscription" "usage_events_push" {
   ]
 }
 
-# 8. Cloud Scheduler Safety Net (every 5 min) + Daily Pricing Sync
+# 8. Cloud Scheduler Regional CMEK Config (optional, when var.kms_key != "") + Safety Net (every 5 min) + Daily Pricing Sync
+# There is no native google_cloud_scheduler_cmek_config resource in hashicorp/google; configure per-location CMEK via
+# the Cloud Scheduler REST API (projects/{project}/locations/{region}/cmekConfig) before creating scheduler jobs so
+# constraints/gcp.restrictNonCmekServices restricting cloudscheduler.googleapis.com succeeds on fresh projects.
+resource "terraform_data" "scheduler_cmek_config" {
+  count = var.kms_key != "" && var.manage_scheduler_cmek ? 1 : 0
+  input = {
+    project = var.project_id
+    region  = var.region
+    kms_key = var.kms_key
+  }
+
+  triggers_replace = {
+    project = var.project_id
+    region  = var.region
+    kms_key = var.kms_key
+  }
+
+  provisioner "local-exec" {
+    interpreter = ["/bin/bash", "-c"]
+    environment = {
+      ACCESS_TOKEN   = data.google_client_config.current.access_token
+      CMEK_URL       = "https://cloudscheduler.googleapis.com/v1/projects/${var.project_id}/locations/${var.region}/cmekConfig"
+      PROJECT        = var.project_id
+      PROJECT_NUMBER = data.google_project.this.number
+      REGION         = var.region
+      KMS_KEY        = var.kms_key
+    }
+    command = <<-EOT
+      set -uo pipefail
+      out="$(mktemp)"
+      trap 'rm -f "$out"' EXIT
+      _call() {
+        local method="$1" url="$2" body="$${3:-}"
+        hdr="$(umask 077 && mktemp)"
+        trap 'rm -f "$hdr"' RETURN
+        chmod 600 "$hdr" 2>/dev/null || true
+        printf 'Authorization: Bearer %s\n' "$ACCESS_TOKEN" >"$hdr"
+        if [ -n "$body" ]; then
+          curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X "$method" \
+            -H "@$hdr" -H "X-Goog-User-Project: $PROJECT" \
+            -H "Content-Type: application/json" "$url" -d "$body" || echo 000
+        else
+          curl -sS -o "$out" -w '%%{http_code}' --max-time 60 -X "$method" \
+            -H "@$hdr" -H "X-Goog-User-Project: $PROJECT" "$url" || echo 000
+        fi
+      }
+      # 1) Inspect existing regional CMEK config so we never silently overwrite another workload's key.
+      code="$(_call GET "$CMEK_URL")"
+      existing=""
+      if [ "$code" = "200" ]; then
+        existing="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("kmsKeyName","").strip())' <"$out" 2>/dev/null || true)"
+      fi
+      kms_by_num="$${KMS_KEY/#projects\/$${PROJECT}\//projects/$${PROJECT_NUMBER}/}"
+      if [ -n "$existing" ] && [ "$existing" != "$KMS_KEY" ] && [ "$existing" != "$kms_by_num" ]; then
+        echo "warning: Cloud Scheduler in $REGION (project $PROJECT) already uses a different CMEK key ($existing); skipping overwrite with $KMS_KEY." >&2
+        exit 0
+      fi
+      if [ -n "$existing" ]; then
+        echo "Cloud Scheduler CMEK config ($REGION) already uses $existing"
+        exit 0
+      fi
+      # 2) Configure regional CMEK with retries for Cloud KMS IAM propagation.
+      payload="$(python3 -c 'import json,os; print(json.dumps({"kmsKeyName": os.environ["KMS_KEY"]}))')"
+      code="000"
+      for try in 1 2 3 4 5 6; do
+        code="$(_call PATCH "$${CMEK_URL}?updateMask=kmsKeyName" "$payload")"
+        case "$code" in
+          2??) break ;;
+          400|403|429|5??|000)
+            if [ "$try" -lt 6 ]; then
+              sleep 15
+              continue
+            fi ;;
+          *) break ;;
+        esac
+      done
+      case "$code" in
+        2??)
+          op_name="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("name","") if not d.get("done", True) else "")' <"$out" 2>/dev/null || true)"
+          if [ -n "$op_name" ] && [[ "$op_name" == *"/operations/"* ]]; then
+            for poll in 1 2 3 4 5 6; do
+              pcode="$(_call GET "https://cloudscheduler.googleapis.com/v1/$${op_name}")"
+              if [ "$pcode" = "200" ]; then
+                done_state="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print("err" if d.get("error") else ("done" if d.get("done") else "wait"))' <"$out" 2>/dev/null || echo "wait")"
+                [ "$done_state" = "done" ] && break
+                if [ "$done_state" = "err" ]; then
+                  echo "error: Cloud Scheduler CMEK config operation failed: $(head -c 400 "$out")" >&2
+                  exit 1
+                fi
+              fi
+              sleep 5
+            done
+          fi
+          echo "Cloud Scheduler CMEK config ($REGION) -> $KMS_KEY" ;;
+        *)
+          echo "error: Cloud Scheduler cmekConfig PATCH failed (HTTP $code): $(head -c 400 "$out")" >&2
+          exit 1 ;;
+      esac
+    EOT
+  }
+
+  depends_on = [
+    google_project_service.apis,
+    google_project_service_identity.cmek,
+    google_kms_crypto_key_iam_member.cmek_hub_agents,
+  ]
+}
+
 resource "google_cloud_scheduler_job" "enforcer_schedule" {
   count            = var.enforcement_schedule != "" ? 1 : 0
   name             = "${var.service_name}-enforce-schedule"
@@ -1168,6 +1323,7 @@ resource "google_cloud_scheduler_job" "enforcer_schedule" {
     google_project_service.apis,
     google_cloud_run_v2_job_iam_member.api_job_executor,
     google_kms_crypto_key_iam_member.cmek_hub_agents,
+    terraform_data.scheduler_cmek_config,
   ]
 }
 
@@ -1197,5 +1353,6 @@ resource "google_cloud_scheduler_job" "pricing_sync" {
     google_cloud_run_v2_service.api,
     google_cloud_run_v2_service_iam_member.runtime_invoker,
     google_kms_crypto_key_iam_member.cmek_hub_agents,
+    terraform_data.scheduler_cmek_config,
   ]
 }

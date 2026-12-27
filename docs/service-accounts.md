@@ -44,7 +44,7 @@ Gemini Enterprise의 서비스별 한도는 5분 주기 실행에서 반영됩�
 
 차단을 푸는 요청(`unblock`, 그룹 `unblock`, 프로젝트 캡 `lift`)은 **확인을 요구하지 않습니다**. 풀고 난 뒤 1.9.0 이전에 만든 규칙이 그 계정을 다시 막게 되는 경우, 그 규칙은 알림만 보내도록 보류되고 응답의 `rules_waiting_for_confirmation`에 나옵니다. 프로젝트 하나만 풀면 나머지 프로젝트의 차단은 그대로 남습니다. 실제로 푼 것이 없으면 규칙도 바뀌지 않습니다. 확인을 거쳐 저장한 규칙은 보류되지 않습니다. 한도를 넘은 상태라면 다음 실행에서 다시 차단하고, 응답의 `hint`가 이를 알려 줍니다.
 
-`SERVICE_ACCOUNT_SUBJECTS=false`이면 묻지 않습니다. 대신 하드캡을 저장할 때 응답의 `warnings`에 `hard_cap_stops_service_accounts`가 들어갑니다. 이때 어떤 계정이 멈추는지는 알 수 없습니다.
+`SERVICE_ACCOUNT_SUBJECTS=false`에서는 사용자·그룹 단위 서비스 계정 추적 및 개별 확인은 수행하지 않지만, **프로젝트 하드캡(`PUT /v1/caps/projects/{project_id}`, `action: "hard_cap"`, `service_accounts: "block"`)은 `public:all`로 프로젝트의 모든 고객 서비스 계정을 멈추므로 `SERVICE_ACCOUNT_SUBJECTS=false`에서도 신규 생성·한도 하향·예외 제거 시 `409 service_account_confirmation_required` 확인을 요구합니다.** 같은 설정을 반복 저장하거나 한도를 상향하는 요청은 확인 없이 `200`으로 통과하며, `"confirm_service_account_impact": true`로 확인해 저장한 응답에는 계속 `warnings`에 `hard_cap_stops_service_accounts`가 함께 표시됩니다(어떤 개별 계정이 멈추는지는 `SERVICE_ACCOUNT_SUBJECTS=false` 환경에서 열거되지 않음).
 
 ## 4. 그룹
 

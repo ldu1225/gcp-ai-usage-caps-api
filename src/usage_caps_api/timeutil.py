@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import calendar as _calendar
 import datetime as dt
+import logging
 import re
 from dataclasses import dataclass
 
 from .httpkit import ApiError, iso_z
+
+LOG = logging.getLogger("usage_caps_api.timeutil")
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,28 +30,65 @@ CYCLE_DAYS_MAX = 92
 CYCLE_DAYS_DEFAULT = 30
 CYCLE_EPOCH = dt.date(1970, 1, 1)
 
+# Common legacy IANA timezone links mapped to canonical IANA names so environments without
+# tzdata-legacy (e.g. Debian slim containers) still resolve them accurately.
+LEGACY_TIMEZONE_ALIASES = {
+    "US/Eastern": "America/New_York",
+    "US/Central": "America/Chicago",
+    "US/Mountain": "America/Denver",
+    "US/Pacific": "America/Los_Angeles",
+    "US/Alaska": "America/Anchorage",
+    "US/Hawaii": "Pacific/Honolulu",
+    "US/Arizona": "America/Phoenix",
+    "ROK": "Asia/Seoul",
+    "Japan": "Asia/Tokyo",
+    "PRC": "Asia/Shanghai",
+    "Hongkong": "Asia/Hong_Kong",
+    "Singapore": "Asia/Singapore",
+    "Asia/Calcutta": "Asia/Kolkata",
+    "Asia/Saigon": "Asia/Ho_Chi_Minh",
+    "Asia/Katmandu": "Asia/Kathmandu",
+    "Europe/Kiev": "Europe/Kyiv",
+    "GMT": "UTC",
+    "Etc/UTC": "UTC",
+    "Etc/GMT": "UTC",
+}
+
+
+def _resolve_zone_info(name: str):
+    if name == "UTC":
+        return UTC
+    if ZoneInfo is None:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        alias = LEGACY_TIMEZONE_ALIASES.get(name)
+        if alias:
+            if alias == "UTC":
+                return UTC
+            try:
+                return ZoneInfo(alias)
+            except (ZoneInfoNotFoundError, ValueError, OSError):
+                return None
+        return None
+
 
 def valid_timezone(name) -> bool:
     if not isinstance(name, str) or not TZ_RE.match(name) or len(name) > 64:
         return False
-    if name == "UTC":
-        return True
-    if ZoneInfo is None:
-        return False
-    try:
-        ZoneInfo(name)
-        return True
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        return False
+    return _resolve_zone_info(name) is not None
 
 
 def get_zone(name: str):
-    if name == "UTC" or not valid_timezone(name):
+    if not name or name == "UTC":
         return UTC
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, OSError):  # pragma: no cover
-        return UTC
+    if isinstance(name, str) and TZ_RE.match(name) and len(name) <= 64:
+        resolved = _resolve_zone_info(name)
+        if resolved is not None:
+            return resolved
+    LOG.warning("Unknown or unresolvable timezone %r; falling back to UTC", str(name)[:64])
+    return UTC
 
 
 def today_in(tz_name: str, now: dt.datetime | None = None) -> dt.date:

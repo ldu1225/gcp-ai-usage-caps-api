@@ -100,7 +100,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
 
             # 2) Set cap above current spend ($50) -> CONFIGURED, no gcp-ai-caps-project-cap created
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"monthly_usd": 50.0, "action": "hard_cap"}, token=token)
+                                      body={"monthly_usd": 50.0, "action": "hard_cap",
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertEqual(body["enforcement_mode"], "log_iam_deny")
             self.assertEqual(body["apply_result"]["state"], "CONFIGURED")
@@ -110,7 +111,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
                                       body={"monthly_usd": 0.10, "action": "hard_cap",
                                             "services": ["gemini_platform", "antigravity"],
-                                            "exceptions": ["breakglass@company.com"]}, token=token)
+                                            "exceptions": ["breakglass@company.com"],
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["status"], "enforced")
             self.assertEqual(body["apply_result"]["state"], "ENFORCED")
@@ -151,7 +153,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
 
             # 7) Resetting lift with reset_lift=True re-enforces, then DELETE cleans up both config and policy
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"monthly_usd": 0.10, "action": "hard_cap", "reset_lift": True}, token=token)
+                                      body={"monthly_usd": 0.10, "action": "hard_cap", "reset_lift": True,
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertIn(pcap_url, fake_gcp.deny_policies)
 
@@ -187,7 +190,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             # KRW cap (₩1,000 < $1.25 * 1400 = ₩1,750) in notify_only mode -> no IAM Deny, status == notify_only
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"amount": 1000, "currency": "KRW", "action": "hard_cap"}, token=token)
+                                      body={"amount": 1000, "currency": "KRW", "action": "hard_cap",
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["status"], "notify_only")
             self.assertGreater(body["apply_result"]["current_spend"], 1000.0)
@@ -211,7 +215,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
         }
         with LiveTestServer(app2) as srv:
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"monthly_usd": 0.0, "action": "hard_cap"}, token=token)
+                                      body={"monthly_usd": 0.0, "action": "hard_cap",
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["status"], "failed")
             self.assertEqual(body["apply_result"]["error"], "foreign_policy")
@@ -238,7 +243,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
         token = "gcpai_boot_secret_1234567890"
         with LiveTestServer(app) as srv:
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"monthly_usd": 0.01, "action": "hard_cap"}, token=token)
+                                      body={"monthly_usd": 0.01, "action": "hard_cap",
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertEqual(body["apply_result"]["status"], "job_started")
             self.assertEqual(len(job_runs), 1)
@@ -265,7 +271,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             # 1) Enforce project cap
             st, body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                      body={"monthly_usd": 0.10, "action": "hard_cap"}, token=token)
+                                      body={"monthly_usd": 0.10, "action": "hard_cap",
+                                            "confirm_service_account_impact": True}, token=token)
             self.assertEqual(st, 200)
             self.assertIn(pcap_url, fake_gcp.deny_policies)
 
@@ -325,7 +332,8 @@ class BillingFreeProjectCapsTests(unittest.TestCase):
         with LiveTestServer(app) as srv:
             # 1) Save a KRW project cap while global policy is USD + static USD overrides
             st, _body, _ = srv.request("PUT", "/v1/caps/projects/test-ai-project",
-                                       body={"amount": 1000, "currency": "KRW", "action": "hard_cap", "apply": False},
+                                       body={"amount": 1000, "currency": "KRW", "action": "hard_cap", "apply": False,
+                                             "confirm_service_account_impact": True},
                                        token=token)
             self.assertEqual(st, 200)
             # 2) Daily pricing sync must automatically fetch KRW FX because project_caps.json references KRW!

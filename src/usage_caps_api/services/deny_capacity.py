@@ -18,6 +18,7 @@ The ledger is written BEFORE every write so a crash never leaves a shard that la
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import re
 import threading
@@ -39,6 +40,11 @@ TAG_TTL = 6 * 3600
 TAG_KEY_SHORT = "gcp-ai-caps"
 RATE_LIMIT_ATTEMPTS = 10
 MAX_APPLY_ATTEMPTS = 5
+MAX_CAPACITY_WORKERS = 8
+TAG_CHECKPOINT_BATCH = 10
+ANCESTRY_CALL_TIMEOUT = 15
+CACHED_ANCESTRY_CALL_TIMEOUT = 8
+FOREIGN_LIST_PAGE_SIZE = 500
 _LIMIT_RE = re.compile(r"Maximum principals:\s*([0-9,]+)\.\s*Principals after proposed change:\s*([0-9,]+)", re.I)
 _TAG_VALUE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
 _FOREIGN_PID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -320,24 +326,42 @@ def scope_targets(ctx, logical_aps, hierarchy: dict) -> dict:
 def augment(ctx, state, client, *, fresh: bool = False, force_reread: bool = False):
     """Adds shards / overflow hosts to a freshly read DenyState (no-op while the ledger is empty).
 
-    Skips re-reading hosts already loaded in `state.physical` during the same cycle unless `force_reread=True`."""
+    Parallelizes independent host reads via a bounded ThreadPoolExecutor and skips re-reading hosts already loaded
+    in `state.physical` during the same cycle unless `force_reread=True`."""
     from . import enforcers
     doc = layout_doc(ctx)
     if not ledger_active(ctx, doc):
         return state
     base = enforcers.policy_id(ctx.config)
     physical = {} if force_reread else dict(getattr(state, "physical", None) or {})
+    read_jobs: list[tuple[str, bool | None]] = []
+    seen_jobs: set[str] = set()
     for st in state.attachments:
         if st.error is not None and not st.foreign:
             continue
         if not force_reread and st.attachment in physical and not physical[st.attachment].error:
             continue
-        physical[st.attachment] = read_host(ctx, client, st.attachment, base, ledger_shard_ids(doc, st.attachment),
-                                            fresh=fresh, base_fresh=False)
+        if st.attachment not in seen_jobs:
+            seen_jobs.add(st.attachment)
+            read_jobs.append((st.attachment, False))
     allowed = set(allowed_hosts(ctx, doc))
     for hap in doc.get("hosts") or []:
-        if hap in allowed and (force_reread or hap not in physical):
-            physical[hap] = read_host(ctx, client, hap, base, ledger_shard_ids(doc, hap), fresh=fresh)
+        if hap in allowed and (force_reread or hap not in physical) and hap not in seen_jobs:
+            seen_jobs.add(hap)
+            read_jobs.append((hap, None))
+    if len(read_jobs) == 1:
+        hap, bf = read_jobs[0]
+        physical[hap] = read_host(ctx, client, hap, base, ledger_shard_ids(doc, hap), fresh=fresh, base_fresh=bf)
+    elif len(read_jobs) > 1:
+        workers = min(MAX_CAPACITY_WORKERS, len(read_jobs))
+
+        def _do_read(job: tuple[str, bool | None]):
+            hap, bf = job
+            return hap, read_host(ctx, client, hap, base, ledger_shard_ids(doc, hap), fresh=fresh, base_fresh=bf)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-dc-read") as pool:
+            for hap, host_obj in pool.map(_do_read, read_jobs):
+                physical[hap] = host_obj
     return rebuild(ctx, state, physical, doc)
 
 
@@ -395,6 +419,7 @@ def rebuild(ctx, state, physical: dict, doc: dict | None = None):
         atts, list(state.skipped), physical=physical,
         incomplete_coverage=bool(getattr(state, "incomplete_coverage", False)),
         omitted_projects=int(getattr(state, "omitted_projects", 0) or 0),
+        omitted_project_ids=tuple(getattr(state, "omitted_project_ids", None) or ()),
     )
 
 
@@ -428,24 +453,29 @@ def allowed_hosts(ctx, doc: dict | None = None, *, hierarchy: dict | None = None
 # Hierarchy and tags (I/O, only when overflow is actually needed)
 # ---------------------------------------------------------------------------
 
-def ensure_hierarchy(ctx, projects, *, persist: bool = True) -> dict:
+def ensure_hierarchy(ctx, projects, *, persist: bool = True, max_workers: int = MAX_CAPACITY_WORKERS) -> dict:
     from . import enforcers
     doc = layout_doc(ctx)
     have = doc.get("hierarchy") or {}
     now = time.time()
+    todo = [
+        proj for proj in sorted(set(projects))
+        if not (isinstance(have.get(proj), dict)
+                and now - float(have[proj].get("at") or 0) < HIERARCHY_TTL
+                and have[proj].get("ancestors"))
+    ]
     fresh: dict = {}
-    for proj in sorted(set(projects)):
-        rec = have.get(proj)
-        if isinstance(rec, dict) and now - float(rec.get("at") or 0) < HIERARCHY_TTL and rec.get("ancestors"):
-            continue
+
+    def _fetch_one(proj: str) -> tuple[str, list[str] | None]:
         try:
-            payload = ctx.rest("POST", "%s/projects/%s:getAncestry" % (CRM_V1, proj), json_body={}, timeout=30)
+            payload = ctx.rest("POST", "%s/projects/%s:getAncestry" % (CRM_V1, proj),
+                               json_body={}, timeout=ANCESTRY_CALL_TIMEOUT)
         except GcpError as err:
             LOG.warning("getAncestry failed project=%s kind=%s", proj, err.kind)
-            continue
+            return proj, None
         raw_anc = (payload or {}).get("ancestor") if isinstance(payload, dict) else None
         if not isinstance(raw_anc, list) or not raw_anc:
-            continue
+            return proj, None
         ancestors = []
         for item in raw_anc:
             rid = (item or {}).get("resourceId") or {}
@@ -454,7 +484,18 @@ def ensure_hierarchy(ctx, projects, *, persist: bool = True) -> dict:
                 ancestors.append("%s/folders/%s" % (enforcers.CRM_SERVICE, ident))
             elif kind == "organization" and ident.isdigit():
                 ancestors.append("%s/organizations/%s" % (enforcers.CRM_SERVICE, ident))
-        fresh[proj] = {"ancestors": ancestors, "at": now}
+        return proj, ancestors
+
+    if len(todo) == 1:
+        p, ancs = _fetch_one(todo[0])
+        if ancs is not None:
+            fresh[p] = {"ancestors": ancs, "at": now}
+    elif len(todo) > 1:
+        workers = max(1, min(int(max_workers or MAX_CAPACITY_WORKERS), len(todo)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-dc-hier") as pool:
+            for p, ancs in pool.map(_fetch_one, todo):
+                if ancs is not None:
+                    fresh[p] = {"ancestors": ancs, "at": now}
     if fresh and persist:
         def _mut(d):
             h = dict(d.get("hierarchy") or {})
@@ -573,8 +614,11 @@ def _list_tag_bindings(ctx, parent: str) -> list[dict]:
     return out
 
 
-def ensure_tags(ctx, projects) -> set:
-    """Makes sure every project carries <org>/gcp-ai-caps=<project>. Returns the projects that are tagged."""
+def ensure_tags(ctx, projects, *, max_workers: int = MAX_CAPACITY_WORKERS,
+                checkpoint_batch: int = TAG_CHECKPOINT_BATCH) -> set:
+    """Makes sure every project carries <org>/gcp-ai-caps=<project>. Parallelizes per-project tag value / binding
+    calls with a bounded ThreadPoolExecutor and persists incremental checkpoints so timeouts preserve progress.
+    Returns the projects that are tagged."""
     tkey = tag_key(ctx)
     if not tkey or not dl.valid_tag_key(tkey):
         return set()
@@ -628,14 +672,37 @@ def ensure_tags(ctx, projects) -> set:
     # List existing tagValues once (returns HTTP 200 {} when empty; avoids CRM v3 /tagValues/namespaced returning
     # HTTP 403 PERMISSION_DENIED '(or it may not exist)' for nonexistent values).
     existing_values = _list_tag_values(ctx, key_name)
+    val_lock = threading.Lock()
     done: dict = {}
-    for proj in todo:
+    unflushed: dict = {}
+    batch_sz = max(1, int(checkpoint_batch or TAG_CHECKPOINT_BATCH))
+
+    def _flush_checkpoint():
+        if not unflushed:
+            return
+        chunk = dict(unflushed)
+        unflushed.clear()
+
+        def _mut(d):
+            t = dict(d.get("tags") or {})
+            t.update(chunk)
+            d["tags"] = t
+            return d
+
         try:
-            vname = existing_values.get(proj) if existing_values is not None else None
+            _mutate(ctx, _mut)
+        except Exception as merr:  # pylint: disable=broad-except
+            LOG.warning("tag checkpoint persist failed (%s); will retry at end", type(merr).__name__)
+            unflushed.update(chunk)
+
+    def _tag_one(proj: str) -> tuple[str, dict | None]:
+        try:
+            with val_lock:
+                vname = existing_values.get(proj) if existing_values is not None else None
             if not vname and existing_values is None:
                 try:
                     val = ctx.rest("GET", "%s/tagValues/namespaced" % CRM_V3,
-                                   params={"name": "%s/%s" % (tkey, proj)}, timeout=30) or {}
+                                   params={"name": "%s/%s" % (tkey, proj)}, timeout=20) or {}
                     vname = val.get("name")
                 except GcpError as err:
                     if not _crm_missing_or_ambiguous_403(err):
@@ -644,36 +711,37 @@ def ensure_tags(ctx, projects) -> set:
                 try:
                     op = ctx.rest("POST", "%s/tagValues" % CRM_V3, json_body={
                         "parent": key_name, "shortName": proj,
-                        "description": "GCP AI Usage Caps API overflow scope for project %s" % proj}, timeout=30)
+                        "description": "GCP AI Usage Caps API overflow scope for project %s" % proj}, timeout=20)
                     res_op = _wait_crm_op(ctx, op)
                     if _crm_op_ok(res_op):
                         vname = (res_op.get("response") or {}).get("name")
                         if not vname:
                             val = ctx.rest("GET", "%s/tagValues/namespaced" % CRM_V3,
-                                           params={"name": "%s/%s" % (tkey, proj)}, timeout=30) or {}
+                                           params={"name": "%s/%s" % (tkey, proj)}, timeout=20) or {}
                             vname = val.get("name")
                     elif _crm_op_already_exists(res_op):
                         val = ctx.rest("GET", "%s/tagValues/namespaced" % CRM_V3,
-                                       params={"name": "%s/%s" % (tkey, proj)}, timeout=30) or {}
+                                       params={"name": "%s/%s" % (tkey, proj)}, timeout=20) or {}
                         vname = val.get("name")
                     else:
                         LOG.warning("tag value create LRO failed project=%s", proj)
-                        continue
+                        return proj, None
                 except GcpError as err2:
                     if err2.kind == "conflict":
                         val = ctx.rest("GET", "%s/tagValues/namespaced" % CRM_V3,
-                                       params={"name": "%s/%s" % (tkey, proj)}, timeout=30) or {}
+                                       params={"name": "%s/%s" % (tkey, proj)}, timeout=20) or {}
                         vname = val.get("name")
                     else:
                         raise
             if not vname:
-                continue
+                return proj, None
             if existing_values is not None:
-                existing_values[proj] = vname
-            pinfo = ctx.rest("GET", "%s/projects/%s" % (CRM_V3, proj), timeout=30) or {}
+                with val_lock:
+                    existing_values[proj] = vname
+            pinfo = ctx.rest("GET", "%s/projects/%s" % (CRM_V3, proj), timeout=20) or {}
             pnum = str(pinfo.get("name") or "").split("/")[-1]
             if not pnum:
-                continue
+                return proj, None
             parent = "//cloudresourcemanager.googleapis.com/projects/%s" % pnum
             binds = _list_tag_bindings(ctx, parent)
             already = any(b.get("tagValue") == vname for b in binds)
@@ -681,7 +749,7 @@ def ensure_tags(ctx, projects) -> set:
                 bound = False
                 try:
                     op = ctx.rest("POST", "%s/tagBindings" % CRM_V3, json_body={"parent": parent, "tagValue": vname},
-                                  timeout=30)
+                                  timeout=20)
                     res_op = _wait_crm_op(ctx, op)
                     bound = _crm_op_ok(res_op) or _crm_op_already_exists(res_op)
                 except GcpError as bind_err:
@@ -691,17 +759,32 @@ def ensure_tags(ctx, projects) -> set:
                         raise
                 if not bound:
                     LOG.warning("tag binding LRO did not succeed project=%s", proj)
-                    continue
-            done[proj] = {"value": vname, "at": now}
+                    return proj, None
+            return proj, {"value": vname, "at": now}
         except GcpError as err:
             LOG.warning("tag binding failed project=%s kind=%s", proj, err.kind)
-    if done:
-        def _mut(d):
-            t = dict(d.get("tags") or {})
-            t.update(done)
-            d["tags"] = t
-            return d
-        _mutate(ctx, _mut)
+            return proj, None
+
+    try:
+        if len(todo) == 1:
+            p0, rec0 = _tag_one(todo[0])
+            if rec0 is not None:
+                done[p0] = rec0
+                unflushed[p0] = rec0
+        else:
+            workers = max(1, min(int(max_workers or MAX_CAPACITY_WORKERS), len(todo)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-dc-tag") as pool:
+                futs = [pool.submit(_tag_one, proj) for proj in todo]
+                for fut in concurrent.futures.as_completed(futs):
+                    p_res, rec = fut.result()
+                    if rec is not None:
+                        done[p_res] = rec
+                        unflushed[p_res] = rec
+                        if len(unflushed) >= batch_sz:
+                            _flush_checkpoint()
+    finally:
+        if unflushed:
+            _flush_checkpoint()
     return tagged | set(done)
 
 
@@ -748,7 +831,9 @@ def _measure_foreign_principals(ctx, ap: str, base_pid: str,
     token = None
     try:
         for _ in range(20):
-            params = {"pageToken": token} if token else None
+            params: dict = {"pageSize": FOREIGN_LIST_PAGE_SIZE}
+            if token:
+                params["pageToken"] = token
             payload = ctx.rest("GET", coll_url, params=params, timeout=enforcers.REQUEST_TIMEOUT) or {}
             listed.extend(p for p in (payload.get("policies") or []) if isinstance(p, dict))
             token = payload.get("nextPageToken")
@@ -2878,18 +2963,16 @@ def _cached_ancestors(ctx, projects, doc: dict) -> dict:
         to_fetch.append(p)
     if to_fetch:
         from . import enforcers
-        for p in to_fetch:
+
+        def _fetch_anc(p: str) -> tuple[str, list[str] | None]:
             try:
-                payload = ctx.rest("POST", "%s/projects/%s:getAncestry" % (CRM_V1, p), json_body={}, timeout=15)
+                payload = ctx.rest("POST", "%s/projects/%s:getAncestry" % (CRM_V1, p),
+                                   json_body={}, timeout=CACHED_ANCESTRY_CALL_TIMEOUT)
             except Exception:  # pylint: disable=broad-except
-                if cache is not None:
-                    cache.set(("deny_ancestry", p), None, 300)
-                continue
+                return p, None
             raw_anc = (payload or {}).get("ancestor") if isinstance(payload, dict) else None
             if not isinstance(raw_anc, list) or not raw_anc:
-                if cache is not None:
-                    cache.set(("deny_ancestry", p), None, 300)
-                continue
+                return p, None
             ancs = []
             for item in raw_anc:
                 rid = (item or {}).get("resourceId") or {}
@@ -2898,9 +2981,22 @@ def _cached_ancestors(ctx, projects, doc: dict) -> dict:
                     ancs.append("%s/folders/%s" % (enforcers.CRM_SERVICE, ident))
                 elif kind == "organization" and ident.isdigit():
                     ancs.append("%s/organizations/%s" % (enforcers.CRM_SERVICE, ident))
-            hmap[p] = ancs
-            if cache is not None:
-                cache.set(("deny_ancestry", p), ancs, HIERARCHY_TTL)
+            return p, ancs
+
+        if len(to_fetch) == 1:
+            results = [_fetch_anc(to_fetch[0])]
+        else:
+            workers = min(MAX_CAPACITY_WORKERS, len(to_fetch))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="caps-dc-anc") as pool:
+                results = list(pool.map(_fetch_anc, to_fetch))
+        for p, ancs in results:
+            if ancs is None:
+                if cache is not None:
+                    cache.set(("deny_ancestry", p), None, 300)
+            else:
+                hmap[p] = ancs
+                if cache is not None:
+                    cache.set(("deny_ancestry", p), ancs, HIERARCHY_TTL)
     return hmap
 
 

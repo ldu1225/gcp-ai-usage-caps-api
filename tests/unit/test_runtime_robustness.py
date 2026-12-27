@@ -111,7 +111,7 @@ class CentralDatasetNoDoubleCountTests(unittest.TestCase):
                     rows = ([{"table_name": "aiplatform_googleapis_com_inference_request", "creation_time": now}]
                             if "hub-project-1" in sql else [])
                     return QueryResult(rows, [], 0, len(rows))
-                if "TIMESTAMP_TRUNC(ts, MINUTE)" in sql:
+                if "aiplatform_googleapis_com_inference_request" in sql:
                     return QueryResult([dict(
                         minute=now, project="team-proj-a", log_project="team-proj-a", publisher="google",
                         model="gemini-test-pro", user_label="bob@company.com", principal=None, traffic="ON_DEMAND",

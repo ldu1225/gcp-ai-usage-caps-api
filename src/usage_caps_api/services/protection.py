@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
+import re
 
 from .. import __version__, identity
 from ..httpkit import ApiError, now_iso
@@ -35,6 +37,64 @@ NOTE_MAX = 200
 MIN_ENFORCER_VERSION = (1, 9, 0)
 
 CONTROL_PLANE_NOTE = "Service account of this Caps API deployment."
+PINNED_PLATFORM_NOTE = "Pinned core platform service account (configured via environment/config)."
+_CORE_PLATFORM_SA_RE = re.compile(r"^ai-control-plane(?:-[a-z0-9-]+)?@[a-z0-9.\-]+\.gserviceaccount\.com\Z")
+_UNLOCK_HEADERS = ("x-confirm-remove-protected-sa", "x-confirm-unlock-protected-sa")
+_UNLOCK_FIELDS = ("force_unlock", "confirm_remove_core_sa")
+
+
+def _pinned_platform_accounts(ctx=None) -> tuple[str, ...]:
+    """Service accounts pinned via `PROTECTED_SERVICE_ACCOUNTS` / `CONSOLE_SERVICE_ACCOUNT` env vars or
+    `hub.protected_service_accounts` / `hub.console_service_account` config. Treated as built-in/non-deletable."""
+    raw_items: list[str] = []
+    for env_key in ("PROTECTED_SERVICE_ACCOUNTS", "CONSOLE_SERVICE_ACCOUNT"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            raw_items.extend(part.strip() for part in val.split(",") if part.strip())
+    cfg = getattr(ctx, "config", None) if ctx is not None else None
+    hub = (cfg.get("hub") or {}) if isinstance(cfg, dict) else {}
+    for cfg_key in ("protected_service_accounts", "console_service_account"):
+        v = hub.get(cfg_key)
+        if isinstance(v, str) and v.strip():
+            raw_items.extend(part.strip() for part in v.split(",") if part.strip())
+        elif isinstance(v, (list, tuple, set)):
+            raw_items.extend(str(x).strip() for x in v if x)
+    out: set[str] = set()
+    for item in raw_items:
+        found = identity.parse(item)
+        if found is not None and found.kind == identity.SERVICE_ACCOUNT:
+            out.add(found.key)
+    return tuple(sorted(out))
+
+
+def is_core_platform_sa(email: str, rec: dict | None = None) -> bool:
+    """True when a registered protected service account is locked or belongs to a core platform (e.g. AI Control Plane)."""
+    if isinstance(rec, dict) and rec.get("locked") is True:
+        return True
+    key = str(email or "").strip().lower()
+    if _CORE_PLATFORM_SA_RE.match(key):
+        return True
+    note = str((rec or {}).get("note") or "").strip().lower()
+    return "ai control plane" in note or "ai-control-plane" in note
+
+
+def _unlock_confirmed(ctx) -> bool:
+    """True when the caller supplied explicit unlock confirmation via header, query param, or JSON body."""
+    headers = getattr(ctx, "headers", None) or {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k or "").strip().lower() in _UNLOCK_HEADERS and str(v or "").strip().lower() in ("1", "true", "yes"):
+                return True
+    params = getattr(ctx, "params", None) or {}
+    for field in _UNLOCK_FIELDS:
+        if str(params.get(field) or "").strip().lower() in ("1", "true", "yes"):
+            return True
+    body = getattr(ctx, "body", None) or {}
+    if isinstance(body, dict):
+        for field in _UNLOCK_FIELDS:
+            if body.get(field) is True:
+                return True
+    return False
 
 
 class ProtectedListUnavailable(StoreError):
@@ -44,16 +104,21 @@ class ProtectedListUnavailable(StoreError):
 class Snapshot:
     """One read of the registered list."""
 
-    def __init__(self, registered: dict | None = None, *, unreadable: bool = False):
+    def __init__(self, registered: dict | None = None, *, unreadable: bool = False, pinned=()):
         self.registered = dict(registered or {})
         self.unreadable = unreadable
+        self.pinned = frozenset(pinned or ())
 
     def reason(self, value) -> str | None:
         builtin = identity.builtin_protection(value)
-        if builtin or not self.registered:
+        if builtin:
             return builtin
         found = identity.parse(value)
-        if found is not None and found.kind == identity.SERVICE_ACCOUNT and found.key in self.registered:
+        if found is None or found.kind != identity.SERVICE_ACCOUNT:
+            return None
+        if found.key in self.pinned:
+            return identity.REASON_CONTROL_PLANE
+        if self.registered and found.key in self.registered:
             return identity.REASON_REGISTERED
         return None
 
@@ -63,19 +128,23 @@ BUILTIN_ONLY = Snapshot()
 
 def load(ctx, *, fresh: bool = False) -> Snapshot:
     """Reads the registered list. Raises ProtectedListUnavailable instead of returning an empty list on failure."""
+    pinned = _pinned_platform_accounts(ctx)
     store = getattr(ctx, "store", None)
     if store is None or not hasattr(store, "load"):
-        return BUILTIN_ONLY
+        return Snapshot(pinned=pinned) if pinned else BUILTIN_ONLY
     try:
         doc, _ = store.load(PROTECTED_DOC, fresh=True) if fresh else store.load(PROTECTED_DOC)
     except Exception as err:  # pylint: disable=broad-except
         raise ProtectedListUnavailable("protected service account list unreadable (%s)" % type(err).__name__) from err
     accounts = (doc or {}).get("accounts")
     if accounts is None:
-        return BUILTIN_ONLY
+        return Snapshot(pinned=pinned) if pinned else BUILTIN_ONLY
     if not isinstance(accounts, dict):
         raise ProtectedListUnavailable("protected service account list is malformed")
-    return Snapshot({str(k).strip().lower(): (v if isinstance(v, dict) else {}) for k, v in accounts.items()})
+    return Snapshot(
+        {str(k).strip().lower(): (v if isinstance(v, dict) else {}) for k, v in accounts.items()},
+        pinned=pinned,
+    )
 
 
 def load_for_run(ctx, *, fresh: bool = False) -> Snapshot:
@@ -86,7 +155,7 @@ def load_for_run(ctx, *, fresh: bool = False) -> Snapshot:
         return load(ctx, fresh=fresh)
     except ProtectedListUnavailable as err:
         LOG.error("%s: no service account is newly denied until it can be read", err)
-        return Snapshot(unreadable=True)
+        return Snapshot(unreadable=True, pinned=_pinned_platform_accounts(ctx))
 
 
 def of_state(state: dict | None) -> Snapshot:
@@ -348,12 +417,14 @@ def require_enforcer(ctx, what: str) -> None:
 # REST: /v1/caps/protected-service-accounts
 # ---------------------------------------------------------------------------
 
-def _entry(email: str, reason: str, rec: dict | None = None) -> dict:
+def _entry(email: str, reason: str, rec: dict | None = None, *, pinned: bool = False) -> dict:
     registered = reason == identity.REASON_REGISTERED
     rec = rec or {}
-    note = (rec.get("note") or "") if registered else (CONTROL_PLANE_NOTE if reason == identity.REASON_CONTROL_PLANE
-                                                       else "Service agent operated by Google.")
-    return {
+    note = (rec.get("note") or "") if registered else (
+        PINNED_PLATFORM_NOTE if pinned else (CONTROL_PLANE_NOTE if reason == identity.REASON_CONTROL_PLANE
+                                             else "Service agent operated by Google.")
+    )
+    out = {
         "object": "protected_service_account",
         "email": email,
         "source": "registered" if registered else "builtin",
@@ -362,6 +433,9 @@ def _entry(email: str, reason: str, rec: dict | None = None) -> dict:
         "updated_at": rec.get("updated_at") if registered else None,
         "updated_by": rec.get("updated_by") if registered else None,
     }
+    if registered and is_core_platform_sa(email, rec):
+        out["locked"] = True
+    return out
 
 
 def list_protected(ctx) -> dict:
@@ -369,6 +443,10 @@ def list_protected(ctx) -> dict:
     snap = load(ctx, fresh=True)
     rows = [_entry(em, identity.REASON_CONTROL_PLANE) for em in identity.control_plane_accounts()]
     seen = {r["email"] for r in rows}
+    for em in sorted(snap.pinned):
+        if em not in seen:
+            rows.append(_entry(em, identity.REASON_CONTROL_PLANE, pinned=True))
+            seen.add(em)
     rows += [_entry(em, identity.REASON_REGISTERED, rec) for em, rec in sorted(snap.registered.items())
              if em not in seen]
     from ..google_agents import GOOGLE_AGENT_DOMAINS
@@ -419,15 +497,21 @@ def _records_of(ctx, email: str) -> list[str]:
 
 
 def put_protected(ctx) -> dict:
-    """PUT /v1/caps/protected-service-accounts/{email} {note?}: idempotent."""
+    """PUT /v1/caps/protected-service-accounts/{email} {note?, locked?}: idempotent."""
     from . import caps as caps_svc
     _require_both_scopes(ctx)
     email = _path_account(ctx)
     body = ctx.body or {}
     note = caps_svc.text_field(body, "note", max_len=NOTE_MAX)
+    has_locked = "locked" in body and body.get("locked") is not None
+    if has_locked and not isinstance(body.get("locked"), bool):
+        raise ApiError("bad_request", "Field 'locked' must be a boolean.")
+    locked_req = body.get("locked") if has_locked else None
     builtin = identity.builtin_protection(email)
-    if builtin:
-        return dict(_entry(email, builtin), created=False, enforcement=None, dormant_records=_records_of(ctx, email),
+    pinned_set = set(_pinned_platform_accounts(ctx))
+    if builtin or email in pinned_set:
+        return dict(_entry(email, builtin or identity.REASON_CONTROL_PLANE, pinned=(email in pinned_set and not builtin)),
+                    created=False, enforcement=None, dormant_records=_records_of(ctx, email),
                     enforcer=enforcer_status(ctx, fresh=True))
     holder: dict = {}
 
@@ -437,21 +521,39 @@ def put_protected(ctx) -> dict:
             raise ProtectedListUnavailable("protected service account list is malformed")
         accounts = dict(accounts or {})
         cur = accounts.get(email) if isinstance(accounts.get(email), dict) else None
+        cur_locked = bool((cur or {}).get("locked"))
+        next_locked = (bool(locked_req) if locked_req is not None
+                       else (cur_locked or bool(_CORE_PLATFORM_SA_RE.match(email))))
+        if cur_locked and locked_req is False and not _unlock_confirmed(ctx):
+            raise ApiError("protected_principal",
+                           "Service account '%s' is locked; pass force_unlock=true or header "
+                           "X-Confirm-Remove-Protected-SA: true to unlock it." % email, status=409,
+                           details={"locked": True, "reason": "protected_locked",
+                                    "unlock_header": "X-Confirm-Remove-Protected-SA", "unlock_param": "force_unlock"})
         holder["created"] = email not in accounts
-        holder["changed"] = holder["created"] or ("note" in body and note != ((cur or {}).get("note") or ""))
+        holder["changed"] = (
+            holder["created"]
+            or ("note" in body and note != ((cur or {}).get("note") or ""))
+            or (has_locked and next_locked != cur_locked)
+        )
         if holder["created"] and len(accounts) >= MAX_REGISTERED:
             raise ApiError("conflict", "At most %d service accounts can be registered as protected." % MAX_REGISTERED,
                            status=409)
         if holder["changed"]:
-            accounts[email] = {"note": note if ("note" in body or cur is None) else cur.get("note") or "",
-                               "updated_at": now_iso(), "updated_by": ctx.caller.id}
+            rec_new = {"note": note if ("note" in body or cur is None) else cur.get("note") or "",
+                       "updated_at": now_iso(), "updated_by": ctx.caller.id}
+            if next_locked:
+                rec_new["locked"] = True
+            accounts[email] = rec_new
             doc["accounts"] = accounts
             doc["updated_at"] = now_iso()
         holder["rec"] = accounts.get(email) or {}
         return doc
 
     current = load(ctx, fresh=True).registered.get(email)
-    if current is not None and ("note" not in body or note == (current.get("note") or "")):
+    if (current is not None
+            and ("note" not in body or note == (current.get("note") or ""))
+            and (not has_locked or bool(locked_req) == bool(current.get("locked")))):
         holder.update(created=False, changed=False, rec=current)   # nothing to write (a console re-registers itself)
     else:
         ctx.store.mutate(PROTECTED_DOC, save)
@@ -534,19 +636,39 @@ def _lift_now(ctx, email: str) -> dict:
 
 @sa_exposure.asks_first()
 def delete_protected(ctx) -> dict:
-    """DELETE /v1/caps/protected-service-accounts/{email}: limits and blocks apply again from the next run."""
+    """DELETE /v1/caps/protected-service-accounts/{email}: limits and blocks apply again from the next run.
+
+    Core platform / locked service accounts (e.g. `ai-control-plane-sa` or entries with `locked=true`) require explicit
+    unlock confirmation (`force_unlock=true` / `confirm_remove_core_sa=true` or header
+    `X-Confirm-Remove-Protected-SA: true`). Env/config-pinned accounts cannot be removed via the API."""
     from . import caps as caps_svc
     _require_both_scopes(ctx)
     email = _path_account(ctx)
     builtin = identity.builtin_protection(email)
-    if builtin:
+    pinned = set(_pinned_platform_accounts(ctx))
+    if builtin or email in pinned:
+        why = builtin or identity.REASON_CONTROL_PLANE
         raise ApiError("protected_builtin", "Service account '%s' is protected by the system (%s) and cannot be "
-                                            "removed from the list." % (email, builtin))
+                                            "removed from the list." % (email, why))
     holder: dict = {}
 
     def save(doc):
         accounts = doc.get("accounts")
         accounts = dict(accounts) if isinstance(accounts, dict) else {}
+        cur = accounts.get(email)
+        if cur is None:
+            holder["rec"] = None
+            return doc
+        if is_core_platform_sa(email, cur if isinstance(cur, dict) else {}) and not _unlock_confirmed(ctx):
+            raise ApiError(
+                "protected_principal",
+                "Service account '%s' is locked as a core platform service account and cannot be unprotected without "
+                "explicit confirmation. Repeat with query/body 'force_unlock=true' or header "
+                "'X-Confirm-Remove-Protected-SA: true'." % email,
+                status=409,
+                details={"locked": True, "reason": "protected_locked",
+                         "unlock_header": "X-Confirm-Remove-Protected-SA", "unlock_param": "force_unlock"},
+            )
         holder["rec"] = accounts.pop(email, None)
         if holder["rec"] is not None:
             doc["accounts"] = accounts

@@ -35,7 +35,7 @@ class Exposure:
         from ..store import dict_field
         doc, _ = ctx.store.load(spend_caps.PROJECT_CAPS_DOC)
         period = spend_caps.current_period(ctx, self.policy)[0]
-        self.project_caps = {
+        self.project_caps = {} if spend_caps.billing_budget_mode(ctx.config) else {
             pid: cap for pid, cap in ((p, spend_caps.decode_cap(c))
                                       for p, c in dict_field(doc, "projects", doc_name=spend_caps.PROJECT_CAPS_DOC).items())
             if isinstance(cap, dict) and (cap.get("action") or "hard_cap") == "hard_cap"
@@ -171,44 +171,69 @@ def _grown_projects(before: Exposure, after: Exposure) -> dict[str, dict]:
     return out
 
 
-def _check(ctx, apply) -> None:
+def _check(ctx, apply, *, project_caps_only: bool = False) -> None:
     from . import caps, policy_preview
     sim = policy_preview.simulate(ctx, body=dict(ctx.body or {}), path_params=dict(ctx.path_params or {}))
-    caps.freeze_service_account_rules(sim)      # as the real write below does
+    if not project_caps_only:
+        caps.freeze_service_account_rules(sim)      # as the real write below does
     before = Exposure(sim)
     apply(sim)
     if not sim.confirmation:    # otherwise the write asks by itself, in its own words
-        ask(ctx, before, Exposure(sim))
+        ask(ctx, before, Exposure(sim), project_caps_only=project_caps_only)
 
 
-def ask(ctx, before: Exposure, after: Exposure) -> None:
+def ask(ctx, before: Exposure, after: Exposure, *, project_caps_only: bool = False) -> None:
     """Requires the confirmation (or records it, in a preview) when `after` lets more be denied than `before`."""
     from . import sa_impact
-    accounts, projects = _grown_accounts(before, after), _grown_projects(before, after)
-    future = ANY_ACCOUNT in accounts
-    named = {em for em in accounts if em != ANY_ACCOUNT}
-    if named or future:
-        services = sorted(set().union(*accounts.values()))
-        emails = named | (set(sa_impact.active_service_accounts(ctx)) if future else set())
-        sa_impact.require(ctx, emails, future=future,
-                          what="This change lets the limits block service accounts on %s" % ", ".join(services))
+    if not project_caps_only:
+        accounts = _grown_accounts(before, after)
+        future = ANY_ACCOUNT in accounts
+        named = {em for em in accounts if em != ANY_ACCOUNT}
+        if named or future:
+            services = sorted(set().union(*accounts.values()))
+            emails = named | (set(sa_impact.active_service_accounts(ctx)) if future else set())
+            sa_impact.require(ctx, emails, future=future,
+                              what="This change lets the limits block service accounts on %s" % ", ".join(services))
+    projects = _grown_projects(before, after)
     for pid, grown in sorted(projects.items()):
+        if not identity.service_account_subjects():
+            # Project hard caps deny principalSet://goog/public:all, stopping EVERY customer service account in the
+            # project even when SERVICE_ACCOUNT_SUBJECTS=false (where active SAs are not enumerated). Always require
+            # explicit HTTP 409 confirmation before arming or tightening an SA-stopping hard cap.
+            if grown["all"] or grown["named"]:
+                sa_impact.require(
+                    ctx, grown["named"], project=pid, future=True,
+                    what="A hard cap on project '%s' stops its service accounts too (service_accounts=block)" % pid,
+                )
+            continue
         active = set(sa_impact.active_service_accounts(ctx, project=pid)) if grown["all"] else set()
         if grown["named"] or active or (grown["all"] and not sa_impact.telemetry_readable(ctx)):
             sa_impact.require(ctx, grown["named"] | active, project=pid, future=grown["all"],
                               what="A hard cap on project '%s' stops its service accounts too (service_accounts=block)" % pid)
 
 
-def asks_first(apply=None, *, freeze: bool = True):
+def asks_first(apply=None, *, freeze: bool = True, always_check_project_caps: bool = False):
     """Decorator for a write handler: 409 `service_account_confirmation_required` when a service account could be
     denied more than before and the request does not confirm it. `apply(sim)` replaces the handler for the trial run on
     the in-memory copy, for handlers that also start an enforcement run. `freeze=False` lets handlers that validate an
-    optimistic lock (e.g. `update_policy`) call `freeze_service_account_rules` only after the lock passes."""
+    optimistic lock (e.g. `update_policy`) call `freeze_service_account_rules` only after the lock passes.
+    `always_check_project_caps=True` runs the `_grown_projects()` 409 confirmation guard even when
+    `SERVICE_ACCOUNT_SUBJECTS=false`, because `public:all` project hard caps still stop service accounts."""
     def wrap(handler):
         @functools.wraps(handler)
         def checked(ctx, *args, **kwargs):
             from . import caps, policy_preview, sa_impact
-            if getattr(ctx, "simulation", False) or not identity.service_account_subjects():
+            if getattr(ctx, "simulation", False):
+                return handler(ctx, *args, **kwargs)
+            if not identity.service_account_subjects():
+                if always_check_project_caps and not sa_impact.confirmed(ctx):
+                    try:
+                        _check(ctx, apply or handler, project_caps_only=True)
+                    except GcpError:
+                        sa_impact.require(
+                            ctx, [], future=True,
+                            what="The effect of this project hard cap on service accounts could not be determined",
+                        )
                 return handler(ctx, *args, **kwargs)
             is_confirmed = sa_impact.confirmed(ctx)
             if not is_confirmed:

@@ -203,8 +203,8 @@ done
 | 모델 정책 드리프트 (콘솔에서 누군가 `vertexai.allowedModels` 수정) | 의도(intent)와 실제 조직 정책 불일치, 새 모델 버전 등장 | `GET /v1/model-access/{scope_type}/{scope_id}`, `orgpolicy.vertexai.allowedModels`의 `data` | `POST /v1/model-access/reconcile {"dryRun": true}` → 확인 후 `{"dryRun": false}`. 거버넌스 주기가 매시간 자동 재조정. 조직 정책 반영은 보통 수 분(최대 ~15분) |
 | Gemini Enterprise 기능이 `not_applicable` | 그 프로젝트에 GE 앱이 없거나 `discoveryengine` API 비활성 (정상) | `surface.gemini_enterprise`, `capabilities.gemini_enterprise.reason` (`no_apps` / `api_disabled` / `unreadable`) | 앱이 필요하면 콘솔에서 생성. `unreadable`이면 런타임 SA `roles/discoveryengine.viewer` 이상 |
 | Antigravity 모델 설정 쓰기 `409 console_required` | Google이 `UpdateDevToolsConfig`를 콘솔로 제한 | 응답의 `console_url` | 콘솔에서 변경 |
-| 웹훅 수신 측 서명 검증 실패 | 원문 바이트가 아닌 재직렬화 JSON으로 검증, 타임스탬프 미포함, 다른 웹훅의 시크릿 사용, 시크릿 분실 | 아래 §6 | §6 코드 사용. 시크릿은 생성 시 한 번만 반환되므로 분실 시 새 웹훅 생성 후 기존 삭제 |
-| 웹훅이 도착하지 않음 | 공개 HTTPS가 아님(사설/루프백/메타데이터 주소 거부), 5초 타임아웃, 비 2xx 응답, VPC egress에 Cloud NAT 없음 | API 로그 `webhook delivery failed id=... event=... error=...`, readiness `network.nat` | 2xx를 5초 안에 응답하고 처리는 비동기로. **재시도 없음(단발 전송)** 이므로 수신 측 가용성 확보 |
+| 웹훅 수신 측 서명 검증 실패 | 원문 바이트가 아닌 재직렬화 JSON으로 검증, 타임스탬프 미포함, 다른 웹훅의 시크릿 사용, 시크릿 분실 | 아래 §6, `POST /v1/admin/webhooks/{id}/test` | §6 코드 사용. 시크릿 교체·재발급은 `PATCH /v1/admin/webhooks/{id}` (`{"rotate_secret": true}`) 후 `/test`로 검증 |
+| 웹훅이 도착하지 않음 | 공개 HTTPS(443/8443)가 아님(사설/루프백/메타데이터 주소 거부), 5초 타임아웃, 비 2xx 응답, 배치 서킷 오픈(`circuit_open`), VPC egress에 Cloud NAT 없음 | API 로그 `webhook delivery failed`, `GET /v1/admin/webhooks` (`last_status`/`last_error`), `GET /v1/admin/webhooks/dlq`, readiness `network.nat` | 2xx를 5초 안에 응답하고 처리는 비동기로. 단건은 2회·배치는 1회 지수 백오프 재시도(및 서킷 브레이커) 후 실패한 주요 단발 이벤트는 영구 DLQ에 보관되므로, 장애 복구 뒤 `POST /v1/admin/webhooks/dlq/replay`로 재전송 |
 | 그룹 해제 후에도 일부 멤버가 차단됨 | 개인 수동 차단, 개인 캡 초과 정지, 차단 규칙, 다른 그룹의 차단 | 해제 응답의 `members_still_blocked`, `GET /v1/caps/users/{email}`의 `block_source` | 개인 차단은 `POST /v1/users/{email}/unblock`. §11.1 |
 | Google Group 멤버가 그룹에 반영되지 않음 (`sync_error` 값 존재) | Cloud Identity API 비활성, 런타임 SA에 Groups Reader 관리자 역할 없음, 그룹 이메일 오타 | `GET /v1/groups/{id}`의 `sync_error`, `synced_at` | §11.3 |
 | `429 rate_limited` | 호출자별 토큰 버킷 초과 (`general` 300/분, `write` 60/분, `enforce` 20/분, `preview` 60/분, `usage_event` 6000/분) | 응답 `Retry-After` 헤더 | 백오프 후 재시도, 호출자별 키 분리 |
@@ -308,8 +308,11 @@ gcloud run services update $SVC --region $REGION --project $HUB \
 
 ## 8. GCS 상태 버킷 백업·복구
 
-버킷 `<HUB>-<service>-state`는 **객체 버전 관리**가 켜져 있습니다(Terraform은 보관 버전 50개 초과 시 삭제하는
-수명 주기 규칙 포함). 문서는 `gs://<bucket>/<prefix>/<name>.json`(기본 prefix `gcp-ai-usage-caps-api`)에 저장됩니다.
+버킷 `<HUB>-<service>-state`는 **객체 버전 관리**가 켜져 있습니다. Terraform과 `deploy.sh` 모두 신규·기존 버킷에 두 가지 비활성 버전 수명 주기 규칙을 일관 적용합니다(고객의 기존 `Delete` 규칙이 있으면 덮어쓰지 않고 보존):
+- **일반 상태 문서**: 30일 이상 경과하고 최신 버전이 500개를 초과한 비활성 버전만 정리(5분 주기 `user_caps.json` 쓰기에서도 30일 이상 RPO 유지).
+- **실시간 RPM/TPM 인스턴스 샤드 (`<prefix>/rpm_tpm_window_`)**: `daysSinceNoncurrentTime: 1`(버전 수 하한 없음, 비활성 버전 전용)로 1.2초 주기 플러시 및 종료된 리비전의 과거 버전이 누적되는 것을 방지(끝 밑줄로 구버전 `rpm_tpm_window.json` 및 다른 모든 상태 문서는 일반 30일/500버전 보존 규칙 유지).
+
+문서는 `gs://<bucket>/<prefix>/<name>.json`(기본 prefix `gcp-ai-usage-caps-api`)에 저장됩니다.
 
 | 문서 | 내용 |
 |---|---|
@@ -361,6 +364,74 @@ gcloud run jobs execute $SVC-enforcer --region $REGION --project $HUB --wait
 
 - 재실행 시 사전 점검이 먼저 돌고, 새 버전이 요구하는 API·권한을 자동으로 보완합니다.
 - **관리 프로젝트 전체 목록과 기존 옵션**(`--mode`, `--usage-source`, `--vpc-*`, `--reuse-dataset` 등)을 반드시 동일하게 전달하세요. `--usage-source`를 생략하고 업그레이드하면 기존 Cloud Run 서비스의 `USAGE_SOURCE` 설정을 자동 계승합니다.
+- **호환성 주의 (프로젝트 하드캡 409 확인 강화)**: `PUT /v1/caps/projects/{project_id}`에서 `action: "hard_cap"` 및 `service_accounts: "block"`(기본값)으로 프로젝트 하드캡을 **신규 생성하거나 더 엄격하게 변경**(한도 하향, 서비스 추가, 예외/해제 제거)할 때는 `SERVICE_ACCOUNT_SUBJECTS=false` 환경에서도 **`confirm_service_account_impact: true`**가 필요합니다(미포함 시 HTTP `409 service_account_confirmation_required`). 기존 설정을 그대로 다시 저장하거나 한도를 상향하는 호출은 확인 없이 `200`으로 통과합니다.
+
+### 9.1.1 BigQuery 쿼리 보호 한도 및 타임아웃 조정
+
+대규모 워크스페이스에서 사용량 집계 쿼리가 스캔 바이트 상한(`BIGQUERY_MAX_BYTES_BILLED`, 기본 20 GB) 또는 타임아웃에 도달하면 **API 서비스와 Enforcer Job 모두**에 동일한 값을 설정해야 합니다(API만 올리면 Enforcer Job은 계속 이전 상한에 걸릴 수 있습니다).
+
+| 환경변수 | Terraform 변수 | 기본값 | 설명 |
+|---|---|---|---|
+| `BIGQUERY_MAX_BYTES_BILLED` | `bigquery_max_bytes_billed` | `20000000000` (20 GB) | 쿼리당 BigQuery 스캔 바이트 상한(최소 `10000000` = 10 MB) |
+| `BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS` | `bigquery_interactive_timeout_seconds` | `60` (범위 `5..120`) | 인터랙티브 API 외부 대기 타임아웃(초). 호출자가 `X-Caps-Timeout-Seconds` 헤더를 보내면 요청 단위로 우선 적용(안전 범위 내 클램프). BigQuery 작업·페이지 대기, Cloud Logging 대기, 병합 게이트 대기 등 외부 대기 시간만 차감하며 인프로세스 행 처리는 차감하지 않으므로 대형 뷰는 헤더 값보다 오래 걸릴 수 있음 |
+| `BIGQUERY_JOB_TIMEOUT_SECONDS` | `bigquery_job_timeout_seconds` | `60` (범위 `5..300`) | Cloud Run Enforcer Job 외부 대기 타임아웃(초; `X-Caps-Timeout-Seconds` 헤더는 무시) |
+
+```bash
+# API 서비스와 Enforcer Job 모두 갱신 (스크립트 설치 시 deploy.sh 재실행에서도 자동 보존)
+gcloud run services update "$SVC" --region "$REGION" --project "$HUB" \
+  --update-env-vars "BIGQUERY_MAX_BYTES_BILLED=100000000000,BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS=60"
+gcloud run jobs update "${SVC}-enforcer" --region "$REGION" --project "$HUB" \
+  --update-env-vars "BIGQUERY_MAX_BYTES_BILLED=100000000000,BIGQUERY_JOB_TIMEOUT_SECONDS=120"
+```
+
+Terraform 배포 환경에서는 `bigquery_max_bytes_billed`, `bigquery_interactive_timeout_seconds`, `bigquery_job_timeout_seconds` 변수를 `terraform.tfvars`에 지정해야 다음 `terraform apply` 때 수동 변경 값이 덮어씌워지지 않습니다.
+
+### 9.1.2 Cloud Run 메모리 사이징 (기본값 `1Gi`)
+
+`scripts/deploy.sh`와 `terraform/variables.tf`(`memory = "1Gi"`)는 Cloud Run API 서비스와 Enforcer Job 모두에 기본 **`1Gi`** 메모리를 할당합니다. 기존 `512Mi` 설치에서 `deploy.sh`로 업그레이드하면 안내 메시지와 함께 자동으로 `1Gi`로 상향되며, 운영자가 이미 더 큰 값(예: `2Gi`, `4Gi`)을 설정해 둔 경우에는 절대 낮추지 않고 기존 값을 유지합니다.
+
+> [!WARNING]
+> **`512Mi` 수동 고정 시 주의**: 고객이 Terraform(`memory = "512Mi"`)이나 `gcloud run ... --memory=512Mi`로 메모리를 `512Mi`에 직접 고정한 경우, **10,000 사용자 규모의 4개 뷰 동시 조회 시 피크 메모리가 약 517 MiB에 도달해 `512Mi` 컨테이너에서는 부족할 수 있습니다.** 대규모(10,000 사용자 이상) 워크스페이스에서는 반드시 기본값 `1Gi` 이상을 유지하세요.
+
+실측 프로세스 RSS 기준 (200 프로젝트, 테이블당 240,000행 기준):
+
+| 워크로드 시나리오 | 실측 피크 RSS | 권장 메모리 |
+|---|---|---|
+| 100 사용자, 4개 서로 다른 기간 뷰 동시 조회 (`1Gi`) | ~94 MiB (v1.11.1: 105 MiB) | `1Gi` (기본) |
+| 1,000 사용자, 4개 서로 다른 기간 뷰 동시 조회 (`1Gi`) | ~144 MiB (v1.11.1: 310 MiB) | `1Gi` (기본) |
+| 10,000 사용자, 단일 사용량 조회 / 미등록 16-hex UID / 2개 프로젝트 990,000행 | ~217-261 MiB (v1.11.1: 1,158 MiB) | `1Gi` (기본) |
+| 10,000 사용자, Enforcer Job / 캡 상태 단독 계산 (caps view) | ~388 MiB | `1Gi` (기본) |
+| 10,000 사용자, 4개 서로 다른 기간 뷰 연속 조회 (`1Gi`) | ~425-428 MiB | `1Gi` (기본) |
+| 10,000 사용자, 4개 서로 다른 기간 뷰 동시 조회 (`1Gi`) | ~602-635 MiB (v1.11.1: 2,152 MiB) | `1Gi` (기본; `512Mi` 수동 고정 불가, 여유 확보 시 `2Gi`) |
+
+```bash
+# 초대형 워크로드에서 2Gi로 상향 (deploy.sh 재실행 시 자동 보존)
+gcloud run services update "$SVC" --region "$REGION" --project "$HUB" --memory=2Gi
+gcloud run jobs update "${SVC}-enforcer" --region "$REGION" --project "$HUB" --memory=2Gi
+```
+
+#### 메모리 캐시·병합 예산 환경변수 (cgroup 자동 조정)
+
+런타임은 Linux cgroup v2(`/sys/fs/cgroup/memory.max`) 또는 v1(`/sys/fs/cgroup/memory/memory.limit_in_bytes`)에서 컨테이너 메모리 한도를 자동 감지해 인메모리 스냅샷 캐시와 동시 대시보드 병합 예산을 조정합니다(`fresh=true` 및 Enforcer Job 읽기는 대시보드 풀과 분리된 전용 슬롯을 사용). 필요 시 아래 환경변수로 직접 조정할 수 있습니다(바이트 단위, `deploy.sh` 재실행 시 자동 보존):
+
+| 환경변수 | 기본값 (자동 조정) | 최소값 / 범위 | 설명 |
+|---|---|---|---|
+| `CONTAINER_MEMORY_LIMIT_BYTES` | cgroup 자동 감지 (미감지 시 미적용) | `>= 67108864` (64 MiB) | cgroup 대신 사용할 컨테이너 메모리 한도(바이트) 수동 지정(테스트·비표준 런타임용) |
+| `USAGE_CACHE_MAX_BYTES` | cgroup 연동: `<= 640 MiB` → `max(64 MiB, 22%)` (~112 MiB @ `512Mi`), `> 640 MiB` → `clamp(25%, 128..512 MiB)` (`256 MiB` @ `1Gi`, `512 MiB` @ `2Gi+`); cgroup 미감지 시 `128 MiB` | `>= 1048576` (1 MiB) | 동결된 `UsageResult` 인메모리 스냅샷 캐시 총 바이트 상한(`config.yaml`의 `server.usage_cache_max_bytes`보다 우선) |
+| `USAGE_MERGE_BUDGET_BYTES` | cgroup 연동: `<= 640 MiB` → `max(64 MiB, 22%)`, `<= 1536 MiB` → `max(128 MiB, 25%)` (`256 MiB` @ `1Gi`), `> 1536 MiB` → `clamp(30%, 256..768 MiB)` (`614 MiB` @ `2Gi`); cgroup 미감지 시 `160 MiB` | `>= 1048576` (1 MiB) | 동시 대시보드 인메모리 병합의 바이트 가중 예산(소규모 `< 1,500` 사용자 워크스페이스는 대기 없음; 대기 시간은 요청 타임아웃으로 제한) |
+
+#### 실시간 RPM/TPM 규칙 사용 시 Cloud Run 인스턴스 수 상한 (`max_instances`)
+
+실시간 사용자별 RPM/TPM 규칙이 활성화된 경우 각 인스턴스는 자체 컴팩트 샤드(`rpm_tpm_window_<16hex>.json`, 포화 시 약 224 KB)에 1.2초 주기로 플러시한 뒤 활성 피어 샤드를 함께 읽어 합산합니다. 1 vCPU / `1Gi` 기준 포화 부하(인스턴스당 40 req/s, 2분 창 4,800건) 실측 결과:
+
+| 동시 포화 인스턴스 수 | 플러시당 CPU 시간 | 프로세스 메모리 증가 | 권장 사항 |
+|---|---|---|---|
+| **5개 (기본값)** | ~0.037 s | +8.3 MiB | **권장 기본값** (`--max-instances=5` / `max_instances = 5`, 10배 이상 여유) |
+| **최대 20개** | ~0.20 s | +32.5 MiB | 1 vCPU / `1Gi` 환경의 **안정적 실시간 권장 상한** (`<= 20`) |
+| **21~64개** | ~0.66 s (65개 기준) | +104 MiB | 확장 가능(피어 샤드 읽기 상한 `RPM_SHARD_MAX_READ = 64` 이내); 필요 시 CPU 증설 권장 |
+| **65개 이상** | 64개 상한 적용 (초과분 생략) | +104 MiB | 실시간 단일 플러시는 최신 64개 피어만 합산(초과 인스턴스는 경고 후 5분 주기 Enforcer Job 백스톱이 최대 200개까지 합산) |
+
+실시간 RPM/TPM 규칙을 쓰지 않는 환경에서는 샤드 읽기·쓰기가 전혀 발생하지 않으므로 위 제약이 적용되지 않습니다.
 
 ### 9.2 Terraform
 
@@ -372,7 +443,7 @@ gcloud run jobs execute $SVC-enforcer --region $REGION --project $HUB --wait
 ### 9.3 롤백
 
 > [!WARNING]
-> 1.9.0 이상에서 1.8.x로 되돌릴 때는 먼저 `GET /v1/caps/rollback-check`를 실행하고, `safe: true`가 될 때까지 표시된 조치를 하세요. 건너뛰면 집행 전체가 멈추거나, 막힌 프로젝트를 풀 수 없거나, 서비스 계정이 차단될 수 있습니다. 항목별 이유는 [service-accounts.md 11장](service-accounts.md#11-18x로-되돌리기)에 있습니다.
+> 이전 버전(`v1.11.1` 또는 `1.8.x`)으로 되돌릴 때는 반드시 먼저 `GET /v1/caps/rollback-check`를 실행하고, `safe: true`가 될 때까지 표시된 조치를 하세요. 특히 `v1.12.0`에서 `v1.11.1`로 롤백할 때 **관리 프로젝트가 25개를 초과하는 환경의 프로젝트 하드캡(`organizations/{org}/type/ServiceAgent` 예외 사용)**과 **대소문자가 섞인 Workforce Identity(`principal://...`) 차단/규칙**은 `v1.11.1`이 해제하지 못하므로 롤백 전에 먼저 해제해야 합니다. 건너뛰면 집행 전체가 멈추거나, 막힌 프로젝트·사용자를 풀 수 없거나, 서비스 계정이 차단될 수 있습니다. 항목별 이유는 [service-accounts.md 11장](service-accounts.md#11-18x로-되돌리기)에 있습니다.
 
 ```bash
 # API 서비스: 이전 리비전으로 트래픽 전환
@@ -448,7 +519,7 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: applicat
 처리 절차:
 
 1. **어디서 생기나**: `telemetry.unattributed_projects`, `GET /v1/usage/models?group_by=project`의 `unattributed_requests/tokens`, `GET /v1/billing/users?month=YYYY-MM`의 `unattributed[]`(`reasons`: `service_account` — 서비스 계정 호출, `no_user_identity` — 주체 정보 없음).
-2. **포털 호출이면**: Gemini Platform 호출 코드에 헤더를 추가합니다(README §4 예시). 값은 이메일을 권장합니다(uid는 이 API가 이미 아는 사용자만 해석). 헤더 이름 접미사를 바꿨다면 `VERTEX_USER_HEADER_LABEL`과 일치시켜야 합니다.
+2. **포털 호출이면**: Gemini Platform 호출 코드에 헤더를 추가합니다(README §7.3 예시). 값은 이메일을 권장합니다(uid는 이 API가 이미 아는 사용자만 해석). 헤더 이름 접미사를 바꿨다면 `VERTEX_USER_HEADER_LABEL`과 일치시켜야 합니다.
 3. **감사 로그 상관을 쓰려면**: `logging.audit_config.aiplatform`이 `pass`인지 확인(`prepare.sh --enable-data-access-logs`). 같은 프로젝트·모델·분에 사람 호출자가 있어야 배분됩니다.
 4. **배치·파이프라인(서비스 계정)**: 사람에게 귀속할 수 없는 정상 사용입니다. 차지백에서는 프로젝트 비용으로 처리하고, 사용자 캡에는 포함되지 않음을 이해관계자에게 알립니다.
 5. **보고**: 프로젝트 합계 = 사용자 합계 + `unattributed`. 고객 보고서에는 두 값을 분리해 표기하세요.

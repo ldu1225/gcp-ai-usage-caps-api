@@ -119,19 +119,33 @@ flowchart TD
 `ALLOW_LOCAL_INSECURE=true`일 때만 루프백 주소에서, 프록시 헤더(`X-Forwarded-For`, `Forwarded`, `X-Real-IP`)가 없는
 요청을 인증 없이 허용합니다. Cloud Run(`K_SERVICE` 존재)에서는 **설정 로드 단계에서 거부**되어 기동하지 않습니다.
 
+### 1.5 Cloud Run Invoker IAM 이중 헤더 인증 (`X-Serverless-Authorization`)
+
+조직 정책 `constraints/run.managed.requireInvokerIam`과 도메인 제한 공유(DRS)가 함께 적용되어
+`CLOUD_RUN_INVOKER_IAM=true`로 배포된 환경에서는 Cloud Run 엣지가 `roles/run.invoker`를 보유한 주체의 Google OIDC ID
+토큰을 먼저 검증합니다. 이때 API 키(`gcpai_...`)를 사용하는 포털·클라이언트는 두 헤더를 함께 보내야 합니다:
+
+- `X-Serverless-Authorization: Bearer <Google OIDC ID 토큰>` (대상 `audience` = `PUBLIC_BASE_URL`, Cloud Run 엣지가 검증)
+- `Authorization: Bearer gcpai_<id>_<secret>` (Cloud Run이 수정 없이 전달하며, Caps API가 스코프를 검증)
+
+보안 보장(SEC-P0-01): `X-Serverless-Authorization` 또는 `X-Goog-IAP-JWT-Assertion` 헤더가 요청에 포함된 경우,
+Cloud Run은 `Authorization` 헤더를 검증하지 않고 그대로 전달하므로 Caps API는 `Authorization` 안의 서명 제거
+토큰(`SIGNATURE_REMOVED_BY_GOOGLE`)을 **항상 거부**합니다(이름 있는 `run.invoker` 호출자의 OIDC 사칭 차단).
+Python 클라이언트(`examples/python/caps_client.py`)는 `id_token_provider` 인자로 이 이중 헤더를 자동 지원합니다.
+
 ## 2. 권한(스코프) 모델
 
 | 스코프 | 대표 엔드포인트 |
 |---|---|
-| `usage:read` | `GET /v1/usage/users`, `/v1/usage/users/{email}`, `/v1/usage/groups…`(그룹 사용량), `/v1/users/{email}/projects`, `/v1/billing/users`, `/v1/usage/models`(또는 `models:read`), `/v1/pricing`(또는 `models:read`), `/v1/projects/{id}/vertex-logging`(또는 `admin`) |
+| `usage:read` | `GET /v1/usage/users`, `/v1/usage/users/{email}`, `/v1/usage/months`, `/v1/usage/facts`, `/v1/usage/exports…`, `/v1/usage/groups…`(그룹 사용량), `/v1/users/{email}/projects`, `/v1/billing/users`, `/v1/usage/models`(또는 `models:read`), `/v1/pricing`(또는 `models:read`), `/v1/projects/{id}/vertex-logging`(또는 `admin`) |
 | `caps:read` | `GET /v1/caps/policy`, `/v1/caps/users`, `/v1/caps/projects`, `/v1/caps/groups…`, `GET /v1/groups…`(또는 `users:write`), `GET /v1/users/{email}/groups`(또는 `usage:read`), `/v1/audit-logs`(또는 `admin`), `/v1/operations` |
-| `caps:write` | `PUT /v1/caps/policy`, `PUT/DELETE /v1/caps/users/{email}`, `PUT/DELETE /v1/caps/groups/{id}`(그룹 지출 캡), `POST /v1/caps/enforce`, `PUT /v1/caps/projects/{id}`, `POST /v1/caps/projects/{id}/lift` |
-| `users:write` | `POST /v1/users/{email}/block`, `/unblock` (선택 `projects`). 그룹 관리: `POST/PATCH/DELETE /v1/groups…`, `POST /v1/groups/{id}/members`, `/exclusions`, `/block`, `/unblock`, `/sync`. 그룹 조회 `GET /v1/groups…`(또는 `caps:read`) |
+| `caps:write` | `PUT /v1/caps/policy`, `PUT/DELETE /v1/caps/users/{email}`, `POST /v1/caps/users/batch`(항목별 `caps:write`/`users:write` 검증), `PUT/DELETE /v1/caps/groups/{id}`(그룹 지출 캡), `POST /v1/caps/enforce`, `PUT /v1/caps/projects/{id}`, `POST /v1/caps/projects/{id}/lift` |
+| `users:write` | `POST /v1/users/{email}/block`, `/unblock` (선택 `projects`), `POST /v1/caps/users/batch`(차단/해제·오버라이드 항목). 그룹 관리: `POST/PATCH/DELETE /v1/groups…`, `POST /v1/groups/{id}/members`, `/exclusions`, `/block`, `/unblock`, `/sync`. 그룹 조회 `GET /v1/groups…`(또는 `caps:read`) |
 | `models:read` | `GET /v1/models…`, `/v1/model-access…`, `/v1/gemini-enterprise/apps…`, `/v1/antigravity/models`, `/v1/model-rules…`, `/v1/model-violations`, `GET /v1/groups/{id}/model-rules`, 정책 미리보기 |
 | `models:write` | `POST /v1/models/sync`, `PUT/DELETE /v1/model-access/{scope_type}/{scope_id}`, `bulk-apply`, `reconcile`, GE 앱 모델 변경, 모델 규칙 쓰기·평가, `PUT/DELETE /v1/groups/{id}/model-rules` |
 | `quotas:read` | `GET /v1/rate-limits…`, `/v1/projects/{id}/rate-limits…`, `/v1/quota-requests…` |
 | `quotas:write` | `PATCH /v1/projects/{id}/rate-limits/{limit_id}`, `POST /v1/quota-requests`, `/cancel`, 사용자 레이트 리밋 쓰기 |
-| `admin` | 위 모든 스코프 포함 + `/v1/admin/api-keys`, `/v1/admin/webhooks`, `/v1/admin/readiness`, `POST /v1/projects/{id}/vertex-logging/enable`, `POST /v1/vertex-logging/enable` |
+| `admin` | 위 모든 스코프 포함 + `/v1/admin/api-keys`, `/v1/admin/webhooks` (`GET`/`POST`/`PATCH`/`DELETE`/`/test`/`/dlq`/`/dlq/replay`), `/v1/admin/readiness`, `POST /v1/projects/{id}/vertex-logging/enable`, `POST /v1/vertex-logging/enable` |
 | `internal:pubsub` (OIDC 전용, 키에 부여 불가) | `POST /v1/internal/usage-event`, `/v1/internal/pricing/sync` (또는 `admin`) — 런타임 SA와 `auth.oidc_internal_service_accounts`만 보유 |
 
 스코프를 넘나드는 세 가지 규칙(코드: `caps._require_override_scope`, `user_model_rules.require_block_authority`, `groups.discover_cloud_identity_groups`):
@@ -293,7 +307,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 - 감사 항목을 수정·삭제하는 API는 없습니다(`GET /v1/audit-logs`만 제공).
 - 필드: `id`(`aud_…`), `timestamp`, `action`, `actor`(키 ID `key:<id>` / OIDC 이메일 / `bootstrap-admin` / `system`),
   `auth_type`, `target`, `details`.
-- 대표 액션: `api_key.created`, `api_key.revoked`, `webhook.created`, `webhook.deleted`, `user.blocked`,
+- 대표 액션: `api_key.created`, `api_key.revoked`, `webhook.created`, `webhook.updated`, `webhook.tested`, `webhook.deleted`, `webhook.dlq_replayed`, `user.blocked`,
   `user.unblocked`, `caps.enforce`, `caps.project.lifted`, `model_policy.updated`, `ge_models.updated`,
   `ge_models.bulk_updated`, `user_model_rule.violation`, `quota_request.created`, `quota_request.status_changed`,
   `quota_request.cancelled`, `group.created`, `group.deleted`, `group.members.updated`, `group.exclusions.updated`,
@@ -310,11 +324,12 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | 전송 시 | 위 검사 + DNS를 한 번 해석해 **모든 주소가 공인 IP**일 때만 진행(`config.resolve_public_ips`) |
 | 연결 | 검사한 IP로 **직접 연결**(`_PinnedHTTPSConnection`: 검사와 연결 사이에 DNS를 다시 조회하지 않음). TLS 인증서는 원래 호스트 이름으로 검증 |
 | 리디렉션 | HTTP 3xx 응답은 따라가지 않고 전송 실패로 처리 |
-| 전송 | 단발 POST, 타임아웃 5초, 재시도 없음 |
+| 전송 · 재시도 · DLQ | 시도당 타임아웃 5초. 일시 오류(`429`/`5xx`/네트워크) 시 지수 백오프 재시도(단건 2회 / 배치 1회) 및 배치 서킷 브레이커(연속 2회 실패 시 `circuit_open`). 실패한 주요 단발 이벤트는 영구 DLQ에 저장되어 `GET /v1/admin/webhooks/dlq`·`POST /v1/admin/webhooks/dlq/replay`로 조회·재전송 가능. 4종 포맷(`generic`, `slack`, `google_chat`, `teams`) 지원 |
 
-서명: `X-Signature-256: sha256=HMAC_SHA256(secret, "{X-Webhook-Timestamp}.{body}")`. 시크릿(`whsec_…`)은 생성 시 한 번만
-반환되고 GET에는 노출되지 않습니다. 검증 코드는 [operations-runbook.md §6](operations-runbook.md#6-웹훅-서명-검증),
-이벤트 형식은 [webhooks.md](webhooks.md).
+서명: `X-Signature-256: sha256=HMAC_SHA256(secret, "{X-Webhook-Timestamp}.{body}")`. 시크릿(`whsec_...`)은 생성 또는
+`PATCH /v1/admin/webhooks/{webhook_id}` (`{"rotate_secret": true}`) 시 한 번만 반환되고 GET에는 노출되지 않습니다.
+연결·서명 검증 테스트는 `POST /v1/admin/webhooks/{webhook_id}/test`를 사용하세요. 검증 코드는
+[operations-runbook.md §6](operations-runbook.md#6-웹훅-서명-검증), 33종 이벤트 형식은 [webhooks.md](webhooks.md).
 
 > [!CAUTION]
 > 남은 위험: 웹훅 시크릿은 HMAC 서명에 쓰이는 대칭 키라서 상태 버킷(`webhooks.json`)에 평문으로 저장됩니다. 버킷 접근을
@@ -341,10 +356,12 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
   `429`로 거부되고 키 문서를 다시 읽지 않습니다. 같은 IP의 유효한 키는 계속 동작합니다. Cloud Run에서는 IP를
   `X-Forwarded-For`의 마지막 항목(Google 프런트엔드가 덧붙인 값)으로 판단합니다. 인증 헤더가 없는 요청은 IP별 `general`
   버킷을 사용합니다.
-- 요청 본문 최대 256 KiB, 쿼리 파라미터 최대 64개(키 64자·값 512자), Pub/Sub 푸시 데이터 최대 60 KiB. 본문은 JSON
+- 요청 본문 최대 256 KiB, 쿼리 파라미터 최대 64개(키 64자·값 700자 — 647자 이상 WIF 주체 수용), 경로 파라미터 최대 700자, Pub/Sub 푸시 데이터 최대 60 KiB. 본문은 JSON
   객체만 허용하며 `NaN`/`Infinity` 상수와 과도하게 중첩된 JSON은 `400`으로 거부합니다. `Content-Length` 없는 청크 본문은 거부합니다.
+- 낙관적 동시성 및 추적 헤더: 정책 수정 시 `If-Match: <etag>` 조건부 헤더(불일치 시 `412`)를 지원하며, 모든 응답에 서버가 생성한 `X-Request-Id`(`req_<16 hex>`) 추적 ID를 반환합니다(호출자가 보낸 `X-Request-Id` 헤더는 신뢰·에코하지 않고 항상 새 서버 ID를 발급).
 - 응답 보안 헤더(모든 응답): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
-  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Cache-Control: no-store`, `X-Request-Id`,
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()`,
+  `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store`, `X-Request-Id`,
   HTTPS(`X-Forwarded-Proto: https`)에서 `Strict-Transport-Security: max-age=31536000; includeSubDomains`.
 - 처리되지 않은 예외는 `500 internal`과 고정 메시지만 반환하고 스택은 서버 로그에만 남깁니다.
 - 조직 정책·Cloud Quotas가 요청을 거부했을 때(`422 unprocessable`) 응답에는 고정 문구와 상위 API의 상태 코드
@@ -364,7 +381,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 |---|---|---|---|
 | 공개 엣지 + 앱 인증 (기본) | `--allow-unauthenticated` / TF `allow_unauthenticated_edge=true` | Cloud Run은 누구나 도달, API가 모든 요청을 키/OIDC로 인증 | 일반 |
 | Invoker IAM 검사 해제 | `--no-invoker-iam-check` / TF `no_invoker_iam_check=true` | `allUsers` 바인딩 없이 도달 가능, 앱 인증 유지 | 도메인 제한 공유(DRS)로 `allUsers` 불가 시 (사전 점검이 자동 선택) |
-| Invoker IAM 필수 | `--no-allow-unauthenticated` (`run.managed.requireInvokerIam` + DRS) | Google ID 토큰 + `roles/run.invoker` 보유자만 도달 | 조직 정책 강제 시. API 키 전용 포털은 외부 HTTPS LB + IAP 또는 ID 토큰 필요 |
+| Invoker IAM 필수 | `--no-allow-unauthenticated` (`run.managed.requireInvokerIam` + DRS) | Google ID 토큰 + `roles/run.invoker` 보유자만 도달 | 조직 정책 강제 시. API 키 호출자는 `X-Serverless-Authorization: Bearer <id_token>` + `Authorization: Bearer gcpai_...` 이중 헤더 전송(§1.5), 또는 외부 HTTPS LB + IAP 경유 |
 | 인그레스 제한 | `--ingress=internal-and-cloud-load-balancing` / `internal` (TF `ingress`) | 외부 직접 접근 차단, LB 또는 VPC 내부만 | `run.allowedIngress` 또는 사내망 전용 |
 | Direct VPC egress | `--vpc-network/--vpc-subnet --vpc-egress` | 송신을 VPC로, PGA·Cloud NAT 필요 | `run.allowedVPCEgress`, 송신 통제 |
 | VPC 서비스 제어 | 경계 + ingress/egress 규칙 | Google API 데이터 유출 방지 | 규제 환경 ([preflight-checklist.md §7](preflight-checklist.md#7-vpc-서비스-제어vpc-sc-경계-간-ingressegress-가이드)) |
@@ -386,7 +403,7 @@ caps:write,users:write`, 모델 관리 도구 `models:read,models:write`.
 | 로그 데이터 노출 | 감사 데이터세트에 로그 전체 복사 | 데이터세트 수준 writer 권한, SA는 읽기만 | 데이터세트 IAM 최소화, 보존 기간·CMEK 고려 |
 | 서비스 거부 | 과도한 요청 | 호출자별 레이트 리밋, 본문 크기 제한, 최대 인스턴스 5 | 인스턴스별 버킷 → 앞단 WAF/Cloud Armor |
 | 재전송 (웹훅) | 캡처한 웹훅 재전송 | 타임스탬프 포함 서명, 이벤트 ID | 수신 측 허용 오차·`evt_` ID 중복 제거 구현 |
-| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`). 컨테이너는 비루트 사용자(UID 10001)로 실행, 직접 의존성 5개는 버전 고정(`requirements.txt`) | 베이스 이미지는 다이제스트로 고정(`Dockerfile`의 `python:3.12-slim@sha256:…`; 갱신 방법은 파일 주석). 다이제스트는 저절로 갱신되지 않으므로 베이스 이미지 보안 패치를 받으려면 주기적으로 다이제스트를 올려야 함. 전이 의존성과 pip 해시(`--require-hashes`)는 고정하지 않음 → 해시 고정 설치와 CI 취약점 스캔 권장 |
+| 공급망 | 변조된 이미지 배포 | Artifact Registry, 선택적 Binary Authorization, 고정 이미지(`--image`). 컨테이너는 비루트 사용자(UID 10001)로 실행, 직접·전이 런타임 의존성(`tzdata` 포함) 전체를 `requirements-lock.txt`에 SHA-256 해시 고정(`pip --require-hashes`)하고 CI GitHub Actions를 40자 커밋 SHA로 고정 | 베이스 이미지는 다이제스트로 고정(`Dockerfile`의 `python:3.12-slim@sha256:...`; 갱신 방법은 파일 주석). 다이제스트는 저절로 갱신되지 않으므로 베이스 이미지 보안 패치를 받으려면 주기적으로 다이제스트를 올리고 CI 취약점 스캔을 병행 권장 |
 | 사용량 귀속 위조 | Gemini Platform 호출 권한이 있는 사용자가 헤더 `x-goog-agent-platform-observability-label-user`에 다른 사람의 이메일/`uid`를 넣어 호출 → 그 사람의 사용량으로 집계되어 캡 소진·정지 유발 | 헤더 라벨은 호출자가 넣는 값이며 인증된 주체와 대조하지 않음(`services/usage.py` `resolve_user_label`). 정지는 안전 게이트·감사 로그·수동 해제 대상 | 관리 대상 프로젝트의 `aiplatform.endpoints.predict` 권한을 포털(게이트웨이) 서비스 계정으로 제한하고, 사용자에게 직접 부여하지 않음 |
 | 스코프 교차 | `quotas:write`/`models:write`만 가진 키가 `on_violation: block_service` 규칙을 만들어 `users:write` 없이 사용자 정지를 유발 (`models.violation_action=block_service`일 때) | `block_service`를 새로 설정하려면 `users:write`/`admin` 필요(§2), 감사 로그, 웹훅 | 이미 `block_service`인 규칙의 대상 모델·한도는 `models:write`/`quotas:write`만으로 넓힐 수 있음 → 이 두 스코프도 정지 범위에 영향을 주는 권한으로 취급해 발급 |
 | 디렉터리 열람 | `caps:read` 키로 `GET /v1/groups/discover` 호출 → 런타임 SA(Groups Reader)가 볼 수 있는 Cloud Identity 그룹 조회 | 읽기 전용, 스코프 필요. 멤버 주소는 `users:write`/`admin`에만, 다른 고객의 `customer_id`는 `403`(§2) | `caps:read` 키는 그룹 이름·이메일·멤버 수는 볼 수 있음. 배포의 고객 ID를 알 수 없으면 `customer_id` 대조가 적용되지 않으므로 `CLOUD_IDENTITY_CUSTOMER_ID` 또는 `ORG_ID` 설정 |

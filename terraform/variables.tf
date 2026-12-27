@@ -122,7 +122,10 @@ variable "reuse_dataset" {
   default     = ""
   description = "Adopt an existing dataset \"PROJECT:DATASET\" (read with a data source; not created or managed)."
   validation {
-    condition     = var.reuse_dataset == "" || can(regex("^[a-z][a-z0-9.:-]{4,99}:[A-Za-z0-9_]{1,1024}$", var.reuse_dataset))
+    condition = var.reuse_dataset == "" || (
+      can(regex("^[a-z][a-z0-9.:-]{4,99}:[A-Za-z0-9_]+$", var.reuse_dataset)) &&
+      length(split(":", var.reuse_dataset)[length(split(":", var.reuse_dataset)) - 1]) <= 1024
+    )
     error_message = "reuse_dataset must be PROJECT:DATASET."
   }
 }
@@ -211,8 +214,23 @@ variable "allow_unauthenticated_edge" {
 }
 
 variable "ingress" {
-  type    = string
-  default = "INGRESS_TRAFFIC_ALL"
+  type        = string
+  default     = "INGRESS_TRAFFIC_ALL"
+  description = "Cloud Run ingress setting (INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY, or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER). Security requirement: raising trusted_proxy_hops / TRUSTED_PROXY_HOPS >= 2 MUST restrict ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER (or INGRESS_TRAFFIC_INTERNAL_ONLY) so direct *.run.app clients cannot spoof X-Forwarded-For."
+  validation {
+    condition     = contains(["INGRESS_TRAFFIC_ALL", "INGRESS_TRAFFIC_INTERNAL_ONLY", "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"], var.ingress)
+    error_message = "ingress must be one of: INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
+  }
+}
+
+variable "trusted_proxy_hops" {
+  type        = number
+  default     = 1
+  description = "Number of trusted reverse-proxy hops appended to X-Forwarded-For (TRUSTED_PROXY_HOPS, 1..10; 1 = Cloud Run GFE only, 2 = External HTTPS Load Balancer + GFE). Raising trusted_proxy_hops >= 2 requires setting ingress = \"INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER\" (enforced by precondition) so direct *.run.app callers cannot spoof X-Forwarded-For to bypass per-IP rate limits."
+  validation {
+    condition     = var.trusted_proxy_hops >= 1 && var.trusted_proxy_hops <= 10 && floor(var.trusted_proxy_hops) == var.trusted_proxy_hops
+    error_message = "trusted_proxy_hops must be an integer between 1 and 10."
+  }
 }
 
 variable "deletion_protection" {
@@ -227,8 +245,9 @@ variable "min_instances" {
 }
 
 variable "max_instances" {
-  type    = number
-  default = 5
+  type        = number
+  default     = 5
+  description = "Maximum Cloud Run API service instances (default 5). With real-time per-user RPM/TPM rules active on 1 vCPU / 1Gi, up to 20 saturated instances run comfortably within the 1.2s flush cadence (~0.20s CPU, +32.5 MiB); per-flush peer shard reads cap at 64 (scheduled Enforcer Job reads up to 200)."
 }
 
 variable "cpu" {
@@ -237,8 +256,9 @@ variable "cpu" {
 }
 
 variable "memory" {
-  type    = string
-  default = "512Mi"
+  type        = string
+  default     = "1Gi"
+  description = "Memory limit for both the Cloud Run API service and the Enforcer Job (default 1Gi; use 2Gi for ~1M-row single-project concentration or heavy unmapped-UID workloads)."
 }
 
 variable "enforcement_backend" {
@@ -473,6 +493,12 @@ variable "manage_kms_iam" {
   description = "When kms_key (or dataset_kms_key) is set, create the Google-managed service identities and grant roles/cloudkms.cryptoKeyEncrypterDecrypter to the GCS, BigQuery, Secret Manager, Artifact Registry, Pub/Sub, Cloud Run, and Cloud Scheduler service agents. Set false when a central KMS administrator pre-grants the key(s)."
 }
 
+variable "manage_scheduler_cmek" {
+  type        = bool
+  default     = true
+  description = "When kms_key is set, configure Cloud Scheduler's regional CMEK setting for var.region via the Cloud Scheduler cmekConfig REST API (equivalent to `gcloud scheduler cmek-config update`). Preserves an existing different regional CMEK key without overwriting it. Set false if a central KMS/platform team manages Cloud Scheduler regional CMEK separately."
+}
+
 variable "model_publishers" {
   type        = list(string)
   default     = []
@@ -615,4 +641,34 @@ variable "block_batch_prediction" {
   type        = bool
   default     = null
   description = "Whether a block on Gemini Platform also denies creating batch prediction jobs (aiplatform.googleapis.com/batchPredictionJobs.create). null: on for a new installation, unchanged for an upgraded one. A value saved through PUT /v1/caps/policy wins."
+}
+
+variable "bigquery_max_bytes_billed" {
+  type        = number
+  default     = null
+  description = "Optional BIGQUERY_MAX_BYTES_BILLED per-query BigQuery scan guardrail in bytes (>= 10000000; null = application default 20000000000 = 20 GB). Applied to both the Cloud Run API service and the Enforcer Job."
+  validation {
+    condition     = var.bigquery_max_bytes_billed == null ? true : (var.bigquery_max_bytes_billed >= 10000000 && floor(var.bigquery_max_bytes_billed) == var.bigquery_max_bytes_billed)
+    error_message = "bigquery_max_bytes_billed must be null or an integer >= 10000000 (10 MB)."
+  }
+}
+
+variable "bigquery_interactive_timeout_seconds" {
+  type        = number
+  default     = null
+  description = "Optional BIGQUERY_INTERACTIVE_TIMEOUT_SECONDS per-query BigQuery timeout for interactive API requests (5..120 seconds; null = application default, overridden per request when caller sends X-Caps-Timeout-Seconds)."
+  validation {
+    condition     = var.bigquery_interactive_timeout_seconds == null ? true : (var.bigquery_interactive_timeout_seconds >= 5 && var.bigquery_interactive_timeout_seconds <= 120 && floor(var.bigquery_interactive_timeout_seconds) == var.bigquery_interactive_timeout_seconds)
+    error_message = "bigquery_interactive_timeout_seconds must be null or an integer between 5 and 120."
+  }
+}
+
+variable "bigquery_job_timeout_seconds" {
+  type        = number
+  default     = null
+  description = "Optional BIGQUERY_JOB_TIMEOUT_SECONDS per-query BigQuery timeout for the Cloud Run Enforcer Job (5..300 seconds; null = application default 60)."
+  validation {
+    condition     = var.bigquery_job_timeout_seconds == null ? true : (var.bigquery_job_timeout_seconds >= 5 && var.bigquery_job_timeout_seconds <= 300 && floor(var.bigquery_job_timeout_seconds) == var.bigquery_job_timeout_seconds)
+    error_message = "bigquery_job_timeout_seconds must be null or an integer between 5 and 300."
+  }
 }

@@ -400,7 +400,9 @@ class AllowRulePushTests(_GroupBase):
     def test_project_hard_cap_applies_to_people_with_an_allow_rule(self):
         self.req("PUT", "/v1/caps/users/a%40company.com", {"type": "allow"})
         self.assertEqual(self.push("a@company.com"), "allowed")
-        st, r = self.req("PUT", "/v1/caps/projects/" + HUB, {"amount": 2.0, "currency": "USD", "action": "hard_cap"})
+        st, r = self.req("PUT", "/v1/caps/projects/" + HUB,
+                         {"amount": 2.0, "currency": "USD", "action": "hard_cap",
+                          "confirm_service_account_impact": True})
         self.assertEqual(st, 200, r)
         self.assertEqual(self.push("a@company.com"), "enforcement_triggered")
 
