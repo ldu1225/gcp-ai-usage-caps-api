@@ -174,7 +174,10 @@ class BigQueryInsertIdDedupeTests(unittest.TestCase):
 class QuotaToggleAndBreakdownTests(unittest.TestCase):
     def setUp(self):
         usage_events.reset()
-        self.ts = dt.datetime.now(UTC) - dt.timedelta(hours=1)
+        now = dt.datetime.now(UTC)
+        # Keep `ts` and `ts + 5m` inside the current UTC day/month (prevents 00:55-01:00 UTC midnight split
+        # and day-1 00:00-01:00 UTC prior-month shift).
+        self.ts = now.replace(hour=0, minute=0, second=0, microsecond=0) if now.hour == 0 else (now - dt.timedelta(hours=1))
 
     def test_config_defaults_and_env_overrides(self):
         cfg = config.load_config(environ={})

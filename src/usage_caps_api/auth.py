@@ -530,7 +530,7 @@ class Authenticator:
         # Key ids seen in the key document (WS3-04): while an IP is locked out after failed attempts, only keys whose
         # id is known are verified (an unknown id cannot be valid) -> no storage reads for invalid-key floods.
         self._known_key_ids: frozenset = frozenset()
-        self._known_at = 0.0          # monotonic time of the last key-document read (refresh at most every 10 s)
+        self._known_at: float | None = None  # monotonic time of the last key-document read (None = never; refresh at most every 10 s)
 
     def _touch_last_used(self, key_id: str):
         now = time.monotonic()
@@ -574,7 +574,7 @@ class Authenticator:
         if parsed is None:
             raise ApiError("unauthenticated", "Invalid API key format.")
         key_id, secret = parsed
-        if cheap and key_id not in self._known_key_ids and time.monotonic() - self._known_at < 10.0:
+        if cheap and key_id not in self._known_key_ids and self._known_at is not None and time.monotonic() - self._known_at < 10.0:
             raise ApiError("unauthenticated", "API key is invalid.")
         doc, cached_gen = self.store.load(API_KEYS_DOC)
         # Lightweight cross-instance generation check (2s TTL) so revoked or newly issued keys

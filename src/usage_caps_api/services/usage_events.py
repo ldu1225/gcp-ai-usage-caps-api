@@ -211,10 +211,10 @@ class RealtimeTracker:
         self._rpm_batch_outcomes: dict[int, tuple[dict | None, Exception | None]] = {}
         self._rpm_own_doc: dict = {}
         self._rpm_shared_doc: dict = {}
-        self._rpm_last_flush: float = 0.0
+        self._rpm_last_flush: float | None = None
         self._rpm_last_flush_now: dt.datetime | None = None
-        self._rpm_last_gc: float = 0.0
-        self._rpm_cap_warn_at: float = 0.0
+        self._rpm_last_gc: float | None = None
+        self._rpm_cap_warn_at: float | None = None
         self._rpm_leader_active: bool = False
         self._rpm_force_now: bool = False
         self._rpm_store_id: int | None = None
@@ -863,7 +863,11 @@ def load_shared_rpm_window(ctx, now: dt.datetime, *, tracker: RealtimeTracker | 
     if len(live_peers) > cap:
         omitted = len(live_peers) - cap
         now_m = time.monotonic()
-        should_warn = tracker is None or (now_m - tracker._rpm_cap_warn_at) >= 60.0  # pylint: disable=protected-access
+        should_warn = (
+            tracker is None
+            or tracker._rpm_cap_warn_at is None  # pylint: disable=protected-access
+            or (now_m - tracker._rpm_cap_warn_at) >= 60.0  # pylint: disable=protected-access
+        )
         if should_warn:
             if tracker is not None:
                 tracker._rpm_cap_warn_at = now_m  # pylint: disable=protected-access
@@ -942,7 +946,12 @@ def load_shared_rpm_window(ctx, now: dt.datetime, *, tracker: RealtimeTracker | 
 
     if run_gc and expired_peers:
         now_m = time.monotonic()
-        due = force_gc or tracker is None or (now_m - tracker._rpm_last_gc) >= RPM_SHARD_GC_INTERVAL_SECONDS  # pylint: disable=protected-access
+        due = (
+            force_gc
+            or tracker is None
+            or tracker._rpm_last_gc is None  # pylint: disable=protected-access
+            or (now_m - tracker._rpm_last_gc) >= RPM_SHARD_GC_INTERVAL_SECONDS  # pylint: disable=protected-access
+        )
         if due:
             if tracker is not None:
                 tracker._rpm_last_gc = now_m  # pylint: disable=protected-access
@@ -1186,9 +1195,10 @@ def _record_shared_rpm_tpm(ctx, item: dict, now: dt.datetime, *, force_flush: bo
             tr._rpm_batch_outcomes.clear()  # pylint: disable=protected-access
             tr._rpm_own_doc = {}  # pylint: disable=protected-access
             tr._rpm_shared_doc = {}  # pylint: disable=protected-access
-            tr._rpm_last_flush = 0.0  # pylint: disable=protected-access
+            tr._rpm_last_flush = None  # pylint: disable=protected-access
             tr._rpm_last_flush_now = None  # pylint: disable=protected-access
-            tr._rpm_last_gc = 0.0  # pylint: disable=protected-access
+            tr._rpm_last_gc = None  # pylint: disable=protected-access
+            tr._rpm_cap_warn_at = None  # pylint: disable=protected-access
             tr._rpm_leader_active = False  # pylint: disable=protected-access
             tr._rpm_force_now = False  # pylint: disable=protected-access
         already_committed = (
@@ -1222,7 +1232,7 @@ def _record_shared_rpm_tpm(ctx, item: dict, now: dt.datetime, *, force_flush: bo
                 try:
                     # Strictly enforce >= 1.2s between consecutive writes to this instance's shard so a single
                     # instance never exceeds GCS's 1 write/s per-object limit, even under extreme burst concurrency.
-                    if not force_flush and not tr._rpm_force_now and tr._rpm_last_flush > 0.0:  # pylint: disable=protected-access
+                    if not force_flush and not tr._rpm_force_now and tr._rpm_last_flush is not None:  # pylint: disable=protected-access
                         elapsed_mono = time.monotonic() - tr._rpm_last_flush  # pylint: disable=protected-access
                         elapsed_sim = (
                             (now - tr._rpm_last_flush_now).total_seconds()  # pylint: disable=protected-access

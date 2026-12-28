@@ -4929,7 +4929,7 @@ _LARGE_ORG_USER_WATERMARK = 1500
 _COLD_LARGE_ORG_EST_BYTES = 110 * 1024 * 1024
 _HEAVY_TRACKER_LOCK = threading.Lock()
 _HEAVY_TRACKERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
-_CGROUP_CACHE: list = [0.0, None]  # [monotonic_ts, bytes_or_None]
+_CGROUP_CACHE: list = [None, None]  # [monotonic_ts_or_None, bytes_or_None]
 _CGROUP_LOCK = threading.Lock()
 
 
@@ -4937,7 +4937,7 @@ def _read_cgroup_memory_bytes() -> int | None:
     """Reads Linux container memory limit from cgroup v2 or v1, returning None if unlimited/absent."""
     now_m = time.monotonic()
     with _CGROUP_LOCK:
-        if _CGROUP_CACHE[0] > 0.0 and (now_m - _CGROUP_CACHE[0]) < 60.0:
+        if _CGROUP_CACHE[0] is not None and (now_m - _CGROUP_CACHE[0]) < 60.0:
             return _CGROUP_CACHE[1]
     found: int | None = None
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):

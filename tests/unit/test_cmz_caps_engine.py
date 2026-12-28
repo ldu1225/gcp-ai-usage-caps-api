@@ -3230,6 +3230,85 @@ class TestCmzCapsEngine(unittest.TestCase):
                          "late denied-model logs across 5 runs must emit user.blocked once, got %r" % sent_events)
         self.assertIn(ALICE, app.store.load(caps.USER_CAPS_DOC, fresh=True)[0].get("blocks") or {})
 
+    # ------------------------------------------------------------------
+    # Fresh-container monotonic clock (time.monotonic() near 0.0):
+    # _rpm_last_gc, _rpm_cap_warn_at, and _rpm_last_flush must use None sentinels
+    # so fresh Cloud Run instances run initial GC, log shard-cap warnings, and
+    # preserve flush pacing even when time.monotonic() starts at 0.0 / 0.5s.
+    # ------------------------------------------------------------------
+    def test_ci_freshclock_rpm_monotonic_sentinels_none(self):
+        cfg = make_test_config(workspace={"project_id": HUB})
+        app, _ = build_test_app(cfg=cfg)
+        now = dt.datetime(2026, 12, 27, 21, 0, 0, tzinfo=UTC)
+        now_ep = now.timestamp()
+        tr = usage_events.RealtimeTracker()
+        self.assertIsNone(tr._rpm_last_gc)  # pylint: disable=protected-access
+        self.assertIsNone(tr._rpm_cap_warn_at)  # pylint: disable=protected-access
+        self.assertIsNone(tr._rpm_last_flush)  # pylint: disable=protected-access
+
+        class _FakeStore:
+            def server_time(self):
+                return now_ep
+
+            def list_prefix(self, _prefix, **_kw):
+                return [
+                    {"name": "rpm_tpm_window_1111222233334444", "generation": 1, "updated": now_ep - 600.0},
+                    {"name": "rpm_tpm_window_2222333344445555", "generation": 1, "updated": now_ep - 5.0},
+                    {"name": "rpm_tpm_window_3333444455556666", "generation": 1, "updated": now_ep - 4.0},
+                ]
+
+            def load_at_generation(self, name, _gen, **_kw):
+                inst = name.rsplit("_", 1)[-1]
+                return ({"v": 2, "inst": inst, "u": {}}, 1)
+
+            def load(self, name, **_kw):
+                return self.load_at_generation(name, 1)
+
+            def delete(self, _name, **_kw):
+                return True
+
+        app.store = _FakeStore()
+        gc_calls: list[list[dict]] = []
+        clock_val = [0.25]
+        try:
+            with mock.patch.object(usage_events.time, "monotonic", side_effect=lambda: clock_val[0]), \
+                 mock.patch.object(usage_events, "_gc_expired_rpm_shards",
+                                   side_effect=lambda _s, peers, **_kw: gc_calls.append(list(peers))), \
+                 mock.patch.object(usage_events, "RPM_SHARD_MAX_READ", 1), \
+                 self.assertLogs("usage_caps_api.usage_events", level="WARNING") as cm:
+                # 1st read at monotonic=0.25s (< 60s): BOTH initial GC and cap warning MUST fire!
+                usage_events.load_shared_rpm_window(_ctx(app), now, tracker=tr, run_gc=True)
+                self.assertEqual(len(gc_calls), 1, "initial shard GC must run even when monotonic() < 60s")
+                self.assertEqual(tr._rpm_last_gc, 0.25)  # pylint: disable=protected-access
+                self.assertEqual(tr._rpm_cap_warn_at, 0.25)  # pylint: disable=protected-access
+                self.assertEqual(sum(1 for m in cm.output if "exceeds read cap" in m), 1)
+
+                # 2nd read at monotonic=10.0s (< 60s later): BOTH GC and cap warning MUST be throttled!
+                clock_val[0] = 10.0
+                usage_events.load_shared_rpm_window(_ctx(app), now, tracker=tr, run_gc=True)
+                self.assertEqual(len(gc_calls), 1, "GC must remain throttled within 60s")
+                self.assertEqual(sum(1 for m in cm.output if "exceeds read cap" in m), 1)
+
+                # 3rd read at monotonic=61.0s (>= 60s later): BOTH GC and cap warning fire again!
+                clock_val[0] = 61.0
+                usage_events.load_shared_rpm_window(_ctx(app), now, tracker=tr, run_gc=True)
+                self.assertEqual(len(gc_calls), 2, "GC must run again once >= 60s elapsed")
+                self.assertEqual(sum(1 for m in cm.output if "exceeds read cap" in m), 2)
+        finally:
+            tr.close()
+
+        # Also verify auth.Authenticator._known_at uses None sentinel so a fresh container (monotonic < 10s)
+        # under cheap=True lockout still loads API_KEYS_DOC once and admits a valid stored API key.
+        auth_store = store.DocStore(store.MemoryBackend())
+        rec = auth.create_api_key(auth_store, name="freshclock-key", scopes=["caps:read"], created_by="test")
+        raw_key = rec["key"]
+        fresh_auth = auth.Authenticator(auth_store, cfg, environ={})
+        self.assertIsNone(fresh_auth._known_at)  # pylint: disable=protected-access
+        with mock.patch.object(auth.time, "monotonic", return_value=0.5):
+            caller = fresh_auth._verify_api_key(raw_key, cheap=True)  # pylint: disable=protected-access
+        self.assertEqual(caller.id, "key:" + rec["id"])
+        self.assertEqual(fresh_auth._known_at, 0.5)  # pylint: disable=protected-access
+
 
 if __name__ == "__main__":
     unittest.main()

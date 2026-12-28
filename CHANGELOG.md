@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.12.1] - 2026-12-28
+*신규 컨테이너 `time.monotonic()` 근접-0 초기화 수정, UTC 자정 테스트 플레이크 제거, 릴리스 문서 정합성 패치 / Fresh-container `time.monotonic()` near-zero sentinel fixes, UTC-midnight test determinism, and release-doc alignment*
+
+**고침 및 개선**
+
+- **신규 컨테이너 부팅 직후(`time.monotonic() ~ 0`) 단조 시계 센티넬 수정 (`usage_events.py`, `auth.py`, `usage.py`)**: `RealtimeTracker`의 `_rpm_last_gc`/`_rpm_cap_warn_at`/`_rpm_last_flush`, `Authenticator`의 `_known_at`, `usage.py`의 `_CGROUP_CACHE` 초기값·리셋값을 `0.0`에서 `None`으로 변경해 부팅 직후(`monotonic() < 60s` / `< 10s`) 만료 RPM 샤드 GC 누락, 샤드 상한 경고 억제, `cheap=True` 키 조회 조기 거부, `0.0` 리터럴 캐시 미스를 원천 차단했습니다.
+- **CI UTC 자정 경계 안정화 및 문서 정합성 (`test_phase1_cost_visibility_hardening.py`, `CHANGELOG.md`, `docs/quickstart.md`)**: `00:55-01:00 UTC` 구간에서 일자 경계가 갈리던 단위 테스트 시각을 안전하게 보정하고, `1.12.0` 체인지로그의 엔드포인트 표기(`GET /v1/usage/facts?granularity=month`, `POST /v1/caps/users/batch`) 및 `docs/quickstart.md` 연동 태그(`v1.12.1` / `v2.13.1`)를 동기화했습니다.
+
 ## [1.12.0] - 2026-12-27
 *대규모 10,000 사용자 스트리밍 집계·`1Gi` 메모리 기본값·신규 배치/월별/웹훅 DLQ API·WIF 대소문자 보존·공급망 및 CMEK/IaC 하드닝 / 10,000-user streaming usage aggregation, `1Gi` default memory, new batch/monthly/webhook-DLQ APIs, case-sensitive WIF preservation, and supply-chain & CMEK/IaC hardening*
 
@@ -12,8 +20,8 @@
 
 **신규 API 경로 및 기능**
 
-- **월별 사용량 집계 (`GET /v1/usage/months`, `GET /v1/usage?granularity=month`)**: 월 단위 롤업 엔드포인트와 `granularity=month` 옵션을 추가해 장기 비용·토큰 추이를 적은 페이로드로 조회할 수 있습니다.
-- **사용자 캡 배치 저장 (`PUT /v1/caps/users/batch`)**: 한 번의 요청으로 최대 100명의 사용자 캡을 적용하며 부분 성공 시 HTTP `207`로 항목별 결과를 반환합니다.
+- **월별 사용량 집계 (`GET /v1/usage/months`, `GET /v1/usage/facts?granularity=month`)**: 월 단위 롤업 엔드포인트와 `granularity=month` 옵션을 추가해 장기 비용·토큰 추이를 적은 페이로드로 조회할 수 있습니다.
+- **사용자 캡 배치 저장 (`POST /v1/caps/users/batch`)**: 한 번의 요청으로 최대 100명의 사용자 캡을 적용하며 부분 성공 시 HTTP `207`로 항목별 결과를 반환합니다.
 - **웹훅 영구 DLQ 조회·재전송 (`GET /v1/admin/webhooks/dlq`, `POST /v1/admin/webhooks/dlq/replay`)**: 재시도·서킷 브레이커 후 실패한 이벤트를 GCS DLQ에 영구 보관하고 최대 500건까지 재전송합니다. 재전송 시 원본 이벤트 생성 `timestamp`를 보존하고 봉투 최상위에 `replayed: true`, `failed_at`, `replayed_at` 및 헤더 `X-Webhook-Replayed: true`를 포함합니다. 수신 측은 봉투 `id` 기준으로 중복 제거해야 합니다.
 - **Workforce Identity `%2F` 우회 경로 및 대소문자 보존 (`identity.py`, `app.py`, `enforcers.py`, `caps.py`)**: 모든 `{email}` 경로에서 `by-subject`(또는 `_`) + `?subject=<principal>`(쓰기 요청은 JSON 본문 `"subject"` 포함)를 지원해 `%2F`를 차단하는 기업 프록시·WAF 뒤에서도 최대 700자 혼합 대소문자 Entra ID / Okta WIF 주체를 원형 보존·차단·해제할 수 있습니다.
 
