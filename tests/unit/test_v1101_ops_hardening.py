@@ -991,19 +991,19 @@ class TerraformAndRepoHygieneTests(unittest.TestCase):
         self.assertIn("terraform fmt -check -recursive terraform", ci_raw)
 
         qs = (ROOT / "docs/quickstart.md").read_text(encoding="utf-8")
-        self.assertIn("버전 1.12.1", qs)
+        self.assertIn("버전 1.12.2", qs)
         self.assertNotIn("버전 1.9.0", qs)
-        # P2 A6-F3-01: no stale v2.11.0 ACP pin; pinned to paired ACP v2.13.1 and mentions install_all.sh.
+        # P2 A6-F3-01: no stale v2.11.0 ACP pin; pinned to paired ACP v2.13.3 and mentions install_all.sh.
         self.assertNotIn("v2.11.0", qs)
-        self.assertIn("ACP_REF=v2.13.1", qs)
-        self.assertIn("https://github.com/ldu1225/ai-control-plane/raw/v2.13.1/scripts/install.sh", qs)
+        self.assertIn("ACP_REF=v2.13.3", qs)
+        self.assertIn("https://github.com/ldu1225/ai-control-plane/raw/v2.13.3/scripts/install.sh", qs)
         self.assertIn("install_all.sh", qs)
 
         cm = (ROOT / "docs/cost-methodology.md").read_text(encoding="utf-8")
         self.assertIn("로컬 실행에만", cm)
 
         inst = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
-        self.assertIn("CAPS_API_REF=v1.12.1", inst)
+        self.assertIn("CAPS_API_REF=v1.12.2", inst)
         self.assertNotIn("CAPS_API_REF=v1.7.2", inst)
 
         self.assertFalse((ROOT / "~").exists())

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.12.2] - 2026-12-28
+*Microsoft Entra ID WIF 연동 가이드·Microsoft Graph 그룹 동기화 CLI 추가 및 BigQuery `sql_person_key` 앵커 정합성 보강 / Microsoft Entra ID WIF integration guide, hardened Microsoft Graph group sync CLI, and BigQuery `sql_person_key` anchor parity*
+
+**추가 및 개선**
+
+- **Microsoft Graph → Caps API 그룹 동기화 CLI (`scripts/sync_entra_group.py`, `tests/unit/test_sync_entra_group.py`)**: GCP `iamscim.googleapis.com`이 `GET /Groups/{id}`에서 `members`를 반환하지 않고 `filter=members eq "..."`를 거부(`400 invalidFilter`)하며 Gemini Enterprise·Looker 전용임을 실환경 프로브로 확인함에 따라, 순수 Entra ID + WIF 고객을 위한 무의존성 Microsoft Graph `transitiveMembers` 푸시 동기화 CLI를 추가했습니다. 비밀은 환경 변수(`ENTRA_CLIENT_SECRET`, `CAPS_API_KEY`, 최소 권한 `users:write`)로만 받으며 기본 `--dry-run`, 0명 시 fail-closed(`--allow-empty` 명시 필요), 5,000명 상한, 127바이트 `google.subject` 검증(`--strict-127`), `login.microsoftonline.com` / `graph.microsoft.com` 호스트 고정 및 리다이렉트 거부, `@odata.nextLink` 경로 고정, `429 Retry-After` 재시도, `--lowercase` 대소문자 충돌 집계를 지원합니다.
+- **Microsoft Entra ID WIF 연동 가이드 (`docs/entra-id-wif-guide.md`)**: 실환경 GCP API로 검증한 플랫폼 한도(127B `google.subject`, SAML `google.groups` 400개 상한, `iamscim` `?aadOptscim062020`·최대 2토큰·`members=None` 제약, `principalSet://.../group/<ID>` IAM Deny v2, OIDC/SAML Web SSO)와 프로바이더 구성·그룹 동기화 절차를 정리했습니다.
+- **BigQuery `sql_person_key` 앵커 보강 (`src/usage_caps_api/identity.py`)**: 정규식 패턴을 `[^/\s]+/subject/([^\s]+)$`로 조여 `ai-control-plane`의 `sql_case_safe_person_key`와 일치시켰습니다.
+
 ## [1.12.1] - 2026-12-28
 *신규 컨테이너 `time.monotonic()` 근접-0 초기화 수정, UTC 자정 테스트 플레이크 제거, 릴리스 문서 정합성 패치 / Fresh-container `time.monotonic()` near-zero sentinel fixes, UTC-midnight test determinism, and release-doc alignment*
 

@@ -434,10 +434,10 @@ def sql_person_key(user_expr: str) -> str:
     while preserving exact case of Workforce Identity subjects)."""
     trimmed = "REGEXP_REPLACE(TRIM(%s), r'(?i)^user:', '')" % user_expr
     return (
-        "CASE WHEN REGEXP_CONTAINS(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/]+/subject/.+') "
+        "CASE WHEN REGEXP_CONTAINS(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/\\s]+/subject/[^\\s]+$') "
         "THEN CONCAT('principal://iam.googleapis.com/locations/global/workforcepools/', "
-        "LOWER(REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/([^/]+)/subject/')), "
+        "LOWER(REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/([^/\\s]+)/subject/')), "
         "'/subject/', "
-        "REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/]+/subject/(.+)$')) "
+        "REGEXP_EXTRACT(%(t)s, r'(?i)^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/\\s]+/subject/([^\\s]+)$')) "
         "ELSE LOWER(%(t)s) END" % {"t": trimmed}
     )
