@@ -603,10 +603,12 @@ class DeployFirstCallBannerTest(unittest.TestCase):
             self.assertEqual(res_true.returncode, 0, res_true.stderr[-3000:])
             self.assertIn(
                 f'curl -s {run_url}/v1/admin/readiness '
-                f'-H "X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token --audiences={run_url})" '
-                f'-H "Authorization: Bearer $ADMIN"',
+                '-H "X-Serverless-Authorization: Bearer $(gcloud auth print-identity-token)" '
+                '-H "Authorization: Bearer $ADMIN"',
                 res_true.stdout,
             )
+            self.assertIn(f"--audiences={run_url}", res_true.stdout)
+            self.assertIn("service accounts", res_true.stdout)
 
             # 2) CLOUD_RUN_INVOKER_IAM=false (default public edge)
             d_false = os.path.join(tmp, "case-false")

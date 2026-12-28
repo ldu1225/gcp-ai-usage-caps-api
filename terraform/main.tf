@@ -550,7 +550,7 @@ resource "google_storage_bucket" "state" {
   location                    = var.region
   uniform_bucket_level_access = true
   public_access_prevention    = "enforced"
-  force_destroy               = false
+  force_destroy               = var.state_bucket_force_destroy
   labels                      = { "caps-block-batch-prediction" = "on" }
 
   dynamic "encryption" {

@@ -672,3 +672,9 @@ variable "bigquery_job_timeout_seconds" {
     error_message = "bigquery_job_timeout_seconds must be null or an integer between 5 and 300."
   }
 }
+
+variable "state_bucket_force_destroy" {
+  type        = bool
+  default     = false
+  description = "Allow Terraform destroy to delete the GCS state bucket even when it contains policy/cap/key state objects. Keep false in production to protect governance state; set true only for ephemeral, PoC, or test environments."
+}

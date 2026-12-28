@@ -957,7 +957,8 @@ if [[ "${ORG_ROLES_PENDING:-0}" == "1" && "$ENFORCEMENT_BACKEND" == "iam_deny" ]
 fi
 echo " First call:"
 if [[ "${CLOUD_RUN_INVOKER_IAM_VAL:-false}" == "true" ]]; then
-  echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"X-Serverless-Authorization: Bearer \$(gcloud auth print-identity-token --audiences=${RUN_URL})\" -H \"Authorization: Bearer \$ADMIN\""
+  echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"X-Serverless-Authorization: Bearer \$(gcloud auth print-identity-token)\" -H \"Authorization: Bearer \$ADMIN\""
+  echo "   # Note: for service accounts (or impersonation), pass --audiences=${RUN_URL} to print-identity-token (user accounts reject --audiences)."
 else
   echo "   curl -s ${RUN_URL}/v1/admin/readiness -H \"Authorization: Bearer \$ADMIN\""
 fi

@@ -443,8 +443,8 @@ scripts/teardown.sh --project HUB --managed-projects team-a,team-b [--scope-type
 > 로 직접 삭제해야 합니다. SA를 삭제할 경우 남은 IAM 바인딩은 `gcloud projects remove-iam-policy-binding` /
 > `gcloud organizations remove-iam-policy-binding`으로 정리하세요.
 
-Terraform `destroy` 시: 데이터세트는 `delete_contents_on_destroy = false`, 버킷은 `force_destroy = false`이므로
-내용이 있으면 삭제가 실패합니다(데이터 보호). 백업 후 수동으로 비우거나 `terraform state rm`으로 관리에서 제외하세요.
+Terraform `destroy` 시: 데이터세트는 `delete_contents_on_destroy = false`, 버킷은 기본값 `state_bucket_force_destroy = false`이므로
+내용이 있으면 삭제가 실패합니다(운영 데이터 보호). 백업 후 수동으로 비우거나 `terraform state rm`으로 관리에서 제외하고, 임시·테스트 환경에서만 `state_bucket_force_destroy = true`를 옵트인으로 지정하세요.
 
 ## 11. 사용자 ↔ 프로젝트 N:M · 프로젝트별 캡
 

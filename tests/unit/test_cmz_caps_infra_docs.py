@@ -869,6 +869,74 @@ class TestL504L505L506DocsAndOpenApi(unittest.TestCase):
         for p in list(ROOT.glob("README*.md")) + list((ROOT / "docs").glob("*.md")):
             self.assertNotRegex(p.read_text(encoding="utf-8"), r"/(?:readyz|healthz|livez)\b", p.name)
 
+    def test_live_caps_tf_01_state_bucket_force_destroy_and_dep_01_invoker_banner(self) -> None:
+        """LIVE-CAPS-TF-01 (opt-in state_bucket_force_destroy) & LIVE-CAPS-DEP-01 (Invoker IAM First call hint)."""
+        main_tf = _read("terraform/main.tf")
+        vars_tf = _read("terraform/variables.tf")
+        tfvars_ex = _read("terraform/terraform.tfvars.example")
+        changelog = _read("CHANGELOG.md")
+        deploy_sh = _read("scripts/deploy.sh")
+
+        state_blk = _extract_hcl_block(main_tf, 'resource "google_storage_bucket" "state"')
+        self.assertRegex(state_blk, r"force_destroy\s*=\s*var\.state_bucket_force_destroy")
+
+        var_blk = _extract_hcl_block(vars_tf, 'variable "state_bucket_force_destroy"')
+        self.assertRegex(var_blk, r"type\s*=\s*bool")
+        self.assertRegex(var_blk, r"default\s*=\s*false")
+        self.assertIn("state_bucket_force_destroy", tfvars_ex)
+        self.assertIn("state_bucket_force_destroy", changelog)
+
+        # LIVE-CAPS-DEP-01: user accounts reject --audiences on print-identity-token; runnable curl omits it
+        # while the note explicitly documents --audiences=${RUN_URL} for service accounts only.
+        self.assertIn(r'X-Serverless-Authorization: Bearer \$(gcloud auth print-identity-token)\"', deploy_sh)
+        self.assertIn("for service accounts", deploy_sh)
+        self.assertIn("--audiences=${RUN_URL}", deploy_sh)
+
+        # Mock terraform test verifying default false and opt-in true on google_storage_bucket.state.force_destroy.
+        tf = shutil.which("terraform") or str(pathlib.Path.home() / ".local/bin/terraform")
+        if pathlib.Path(tf).exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                dst = pathlib.Path(tmp) / "tf"
+                shutil.copytree(TF_DIR, dst, ignore=shutil.ignore_patterns(".terraform*", "*.tfstate*"))
+                # Substitute unknown mock SA emails on for_each state_bucket_reader so terraform test plan succeeds offline.
+                patched = (dst / "main.tf").read_text(encoding="utf-8")
+                patched = patched.replace(
+                    "for_each = toset([local.api_sa_member, local.enforcer_sa_member])",
+                    'for_each = toset(["serviceAccount:api@mock.iam.gserviceaccount.com", "serviceAccount:enf@mock.iam.gserviceaccount.com"])',
+                )
+                (dst / "main.tf").write_text(patched, encoding="utf-8")
+                (dst / "force_destroy.tftest.hcl").write_text(
+                    'mock_provider "google" {}\n'
+                    'mock_provider "google-beta" {}\n'
+                    'variables {\n'
+                    '  project_id      = "hub-proj"\n'
+                    '  container_image = "europe-west1-docker.pkg.dev/hub-proj/repo/img:1.12.0"\n'
+                    '  region          = "europe-west1"\n'
+                    '}\n'
+                    'run "default_false" {\n'
+                    '  command = plan\n'
+                    '  assert {\n'
+                    '    condition     = google_storage_bucket.state.force_destroy == false\n'
+                    '    error_message = "state bucket force_destroy must default to false"\n'
+                    '  }\n'
+                    '}\n'
+                    'run "opt_in_true" {\n'
+                    '  command = plan\n'
+                    '  variables {\n'
+                    '    state_bucket_force_destroy = true\n'
+                    '  }\n'
+                    '  assert {\n'
+                    '    condition     = google_storage_bucket.state.force_destroy == true\n'
+                    '    error_message = "state bucket force_destroy must honor state_bucket_force_destroy=true"\n'
+                    '  }\n'
+                    '}\n',
+                    encoding="utf-8",
+                )
+                init = subprocess.run([tf, "init", "-backend=false", "-no-color"], cwd=dst, capture_output=True, text=True, check=False)
+                self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+                t_res = subprocess.run([tf, "test", "-no-color"], cwd=dst, capture_output=True, text=True, check=False)
+                self.assertEqual(t_res.returncode, 0, t_res.stdout + t_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

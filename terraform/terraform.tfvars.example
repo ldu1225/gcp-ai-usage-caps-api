@@ -65,3 +65,4 @@ service_account_caps           = "explicit_only" # inherit: default caps also bl
 # block_batch_prediction       = true            # omit: on for a new installation, unchanged for an upgrade
 model_violation_block_scope    = "" # project | all
 oidc_internal_service_accounts = [] # extra Pub/Sub or Scheduler OIDC SAs allowed on /v1/internal/*
+# state_bucket_force_destroy   = false # keep false in production; set true only for ephemeral/test terraform destroy
