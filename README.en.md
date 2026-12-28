@@ -879,6 +879,7 @@ The detailed documents are written in Korean with English summaries.
 | [docs/preflight-checklist.md](docs/preflight-checklist.md) | Every preflight check and its remediation |
 | [docs/operations-runbook.md](docs/operations-runbook.md) | Operations and incident response (price sync, inference logs, lifting group blocks, group sync) |
 | [docs/security.md](docs/security.md) | Security model, permissions, threat analysis |
+| [docs/entra-id-wif-guide.md](docs/entra-id-wif-guide.md) | Microsoft Entra ID (WIF) integration, verified platform limits, 205-group overage results, and Graph group sync (`scripts/sync_entra_group.py`) |
 | [docs/live-e2e-test.md](docs/live-e2e-test.md) | Live end-to-end verification (real 403 enforcement check) |
 | [CHANGELOG.md](CHANGELOG.md) | Release history (including the 1.3.0 breaking change) |
 | [openapi.yaml](openapi.yaml) | Full OpenAPI 3.1 specification |

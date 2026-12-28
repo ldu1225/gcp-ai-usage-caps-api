@@ -880,6 +880,7 @@ scripts/e2e_live.sh all        # setup + 로컬 API + 검증 + 리포트(e2e-rep
 | [docs/preflight-checklist.md](docs/preflight-checklist.md) | 사전점검 전체 항목과 수정 방법 |
 | [docs/operations-runbook.md](docs/operations-runbook.md) | 운영·장애 대응(단가 동기화, 추론 로그, 그룹 차단 해제, 그룹 동기화) |
 | [docs/security.md](docs/security.md) | 보안 모델, 권한, 위협 분석 |
+| [docs/entra-id-wif-guide.md](docs/entra-id-wif-guide.md) | Microsoft Entra ID (WIF) 연동, 실측 플랫폼 한도, 205-그룹 overage 검증, Graph 그룹 동기화(`scripts/sync_entra_group.py`) |
 | [docs/live-e2e-test.md](docs/live-e2e-test.md) | 실환경 E2E 검증 절차(실제 403 차단 확인) |
 | [CHANGELOG.md](CHANGELOG.md) | 변경 이력(1.3.0 Breaking change 포함) |
 | [openapi.yaml](openapi.yaml) | OpenAPI 3.1 전체 스펙 |
